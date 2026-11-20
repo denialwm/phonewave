@@ -147,13 +147,15 @@ def main():
     worker_inputs = set(inputs) | {SOURCE / "goodix-storage.h"}
     for path in storage_includes:
         worker_inputs.update(path.glob("*.h"))
-    gatekeeper_sources = [SOURCE / "gatekeeper-worker.c", SOURCE / "gatekeeper.c",
-                          SOURCE / "keymaster-shared-secret.c"]
+    gatekeeper_sources = [SOURCE.parent / "gatekeeper/gatekeeper-worker.c", SOURCE / "gatekeeper-qcomtee.c",
+                          SOURCE / "gatekeeper.c", SOURCE / "keymaster-shared-secret.c"]
     gatekeeper_command = [args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-g",
-                          "-static", "-pthread", *include_flags, *map(str, gatekeeper_sources),
+                          "-static", "-pthread", '-DGATEKEEPER_STATE_DIRECTORY="/var/lib/goodix-gatekeeper"',
+                          *include_flags, *map(str, gatekeeper_sources),
                           *archives, "-o", str(output / "goodix-gatekeeper-worker")]
     subprocess.run(gatekeeper_command, check=True)
-    gatekeeper_inputs = set(inputs) | set(gatekeeper_sources) | {SOURCE / "gatekeeper.h"}
+    gatekeeper_inputs = set(inputs) | set(gatekeeper_sources) | {SOURCE / "gatekeeper.h",
+                                                                 SOURCE.parent / "gatekeeper/gatekeeper-backend.h"}
     gatekeeper_manifest = {**manifest, "commands": [*commands[:-1], gatekeeper_command],
         "inputs": {str(p): sha(p) for p in sorted(gatekeeper_inputs)},
         "output_sha256": sha(output / "goodix-gatekeeper-worker")}

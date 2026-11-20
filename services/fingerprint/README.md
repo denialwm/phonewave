@@ -69,6 +69,18 @@ and fprintd's `70-goodix.conf` drop-in.
   and may start Denial's PIN-gated fingerprint session for Settings
   (`/etc/sudoers.d/20-phone-fingerprint`).
 
+A Trusty phone (oriole) keeps the PIN in Trusty's Gatekeeper the same way:
+its tail links `trusty-gatekeeper.socket`, at the same
+`/run/gatekeeper/worker.sock`, and `trusty-gatekeeper-worker` keeps the
+SID and handle in `/var/lib/trusty-gatekeeper`. Its tokens are signed with
+the key `trusty-keymaster` agrees at boot (`services/trusty`).
+
+The two workers are one program, [`gatekeeper/gatekeeper-worker.c`](gatekeeper):
+the framing, the one-PIN rule and the kept enrollment, with a backend for its
+TEE behind `gatekeeper/gatekeeper-backend.h`: `goodix/gatekeeper-qcomtee.c`
+for Gatekeeper in the Qualcomm TEE's keymaster64, `gatekeeper/gatekeeper-trusty.c`
+for Trusty's Gatekeeper app, after AOSP's trusty Gatekeeper HAL.
+
 How `persist` is mounted is the mode. An owner who wants neither written
 overrides the mount in `/etc/systemd/system/run-goodix-persist.mount.d/`
 with `Options=ro,noload,nosuid,nodev,noexec`: secure storage then writes
@@ -86,7 +98,8 @@ needs a worker for its trusted app, which the helper starts as
 Every build of the recipe runs the host tests of the wire formats
 and the JIIOV worker's file service under ASan and UBSan. The helper's
 tests run with `cargo test` in `uff/helper/`, the Goodix ones with
-`goodix/test_*.py`. `uff/` names the tests that run on a phone.
+`goodix/test_*.py`, the Gatekeeper worker's and its Trusty backend's with
+`gatekeeper/test_gatekeeper.py` (the recipe runs those too). `uff/` names the tests that run on a phone.
 
 ## Licenses
 

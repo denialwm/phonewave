@@ -6,12 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-void gatekeeper_clear(void *memory, size_t size)
-{
-    volatile uint8_t *p = memory;
-    while (size--) *p++ = 0;
-}
-
 struct encoder { uint8_t *data; size_t size; int error; };
 struct decoder { const uint8_t *next, *end; };
 struct response {
