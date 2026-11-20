@@ -27,6 +27,7 @@ denial-app-messages
 denial-app-sensors
 slot-success
 ufs-boot-lpm
+trusty-storage
 phonewave-gatekeeper
 # fprintd's library with the uff driver, in place of Arch's, and the phone
 # sensors' programs; a phone's tail names its sensor.

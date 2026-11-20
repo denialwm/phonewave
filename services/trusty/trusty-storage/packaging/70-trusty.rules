@@ -1,0 +1,2 @@
+# Trusty's IPC channel: trusty-storage starts when it appears.
+KERNEL=="trusty-ipc-dev0", SUBSYSTEM=="trusty_ipc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="trusty-storage.service"
