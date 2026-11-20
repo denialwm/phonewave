@@ -104,7 +104,10 @@ Trusty driver reaches it, and `trusty-storage` serves its storage
 (`services/trusty/trusty-storage`). The tail mounts `persist` at
 `/run/trusty/persist`, where Trusty's storage that outlives a reset
 lives, and `trusty-apploader` then loads the tail's `firmware/trusty/`
-apps. Android kept the rest of Trusty's storage on `userdata`, so the
+apps. `trusty-keymaster` then configures Keymaster with the stock build's
+versions (the tail's `trusty-keymaster.service.d/oriole.conf`: only ever
+raise them) and agrees the shared HMAC key that auth tokens are signed
+with. Android kept the rest of Trusty's storage on `userdata`, so the
 install reset it, as a factory reset would. Device names under `/dev/sd*`
 change between boots: name partitions by label or PARTUUID only.
 
