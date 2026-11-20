@@ -205,6 +205,8 @@ package_fingerprint-phonewave() {
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,run-goodix-persist.mount,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
+  # The G6's resident session, which the Pixel 6 turns on from its tail.
+  install -Dm644 "$_src/g6/system/g6-resident.service" -t "$pkgdir/usr/lib/systemd/system"
   # Trusty's PIN provider, which a phone with Trusty turns on from its tail.
   install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"

@@ -27,11 +27,18 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t worker_stopping;
+/* The helper's commands: stdin, or a resident session's client. */
+static int control_fd = STDIN_FILENO;
+static bool resident_serving;
+static void resident_notify(const char *message);
 
 #define GOODIX_NATIVE_GROUP 941003u
 #include "../goodix/goodix-authorization.h"
@@ -46,11 +53,15 @@ struct tipc_send_msg_req { uint64_t iov, shm, iov_cnt, shm_cnt; };
 #define G6_PORT "com.goodix.fingerprint.test"
 #define G6_CALIBRATION "/dev/disk/by-partlabel/mfg_data"
 #define G6_MAX_PRINTS 5u
+#define G6_RUNTIME "/run/phonewave-fingerprint"
+#define G6_SOCKET G6_RUNTIME "/worker.sock"
 
 struct g6 {
     int fp, tipc, heap_fd;
     uint8_t *m;
     bool powered, session, authenticating;
+    /* A Trusty call failed: the session is not trusted any more. */
+    bool broken;
     uint32_t ids[G6_MAX_IDS], count;
     FILE *records;
 };
@@ -72,13 +83,14 @@ static int worker_control(char *line, size_t size, int timeout_ms)
     while (!worker_stopping && used + 1 < size) {
         int64_t left = end - milliseconds();
         if (left <= 0) return -ETIMEDOUT;
-        struct pollfd p = {.fd = STDIN_FILENO, .events = POLLIN};
+        struct pollfd p = {.fd = control_fd, .events = POLLIN};
+        if (resident_serving) resident_notify("WATCHDOG=1");
         int ready = poll(&p, 1, left > 1000 ? 1000 : (int)left);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || p.revents & (POLLERR | POLLNVAL)) return -EIO;
         if (!ready) continue;
         char c;
-        ssize_t n = read(STDIN_FILENO, &c, 1);
+        ssize_t n = read(control_fd, &c, 1);
         if (n < 0 && errno == EINTR) continue;
         if (n != 1) return -ECANCELED;
         if (c == '\n') { line[used] = 0; return 0; }
@@ -133,7 +145,7 @@ static int call(struct g6 *g, void *packet, size_t size)
     memcpy(g->m, packet, size);
     int ret = tipc_send(g, 4, (uint32_t)size, false);
     if (!ret) ret = tipc_reply(g, reply, sizeof(reply));
-    if (ret) return ret;
+    if (ret) { g->broken = true; return ret; }
     memcpy(packet, g->m, size);
     explicit_bzero(g->m, size);
     return (int)g6_result(packet);
@@ -294,7 +306,7 @@ static int authorization(uint64_t challenge, uint8_t token[69], FILE *records)
     if (strcmp(line, "hat")) return -ENOKEY;
     size_t used = 0;
     while (used < 69) {
-        ssize_t n = read(STDIN_FILENO, token + used, 69 - used);
+        ssize_t n = read(control_fd, token + used, 69 - used);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -ENOKEY;
         used += (size_t)n;
@@ -529,21 +541,273 @@ static int passive(void)
            !stat("/dev/tee_fp", &st) && S_ISCHR(st.st_mode) ? 0 : -ENODEV;
 }
 
+/* After an operation the resident session stays open: the authentication
+ * ends and the sensor sleeps until the next one. */
+static int g6_settle(struct g6 *g)
+{
+    int ret = 0;
+    if (g->authenticating) {
+        ret = simple(g, 1000, 8, 32, 0, 0);
+        g->authenticating = false;
+    }
+    int r = simple(g, 1002, 8, 32, 0, 0);
+    if (!ret) ret = r;
+    if (ret) g->broken = true;
+    return ret;
+}
+
+/* One operation and its records. A cold one opens the app's session and
+ * closes it; a resident one keeps it. */
+static int operate(struct g6 *g, bool cold, const char *op, uint32_t identifier, FILE *records)
+{
+    int status;
+    uint32_t code = 0, id = 0;
+    bool cleaned = false, interactive = !strcmp(op, "enroll") || !strcmp(op, "verify");
+    if (!strcmp(op, "probe") || !strcmp(op, "open")) {
+        status = passive();
+    } else {
+        g->records = records;
+        status = cold ? g6_open(g) : 0;
+        if (!status) status = g6_list(g);
+        if (!status) {
+            if (!strcmp(op, "enroll")) status = enroll(g, &id);
+            else if (!strcmp(op, "verify")) status = verify(g, &code, &id);
+            else if (!strcmp(op, "delete")) status = remove_print(g, identifier);
+        }
+        if (!status && !strcmp(op, "list"))
+            for (uint32_t i = 0; i < g->count; i++) fprintf(records, "UFF1 item %u\n", g->ids[i]);
+        if (cold) { g6_close(g); cleaned = true; }
+        else cleaned = !g6_settle(g);
+        fprintf(stderr, "G6 worker operation=%s status=%d%s\n", op, status, cold ? "" : " (resident)");
+    }
+    if (cleaned && interactive && (fprintf(records, "UFW1 cleaned\n") < 0 || fflush(records))) status = -EPIPE;
+    if (!cleaned && interactive) status = status ? status : -EIO;
+    if (!status && (fprintf(records, "UFF1 result %u %u\n", code, id) < 0 || fflush(records))) status = -EPIPE;
+    return status;
+}
+
+static void resident_notify(const char *message)
+{
+    const char *path = getenv("NOTIFY_SOCKET");
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (!path || !*path || strlen(path) >= sizeof(address.sun_path)) return;
+    size_t length = strlen(path);
+    memcpy(address.sun_path, path, length + 1);
+    if (path[0] == '@') address.sun_path[0] = 0;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        sendto(fd, message, strlen(message), MSG_NOSIGNAL, (struct sockaddr *)&address,
+               offsetof(struct sockaddr_un, sun_path) + length + 1);
+        close(fd);
+    }
+}
+
+static int resident_write(int fd, const void *data, size_t size)
+{
+    const uint8_t *bytes = data;
+    while (size && !worker_stopping) {
+        ssize_t n = send(fd, bytes, size, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        bytes += n; size -= (size_t)n;
+    }
+    return size ? -1 : 0;
+}
+
+/* "UFFC1 OPERATION" or "UFFC1 delete ID", as the Goodix resident takes. */
+static int resident_request(char *line, const char **op, uint32_t *identifier)
+{
+    if (strncmp(line, "UFFC1 ", 6)) return -1;
+    *op = line + 6; *identifier = 0;
+    if (!strncmp(*op, "delete ", 7)) {
+        const char *number = *op + 7; char *end; errno = 0;
+        unsigned long v = strtoul(number, &end, 10);
+        if (errno || *end || !v || v > UINT32_MAX || number[0] == '0') return -1;
+        *op = "delete"; *identifier = (uint32_t)v;
+        return 0;
+    }
+    static const char *const allowed[] = {"probe", "open", "list", "enroll", "verify"};
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(*allowed); i++)
+        if (!strcmp(*op, allowed[i])) return 0;
+    return -1;
+}
+
+static bool runtime_private(void)
+{
+    struct stat d;
+    return !lstat(G6_RUNTIME, &d) && S_ISDIR(d.st_mode) && !d.st_uid && !(d.st_mode & 077);
+}
+
+/* The resident session: the app's session opened once and kept, the
+ * sensor asleep between requests, one request at a time on G6_SOCKET. A
+ * session whose Trusty call failed is closed and opened again. */
+static int resident_serve(void)
+{
+    if (!runtime_private()) return 1;
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct stat owned;
+    bool bound = false;
+    int ret = 1;
+    if (listener < 0) return 1;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    memcpy(address.sun_path, G6_SOCKET, sizeof(G6_SOCKET));
+    struct g6 g = {.fp = -1, .tipc = -1, .heap_fd = -1};
+    int64_t start = milliseconds();
+    int opened = g6_open(&g);
+    if (!opened) opened = g6_settle(&g);
+    if (opened) {
+        fprintf(stderr, "G6 resident session did not open: %s\n", strerror(opened < 0 ? -opened : EIO));
+        goto done;
+    }
+    unlink(G6_SOCKET);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) || lstat(G6_SOCKET, &owned)) goto done;
+    bound = true;
+    if (chmod(G6_SOCKET, 0600) || listen(listener, 4)) goto done;
+    resident_serving = true;
+    fprintf(stderr, "G6 resident session ready after %lld ms\n", (long long)(milliseconds() - start));
+    resident_notify("READY=1\nSTATUS=Holding the G6 session; sensor asleep between requests");
+    while (!worker_stopping) {
+        resident_notify("WATCHDOG=1");
+        if (g.broken) {
+            fprintf(stderr, "G6 resident session failed: opening it again\n");
+            g6_close(&g);
+            g = (struct g6){.fp = -1, .tipc = -1, .heap_fd = -1};
+            if (g6_open(&g) || g6_settle(&g)) {
+                fprintf(stderr, "G6 resident session did not open again\n");
+                goto done;
+            }
+        }
+        struct pollfd p = {.fd = listener, .events = POLLIN};
+        int ready = poll(&p, 1, 1000);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || p.revents & (POLLERR | POLLHUP | POLLNVAL)) goto done;
+        if (!ready) continue;
+        int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        if (client < 0) { if (errno == EINTR) continue; goto done; }
+        struct ucred peer; socklen_t size = sizeof(peer);
+        if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer) || peer.uid) {
+            close(client); continue;
+        }
+        control_fd = client;
+        char line[80]; const char *op; uint32_t identifier;
+        if (worker_control(line, sizeof(line), 2000) || resident_request(line, &op, &identifier)) {
+            close(client); control_fd = STDIN_FILENO; continue;
+        }
+        FILE *records = fdopen(dup(client), "w");
+        if (!records) { close(client); goto done; }
+        (void)operate(&g, false, op, identifier, records);
+        fclose(records); close(client); control_fd = STDIN_FILENO;
+    }
+    ret = 0;
+done:
+    resident_serving = false;
+    close(listener);
+    if (bound) {
+        struct stat current;
+        if (!lstat(G6_SOCKET, &current) && current.st_dev == owned.st_dev && current.st_ino == owned.st_ino)
+            unlink(G6_SOCKET);
+    }
+    g6_close(&g);
+    return ret;
+}
+
+/* The resident session, if this same program serves one as root. */
+static int resident_connect(void)
+{
+    struct stat node, self, server;
+    if (!runtime_private() || lstat(G6_SOCKET, &node) || !S_ISSOCK(node.st_mode) || node.st_uid ||
+        (node.st_mode & 077)) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    memcpy(address.sun_path, G6_SOCKET, sizeof(G6_SOCKET));
+    struct ucred peer; socklen_t size = sizeof(peer);
+    char executable[80];
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) ||
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer) || peer.uid || peer.pid <= 1)
+        goto fail;
+    snprintf(executable, sizeof(executable), "/proc/%d/exe", peer.pid);
+    if (stat("/proc/self/exe", &self) || stat(executable, &server) ||
+        self.st_dev != server.st_dev || self.st_ino != server.st_ino) goto fail;
+    return fd;
+fail:
+    close(fd);
+    return -1;
+}
+
+/* Relays the helper's commands to the resident session and its records
+ * back, as the Goodix resident client does; the end of the helper's stream
+ * cancels the operation. */
+static int resident_client(int fd, const char *op, const char *identifier, FILE *records)
+{
+    char request[80];
+    int ret = 1, n = snprintf(request, sizeof(request), "UFFC1 %s%s%s\n", op, identifier ? " " : "",
+                              identifier ? identifier : "");
+    if (n <= 0 || n >= (int)sizeof(request) || resident_write(fd, request, (size_t)n)) goto done;
+    char received[16385] = {0};
+    size_t total = 0;
+    bool cancelled = false, interactive = !strcmp(op, "verify") || !strcmp(op, "enroll");
+    int64_t deadline = INT64_MAX;
+    for (;;) {
+        if (worker_stopping && !cancelled) { shutdown(fd, SHUT_WR); cancelled = true; deadline = milliseconds() + 15000; }
+        if (milliseconds() >= deadline) break;
+        struct pollfd p[2] = {{.fd = fd, .events = POLLIN},
+                              {.fd = cancelled || !interactive ? -1 : STDIN_FILENO, .events = POLLIN}};
+        int ready = poll(p, 2, 100);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || p[0].revents & (POLLERR | POLLNVAL)) break;
+        if (p[0].revents & (POLLIN | POLLHUP)) {
+            char buffer[1024];
+            ssize_t count = read(fd, buffer, sizeof(buffer));
+            if (!count) {
+                if (!cancelled && (!strncmp(received, "UFF1 result ", 12) || strstr(received, "\nUFF1 result ")))
+                    ret = 0;
+                break;
+            }
+            if (count < 0) { if (errno == EINTR) continue; break; }
+            if ((size_t)count > sizeof(received) - 1 - total) break;
+            memcpy(received + total, buffer, (size_t)count);
+            total += (size_t)count;
+            if (fwrite(buffer, 1, (size_t)count, records) != (size_t)count || fflush(records)) break;
+        }
+        if (p[1].revents & (POLLIN | POLLHUP)) {
+            uint8_t buffer[256];
+            ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { shutdown(fd, SHUT_WR); cancelled = true; deadline = milliseconds() + 15000; }
+            else {
+                int failed = resident_write(fd, buffer, (size_t)count);
+                explicit_bzero(buffer, sizeof(buffer));
+                if (failed) break;
+            }
+        }
+    }
+done:
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+    return ret;
+}
+
+/* The tail's copy of the app, which trusty-apploader loaded at boot. */
+static bool firmware_ok(const char *path)
+{
+    int fw = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    if (fw < 0) return false;
+    bool bad = fstat(fw, &st) || !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 022) || !st.st_size;
+    close(fw);
+    return !bad;
+}
+
 int main(int argc, char **argv)
 {
     bool deleting = argc == 4 && !strcmp(argv[1], "delete");
+    bool serving = argc == 3 && !strcmp(argv[1], "serve");
     if (geteuid() != 0 || (argc != 3 && !deleting)) return 2;
     const char *op = argv[1];
     if (strcmp(op, "probe") && strcmp(op, "open") && strcmp(op, "list") &&
-        strcmp(op, "enroll") && strcmp(op, "verify") && !deleting) return 2;
-    if (prctl(PR_SET_DUMPABLE, 0)) return 2;
-    /* The app itself is loaded at boot; this is the tail's copy. */
-    int fw = open(argv[2], O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    struct stat st;
-    if (fw < 0) return 2;
-    bool bad = fstat(fw, &st) || !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 022) || !st.st_size;
-    close(fw);
-    if (bad) return 2;
+        strcmp(op, "enroll") && strcmp(op, "verify") && !deleting && !serving) return 2;
+    if (prctl(PR_SET_DUMPABLE, 0) || !firmware_ok(argv[2])) return 2;
     uint32_t identifier = 0;
     if (deleting) {
         char *end; errno = 0;
@@ -551,38 +815,25 @@ int main(int argc, char **argv)
         if (errno || *end || !v || v > UINT32_MAX || argv[3][0] == '0') return 2;
         identifier = (uint32_t)v;
     }
-    int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
-    if (fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
-    FILE *records = fdopen(fd, "w");
-    if (!records) { close(fd); return 2; }
     signal(SIGPIPE, SIG_IGN);
     struct sigaction stop = {.sa_handler = stop_worker};
     sigemptyset(&stop.sa_mask);
     sigaction(SIGTERM, &stop, NULL); sigaction(SIGINT, &stop, NULL); sigaction(SIGHUP, &stop, NULL);
+    if (serving) return resident_serve();
 
+    int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
+    if (fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
+    FILE *records = fdopen(fd, "w");
+    if (!records) { close(fd); return 2; }
     int status;
-    uint32_t code = 0, id = 0;
-    bool cleaned = false;
-    if (!strcmp(op, "probe") || !strcmp(op, "open")) {
-        status = passive();
+    int resident = strcmp(op, "probe") && strcmp(op, "open") ? resident_connect() : -1;
+    if (resident >= 0) {
+        status = resident_client(resident, op, deleting ? argv[3] : NULL, records);
     } else {
-        struct g6 g = {.fp = -1, .tipc = -1, .heap_fd = -1, .records = records};
-        status = g6_open(&g);
-        if (!status) status = g6_list(&g);
-        if (!status) {
-            if (!strcmp(op, "enroll")) status = enroll(&g, &id);
-            else if (!strcmp(op, "verify")) status = verify(&g, &code, &id);
-            else if (deleting) status = remove_print(&g, identifier);
-        }
-        if (!status && !strcmp(op, "list"))
-            for (uint32_t i = 0; i < g.count; i++) fprintf(records, "UFF1 item %u\n", g.ids[i]);
-        g6_close(&g);
-        cleaned = true;
-        fprintf(stderr, "G6 worker operation=%s status=%d\n", op, status);
+        /* No resident session: this attempt opens its own. */
+        struct g6 g = {.fp = -1, .tipc = -1, .heap_fd = -1};
+        status = operate(&g, true, op, identifier, records);
     }
-    if (cleaned && (!strcmp(op, "enroll") || !strcmp(op, "verify")) &&
-        (fprintf(records, "UFW1 cleaned\n") < 0 || fflush(records))) status = -EPIPE;
-    if (!status && (fprintf(records, "UFF1 result %u %u\n", code, id) < 0 || fflush(records))) status = -EPIPE;
     if (fclose(records)) status = 1;
     return status ? 1 : 0;
 }
