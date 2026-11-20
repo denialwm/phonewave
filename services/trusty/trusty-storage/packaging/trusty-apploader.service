@@ -1,0 +1,24 @@
+[Unit]
+Description=Load Trusty's trusted apps
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/trusty/trusty-storage
+# A trusted app checks its storage while it loads; a load sent before
+# trusty-storage serves never ends.
+Requires=trusty-storage.service
+After=trusty-storage.service
+ConditionDirectoryNotEmpty=/usr/lib/modules/%v/firmware/trusty
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/trusty-apploader /usr/lib/modules/%v/firmware/trusty
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/trusty-ipc-dev0 rw
+DeviceAllow=/dev/dma_heap/system rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
