@@ -23,5 +23,21 @@ enrollment broker, as on the Goodix phone (`../goodix/goodix-authorization.h`),
 signed by Trusty's Gatekeeper (`../gatekeeper`) with the key
 `trusty-keymaster` agrees at boot.
 
-The worker is not warm: each attempt opens the app's session again, which
-takes about 3 to 4 s before the sensor is ready for a touch.
+## The resident session
+
+The app's setup takes seconds (its algorithm, the calibration and the
+prints, 3 to 5 s), and Denial starts an attempt at every lock-screen wake.
+So the session stays open, as the stock HAL keeps it: `g6-resident.service`
+runs `g6-worker serve`, which opens it once, after `trusty-apploader` and
+`trusty-keymaster` and before fprintd, and keeps the sensor initialized and
+asleep between requests. The phone's tail turns it on.
+
+Like the Goodix worker's resident mode, it listens on
+`/run/phonewave-fingerprint/worker.sock` (root only) and takes one
+`UFFC1 <operation> [id]` request at a time; `g6-worker`, started by the
+helper as usual, checks that the server is root and the same program, hands
+it the attempt and relays the helper's commands and the records. The helper
+sees no difference. After each request the authentication ends and the
+sensor sleeps; a session whose Trusty call failed is closed and opened
+again. Without the service the worker opens a session of its own for the
+attempt.
