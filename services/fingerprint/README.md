@@ -1,7 +1,7 @@
 # Fingerprint
 
 Under-display fingerprint sensors that are only reachable through a signed
-trusted app in the Qualcomm TEE. One package serves every phone: the
+trusted app in the TEE: the Qualcomm TEE, or Trusty on the Pixel 6. One package serves every phone: the
 `fingerprint-phonewave` recipe (`image/recipes/fingerprint-phonewave`) builds
 libfprint with the uff driver, the helper the driver starts, a worker for
 each sensor family and the contact children.
@@ -11,6 +11,7 @@ each sensor family and the contact children.
 | [`uff`](uff) | OPLUS UFF with a Goodix G7s optical sensor | `uff_gx` | `aston` |
 | [`goodix`](goodix) | Goodix GUM5228 ultrasonic | `goodixfp64` | `nx809j` |
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
+| [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
@@ -24,9 +25,10 @@ calibration import and fprintd's drop-in.
 - **Helper** (`uff/helper/`): reads the phone's `fingerprint/sensor.conf`,
   runs the worker it names and the contact child, and checks every message
   between them and the driver.
-- **Worker** (`uff-worker`, `goodix-worker`, `jiiov-worker`): loads the
-  vendor's signed trusted app unchanged through qcomtee and serves its file
-  callbacks. Calibration stays read-only.
+- **Worker** (`uff-worker`, `goodix-worker`, `jiiov-worker`, `g6-worker`):
+  loads the vendor's signed trusted app unchanged through qcomtee and serves
+  its file callbacks, or, for Trusty, opens the app that `trusty-apploader`
+  loaded at boot. Calibration stays read-only.
 - **Contact**: `presentation` asks Denial, through `denial-fingerprint-v1`,
   to light the sensor area while a finger is down, with the screen on or
   off; `touch` waits for the touchscreen to report a finger on the mark and

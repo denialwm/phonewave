@@ -143,6 +143,8 @@ build() {
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
     "$_src"/jiiov/{jiiov-worker,anc-protocol}.c "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/jiiov-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
+    "$_src/g6/g6-worker.c" -o "$out/g6-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     "$_src/uff/uff-touch-contact.c" -o "$out/touch"
 
@@ -173,10 +175,11 @@ build() {
   for t in uff/test-wire uff/test-contact; do
     "${cc[@]}" "$_src/$t.c" -o "$tests/${t#*/}"
   done
+  "${cc[@]}" "$_src/g6/test-packets.c" -o "$tests/test-g6-packets"
   for t in test_gatekeeper_worker test_gatekeeper_trusty; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
-  for t in test-files test-protocol test-wire test-contact test_gatekeeper_worker test_gatekeeper_trusty; do
+  for t in test-files test-protocol test-wire test-contact test-g6-packets test_gatekeeper_worker test_gatekeeper_trusty; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
 }
@@ -196,7 +199,7 @@ package_fingerprint-phonewave() {
   local lib=$pkgdir/usr/lib/phonewave-fingerprint
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
-  install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/presentation uff/touch \
+  install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/trusty-gatekeeper-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
