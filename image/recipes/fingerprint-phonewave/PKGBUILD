@@ -130,8 +130,12 @@ build() {
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src \
-    "$_src"/goodix/{gatekeeper-worker,gatekeeper,keymaster-shared-secret}.c \
+    -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/goodix-gatekeeper"' "$_src/gatekeeper/gatekeeper-worker.c" \
+    "$_src"/goodix/{gatekeeper-qcomtee,gatekeeper,keymaster-shared-secret}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-gatekeeper-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trusty-gatekeeper"' \
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trusty}.c -o "$out/trusty-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
     "$_src"/goodix/{secure-storage-service,secure-storage}.c \
@@ -169,7 +173,10 @@ build() {
   for t in uff/test-wire uff/test-contact; do
     "${cc[@]}" "$_src/$t.c" -o "$tests/${t#*/}"
   done
-  for t in test-files test-protocol test-wire test-contact; do
+  for t in test_gatekeeper_worker test_gatekeeper_trusty; do
+    "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
+  done
+  for t in test-files test-protocol test-wire test-contact test_gatekeeper_worker test_gatekeeper_trusty; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
 }
@@ -190,10 +197,13 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/presentation uff/touch \
-    uff/goodix-gatekeeper-worker uff/goodix-secure-storage -t "$lib"
+    uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/trusty-gatekeeper-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,run-goodix-persist.mount,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
+    -t "$pkgdir/usr/lib/systemd/system"
+  # Trusty's PIN provider, which a phone with Trusty turns on from its tail.
+  install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/goodix/system/fprintd-goodix.conf" "$lib/fprintd-goodix.conf"
   install -Dm644 "$_src/goodix/system/gatekeeper.sysusers" "$pkgdir/usr/lib/sysusers.d/gatekeeper.conf"
