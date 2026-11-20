@@ -23,7 +23,8 @@ Private inputs live in the vault,
 stock/ the factory boot image of the tested release (CP1A.260405.005), the
 template of the header and footer; firmware/tail/ the Wi-Fi firmware, laid
 out as the tail's firmware/ (the stock vendor image's fw_bcmdhd.bin,
-bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names); boot/ the built
+bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, and under trusty/
+its g6.app, the fingerprint sensor's signed trusted app); boot/ the built
 images.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
@@ -95,6 +96,17 @@ the firmware leaves SAE to wpa_supplicant.
 dwc3 keeps the USB controller powered until userspace allows runtime PM.
 The tail's `usb-runtime-pm.service` allows it, so the controller suspends
 5 s after the cable is gone.
+
+## Trusty
+
+The bootloader starts Trusty, the secure OS, beside Linux; linux-perpetua's
+Trusty driver reaches it, and `trusty-storage` serves its storage
+(`services/trusty/trusty-storage`). The tail mounts `persist` at
+`/run/trusty/persist`, where Trusty's storage that outlives a reset
+lives, and `trusty-apploader` then loads the tail's `firmware/trusty/`
+apps. Android kept the rest of Trusty's storage on `userdata`, so the
+install reset it, as a factory reset would. Device names under `/dev/sd*`
+change between boots: name partitions by label or PARTUUID only.
 
 ## Denial
 
