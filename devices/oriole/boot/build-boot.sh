@@ -43,10 +43,12 @@ cp -a $HERE/tail/. $T/device/
 # cannot provide them. At the top, the CS40L25A haptics driver's DSP
 # firmware, its tuning and its wavetable: the stock vendor image's
 # cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, at the names the
-# kernel asks for, as mainline asks for cs40l50.wmfw.
+# kernel asks for, as mainline asks for cs40l50.wmfw. Under trusty/, the
+# stock vendor image's g6.app, the Goodix fingerprint sensor's signed
+# trusted app, which trusty-apploader loads into Trusty.
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir $T/device/firmware
-(cd $V/firmware/tail && find brcm cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+(cd $V/firmware/tail && find brcm cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin trusty -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot
