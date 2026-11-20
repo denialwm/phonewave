@@ -1,0 +1,23 @@
+[Unit]
+Description=Configure Trusty's Keymaster and agree its shared HMAC key
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/trusty/trusty-keymaster
+# Keymaster checks its storage when it starts serving.
+Requires=trusty-storage.service
+After=trusty-storage.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The phone sets these in a drop-in: the versions keys are bound to. They
+# may only ever rise, or keys made before stop working.
+ExecStart=/usr/bin/trusty-keymaster ${KEYMASTER_OS_VERSION} ${KEYMASTER_OS_PATCHLEVEL} ${KEYMASTER_VENDOR_PATCHLEVEL}
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/trusty-ipc-dev0 rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

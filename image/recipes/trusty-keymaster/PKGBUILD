@@ -1,0 +1,17 @@
+# Phonewave's trusty-keymaster (services/trusty/trusty-keymaster) for the phones. Build: image/pack trusty-keymaster
+pkgname=trusty-keymaster
+pkgdesc="Configures Trusty's Keymaster and agrees its shared HMAC key at boot"
+license=(Apache-2.0)
+_src=$startdir/../../../services/trusty/trusty-keymaster
+. "$startdir/../recipe.sh"
+depends=(glibc)
+
+build() {
+  make -C "$_src" clean
+  make -C "$_src" CC="aarch64-linux-gnu-gcc --sysroot=$sysroot" \
+    LDFLAGS="-B$sysroot/usr/lib -Wl,-rpath-link,$sysroot/usr/lib" all
+}
+
+package() {
+  make -C "$_src" install DESTDIR="$pkgdir"
+}
