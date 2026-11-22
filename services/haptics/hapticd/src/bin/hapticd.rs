@@ -6,14 +6,20 @@ use hapticd::{
 };
 use std::{error::Error, fs};
 
+const DEFAULT_CONFIG: &str = "/etc/hapticd/config.json";
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut session = false;
-    let mut path = "/etc/hapticd/config.json".to_owned();
+    let mut path = DEFAULT_CONFIG.to_owned();
+    let mut explicit = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = true,
-            "--config" => path = args.next().ok_or("--config needs a path")?,
+            "--config" => {
+                path = args.next().ok_or("--config needs a path")?;
+                explicit = true;
+            }
             "--version" => {
                 println!("hapticd {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -27,14 +33,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
-    let config = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<Config>(&text)?,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound && path == "/etc/hapticd/config.json" =>
-        {
-            Config::default()
-        }
-        Err(e) => return Err(e.into()),
+    let read = |path: &str| match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let config = if explicit {
+        let text = fs::read_to_string(&path)?;
+        Config::merged(None, Some(&text))?
+    } else {
+        // The boot image's tail, mounted at the kernel's modules, describes
+        // the phone's own actuator; the administrator's file overrides it.
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
+        let hardware = read(&format!(
+            "/usr/lib/modules/{}/hapticd/config.json",
+            release.trim()
+        ))?;
+        Config::merged(hardware.as_deref(), read(&path)?.as_deref())?
     };
     let (worker, thread) = engine::spawn(config.clone())?;
     let result: Result<(), Box<dyn Error>> = future::block_on(async {

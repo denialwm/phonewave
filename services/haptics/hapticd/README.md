@@ -24,8 +24,11 @@ For systems without logind, configure the permitted UIDs explicitly.
 
 ## Devices
 
-Choose devices in `/etc/hapticd/config.json`. Paths are administrator-controlled;
-clients only see IDs. The standard backend is Linux evdev force feedback:
+Choose devices in `/etc/hapticd/config.json`. hapticd first reads
+`/usr/lib/modules/<release>/hapticd/config.json`, where a phone's boot image
+describes its own actuator; each setting `/etc` sets wins over it, and
+`effects` merge per device ID. `--config PATH` reads only that file. Paths are
+administrator-controlled; clients only see IDs. The standard backend is Linux evdev force feedback:
 
 ```json
 {
@@ -53,6 +56,23 @@ If that driver also exposes an amplitude control, add `"gain": "gain"` and
 `"gain_max": 128`, using the attribute and safe maximum documented by the driver.
 Without these fields, intensity is reported unsupported and all nonzero levels
 mean on. Strength is relative; different motors need different calibration.
+### Stored effects
+
+Some actuators store short waveforms, tuned for the motor, that play crisper
+than a timed buzz: the Pixel 6's CS40L25A plays its wavetable through evdev
+`FF_PERIODIC` with `FF_CUSTOM`, the waveform's index in `custom_data`.
+`effects` names them, per device ID for tagged devices and as a field of a
+configured evdev device, in words `name=index[@scale]`; the scale (default 1)
+is the share of the requested intensity the waveform plays at:
+
+```json
+{"effects": {"builtin": "tick=2@0.5 click=2@0.7 heavy-click=2 texture-tick=9@0.5"}}
+```
+
+Use the names `tick`, `click`, `heavy-click` and `texture-tick` for those
+roles, so one client call fits every phone that has them. A device without
+an effect rejects it, and its clients play their own pattern instead.
+
 Restart after configuration changes. Tagged devices that appear or go away
 while hapticd runs (a driver that probes late, a reconnected device) are
 picked up through udev; configured devices are not. `sudo hapticctl rescan`
@@ -68,6 +88,8 @@ System bus name `org.hapticd`, object `/org/hapticd/Haptics`, interface
 | `ListDevices` | none → `(id, name, backend, supports_intensity)[]` |
 | `Vibrate` | device ID, duration `u32` ms, intensity `f64` → effect `u64` |
 | `PlayPattern` | device ID, `(duration_ms, intensity)[]` → effect `u64` |
+| `ListEffects` | device ID → stored effect names `as` |
+| `PlayEffect` | device ID, effect name, intensity `f64` → effect `u64` |
 | `Cancel` | effect ID → nothing |
 | `Rescan` | none → nothing; administrator only |
 
@@ -83,6 +105,8 @@ Properties: `DefaultDevice` and `MaxDurationMs`.
 hapticctl list
 hapticctl vibrate 15 0.3
 hapticctl pattern 35:0.7,60:0,35:0.7
+hapticctl effects
+hapticctl effect click 1.0
 ```
 
 Keep a persistent D-Bus connection in applications. The CLI waits for playback

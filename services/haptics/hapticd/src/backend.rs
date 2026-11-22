@@ -1,4 +1,4 @@
-use crate::{Config, DeviceConfig, DeviceInfo};
+use crate::{Config, DeviceConfig, DeviceInfo, Waveform, parse_effects};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -9,6 +9,10 @@ use std::{
 
 pub trait Backend: Send {
     fn play(&mut self, duration_ms: u32, intensity: f64) -> io::Result<()>;
+    /// Plays a waveform the actuator stores, once, to its own end.
+    fn play_waveform(&mut self, _index: u16, _intensity: f64) -> io::Result<()> {
+        Err(io::Error::other("this backend plays no stored waveforms"))
+    }
     fn stop(&mut self) -> io::Result<()>;
 }
 
@@ -19,6 +23,8 @@ pub struct Device {
     pub node: PathBuf,
     /// Found through udev tagging rather than configured, so it follows hotplug.
     pub tagged: bool,
+    /// The named effects it stores.
+    pub effects: BTreeMap<String, Waveform>,
 }
 
 /// A force-feedback input tagged for hapticd, as udev describes it.
@@ -57,7 +63,7 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
         if paths.contains(&fs::canonicalize(&found.node)?) || devices.contains_key(&found.id) {
             continue;
         }
-        match open_tagged(&found) {
+        match open_tagged(&found, config.effects.get(&found.id)) {
             Ok(device) => {
                 devices.insert(found.id, device);
             }
@@ -86,21 +92,35 @@ pub fn tagged(entry: &udev::Device) -> Option<Tagged> {
     })
 }
 
-pub fn open_tagged(found: &Tagged) -> io::Result<Device> {
+pub fn open_tagged(found: &Tagged, effects: Option<&String>) -> io::Result<Device> {
     let mut device = open(&DeviceConfig {
         id: found.id.clone(),
         backend: "evdev".into(),
         path: found.node.clone(),
         gain: None,
         gain_max: None,
+        effects: effects.cloned(),
     })?;
     device.tagged = true;
     Ok(device)
 }
 
 fn open(config: &DeviceConfig) -> io::Result<Device> {
+    let effects =
+        parse_effects(config.effects.as_deref().unwrap_or("")).map_err(io::Error::other)?;
     let (backend, intensity): (Box<dyn Backend>, bool) = match config.backend.as_str() {
-        "evdev" => (Box::new(Evdev::open(&config.path)?), true),
+        "evdev" => {
+            let backend = Evdev::open(&config.path)?;
+            if !effects.is_empty() && !backend.custom {
+                return Err(io::Error::other(
+                    "effects require FF_PERIODIC with FF_CUSTOM",
+                ));
+            }
+            (Box::new(backend), true)
+        }
+        "sysfs" if !effects.is_empty() => {
+            return Err(io::Error::other("sysfs devices store no effects"));
+        }
         "sysfs" => {
             let backend = Sysfs::open(config)?;
             let intensity = backend.gain.is_some();
@@ -118,6 +138,7 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
         backend,
         node: config.path.clone(),
         tagged: false,
+        effects,
     })
 }
 
@@ -180,13 +201,21 @@ impl Backend for Sysfs {
 
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
+const FF_PERIODIC: u16 = 0x51;
+const FF_CUSTOM: u16 = 0x5d;
 nix::ioctl_read_buf!(ff_capabilities, b'E', 0x20 + EV_FF as u8, u8);
 nix::ioctl_write_ptr!(upload_effect, b'E', 0x80, libc::ff_effect);
 nix::ioctl_write_int!(remove_effect, b'E', 0x81);
 
 struct Evdev {
     file: File,
+    /// The rumble's slot; the kernel never turns an effect into another type.
     effect_id: i16,
+    /// The stored waveforms' slot, an FF_CUSTOM periodic effect.
+    waveform_id: i16,
+    /// The slot last started, which `stop` stops.
+    playing: i16,
+    custom: bool,
 }
 
 impl Evdev {
@@ -195,19 +224,23 @@ impl Evdev {
         let mut bits = [0u8; 16];
         // SAFETY: the ioctl writes only into the supplied capabilities buffer.
         unsafe { ff_capabilities(file.as_raw_fd(), &mut bits) }.map_err(io::Error::from)?;
-        if bits[usize::from(FF_RUMBLE) / 8] & (1 << (FF_RUMBLE % 8)) == 0 {
+        let has = |bit: u16| bits[usize::from(bit) / 8] & (1 << (bit % 8)) != 0;
+        if !has(FF_RUMBLE) {
             return Err(io::Error::other("device does not support FF_RUMBLE"));
         }
         Ok(Self {
             file,
             effect_id: -1,
+            waveform_id: -1,
+            playing: -1,
+            custom: has(FF_PERIODIC) && has(FF_CUSTOM),
         })
     }
-    fn event(&mut self, value: i32) -> io::Result<()> {
+    fn event(&mut self, id: i16, value: i32) -> io::Result<()> {
         // SAFETY: all-zero input_event is valid, including timeval.
         let mut event: libc::input_event = unsafe { std::mem::zeroed() };
         event.type_ = EV_FF;
-        event.code = self.effect_id as u16;
+        event.code = id as u16;
         event.value = value;
         // SAFETY: initialized C structure, read for exactly its size.
         let bytes = unsafe {
@@ -248,11 +281,52 @@ impl Backend for Evdev {
         unsafe { upload_effect(self.file.as_raw_fd(), std::ptr::from_mut(&mut effect)) }
             .map_err(io::Error::from)?;
         self.effect_id = effect.id;
-        self.event(1)
+        self.playing = effect.id;
+        self.event(effect.id, 1)
+    }
+    fn play_waveform(&mut self, index: u16, intensity: f64) -> io::Result<()> {
+        if !self.custom {
+            return Err(io::Error::other("device stores no waveforms"));
+        }
+        self.stop()?;
+        if intensity == 0.0 {
+            return Ok(());
+        }
+        let mut data = index as i16;
+        // SAFETY: zeroed ff_effect is valid; the selected union is filled below.
+        let mut effect: libc::ff_effect = unsafe { std::mem::zeroed() };
+        effect.type_ = FF_PERIODIC;
+        effect.id = self.waveform_id;
+        // A periodic effect's full scale is 0x7fff.
+        let magnitude = (intensity * f64::from(i16::MAX)).round() as i16;
+        // SAFETY: as for the rumble, FF_PERIODIC selects ff_periodic_effect;
+        // custom_data points at `data`, which outlives the upload below.
+        unsafe {
+            effect
+                .u
+                .as_mut_ptr()
+                .cast::<libc::ff_periodic_effect>()
+                .write(libc::ff_periodic_effect {
+                    waveform: FF_CUSTOM,
+                    period: 0,
+                    magnitude,
+                    offset: 0,
+                    phase: 0,
+                    envelope: std::mem::zeroed(),
+                    custom_len: 1,
+                    custom_data: &mut data,
+                })
+        };
+        // SAFETY: EVIOCSFF reads/writes one initialized ff_effect.
+        unsafe { upload_effect(self.file.as_raw_fd(), std::ptr::from_mut(&mut effect)) }
+            .map_err(io::Error::from)?;
+        self.waveform_id = effect.id;
+        self.playing = effect.id;
+        self.event(effect.id, 1)
     }
     fn stop(&mut self) -> io::Result<()> {
-        if self.effect_id >= 0 {
-            self.event(0)?;
+        if self.playing >= 0 {
+            self.event(self.playing, 0)?;
         }
         Ok(())
     }
@@ -261,10 +335,11 @@ impl Backend for Evdev {
 impl Drop for Evdev {
     fn drop(&mut self) {
         let _ = self.stop();
-        if self.effect_id >= 0 {
-            // SAFETY: EVIOCRMFF takes an integer effect ID belonging to this fd.
-            let _ =
-                unsafe { remove_effect(self.file.as_raw_fd(), self.effect_id as libc::c_ulong) };
+        for id in [self.effect_id, self.waveform_id] {
+            if id >= 0 {
+                // SAFETY: EVIOCRMFF takes an integer effect ID belonging to this fd.
+                let _ = unsafe { remove_effect(self.file.as_raw_fd(), id as libc::c_ulong) };
+            }
         }
     }
 }
