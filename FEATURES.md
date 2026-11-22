@@ -337,7 +337,7 @@ last.
 | GPU | works | 2026-11-16, oriole branch, user | Panfrost; Mali-G78 entry in mesa-denial |
 | Touch | works | 2026-11-16, oriole branch, user | STM FTS5 on SPI |
 | Keys | untested | | gpio-keys registers |
-| Haptics | not started | | cs40l2x |
+| Haptics | works | 2026-11-21, devices-31, user | CS40L25A on cs40l25, its DSP firmware and wavetable from the tail; hapticd plays timed vibrations and the stored tick, click, heavy-click and texture-tick (the tail's hapticd/config.json, stock's mapping). Denial's taps are still timed 15 ms vibrations, weak on this motor, until it asks for the stored effects |
 | Storage | works | 2026-11-16, oriole branch, probe | UFS |
 | USB device | works | 2026-11-17, oriole branch, probe | ECM networking |
 | USB host | not started | | |
