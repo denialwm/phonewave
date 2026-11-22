@@ -23,8 +23,9 @@ Private inputs live in the vault,
 stock/ the factory boot image of the tested release (CP1A.260405.005), the
 template of the header and footer; firmware/tail/ the Wi-Fi firmware, laid
 out as the tail's firmware/ (the stock vendor image's fw_bcmdhd.bin,
-bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names); boot/ the built
-images.
+bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, and at the top its
+cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
+haptics DSP's firmware, tuning and wavetable); boot/ the built images.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
 NAME]` builds it through linux-perpetua-build unless the release exists,

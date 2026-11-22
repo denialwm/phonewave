@@ -17,3 +17,7 @@ controller = "st,stmfts5"
 [gpu]
 # Mali-G78 MP20, on panfrost.
 compatible = "google,gs101-mali"
+
+[haptics]
+actuator = "Cirrus Logic CS40L25A LRA"
+input_name = "cs40l25-haptics"
