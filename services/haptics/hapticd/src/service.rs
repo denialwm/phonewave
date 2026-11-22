@@ -167,6 +167,42 @@ impl Service {
             .map_err(fdo::Error::Failed)
     }
 
+    /// Plays an effect the device stores (`ListEffects`), such as a click,
+    /// at a relative intensity.
+    async fn play_effect(
+        &self,
+        device: String,
+        effect: String,
+        intensity: f64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<u64> {
+        if !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
+            return Err(fdo::Error::InvalidArgs(
+                "intensity must be finite, within 0..=1".into(),
+            ));
+        }
+        let (owner, alive) = self.authorize(connection, &header, false).await?;
+        self.worker
+            .request(|reply| Command::PlayEffect {
+                owner,
+                alive,
+                device,
+                effect,
+                intensity,
+                reply,
+            })
+            .await
+            .map_err(fdo::Error::Failed)
+    }
+
+    async fn list_effects(&self, device: String) -> fdo::Result<Vec<String>> {
+        self.worker
+            .request(|reply| Command::Effects { device, reply })
+            .await
+            .map_err(fdo::Error::Failed)
+    }
+
     async fn cancel(
         &self,
         effect_id: u64,

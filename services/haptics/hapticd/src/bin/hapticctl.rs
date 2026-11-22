@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "hapticctl [--session] list\nhapticctl [--session] vibrate MS INTENSITY [DEVICE]\nhapticctl [--session] pattern MS:INTENSITY,... [DEVICE]\nhapticctl [--session] rescan\nKeeps its D-Bus connection alive until the effect finishes."
+            "hapticctl [--session] list\nhapticctl [--session] vibrate MS INTENSITY [DEVICE]\nhapticctl [--session] pattern MS:INTENSITY,... [DEVICE]\nhapticctl [--session] effects [DEVICE]\nhapticctl [--session] effect NAME INTENSITY [DEVICE]\nhapticctl [--session] rescan\nKeeps its D-Bus connection alive until the effect finishes."
         );
         return Ok(());
     }
@@ -47,6 +47,29 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
             println!("effect {id}");
             std::thread::sleep(Duration::from_millis(u64::from(duration) + 20));
+        }
+        "effects" if (1..=2).contains(&args.len()) => {
+            let effects: Vec<String> = proxy.call(
+                "ListEffects",
+                &(args.get(1).map(String::as_str).unwrap_or("")),
+            )?;
+            for effect in effects {
+                println!("{effect}");
+            }
+        }
+        "effect" if (3..=4).contains(&args.len()) => {
+            let strength: f64 = args[2].parse()?;
+            let id: u64 = proxy.call(
+                "PlayEffect",
+                &(
+                    args.get(3).map(String::as_str).unwrap_or(""),
+                    args[1].as_str(),
+                    strength,
+                ),
+            )?;
+            println!("effect {id}");
+            // Stored waveforms are short; stay connected while one plays.
+            std::thread::sleep(Duration::from_millis(500));
         }
         "pattern" if (2..=3).contains(&args.len()) => {
             let steps: Vec<Step> = args[1]
