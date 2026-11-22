@@ -5,6 +5,9 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    io,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,6 +34,10 @@ pub enum Command {
     Disconnect(String),
     List(Reply<Vec<DeviceInfo>>),
     Rescan(Reply<()>),
+    /// A tagged actuator appeared after startup.
+    Added(backend::Tagged),
+    /// An input event node went away.
+    Removed(PathBuf),
     Shutdown,
 }
 
@@ -147,6 +154,35 @@ impl Engine {
             }
         }
     }
+    fn add(&mut self, found: backend::Tagged) {
+        // Startup discovery or a rescan may already hold it.
+        if self.devices.contains_key(&found.id)
+            || self.devices.values().any(|d| d.node == found.node)
+        {
+            return;
+        }
+        match backend::open_tagged(&found) {
+            Ok(device) => {
+                eprintln!("hapticd: {} added", found.id);
+                self.devices.insert(found.id, device);
+            }
+            Err(error) => eprintln!("hapticd: {}: {error}", found.id),
+        }
+    }
+    fn remove(&mut self, node: &Path) {
+        let Some(id) = self
+            .devices
+            .iter()
+            .find(|(_, d)| d.tagged && d.node == node)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        // The node is gone: its effect cannot be stopped, only forgotten.
+        self.effects.remove(&id);
+        self.devices.remove(&id);
+        eprintln!("hapticd: {id} removed");
+    }
     fn tick(&mut self, now: Instant) {
         let due: Vec<_> = self
             .effects
@@ -196,10 +232,34 @@ impl Drop for Engine {
 }
 
 pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    // Listen before the first scan, so an actuator whose driver is still
+    // probing (one loading DSP firmware, say) is not missed in between. The
+    // socket cannot move between threads, so its thread opens it.
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let hotplug = tx.clone();
+    thread::Builder::new()
+        .name("haptic-hotplug".into())
+        .spawn(move || {
+            let socket = udev::MonitorBuilder::new()
+                .and_then(|b| b.match_subsystem("input"))
+                .and_then(|b| b.listen());
+            match socket {
+                Ok(socket) => {
+                    let _ = ready_tx.send(());
+                    watch(&socket, &hotplug);
+                }
+                Err(error) => {
+                    eprintln!("hapticd: no hotplug: {error}");
+                    let _ = ready_tx.send(());
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = ready_rx.recv();
     let devices = backend::discover(&config).map_err(|e| e.to_string())?;
     eprintln!("hapticd: {} actuator(s) available", devices.len());
     let mut engine = Engine::new(devices, config.default_device.clone());
-    let (tx, rx) = mpsc::sync_channel(64);
     let worker = thread::Builder::new()
         .name("haptic-output".into())
         .spawn(move || {
@@ -255,12 +315,46 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
                         };
                         let _ = reply.try_send(result);
                     }
+                    Command::Added(found) => engine.add(found),
+                    Command::Removed(node) => engine.remove(&node),
                     Command::Shutdown => break,
                 }
             }
         })
         .map_err(|e| e.to_string())?;
     Ok((Handle(tx), worker))
+}
+
+/// Forwards tagged input arrivals and node removals until the engine stops.
+fn watch(socket: &udev::MonitorSocket, tx: &mpsc::SyncSender<Command>) {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd, owned by this frame, for the call.
+        if unsafe { libc::poll(&mut fd, 1, -1) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("hapticd: hotplug stopped: {error}");
+            return;
+        }
+        for event in socket.iter() {
+            let command = match event.event_type() {
+                udev::EventType::Add => backend::tagged(&event).map(Command::Added),
+                udev::EventType::Remove => event.devnode().map(|n| Command::Removed(n.into())),
+                _ => None,
+            };
+            if let Some(command) = command {
+                if tx.send(command).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +386,8 @@ mod tests {
                 intensity: true,
             },
             backend: Box::new(Recorder(log.clone())),
+            node: "/dev/input/event9".into(),
+            tagged: true,
         };
         (
             Engine::new(BTreeMap::from([("builtin".into(), device)]), String::new()),
@@ -351,6 +447,29 @@ mod tests {
         );
         assert_eq!(engine.effects.len(), 1);
         engine.tick(now + Duration::from_secs(1));
+        assert!(engine.effects.is_empty());
+    }
+    #[test]
+    fn hotplug_removes_only_its_node_and_skips_known_devices() {
+        let (mut engine, _) = fixture();
+        let now = Instant::now();
+        engine
+            .play(":1.1".into(), "".into(), vec![(100, 1.0)], now)
+            .unwrap();
+        // Already held under this ID or node: never reopened.
+        engine.add(backend::Tagged {
+            id: "builtin".into(),
+            node: "/dev/input/event3".into(),
+        });
+        engine.add(backend::Tagged {
+            id: "other".into(),
+            node: "/dev/input/event9".into(),
+        });
+        assert_eq!(engine.devices.len(), 1);
+        engine.remove(Path::new("/dev/input/event3"));
+        assert_eq!(engine.devices.len(), 1);
+        engine.remove(Path::new("/dev/input/event9"));
+        assert!(engine.devices.is_empty());
         assert!(engine.effects.is_empty());
     }
 }
