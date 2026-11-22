@@ -15,6 +15,16 @@ pub trait Backend: Send {
 pub struct Device {
     pub info: DeviceInfo,
     pub backend: Box<dyn Backend>,
+    /// The canonical path the device was opened at.
+    pub node: PathBuf,
+    /// Found through udev tagging rather than configured, so it follows hotplug.
+    pub tagged: bool,
+}
+
+/// A force-feedback input tagged for hapticd, as udev describes it.
+pub struct Tagged {
+    pub id: String,
+    pub node: PathBuf,
 }
 
 pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
@@ -30,8 +40,10 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
         if paths.contains(&canonical) {
             return Err(io::Error::other("device configured more than once"));
         }
+        let mut device = open(entry)?;
+        device.node = canonical.clone();
         paths.push(canonical);
-        devices.insert(entry.id.clone(), open(entry)?);
+        devices.insert(entry.id.clone(), device);
     }
     // Opt-in tagging avoids selecting gamepads, steering wheels or touchpads
     // merely because they expose force feedback.
@@ -39,37 +51,51 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
     enumerator.match_subsystem("input")?;
     enumerator.match_property("HAPTICD_DEVICE", "1")?;
     for entry in enumerator.scan_devices()? {
-        let Some(path) = entry.devnode() else {
+        let Some(found) = tagged(&entry) else {
             continue;
         };
-        if !entry.sysname().as_encoded_bytes().starts_with(b"event") {
+        if paths.contains(&fs::canonicalize(&found.node)?) || devices.contains_key(&found.id) {
             continue;
         }
-        if paths.contains(&fs::canonicalize(path)?) {
-            continue;
-        }
-        let id = entry
-            .property_value("HAPTICD_ID")
-            .and_then(|v| v.to_str())
-            .unwrap_or("builtin")
-            .to_owned();
-        if devices.contains_key(&id) {
-            continue;
-        }
-        match open(&DeviceConfig {
-            id: id.clone(),
-            backend: "evdev".into(),
-            path: path.into(),
-            gain: None,
-            gain_max: None,
-        }) {
+        match open_tagged(&found) {
             Ok(device) => {
-                devices.insert(id, device);
+                devices.insert(found.id, device);
             }
-            Err(error) => eprintln!("hapticd: {id}: {error}"),
+            Err(error) => eprintln!("hapticd: {}: {error}", found.id),
         }
     }
     Ok(devices)
+}
+
+/// The force-feedback input tagged for hapticd that `entry` is, if any.
+pub fn tagged(entry: &udev::Device) -> Option<Tagged> {
+    let property = |name| {
+        entry
+            .property_value(name)
+            .and_then(|v| v.to_str())
+            .map(str::to_owned)
+    };
+    if property("HAPTICD_DEVICE").as_deref() != Some("1")
+        || !entry.sysname().as_encoded_bytes().starts_with(b"event")
+    {
+        return None;
+    }
+    Some(Tagged {
+        id: property("HAPTICD_ID").unwrap_or_else(|| "builtin".into()),
+        node: entry.devnode()?.to_path_buf(),
+    })
+}
+
+pub fn open_tagged(found: &Tagged) -> io::Result<Device> {
+    let mut device = open(&DeviceConfig {
+        id: found.id.clone(),
+        backend: "evdev".into(),
+        path: found.node.clone(),
+        gain: None,
+        gain_max: None,
+    })?;
+    device.tagged = true;
+    Ok(device)
 }
 
 fn open(config: &DeviceConfig) -> io::Result<Device> {
@@ -90,6 +116,8 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
             intensity,
         },
         backend,
+        node: config.path.clone(),
+        tagged: false,
     })
 }
 

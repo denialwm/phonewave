@@ -53,8 +53,10 @@ If that driver also exposes an amplitude control, add `"gain": "gain"` and
 `"gain_max": 128`, using the attribute and safe maximum documented by the driver.
 Without these fields, intensity is reported unsupported and all nonzero levels
 mean on. Strength is relative; different motors need different calibration.
-Restart after configuration changes. Run `sudo hapticctl rescan` after adding
-or reconnecting devices; rescan requires idle actuators.
+Restart after configuration changes. Tagged devices that appear or go away
+while hapticd runs (a driver that probes late, a reconnected device) are
+picked up through udev; configured devices are not. `sudo hapticctl rescan`
+rereads both and requires idle actuators.
 
 ## API and examples
 
