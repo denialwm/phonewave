@@ -40,15 +40,22 @@ cp -a $HERE/tail/. $T/device/
 # image's fw_bcmdhd.bin, bcmdhd_clm.blob and bcmdhd.cal (the vault's
 # firmware/tail/), which sit in the vendor partition in super, so
 # image/stock-firmware, which binds one folder of one partition as it is,
-# cannot provide them. At the top, the CS40L25A haptics driver's DSP
-# firmware, its tuning and its wavetable: the stock vendor image's
-# cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, at the names the
-# kernel asks for, as mainline asks for cs40l50.wmfw. Under trusty/, the
-# stock vendor image's g6.app, the Goodix fingerprint sensor's signed
-# trusted app, which trusty-apploader loads into Trusty.
+# cannot provide them. Beside it, under trusty/, the stock vendor image's
+# g6.app, the Goodix fingerprint sensor's signed trusted app, which
+# trusty-apploader loads into Trusty. At the top, the CS40L25A haptics
+# driver's DSP firmware, its tuning and its wavetable: the stock vendor
+# image's cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, at the
+# names the kernel asks for, as mainline asks for cs40l50.wmfw. Beside them
+# aoc.bin, the always-on compute's firmware, which holds the sensors.
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
-mkdir $T/device/firmware
-(cd $V/firmware/tail && find brcm cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin trusty -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+mkdir -p $T/device/firmware
+(cd $V/firmware/tail && find brcm trusty cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin aoc.bin -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+# The stock vendor image's sensor registry scripts, which steinerd loads
+# into the AoC (tail/steinerd/usf/registry): the vault's sensors/.
+(cd $V/sensors && sha256sum -c --quiet SHA256SUMS)
+(cd $V/sensors && find oriole_dvt.reg append/motion_state.reg -type f -print0 | cpio -0 -pdm --quiet $T/device/steinerd/usf)
+# aoc.bin is 14.5 MiB and boot_b 64: image/boot-tail compresses the tail,
+# which keeps room.
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot

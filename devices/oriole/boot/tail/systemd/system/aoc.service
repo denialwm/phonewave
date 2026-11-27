@@ -1,0 +1,17 @@
+# The always-on compute (AoC) holds the sensors. Its remoteproc driver leaves
+# it off; start it once the driver is up, with aoc.bin from the tail's
+# firmware/. The AoC then announces its services, and steinerd's udev rule
+# hands USF to steinerd.
+[Unit]
+Description=Start the always-on compute (AoC)
+After=systemd-udev-trigger.service
+ConditionPathExists=/sys/devices/platform/soc@0/19000000.remoteproc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in $(seq 60); do for s in /sys/devices/platform/soc@0/19000000.remoteproc/remoteproc/remoteproc*/state; do [ -e "$s" ] || continue; [ "$(cat "$s")" = running ] || echo start > "$s"; exit; done; sleep 0.5; done; echo "no AoC remoteproc" >&2; exit 1'
+ExecStop=/bin/sh -c 'for s in /sys/devices/platform/soc@0/19000000.remoteproc/remoteproc/remoteproc*/state; do [ "$(cat "$s")" != running ] || echo stop > "$s"; done'
+
+[Install]
+WantedBy=multi-user.target

@@ -23,10 +23,25 @@ Private inputs live in the vault,
 stock/ the factory boot image of the tested release (CP1A.260405.005), the
 template of the header and footer; firmware/tail/ the Wi-Fi firmware, laid
 out as the tail's firmware/ (the stock vendor image's fw_bcmdhd.bin,
-bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names; at the top its
-cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
-haptics DSP's firmware, tuning and wavetable; and under trusty/ its g6.app,
-the fingerprint sensor's signed trusted app); boot/ the built images.
+bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, under trusty/
+its g6.app, the fingerprint sensor's signed trusted app, and at the top
+its cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
+haptics DSP's firmware, tuning and wavetable, and aoc.bin, the always-on
+compute's firmware); sensors/ the stock vendor image's sensor registry
+scripts (oriole_dvt.reg, append/motion_state.reg); boot/ the built images.
+aoc.bin alone is 14.5 MiB; `image/boot-tail` compresses the tail with LZ4,
+which it needs to fit in boot_b.
+
+## Sensors
+
+The sensors hang off the always-on compute (AoC), which runs Google's USF
+sensor framework. The tail's `aoc.service` starts the AoC once its
+remoteproc driver is up; steinerd (`services/sensors/steinerd`) then loads
+the sensor registry into it, `steinerd/usf/registry`: the stock vendor
+scripts from the tail and the phone's factory calibration from persist,
+and offers the accelerometer, gyroscope, compass, light and proximity on
+D-Bus. The tail's `steinerd.service.d/usf.conf` lets steinerd open the
+AoC's device and orders it after persist.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
 NAME]` builds it through linux-perpetua-build unless the release exists,
