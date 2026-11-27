@@ -1,0 +1,8 @@
+# USF, the sensor framework on the Pixel 6's always-on compute (AoC), is an
+# rpmsg service of the AoC's remoteproc. No driver claims it: hand it to
+# rpmsg_char, whose char device steinerd opens as /dev/aoc-usf. Nothing else
+# matches it, so the rule does nothing on other phones.
+ACTION=="add", SUBSYSTEM=="rpmsg", KERNEL!="rpmsg[0-9]*", ATTR{name}=="com.google.usf", \
+  ATTR{driver_override}="rpmsg_chrdev", RUN{builtin}+="kmod load rpmsg_char", \
+  RUN+="/bin/sh -c 'echo $kernel > /sys/bus/rpmsg/drivers_probe'"
+SUBSYSTEM=="rpmsg", KERNEL=="rpmsg[0-9]*", ATTR{name}=="com.google.usf", SYMLINK+="aoc-usf"

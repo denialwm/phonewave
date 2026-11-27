@@ -3,8 +3,8 @@ name = "steinerd"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Sensor service for Qualcomm phones: the Sensor Core over QRTR"
-license = "MIT"
+description = "Sensor service for phones: the Snapdragon Sensor Core over QRTR, or USF on the Pixel 6 AoC"
+license = "MIT AND GPL-3.0-or-later"
 
 [dependencies]
 async-channel = "2.5"

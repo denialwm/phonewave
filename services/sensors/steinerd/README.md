@@ -1,13 +1,14 @@
 # steinerd
 
-Sensor service for Qualcomm phones. It reads the accelerometer, gyroscope,
-compass, ambient light and proximity sensors from the Snapdragon Sensor Core
-on the ADSP, over QMI on QRTR, and offers them on D-Bus. Denial takes screen
-rotation from it.
+Sensor service for phones whose sensors sit behind a DSP. It reads the
+accelerometer, gyroscope, compass, ambient light and proximity sensors from
+the Snapdragon Sensor Core on a Qualcomm phone's ADSP, over QMI on QRTR, or
+from Google's USF on the Pixel 6's always-on compute (AoC), over rpmsg, and
+offers them on D-Bus. Denial takes screen rotation from it.
 
-The sensors belong to the ADSP: their buses, interrupts and power rails are
+The sensors belong to the DSP: their buses, interrupts and power rails are
 the DSP's, and Linux has no driver for them. steinerd is a client of the
-sensor core and nothing more.
+sensor hub and nothing more.
 
 ## What the phone needs
 
@@ -33,6 +34,37 @@ sensor core and nothing more.
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
 ADSP came up without its configuration.
+
+## On the Pixel 6
+
+steinerd follows USF instead of the sensor core where the boot image's tail
+has `steinerd/usf/registry`. The AoC's sensor drivers start only once the
+AP loads the sensor registry into it, as the stock `SensorHal` does, and
+the registry file says what to load:
+
+```
+cdt 0x36100
+mlb -1
+script oriole_dvt.reg
+calibration /run/trusty/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
+```
+
+`cdt` and `mlb` are the board numbers the stock HAL takes from the
+bootloader's device tree. Each `script` is a stock vendor `.reg`, relative
+to the file and loaded in order; each `calibration` is one of the phone's
+own factory calibration scripts, skipped where it is missing. steinerd
+loads them every time the AoC starts, then waits for the sensor list to
+settle.
+
+The AoC's `com.google.usf` rpmsg service reaches steinerd as
+`/dev/aoc-usf`: `70-steinerd-usf.rules` binds it to `rpmsg_char`. The unit's
+`PrivateDevices=` hides that device, so the boot image's tail lets it
+through with a drop-in. When the AoC stops, steinerd reports the sensors
+gone and waits for it to come back. USF's gyroscope is calibrated already,
+so there is no `gyro_cal` there; its rotation vector gives the heading's
+accuracy in radians, which steinerd reports as `HeadingAccuracy`: 3 within
+10 degrees, 2 within 30, 1 beyond, 0 without an estimate. `steinerctl list`
+and `raw` speak to the Qualcomm sensor core only.
 
 ## Build and install
 
@@ -97,3 +129,11 @@ steinerctl raw accel 30
 ```
 
 `list` and `raw` talk to the sensor core directly, without the daemon.
+
+## License
+
+MIT (`LICENSE`), except `src/usf.rs`, GPL-3.0-or-later
+(`LICENSE.GPL-3.0`): it is derived from Nura's `oriole_usf.py`
+(pixel6-mainline), the reverse-engineered USF client whose protocol it
+speaks. A steinerd binary contains that file, so it is distributed under
+GPL-3.0-or-later as a whole.
