@@ -80,8 +80,13 @@ pub mod kind {
     pub const ACCEL: u32 = 1;
     pub const GYRO: u32 = 2;
     pub const PROXIMITY: u32 = 3;
+    pub const PRESSURE: u32 = 4;
     pub const LIGHT: u32 = 9;
+    pub const DOUBLE_TWIST: u32 = 18;
     pub const ROTATION_VECTOR: u32 = 27;
+    pub const SIGNIFICANT_MOTION: u32 = 28;
+    pub const STEP_COUNTER: u32 = 30;
+    pub const QUICK_PICKUP: u32 = 52;
 }
 
 #[derive(Debug)]
@@ -210,7 +215,24 @@ pub struct Sample {
     pub kind: u32,
     /// In ns.
     pub timestamp: u64,
-    pub values: Vec<f32>,
+    /// The values as the sensor packs them: f32s, or the step counter's
+    /// u64.
+    pub data: Vec<u8>,
+}
+
+impl Sample {
+    pub fn floats(&self) -> Vec<f32> {
+        self.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect()
+    }
+
+    pub fn u64(&self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.data.get(..8)?.try_into().ok()?))
+    }
 }
 
 /// One client of the AoC's sensor framework.
@@ -441,7 +463,7 @@ impl Hub {
             name: t.string(0).unwrap_or_default(),
             kind: t.u32(1).ok_or(Error::Malformed("sensor type"))?,
             max_range: t.f32(2).unwrap_or(0.0),
-            max_period_ns: t.i32(6).map_or(0, i64::from),
+            max_period_ns: t.i64(6).unwrap_or(0),
         })
     }
 
@@ -507,7 +529,7 @@ fn control(cmd: i32) -> Vec<u8> {
 const TIMESTAMP_MASK: u64 = (1 << 56) - 1;
 
 /// A sample event: u32 1, u32 0, u32 handle, u16 type, u8 count, u8 value
-/// bytes per sample, then per sample a u64 timestamp and f32 values.
+/// bytes per sample, then per sample a u64 timestamp and the values.
 fn parse_samples(p: &[u8]) -> Vec<Sample> {
     let (Some(head), Some(shape)) = (p.get(8..12), p.get(12..16)) else {
         return Vec::new();
@@ -522,12 +544,7 @@ fn parse_samples(p: &[u8]) -> Vec<Sample> {
             handle,
             kind,
             timestamp: u64::from_le_bytes(s[..8].try_into().unwrap()) & TIMESTAMP_MASK,
-            values: s[8..]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|v| f32::from_le_bytes(*v))
-                .collect(),
+            data: s[8..].to_vec(),
         })
         .collect()
 }
@@ -674,6 +691,13 @@ impl<'a> Table<'a> {
         self.u32(slot).map(|v| v as i32)
     }
 
+    fn i64(&self, slot: usize) -> Option<i64> {
+        let at = self.at(slot)?;
+        Some(i64::from_le_bytes(
+            self.buf.get(at..at.checked_add(8)?)?.try_into().ok()?,
+        ))
+    }
+
     fn f32(&self, slot: usize) -> Option<f32> {
         self.u32(slot).map(f32::from_bits)
     }
@@ -775,16 +799,33 @@ mod tests {
         p.extend_from_slice(&5.0f32.to_le_bytes());
         p.extend_from_slice(&0.25f32.to_le_bytes());
         let s = parse_samples(&p);
-        assert_eq!(
-            s,
-            [Sample {
-                handle: 10,
-                kind: 3,
-                timestamp: 0x0000_0004_6b1c_4e92,
-                values: vec![5.0, 0.25],
-            }]
-        );
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].handle, s[0].kind), (10, 3));
+        assert_eq!(s[0].timestamp, 0x0000_0004_6b1c_4e92);
+        assert_eq!(s[0].floats(), [5.0, 0.25]);
         assert!(parse_samples(&p[..10]).is_empty());
+    }
+
+    #[test]
+    fn step_counter_sample_is_a_u64() {
+        // From the Pixel 6's step counter (id 55): 25 steps.
+        let sample = "0100000000000000790000001e000108\
+                      c33633d9b30800001900000000000000";
+        let p: Vec<u8> = (0..sample.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&sample[i..i + 2], 16).unwrap())
+            .collect();
+        let s = parse_samples(&p);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].handle, s[0].kind), (0x79, kind::STEP_COUNTER));
+        assert_eq!(s[0].u64(), Some(25));
+    }
+
+    #[test]
+    fn info_period_is_an_i64() {
+        // The pressure sensor's slowest period, 10 s, does not fit an i32.
+        let t = Builder::new().i64(6, 10_000_000_000).finish();
+        assert_eq!(Table::root(&t).unwrap().i64(6), Some(10_000_000_000));
     }
 
     #[test]

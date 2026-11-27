@@ -39,8 +39,9 @@ sensor framework. The tail's `aoc.service` starts the AoC once its
 remoteproc driver is up; steinerd (`services/sensors/steinerd`) then loads
 the sensor registry into it, `steinerd/usf/registry`: the stock vendor
 scripts from the tail and the phone's factory calibration from persist,
-and offers the accelerometer, gyroscope, compass, light and proximity on
-D-Bus. The tail's `steinerd.service.d/usf.conf` lets steinerd open the
+and offers the accelerometer, gyroscope, compass, light, proximity,
+barometer, step counter, and the pickup, double-twist and significant-motion
+events on D-Bus. The tail's `steinerd.service.d/usf.conf` lets steinerd open the
 AoC's device and orders it after persist.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name

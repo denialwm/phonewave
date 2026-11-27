@@ -11,7 +11,7 @@ use async_io::Timer;
 use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
-use crate::bus::{Bus, Command, Kind, Props};
+use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
 use crate::frame::Frame;
 use crate::iio;
 use crate::orientation::Classifier;
@@ -32,17 +32,40 @@ enum Source {
     RotationVector,
     Light,
     Proximity,
+    // USF only, for now.
+    Pressure,
+    StepCounter,
+    Pickup,
+    DoubleTwist,
+    SignificantMotion,
 }
 
 impl Source {
-    const ALL: [Source; 6] = [
+    const ALL: [Source; 11] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
         Source::RotationVector,
         Source::Light,
         Source::Proximity,
+        Source::Pressure,
+        Source::StepCounter,
+        Source::Pickup,
+        Source::DoubleTwist,
+        Source::SignificantMotion,
     ];
+
+    /// steinerd reads it from the Snapdragon Sensor Core too.
+    fn ssc(self) -> bool {
+        !matches!(
+            self,
+            Source::Pressure
+                | Source::StepCounter
+                | Source::Pickup
+                | Source::DoubleTwist
+                | Source::SignificantMotion
+        )
+    }
 
     fn data_type(self) -> &'static str {
         match self {
@@ -52,6 +75,11 @@ impl Source {
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
             Source::Proximity => "proximity",
+            Source::Pressure => "pressure",
+            Source::StepCounter => "step_count",
+            Source::Pickup => "pickup",
+            Source::DoubleTwist => "double_twist",
+            Source::SignificantMotion => "sig_motion",
         }
     }
 
@@ -65,13 +93,31 @@ impl Source {
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
             Source::Proximity => usf::kind::PROXIMITY,
+            Source::Pressure => usf::kind::PRESSURE,
+            Source::StepCounter => usf::kind::STEP_COUNTER,
+            // Of the AoC's two pickup sensors, the quick one fires as the
+            // phone leaves the table; "Device Pickup" lags by seconds.
+            Source::Pickup => usf::kind::QUICK_PICKUP,
+            Source::DoubleTwist => usf::kind::DOUBLE_TWIST,
+            Source::SignificantMotion => usf::kind::SIGNIFICANT_MOTION,
         })
     }
 
-    /// Reports on change rather than at a rate, on USF. (The sensor core
-    /// says so in its attributes.)
-    fn usf_on_change(self) -> bool {
-        matches!(self, Source::Light | Source::Proximity)
+    /// How to start it on USF: `None` on change, which also keeps a
+    /// one-shot sensor armed after it fires; else its slowest period, but
+    /// at least once a second for the barometer, whose slowest is 10 s.
+    /// (The sensor core says which in its attributes.)
+    fn usf_period(self, info: &usf::Info) -> Option<i64> {
+        match self {
+            Source::Light
+            | Source::Proximity
+            | Source::StepCounter
+            | Source::Pickup
+            | Source::DoubleTwist
+            | Source::SignificantMotion => None,
+            Source::Pressure => Some(info.max_period_ns.min(NS as i64)),
+            _ => Some(info.max_period_ns),
+        }
     }
 }
 
@@ -85,6 +131,11 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Compass => &[Source::RotationVector],
         Kind::Light => &[Source::Light],
         Kind::Proximity => &[Source::Proximity],
+        Kind::Pressure => &[Source::Pressure],
+        Kind::Steps => &[Source::StepCounter],
+        Kind::Pickup => &[Source::Pickup],
+        Kind::DoubleTwist => &[Source::DoubleTwist],
+        Kind::SignificantMotion => &[Source::SignificantMotion],
     }
 }
 
@@ -171,6 +222,11 @@ enum Reading {
     Rotation([f32; 4], u8),
     Lux(f32),
     Near(bool),
+    /// hPa.
+    Pressure(f32),
+    /// The step counter's count since it started.
+    StepCount(u64),
+    Fired(Signal),
 }
 
 pub struct Daemon {
@@ -205,6 +261,11 @@ struct State {
     rotation_rate_at: Option<u64>,
     /// True between logind PrepareForSleep(true) and PrepareForSleep(false).
     suspended: bool,
+    /// The step counter's last count since it started; `None` until its
+    /// first report, which is the count it starts from.
+    step_count: Option<u64>,
+    /// Events not yet sent.
+    fired: Vec<Signal>,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -310,6 +371,14 @@ impl Daemon {
             drop(hub);
             state.lost();
             self.bus.publish(&state.props);
+        }
+    }
+
+    /// The properties, then the events since.
+    fn publish(&self, state: &mut State) {
+        self.bus.publish(&state.props);
+        for event in state.fired.drain(..) {
+            self.bus.emit(event);
         }
     }
 
@@ -459,7 +528,7 @@ impl Daemon {
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
     async fn follow(&mut self, core: &Core, state: &mut State) -> Result<(), String> {
-        for source in Source::ALL {
+        for source in Source::ALL.into_iter().filter(|s| s.ssc()) {
             core.request_suids(source.data_type(), true)
                 .await
                 .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
@@ -489,7 +558,7 @@ impl Daemon {
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
-            self.bus.publish(&state.props);
+            self.publish(state);
         }
     }
 
@@ -525,7 +594,7 @@ impl Daemon {
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
-            self.bus.publish(&state.props);
+            self.publish(state);
         }
     }
 }
@@ -561,6 +630,7 @@ impl State {
     /// The hub went away, and its sensors with it.
     fn lost(&mut self) {
         self.sensors.clear();
+        self.step_count = None;
         self.refresh_has();
     }
 
@@ -587,6 +657,9 @@ impl State {
                 }
                 .map_err(|e| e.to_string()),
                 (Hubs::Usf(hub), _, Some(s)) => if want {
+                    if source == Source::StepCounter {
+                        self.step_count = None;
+                    }
                     hub.start(s.id, s.period_ns)
                         .await
                         .map(|h| s.handle = Some(h))
@@ -658,7 +731,7 @@ impl State {
                 continue;
             };
             eprintln!("steinerd: {}: {}", source.data_type(), info.name);
-            let period_ns = (!source.usf_on_change()).then_some(info.max_period_ns);
+            let period_ns = source.usf_period(info);
             self.sensors.insert(
                 source,
                 Sensor {
@@ -684,7 +757,13 @@ impl State {
         }) else {
             return;
         };
-        let reading = match (source, &s.values[..]) {
+        if source == Source::StepCounter {
+            if let Some(count) = s.u64() {
+                self.reading(Reading::StepCount(count), s.timestamp);
+            }
+            return;
+        }
+        let reading = match (source, &s.floats()[..]) {
             (Source::Accel, [x, y, z, ..]) => Reading::Accel([*x, *y, *z]),
             (Source::Gyro, [x, y, z, ..]) => Reading::Gyro([*x, *y, *z]),
             (Source::RotationVector, [x, y, z, w, rest @ ..]) => {
@@ -693,6 +772,10 @@ impl State {
             (Source::Light, [lux, ..]) => Reading::Lux(*lux),
             // A distance in cm; the sensor's range means nothing in it.
             (Source::Proximity, [cm, ..]) => Reading::Near(*cm < max_range),
+            (Source::Pressure, [hpa, ..]) => Reading::Pressure(*hpa),
+            (Source::Pickup, _) => Reading::Fired(Signal::Pickup),
+            (Source::DoubleTwist, _) => Reading::Fired(Signal::DoubleTwist),
+            (Source::SignificantMotion, _) => Reading::Fired(Signal::SignificantMotion),
             _ => return,
         };
         self.reading(reading, s.timestamp);
@@ -700,7 +783,10 @@ impl State {
 
     async fn event(&mut self, core: &Core, e: &Event) {
         if let Some((data_type, uids)) = ssc::suid_answer(e) {
-            let Some(source) = Source::ALL.into_iter().find(|s| s.data_type() == data_type) else {
+            let Some(source) = Source::ALL
+                .into_iter()
+                .find(|s| s.ssc() && s.data_type() == data_type)
+            else {
                 return;
             };
             let sensor = self.sensors.entry(source).or_default();
@@ -819,6 +905,18 @@ impl State {
             }
             Reading::Lux(lux) => self.props.light = f64::from(lux),
             Reading::Near(near) => self.props.near = near,
+            Reading::Pressure(hpa) => {
+                self.props.pressure = (f64::from(hpa) * 100.0).round() / 100.0;
+            }
+            Reading::StepCount(count) => {
+                if let Some(last) = self.step_count {
+                    // A count that went back started again from zero.
+                    let new = if count >= last { count - last } else { count };
+                    self.props.steps += new;
+                }
+                self.step_count = Some(count);
+            }
+            Reading::Fired(event) => self.fired.push(event),
         }
     }
 
@@ -835,6 +933,11 @@ impl State {
         self.props.has_accel = has(Kind::Accel);
         self.props.has_gyro = has(Kind::Gyro);
         self.props.has_compass = has(Kind::Compass);
+        self.props.has_pressure = has(Kind::Pressure);
+        self.props.has_steps = has(Kind::Steps);
+        self.props.has_pickup = has(Kind::Pickup);
+        self.props.has_double_twist = has(Kind::DoubleTwist);
+        self.props.has_significant_motion = has(Kind::SignificantMotion);
     }
 }
 
