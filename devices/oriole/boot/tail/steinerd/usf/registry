@@ -1,0 +1,18 @@
+# The sensor registry steinerd loads into USF on the AoC, as the stock
+# SensorHal::LoadRegistry does. The board's CDT (product, stage, major,
+# minor, variant from the bootloader's /chosen/plat, which the kernel's own
+# device tree replaces) and no MLB number.
+cdt 0x36100
+mlb -1
+# The stock vendor image's scripts; build-boot.sh copies them from the vault.
+# The AoC skips a script whose CDT filter does not match: of the vendor's,
+# only oriole_dvt.reg applies to this board.
+script oriole_dvt.reg
+script append/motion_state.reg
+# This phone's factory calibration, from its persist partition.
+calibration /run/trusty/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/lsm6dsr_gyro_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/tmd3719_als_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/tmd3719_prox_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/icp10101_baro_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/vd6282_rls_fac_cal.reg
