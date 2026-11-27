@@ -6,6 +6,7 @@ use async_channel::{Receiver, Sender};
 use async_executor::LocalExecutor;
 use futures_lite::StreamExt;
 use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
 use crate::orientation::Orientation;
@@ -31,16 +32,26 @@ pub enum Kind {
     Accel,
     Gyro,
     Compass,
+    Pressure,
+    Steps,
+    Pickup,
+    DoubleTwist,
+    SignificantMotion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Orientation,
         Kind::Light,
         Kind::Proximity,
         Kind::Accel,
         Kind::Gyro,
         Kind::Compass,
+        Kind::Pressure,
+        Kind::Steps,
+        Kind::Pickup,
+        Kind::DoubleTwist,
+        Kind::SignificantMotion,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,6 +62,11 @@ impl Kind {
             Kind::Accel => "accel",
             Kind::Gyro => "gyro",
             Kind::Compass => "compass",
+            Kind::Pressure => "pressure",
+            Kind::Steps => "steps",
+            Kind::Pickup => "pickup",
+            Kind::DoubleTwist => "double-twist",
+            Kind::SignificantMotion => "significant-motion",
         }
     }
 
@@ -59,9 +75,8 @@ impl Kind {
             .into_iter()
             .find(|k| k.name() == name)
             .ok_or_else(|| {
-                Error::InvalidArgs(format!(
-                    "no sensor {name:?}: orientation, light, proximity, accel, gyro or compass"
-                ))
+                let names: Vec<_> = Kind::ALL.iter().map(|k| k.name()).collect();
+                Error::InvalidArgs(format!("no sensor {name:?}: {}", names.join(", ")))
             })
     }
 }
@@ -97,6 +112,23 @@ pub struct Props {
     pub heading: f64,
     /// 0 unreliable, 1 low, 2 medium, 3 high.
     pub heading_accuracy: u8,
+    pub has_pressure: bool,
+    /// Air pressure in hPa; 0 before the first reading.
+    pub pressure: f64,
+    pub has_steps: bool,
+    /// Steps counted while claimed, since steinerd started.
+    pub steps: u64,
+    pub has_pickup: bool,
+    pub has_double_twist: bool,
+    pub has_significant_motion: bool,
+}
+
+/// A one-shot event, sent as a signal of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Pickup,
+    DoubleTwist,
+    SignificantMotion,
 }
 
 impl Default for Props {
@@ -115,6 +147,13 @@ impl Default for Props {
             has_compass: false,
             heading: -1.0,
             heading_accuracy: 0,
+            has_pressure: false,
+            pressure: 0.0,
+            has_steps: false,
+            steps: 0,
+            has_pickup: false,
+            has_double_twist: false,
+            has_significant_motion: false,
         }
     }
 }
@@ -143,9 +182,10 @@ fn sender(header: &Header<'_>) -> Result<String, Error> {
 #[interface(name = "org.steinerd.Sensors1")]
 impl Sensors {
     /// Starts a sensor for the caller: "orientation", "light",
-    /// "proximity", "accel", "gyro" or "compass". It runs while anyone
-    /// holds a claim; a claim ends with Release or when the caller leaves
-    /// the bus.
+    /// "proximity", "accel", "gyro", "compass", "pressure", "steps",
+    /// "pickup", "double-twist" or "significant-motion". It runs while
+    /// anyone holds a claim; a claim ends with Release or when the caller
+    /// leaves the bus.
     async fn claim(&self, sensor: &str, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         let kind = Kind::parse(sensor)?;
         self.send(Command::Claim(kind, sender(&header)?)).await
@@ -235,11 +275,69 @@ impl Sensors {
     fn heading_accuracy(&self) -> u8 {
         self.props.heading_accuracy
     }
+
+    #[zbus(property)]
+    fn has_pressure(&self) -> bool {
+        self.props.has_pressure
+    }
+
+    /// Air pressure in hPa; 0 before the first reading.
+    #[zbus(property)]
+    fn pressure(&self) -> f64 {
+        self.props.pressure
+    }
+
+    #[zbus(property)]
+    fn has_steps(&self) -> bool {
+        self.props.has_steps
+    }
+
+    /// Steps counted while a "steps" claim was held, since steinerd
+    /// started.
+    #[zbus(property)]
+    fn steps(&self) -> u64 {
+        self.props.steps
+    }
+
+    #[zbus(property)]
+    fn has_pickup(&self) -> bool {
+        self.props.has_pickup
+    }
+
+    #[zbus(property)]
+    fn has_double_twist(&self) -> bool {
+        self.props.has_double_twist
+    }
+
+    #[zbus(property)]
+    fn has_significant_motion(&self) -> bool {
+        self.props.has_significant_motion
+    }
+
+    /// The phone was picked up, while "pickup" is claimed.
+    #[zbus(signal)]
+    async fn pickup(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The wrist turned the phone over and back twice, while
+    /// "double-twist" is claimed.
+    #[zbus(signal)]
+    async fn double_twist(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The phone's holder started walking or riding, while
+    /// "significant-motion" is claimed.
+    #[zbus(signal)]
+    async fn significant_motion(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+/// What the daemon sends the bus thread.
+enum Out {
+    Props(Props),
+    Event(Event),
 }
 
 /// The daemon's end of the bus.
 pub struct Bus {
-    out: Sender<Props>,
+    out: Sender<Out>,
 }
 
 impl Bus {
@@ -266,7 +364,12 @@ impl Bus {
     /// Sets the properties, announcing the ones that changed.
     pub fn publish(&self, props: &Props) {
         // Closed only once steinerd stops.
-        let _ = self.out.try_send(props.clone());
+        let _ = self.out.try_send(Out::Props(props.clone()));
+    }
+
+    /// Sends one event's signal, after the properties published before it.
+    pub fn emit(&self, event: Event) {
+        let _ = self.out.try_send(Out::Event(event));
     }
 }
 
@@ -347,15 +450,46 @@ async fn follow_sleep(conn: Connection, commands: Sender<Command>) {
     }
 }
 
-async fn publish(conn: Connection, changes: Receiver<Props>) {
-    while let Ok(mut p) = changes.recv().await {
-        // Only the newest matters.
-        while let Ok(newer) = changes.try_recv() {
-            p = newer;
-        }
-        if let Err(e) = apply(&conn, p).await {
+async fn publish(conn: Connection, changes: Receiver<Out>) {
+    let mut next = None;
+    loop {
+        let out = match next.take() {
+            Some(out) => out,
+            None => match changes.recv().await {
+                Ok(out) => out,
+                Err(_) => return,
+            },
+        };
+        let done = match out {
+            Out::Props(mut p) => {
+                // Only the newest properties matter, but no event is lost
+                // or sent ahead of them.
+                while let Ok(newer) = changes.try_recv() {
+                    match newer {
+                        Out::Props(newer) => p = newer,
+                        event => {
+                            next = Some(event);
+                            break;
+                        }
+                    }
+                }
+                apply(&conn, p).await
+            }
+            Out::Event(event) => signal(&conn, event).await,
+        };
+        if let Err(e) = done {
             eprintln!("steinerd: publishing: {e}");
         }
+    }
+}
+
+async fn signal(conn: &Connection, event: Event) -> zbus::Result<()> {
+    let iface = conn.object_server().interface::<_, Sensors>(PATH).await?;
+    let e = iface.signal_emitter();
+    match event {
+        Event::Pickup => Sensors::pickup(e).await,
+        Event::DoubleTwist => Sensors::double_twist(e).await,
+        Event::SignificantMotion => Sensors::significant_motion(e).await,
     }
 }
 
@@ -402,6 +536,27 @@ async fn apply(conn: &Connection, p: Props) -> zbus::Result<()> {
     }
     if old.heading_accuracy != p.heading_accuracy {
         s.heading_accuracy_changed(e).await?;
+    }
+    if old.has_pressure != p.has_pressure {
+        s.has_pressure_changed(e).await?;
+    }
+    if old.pressure != p.pressure {
+        s.pressure_changed(e).await?;
+    }
+    if old.has_steps != p.has_steps {
+        s.has_steps_changed(e).await?;
+    }
+    if old.steps != p.steps {
+        s.steps_changed(e).await?;
+    }
+    if old.has_pickup != p.has_pickup {
+        s.has_pickup_changed(e).await?;
+    }
+    if old.has_double_twist != p.has_double_twist {
+        s.has_double_twist_changed(e).await?;
+    }
+    if old.has_significant_motion != p.has_significant_motion {
+        s.has_significant_motion_changed(e).await?;
     }
     Ok(())
 }

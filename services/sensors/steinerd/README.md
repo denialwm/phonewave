@@ -66,6 +66,15 @@ accuracy in radians, which steinerd reports as `HeadingAccuracy`: 3 within
 10 degrees, 2 within 30, 1 beyond, 0 without an estimate. `steinerctl list`
 and `raw` speak to the Qualcomm sensor core only.
 
+The barometer, step counter, pickup, double twist and significant motion
+come from USF only; on a Qualcomm phone their `Has` properties stay false.
+The barometer's slowest rate is once every 10 s, so steinerd runs it once a
+second. USF's step counter counts from zero each time it starts and reports
+after about ten steps; steinerd adds its counts up into `Steps`. Of the
+AoC's two pickup sensors steinerd takes "Quick Pickup", which fires as the
+phone leaves the table; "Device Pickup" came seconds late. The three event
+sensors stay armed while claimed and fire again on the next event.
+
 ## Build and install
 
 ```sh
@@ -84,9 +93,9 @@ System bus name `org.steinerd`, object `/org/steinerd`, interface
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Claim(s sensor)` | method | Starts `orientation`, `light`, `proximity`, `accel`, `gyro` or `compass` for the caller |
+| `Claim(s sensor)` | method | Starts `orientation`, `light`, `proximity`, `accel`, `gyro`, `compass`, `pressure`, `steps`, `pickup`, `double-twist` or `significant-motion` for the caller |
 | `Release(s sensor)` | method | Ends the caller's claim |
-| `HasOrientation`, `HasLight`, `HasProximity`, `HasAccel`, `HasGyro`, `HasCompass` | `b` | The sensor core offers that sensor |
+| `HasOrientation`, `HasLight`, `HasProximity`, `HasAccel`, `HasGyro`, `HasCompass`, `HasPressure`, `HasSteps`, `HasPickup`, `HasDoubleTwist`, `HasSignificantMotion` | `b` | The sensor hub offers that sensor |
 | `Orientation` | `s` | The physical edge pointing up: `normal` (top edge), `bottom-up`, `left-up`, `right-up`, or `undefined` before the first reading |
 | `Light` | `d` | Ambient light in lux |
 | `Near` | `b` | Something is close to the screen |
@@ -94,11 +103,17 @@ System bus name `org.steinerd`, object `/org/steinerd`, interface
 | `RotationRate` | `(ddd)` | rad/s about the same axes, counterclockwise looking down each, the bias taken off |
 | `Heading` | `d` | Degrees clockwise from magnetic north that the top edge faces while the phone lies nearer flat, the back once it stands nearer upright; -1 before the first reading |
 | `HeadingAccuracy` | `y` | 0 unreliable, 1 low, 2 medium, 3 high, as the magnetometer's calibration stands |
+| `Pressure` | `d` | Air pressure in hPa; 0 before the first reading |
+| `Steps` | `t` | Steps counted while `steps` was claimed, since steinerd started |
+| `Pickup()` | signal | The phone was picked up |
+| `DoubleTwist()` | signal | The wrist turned the phone away and back twice, quickly |
+| `SignificantMotion()` | signal | Its holder started walking or riding; it fires again every few seconds while they keep on |
 
 A sensor runs while any client holds a claim and stops with the last one. A
 claim also ends when its client leaves the bus. Values change only while
 their own sensor is claimed: an orientation claim leaves Acceleration as it
-was. Properties announce changes with `PropertiesChanged`.
+was, and an event sensor signals only while claimed. Properties announce
+changes with `PropertiesChanged`.
 
 Orientation comes from the accelerometer at its lowest rate. Lying flat keeps
 the last orientation; a new one must hold for 300 ms, and near a diagonal the
@@ -124,6 +139,7 @@ RedMagic down with it. `steinerctl raw` refuses to.
 ```sh
 steinerctl status
 steinerctl watch orientation light compass
+steinerctl watch steps pickup double-twist
 steinerctl list accel proximity ambient_light
 steinerctl raw accel 30
 ```

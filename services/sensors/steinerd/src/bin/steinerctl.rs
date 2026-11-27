@@ -5,17 +5,22 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use futures_lite::{StreamExt, future};
-use steinerd::bus::{NAME, PATH};
+use steinerd::bus::{Kind, NAME, PATH};
 use steinerd::pb::{Reader, Value};
 use steinerd::ssc::{Core, attr};
+use zbus::MatchRule;
 use zbus::fdo::PropertiesProxy;
+use zbus::message::Type;
 use zbus::names::InterfaceName;
 use zbus::zvariant::OwnedValue;
 
 const INTERFACE: &str = "org.steinerd.Sensors1";
 
 const USAGE: &str = "usage: steinerctl status
-       steinerctl watch [orientation|light|proximity|accel|gyro|compass]...
+       steinerctl watch [SENSOR]...      every sensor without one: orientation,
+                                         light, proximity, accel, gyro, compass,
+                                         pressure, steps, pickup, double-twist,
+                                         significant-motion
        steinerctl list [DATA_TYPE]...    sensors the core offers
        steinerctl raw DATA_TYPE [HZ]     10 s of events, from the core
                                          (HZ only for continuous sensors)";
@@ -44,17 +49,7 @@ fn main() {
     let result: Result<(), Box<dyn Error>> = async_io::block_on(async {
         match args[..] {
             ["status"] => status().await,
-            ["watch"] => {
-                watch(&[
-                    "orientation",
-                    "light",
-                    "proximity",
-                    "accel",
-                    "gyro",
-                    "compass",
-                ])
-                .await
-            }
+            ["watch"] => watch(&Kind::ALL.map(Kind::name)).await,
             ["watch", ref sensors @ ..] => watch(sensors).await,
             ["list"] => list(TYPES).await,
             ["list", ref types @ ..] => list(types).await,
@@ -92,12 +87,14 @@ fn show(name: &str, value: &OwnedValue) -> String {
         value.downcast_ref::<f64>(),
         value.downcast_ref::<&str>(),
         value.downcast_ref::<u8>(),
+        value.downcast_ref::<u64>(),
         vector,
     ) {
         (Ok(b), ..) => b.to_string(),
         (_, Ok(f), ..) => format!("{f:.1}"),
         (_, _, Ok(s), ..) => s.to_owned(),
-        (_, _, _, Ok(n), _) => n.to_string(),
+        (_, _, _, Ok(n), ..) => n.to_string(),
+        (_, _, _, _, Ok(n), _) => n.to_string(),
         (.., Some((x, y, z))) => format!("{x:.2},{y:.2},{z:.2}"),
         _ => format!("{value:?}"),
     };
@@ -115,24 +112,45 @@ async fn status() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Claims the sensors and prints every change until interrupted.
+/// Claims the sensors and prints every change and event until
+/// interrupted.
 async fn watch(sensors: &[&str]) -> Result<(), Box<dyn Error>> {
     let (conn, props) = properties().await?;
     let mut changes = props.receive_properties_changed().await?;
+    let events = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(NAME)?
+        .path(PATH)?
+        .interface(INTERFACE)?
+        .build();
+    let mut events = zbus::MessageStream::for_match_rule(events, &conn, None).await?;
     for sensor in sensors {
         conn.call_method(Some(NAME), PATH, Some(INTERFACE), "Claim", &(sensor,))
             .await?;
     }
-    while let Some(signal) = changes.next().await {
-        let args = signal.args()?;
-        let line: Vec<String> = args
-            .changed_properties()
-            .iter()
-            .filter_map(|(name, v)| Some(show(name, &v.try_to_owned().ok()?)))
-            .collect();
-        println!("{}", line.join(" "));
+    loop {
+        let line = future::or(
+            async {
+                let signal = changes.next().await?;
+                let args = signal.args().ok()?;
+                let line: Vec<String> = args
+                    .changed_properties()
+                    .iter()
+                    .filter_map(|(name, v)| Some(show(name, &v.try_to_owned().ok()?)))
+                    .collect();
+                Some(line.join(" "))
+            },
+            async {
+                let msg = events.next().await?.ok()?;
+                Some(msg.header().member()?.to_string())
+            },
+        )
+        .await;
+        match line {
+            Some(line) => println!("{line}"),
+            None => return Ok(()),
+        }
     }
-    Ok(())
 }
 
 async fn list(types: &[&str]) -> Result<(), Box<dyn Error>> {
