@@ -19,4 +19,6 @@ install:
 	install -Dm644 packaging/org.steinerd.service $(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.steinerd.service
 	sed -i 's|/usr/bin/steinerd|$(PREFIX)/bin/steinerd|g' $(DESTDIR)$(PREFIX)/lib/systemd/system/steinerd.service $(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.steinerd.service
 	install -Dm644 packaging/org.steinerd.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.steinerd.conf
+	install -Dm644 packaging/70-steinerd-usf.rules $(DESTDIR)$(PREFIX)/lib/udev/rules.d/70-steinerd-usf.rules
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/steinerd/LICENSE
+	install -Dm644 LICENSE.GPL-3.0 $(DESTDIR)$(PREFIX)/share/licenses/steinerd/LICENSE.GPL-3.0

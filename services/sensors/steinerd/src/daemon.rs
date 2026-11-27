@@ -1,5 +1,7 @@
-//! The daemon: follows the sensor core, runs the sensors someone claims,
-//! and turns their readings into the bus properties.
+//! The daemon: follows the sensor hub, runs the sensors someone claims,
+//! and turns their readings into the bus properties. The hub is the
+//! Snapdragon Sensor Core on a Qualcomm phone, or USF on the Pixel 6's AoC
+//! where the boot image's tail describes its registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -16,8 +18,9 @@ use crate::orientation::Classifier;
 use crate::pb::{self, Value};
 use crate::qmi;
 use crate::ssc::{self, Attributes, Core, Event, Uid, attr, msg};
+use crate::usf::{self, Hub, Registry};
 
-/// Where readings come from: one data type on the sensor core.
+/// Where readings come from: one data type on the sensor hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Accel,
@@ -51,6 +54,25 @@ impl Source {
             Source::Proximity => "proximity",
         }
     }
+
+    /// The USF sensor type, where USF has one. USF's gyroscope is
+    /// calibrated already.
+    fn usf_kind(self) -> Option<u32> {
+        Some(match self {
+            Source::Accel => usf::kind::ACCEL,
+            Source::Gyro => usf::kind::GYRO,
+            Source::GyroCal => return None,
+            Source::RotationVector => usf::kind::ROTATION_VECTOR,
+            Source::Light => usf::kind::LIGHT,
+            Source::Proximity => usf::kind::PROXIMITY,
+        })
+    }
+
+    /// Reports on change rather than at a rate, on USF. (The sensor core
+    /// says so in its attributes.)
+    fn usf_on_change(self) -> bool {
+        matches!(self, Source::Light | Source::Proximity)
+    }
 }
 
 /// The sources a claim runs. The first gives the readings and says whether
@@ -66,18 +88,22 @@ fn sources(kind: Kind) -> &'static [Source] {
     }
 }
 
-/// The DSP clock's ticks per second.
-const TICKS: u64 = 19_200_000;
+const NS: u64 = 1_000_000_000;
 /// The heading is published at most 20 times a second, from a rotation
 /// vector that comes 100 times.
-const HEADING_TICKS: u64 = TICKS / 20;
+const HEADING_NS: u64 = NS / 20;
 /// Acceleration and rotation rate are published at most 30 times a second:
 /// the core streams the physical sensor's rate to every client, 100 Hz or
 /// more while the rotation vector runs.
-const MOTION_TICKS: u64 = TICKS / 30;
+const MOTION_NS: u64 = NS / 30;
+
+/// The sensor core's timestamp, DSP clock ticks at 19.2 MHz, in ns.
+fn ssc_ns(ticks: u64) -> u64 {
+    (u128::from(ticks) * 625 / 12) as u64
+}
 
 /// Whether a value last published at `at` may be published again at `now`,
-/// `every` ticks apart; if so, `now` becomes its time.
+/// `every` ns apart; if so, `now` becomes its time.
 fn due(at: &mut Option<u64>, now: u64, every: u64) -> bool {
     let due = at.is_none_or(|at| now.wrapping_sub(at) >= every);
     if due {
@@ -86,17 +112,30 @@ fn due(at: &mut Option<u64>, now: u64, every: u64) -> bool {
     due
 }
 
+/// A sensor on USF: its id, how to start it, and its sampling handle while
+/// it runs.
+#[derive(Clone, Copy, Debug)]
+struct UsfSensor {
+    id: u32,
+    /// `None` on change.
+    period_ns: Option<i64>,
+    max_range: f32,
+    handle: Option<u32>,
+}
+
 #[derive(Default)]
 struct Sensor {
     uid: Option<Uid>,
     attrs: Option<Attributes>,
+    usf: Option<UsfSensor>,
     /// Its attributes came and do not say it is unavailable.
     available: bool,
     on: bool,
 }
 
 impl Sensor {
-    /// How to start it: `None` on change, else the lowest rate it offers.
+    /// How to start it on the sensor core: `None` on change, else the
+    /// lowest rate it offers.
     fn rate(&self) -> Option<f32> {
         let attrs = self.attrs.as_ref()?;
         if attrs.on_change() {
@@ -104,6 +143,34 @@ impl Sensor {
         }
         attrs.rates().into_iter().reduce(f32::min)
     }
+
+    /// The hub knows it.
+    fn known(&self) -> bool {
+        self.uid.is_some() || self.usf.is_some()
+    }
+
+    /// It can start.
+    fn ready(&self) -> bool {
+        self.usf.is_some() || self.attrs.is_some()
+    }
+}
+
+/// The hub a daemon follows.
+#[derive(Clone, Copy)]
+enum Hubs<'a> {
+    Ssc(&'a Core),
+    Usf(&'a Hub),
+}
+
+/// One reading, in the hub's frame.
+enum Reading {
+    Accel([f32; 3]),
+    Gyro([f32; 3]),
+    GyroBias([f32; 3]),
+    /// x, y, z, w, and the heading's accuracy, 0 to 3.
+    Rotation([f32; 4], u8),
+    Lux(f32),
+    Near(bool),
 }
 
 pub struct Daemon {
@@ -114,7 +181,9 @@ pub struct Daemon {
 
 enum Wake {
     Core(Result<Core, qmi::Error>),
+    Hub(std::io::Result<Hub>),
     Events(Result<Vec<Event>, qmi::Error>),
+    Samples(Result<Vec<usf::Sample>, usf::Error>),
     Gone,
     Command(Command),
     Stop,
@@ -126,11 +195,11 @@ struct State {
     claims: BTreeMap<Kind, BTreeSet<String>>,
     sensors: BTreeMap<Source, Sensor>,
     classifier: Classifier,
-    /// The sensor core's axes against the screen's.
+    /// The sensor hub's axes against the screen's.
     frame: Frame,
     /// The gyroscope's bias in rad/s, as the core last reported it.
     gyro_bias: [f32; 3],
-    /// When each throttled value was last published, in DSP ticks.
+    /// When each throttled value was last published, in ns.
     heading_at: Option<u64>,
     acceleration_at: Option<u64>,
     rotation_rate_at: Option<u64>,
@@ -138,8 +207,14 @@ struct State {
     suspended: bool,
 }
 
-/// How long one wait for the sensor core lasts before it is logged again.
+/// How long one wait for the sensor hub lasts before it is logged again.
 const CORE_WAIT: Duration = Duration::from_secs(60);
+/// How often steinerd looks for the USF device while it is missing.
+const HUB_POLL: Duration = Duration::from_secs(1);
+/// How often, and how many times, steinerd lists USF's sensors while its
+/// drivers come up.
+const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE_TRIES: usize = 20;
 
 impl Daemon {
     pub async fn run(mut self) -> Result<(), String> {
@@ -147,6 +222,9 @@ impl Daemon {
             frame: Frame::load(),
             ..State::default()
         };
+        if let Some(registry) = Registry::load() {
+            return self.run_usf(&registry, &mut state).await;
+        }
         let iio_sensors = iio::Sensors::discover();
         if !iio_sensors.is_empty() {
             eprintln!("steinerd: using Linux IIO backend");
@@ -176,13 +254,61 @@ impl Daemon {
             eprintln!("steinerd: sensor core up");
             match self.follow(&core, &mut state).await {
                 Ok(()) => {
-                    state.stop(&core).await;
+                    state.stop(Hubs::Ssc(&core)).await;
                     return Ok(());
                 }
                 Err(e) => eprintln!("steinerd: sensor core lost: {e}"),
             }
-            state.sensors.clear();
-            state.refresh_has();
+            state.lost();
+            self.bus.publish(&state.props);
+        }
+    }
+
+    /// Follows USF on the AoC: opens its device once it is there, loads the
+    /// registry, and starts again whenever the AoC restarts.
+    async fn run_usf(&mut self, registry: &Registry, state: &mut State) -> Result<(), String> {
+        let mut missing = 0u32;
+        loop {
+            let open = async {
+                match Hub::open(usf::DEVICE).await {
+                    Err(e) => {
+                        Timer::after(HUB_POLL).await;
+                        Wake::Hub(Err(e))
+                    }
+                    r => Wake::Hub(r),
+                }
+            };
+            // Commands and signals first: the hub can be ready every time.
+            let hub = match future::or(self.outside(), open).await {
+                Wake::Hub(Ok(hub)) => hub,
+                Wake::Hub(Err(e)) => {
+                    // Logged once a minute while the AoC is down.
+                    if missing.is_multiple_of(CORE_WAIT.as_secs() as u32) {
+                        eprintln!("steinerd: waiting for USF at {}: {e}", usf::DEVICE);
+                    }
+                    missing = missing.wrapping_add(1);
+                    continue;
+                }
+                Wake::Command(c) => {
+                    if let Some(ack) = state.command(c) {
+                        let _ = ack.try_send(());
+                    }
+                    continue;
+                }
+                Wake::Stop => return Ok(()),
+                _ => continue,
+            };
+            missing = 0;
+            eprintln!("steinerd: USF up");
+            match self.follow_usf(&hub, registry, state).await {
+                Ok(()) => {
+                    state.stop(Hubs::Usf(&hub)).await;
+                    return Ok(());
+                }
+                Err(e) => eprintln!("steinerd: USF lost: {e}"),
+            }
+            drop(hub);
+            state.lost();
             self.bus.publish(&state.props);
         }
     }
@@ -357,9 +483,45 @@ impl Daemon {
                 Wake::Gone => return Err("it left the bus".into()),
                 Wake::Command(c) => sleep_ack = state.command(c),
                 Wake::Stop => return Ok(()),
-                Wake::Core(_) => {}
+                _ => {}
             }
-            state.sync(core).await;
+            state.sync(Hubs::Ssc(core)).await;
+            if let Some(ack) = sleep_ack {
+                let _ = ack.try_send(());
+            }
+            self.bus.publish(&state.props);
+        }
+    }
+
+    /// Runs on one start of the AoC until it stops (an error) or steinerd
+    /// stops.
+    async fn follow_usf(
+        &mut self,
+        hub: &Hub,
+        registry: &Registry,
+        state: &mut State,
+    ) -> Result<(), String> {
+        hub.load_registry(registry)
+            .await
+            .map_err(|e| format!("loading the registry: {e}"))?;
+        state.discover(hub).await?;
+        self.bus.publish(&state.props);
+        loop {
+            let mut sleep_ack = None;
+            // Commands and signals first: under a steady stream of samples
+            // the hub is ready every time.
+            match future::or(self.outside(), async { Wake::Samples(hub.samples().await) }).await {
+                Wake::Samples(Ok(samples)) => {
+                    for s in &samples {
+                        state.sample(s);
+                    }
+                }
+                Wake::Samples(Err(e)) => return Err(e.to_string()),
+                Wake::Command(c) => sleep_ack = state.command(c),
+                Wake::Stop => return Ok(()),
+                _ => {}
+            }
+            state.sync(Hubs::Usf(hub)).await;
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
@@ -396,23 +558,46 @@ impl State {
         }
     }
 
+    /// The hub went away, and its sensors with it.
+    fn lost(&mut self) {
+        self.sensors.clear();
+        self.refresh_has();
+    }
+
     /// Starts the claimed sensors that are ready and stops the rest.
-    async fn sync(&mut self, core: &Core) {
+    async fn sync(&mut self, hub: Hubs<'_>) {
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
                 sources(kind).contains(&source)
                     && self.claims.get(&kind).is_some_and(|c| !c.is_empty())
             });
             let sensor = self.sensors.entry(source).or_default();
-            let Some(uid) = sensor.uid else { continue };
-            let want = !self.suspended && claimed && sensor.attrs.is_some();
+            if !sensor.known() {
+                continue;
+            }
+            let want = !self.suspended && claimed && sensor.ready();
             if want == sensor.on {
                 continue;
             }
-            let done = if want {
-                core.enable(uid, sensor.rate()).await
-            } else {
-                core.disable(uid).await
+            let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
+                (Hubs::Ssc(core), Some(uid), _) => if want {
+                    core.enable(uid, sensor.rate()).await
+                } else {
+                    core.disable(uid).await
+                }
+                .map_err(|e| e.to_string()),
+                (Hubs::Usf(hub), _, Some(s)) => if want {
+                    hub.start(s.id, s.period_ns)
+                        .await
+                        .map(|h| s.handle = Some(h))
+                } else {
+                    match s.handle.take() {
+                        Some(h) => hub.stop(s.id, h).await,
+                        None => Ok(()),
+                    }
+                }
+                .map_err(|e| e.to_string()),
+                _ => continue,
             };
             match done {
                 Ok(()) => sensor.on = want,
@@ -433,9 +618,84 @@ impl State {
         }
     }
 
-    async fn stop(&mut self, core: &Core) {
+    async fn stop(&mut self, hub: Hubs<'_>) {
         self.claims.clear();
-        self.sync(core).await;
+        self.sync(hub).await;
+    }
+
+    /// Finds the sensors USF offers, the first of each type.
+    async fn discover(&mut self, hub: &Hub) -> Result<(), String> {
+        // The drivers come up after the registry loads, over about a
+        // second: the list is taken once it stops growing.
+        let mut ids = Vec::new();
+        for _ in 0..SETTLE_TRIES {
+            Timer::after(SETTLE).await;
+            let now = hub
+                .sensors()
+                .await
+                .map_err(|e| format!("listing the sensors: {e}"))?;
+            if !now.is_empty() && now.len() == ids.len() {
+                break;
+            }
+            ids = now;
+        }
+        eprintln!("steinerd: USF offers {} sensors", ids.len());
+        // USF lists its sensors newest first; the physical ones have the
+        // lowest ids.
+        let mut infos = Vec::new();
+        for id in ids {
+            match hub.info(id).await {
+                Ok(info) => infos.push(info),
+                Err(e) => eprintln!("steinerd: sensor {id}: {e}"),
+            }
+        }
+        infos.sort_by_key(|i| i.id);
+        for source in Source::ALL {
+            let Some(kind) = source.usf_kind() else {
+                continue;
+            };
+            let Some(info) = infos.iter().find(|i| i.kind == kind) else {
+                continue;
+            };
+            eprintln!("steinerd: {}: {}", source.data_type(), info.name);
+            let period_ns = (!source.usf_on_change()).then_some(info.max_period_ns);
+            self.sensors.insert(
+                source,
+                Sensor {
+                    usf: Some(UsfSensor {
+                        id: info.id,
+                        period_ns,
+                        max_range: info.max_range,
+                        handle: None,
+                    }),
+                    available: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+        self.refresh_has();
+        Ok(())
+    }
+
+    fn sample(&mut self, s: &usf::Sample) {
+        let Some((source, max_range)) = self.sensors.iter().find_map(|(source, sensor)| {
+            let u = sensor.usf?;
+            (sensor.on && u.handle == Some(s.handle)).then_some((*source, u.max_range))
+        }) else {
+            return;
+        };
+        let reading = match (source, &s.values[..]) {
+            (Source::Accel, [x, y, z, ..]) => Reading::Accel([*x, *y, *z]),
+            (Source::Gyro, [x, y, z, ..]) => Reading::Gyro([*x, *y, *z]),
+            (Source::RotationVector, [x, y, z, w, rest @ ..]) => {
+                Reading::Rotation([*x, *y, *z, *w], heading_accuracy(rest.first().copied()))
+            }
+            (Source::Light, [lux, ..]) => Reading::Lux(*lux),
+            // A distance in cm; the sensor's range means nothing in it.
+            (Source::Proximity, [cm, ..]) => Reading::Near(*cm < max_range),
+            _ => return,
+        };
+        self.reading(reading, s.timestamp);
     }
 
     async fn event(&mut self, core: &Core, e: &Event) {
@@ -472,7 +732,7 @@ impl State {
                 .flat_map(|(_, v)| v.floats())
                 .collect()
         };
-        match (source, e.msg_id) {
+        let reading = match (source, e.msg_id) {
             (_, msg::ATTRIBUTES) => {
                 let attrs = Attributes::decode(&e.payload);
                 eprintln!(
@@ -484,64 +744,81 @@ impl State {
                 sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
                 sensor.attrs = Some(attrs);
                 self.refresh_has();
+                return;
             }
-            (Source::Accel, msg::MEASUREMENT) => {
-                if let [x, y, z, ..] = floats()[..] {
-                    let (x, y, z) = self.frame.vector(x, y, z);
-                    let ns = (u128::from(e.timestamp) * 625 / 12) as u64;
-                    if let Some(o) = self.classifier.feed(x, y, z, ns) {
-                        self.props.orientation = o;
-                    }
-                    // Orientation runs the accelerometer too; its claimants
-                    // must not be woken by readings they never asked for.
-                    if self.claims.get(&Kind::Accel).is_some_and(|c| !c.is_empty())
-                        && due(&mut self.acceleration_at, e.timestamp, MOTION_TICKS)
-                    {
-                        self.props.acceleration = (x.into(), y.into(), z.into());
-                    }
-                }
-            }
-            (Source::Gyro, msg::MEASUREMENT) => {
-                if let [x, y, z, ..] = floats()[..]
-                    && due(&mut self.rotation_rate_at, e.timestamp, MOTION_TICKS)
-                {
-                    let [bx, by, bz] = self.gyro_bias;
-                    let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
-                    self.props.rotation_rate = (x.into(), y.into(), z.into());
-                }
-            }
-            (Source::GyroCal, msg::CALIBRATION) => {
-                if let [x, y, z, ..] = floats()[..] {
-                    self.gyro_bias = [x, y, z];
-                }
-            }
+            (Source::Accel, msg::MEASUREMENT) => match floats()[..] {
+                [x, y, z, ..] => Reading::Accel([x, y, z]),
+                _ => return,
+            },
+            (Source::Gyro, msg::MEASUREMENT) => match floats()[..] {
+                [x, y, z, ..] => Reading::Gyro([x, y, z]),
+                _ => return,
+            },
+            (Source::GyroCal, msg::CALIBRATION) => match floats()[..] {
+                [x, y, z, ..] => Reading::GyroBias([x, y, z]),
+                _ => return,
+            },
             (Source::RotationVector, msg::MEASUREMENT) => {
                 let accuracy = pb::field(&e.payload, 2)
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                     .min(3) as u8;
-                let changed = accuracy != self.props.heading_accuracy;
-                if let [x, y, z, w, ..] = floats()[..]
-                    && (due(&mut self.heading_at, e.timestamp, HEADING_TICKS) || changed)
+                match floats()[..] {
+                    [x, y, z, w, ..] => Reading::Rotation([x, y, z, w], accuracy),
+                    _ => return,
+                }
+            }
+            (Source::Light, msg::MEASUREMENT) => {
+                match pb::field(&e.payload, 1).and_then(|v| v.floats().first().copied()) {
+                    Some(lux) => Reading::Lux(lux),
+                    None => return,
+                }
+            }
+            (Source::Proximity, msg::PROXIMITY_EVENT) => {
+                match pb::field(&e.payload, 1).and_then(Value::as_u64) {
+                    Some(near) => Reading::Near(near != 0),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        self.reading(reading, ssc_ns(e.timestamp));
+    }
+
+    /// Turns one reading, taken at `ns`, into the properties.
+    fn reading(&mut self, reading: Reading, ns: u64) {
+        match reading {
+            Reading::Accel([x, y, z]) => {
+                let (x, y, z) = self.frame.vector(x, y, z);
+                if let Some(o) = self.classifier.feed(x, y, z, ns) {
+                    self.props.orientation = o;
+                }
+                // Orientation runs the accelerometer too; its claimants
+                // must not be woken by readings they never asked for.
+                if self.claims.get(&Kind::Accel).is_some_and(|c| !c.is_empty())
+                    && due(&mut self.acceleration_at, ns, MOTION_NS)
                 {
+                    self.props.acceleration = (x.into(), y.into(), z.into());
+                }
+            }
+            Reading::Gyro([x, y, z]) => {
+                if due(&mut self.rotation_rate_at, ns, MOTION_NS) {
+                    let [bx, by, bz] = self.gyro_bias;
+                    let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
+                    self.props.rotation_rate = (x.into(), y.into(), z.into());
+                }
+            }
+            Reading::GyroBias(bias) => self.gyro_bias = bias,
+            Reading::Rotation([x, y, z, w], accuracy) => {
+                let changed = accuracy != self.props.heading_accuracy;
+                if due(&mut self.heading_at, ns, HEADING_NS) || changed {
                     let (x, y, z, w) = self.frame.attitude(x, y, z, w);
                     self.props.heading = (heading(x, y, z, w) * 10.0).round() / 10.0 % 360.0;
                     self.props.heading_accuracy = accuracy;
                 }
             }
-            (Source::Light, msg::MEASUREMENT) => {
-                if let Some(lux) =
-                    pb::field(&e.payload, 1).and_then(|v| v.floats().first().copied())
-                {
-                    self.props.light = f64::from(lux);
-                }
-            }
-            (Source::Proximity, msg::PROXIMITY_EVENT) => {
-                if let Some(near) = pb::field(&e.payload, 1).and_then(Value::as_u64) {
-                    self.props.near = near != 0;
-                }
-            }
-            _ => {}
+            Reading::Lux(lux) => self.props.light = f64::from(lux),
+            Reading::Near(near) => self.props.near = near,
         }
     }
 
@@ -558,6 +835,17 @@ impl State {
         self.props.has_accel = has(Kind::Accel);
         self.props.has_gyro = has(Kind::Gyro);
         self.props.has_compass = has(Kind::Compass);
+    }
+}
+
+/// USF's rotation vector carries Android's estimated heading accuracy, in
+/// radians (-1 where it has none), as the sensor core's 0-3 status.
+fn heading_accuracy(radians: Option<f32>) -> u8 {
+    match radians {
+        Some(r) if r >= 0.0 && r <= 10f32.to_radians() => 3,
+        Some(r) if r >= 0.0 && r <= 30f32.to_radians() => 2,
+        Some(r) if r >= 0.0 => 1,
+        _ => 0,
     }
 }
 
