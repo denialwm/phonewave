@@ -106,8 +106,10 @@ impl<'a> Value<'a> {
         match self {
             Value::Fixed32(v) => vec![f32::from_bits(v)],
             Value::Bytes(b) => b
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect(),
             _ => Vec::new(),
         }
