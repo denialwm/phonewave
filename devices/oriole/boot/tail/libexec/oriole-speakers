@@ -1,0 +1,80 @@
+#!/bin/bash
+# Run both CS35L41 amplifiers as stock does: Cirrus's speaker protection on
+# each amplifier's DSP, given this phone's factory calibration from persist,
+# at stock's levels. The top amplifier drives the earpiece and plays the
+# left channel, the bottom one the loudspeaker and the right. The
+# amplifiers stay muted unless both read their calibration back; only then
+# does /run/oriole-speakers/ready tell the UCM profile to offer the
+# speakers.
+set -eu
+card=P6
+cal=/run/trusty/persist/audio/speaker.cal
+ready=/run/oriole-speakers/ready
+c() { amixer -q -c $card cset name="$1" "$2"; }
+g() { amixer -c $card cget name="$1" | sed -n 's/^  : values=//p'; }
+# A firmware control's four bytes, as amixer prints them.
+be() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(( ($1 >> 24) & 255 )) \
+	$(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 )); }
+mute() {
+	for a in "" "R "; do
+		c "${a}Digital PCM Volume" 0
+	done
+}
+fail() {
+	mute
+	echo "$1" >&2
+	exit 1
+}
+
+rm -f $ready
+# Upstream cs35l41 starts on the ASP, past the DSP, at 0 dB.
+mute
+# Whatever stops the script before the end leaves them muted.
+trap '[[ -e $ready ]] || mute' EXIT
+[[ -r $cal ]] || fail "no factory calibration at $cal"
+# speaker.cal: per amplifier, top first, six u32: CAL_R, CAL_STATUS,
+# CAL_CHECKSUM, CAL_AMBIENT, the analog gain and the digital volume.
+read -ra v <<<"$(od -An -tu4 -v "$cal" | tr "\n" " ")"
+(( ${#v[@]} == 12 )) || fail "$cal is not two amplifiers' calibration"
+
+for a in "" "R "; do
+	c "${a}DSP1 Preload Switch" 0
+	c "${a}DSP1 Firmware" Protection
+	c "${a}DSP1 Preload Switch" 1
+done
+# wm_adsp adds the firmware's controls once it has parsed it.
+for a in "" "R "; do
+	for i in $(seq 40); do
+		amixer -c $card cget name="${a}DSP1 Protection cd CAL_R" >/dev/null 2>&1 && continue 2
+		sleep 0.25
+	done
+	fail "${a:-top }amplifier: no speaker protection controls"
+done
+
+i=0
+for a in "" "R "; do
+	r=${v[i]} st=${v[i + 1]} ck=${v[i + 2]} amb=${v[i + 3]}
+	gain=${v[i + 4]} vol=${v[i + 5]}
+	i=$((i + 6))
+	(( st == 1 )) || fail "${a:-top }amplifier: no factory calibration"
+	# The factory levels, at most stock's: 20 analog, 817 = 0 dB.
+	(( gain <= 20 && vol <= 817 )) || fail "${a:-top }amplifier: levels $gain $vol out of range"
+	c "${a}DSP1 Protection cd CAL_R" "$(be "$r")"
+	c "${a}DSP1 Protection cd CAL_STATUS" "$(be "$st")"
+	c "${a}DSP1 Protection cd CAL_CHECKSUM" "$(be "$ck")"
+	c "${a}DSP1 Protection cd CAL_AMBIENT" "$(be "$amb")"
+	[[ $(g "${a}DSP1 Protection cd CAL_R") == "$(be "$r")" &&
+	   $(g "${a}DSP1 Protection cd CAL_STATUS") == "$(be "$st")" &&
+	   $(g "${a}DSP1 Protection cd CAL_CHECKSUM") == "$(be "$ck")" ]] ||
+		fail "${a:-top }amplifier did not take its calibration"
+	c "${a}DSP RX1 Source" ASPRX1
+	c "${a}DSP RX2 Source" ASPRX1
+	c "${a}PCM Source" DSP
+	[[ $(g "${a}PCM Source") == 1 ]] || fail "${a:-top }amplifier is not on its DSP"
+	c "${a}Analog PCM Volume" "$gain"
+	c "${a}Digital PCM Volume" "$vol"
+done
+
+mkdir -p ${ready%/*}
+touch $ready
+echo "speaker protection on, calibration CAL_R top ${v[0]}, bottom ${v[6]}"

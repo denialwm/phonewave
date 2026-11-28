@@ -4,8 +4,9 @@ Google Tensor gs101, Mali-G78 MP20, 8 GB RAM, UFS. The phone runs Arch
 Linux on linux-perpetua from slot B, from the image every phone shares
 (`image/`), on `userdata`. boot_b holds the kernel, the early userspace as
 its ramdisk, and after them the tail: modules, the Wi-Fi firmware and
-boot/tail/. Charging, the display, the touchscreen, the GPU and Wi-Fi work;
-Bluetooth, audio, the modem, the cameras and suspend are not there yet.
+boot/tail/. Charging, the display, the touchscreen, the GPU, Wi-Fi, the
+speakers and the microphones work; Bluetooth, the modem, the cameras and
+suspend are not there yet.
 `ssh 10.77.71.2` reaches the phone over USB.
 
 The kernel replaces the bootloader's device tree with its own (FDT
@@ -48,6 +49,38 @@ Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
 NAME]` builds it through linux-perpetua-build unless the release exists,
 and writes the vault's boot/boot-NAME.img. A new init_boot needs a new boot
 image.
+
+## Audio
+
+The always-on compute also owns the audio: it mixes what the phone plays
+into the two CS35L41 amplifiers on its TDM_0 (the top one drives the
+earpiece and plays the left channel, the bottom one the loudspeaker and the
+right) and records the three PDM microphones. The kernel's card is
+"Pixel 6" (id P6); the shared UCM profile
+(`services/audio/ucm/ucm2/Google/gs101/Pixel-6/`) offers its HiFi speakers
+and microphones, and the earpiece alone, as stock's handset path does it:
+the top amplifier past its DSP at stock's handset gain, the loudspeaker
+muted. PipeWire shows the earpiece as a second profile, since it and the
+speakers share the stream. Both need the kernel's AoC series, not merged
+yet.
+
+The amplifiers run stock's speaker protection on their DSPs: the tail's
+firmware/cirrus/ holds the stock vendor image's protection firmware and its
+top and bottom tunings, under the names upstream cs35l41 asks for (the
+vault's firmware/tail/cirrus/). Upstream cs35l41 would otherwise play past
+the DSP at 0 dB, so the tail's `oriole-speakers.service` sets them up as
+the sound card comes (`libexec/oriole-speakers`): it mutes both, loads the
+protection firmware, hands each amplifier its factory calibration from
+persist's `audio/speaker.cal` and turns them up to stock's levels only when
+both read it back. Only then does it create `/run/oriole-speakers/ready`,
+which the UCM profile needs before it offers the speakers, and restart a
+WirePlumber that read the profile before. A failure leaves the speakers
+muted and unoffered, and says why in the unit's log.
+
+The microphones record as stock records them: through the AoC's spatial
+module (a stereo stream), past a DC blocker, at stock's 22 dB record gain;
+the kernel sets these. The boost converters' peak current is stock's for
+music, 1.7 A on the top amplifier and 1.9 A on the bottom one.
 
 ## Partitions
 

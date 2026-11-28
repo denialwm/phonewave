@@ -10,6 +10,7 @@ its own.
 |---|---|
 | `eliza/Motorola-Edge70` | Motorola Edge 70 |
 | `sm7250/barbet` | Google Pixel 5a |
+| `gs101/Pixel 6` | Google Pixel 6 |
 | `sm8550/astonsnd` | OnePlus 12R |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
