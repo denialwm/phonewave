@@ -16,6 +16,14 @@ listing=
 recipes=("$@")
 [ ${#recipes[@]} -gt 0 ] || mapfile -t recipes < <(cd "$here/recipes" && ls -d */ | tr -d /)
 
+# The recipes link against cross.sh's Arch Linux ARM root. This
+# workstation's is brought to the live repositories first, and a failed update
+# stops here; on the package builder (PHONEWAVE_SYSROOT) denial-builder has
+# done it before the job.
+if [ -z "$listing" ] && [ -z "${PHONEWAVE_SYSROOT:-}" ]; then
+  /mnt/development/denial-os/denial/tools/alarm-sysroot update /mnt/development/denial-os/cross/alarm-sysroot
+fi
+
 conf=$(mktemp)
 trap 'rm -f "$conf"' EXIT
 { cat /etc/makepkg.conf; echo 'CARCH=aarch64'; echo 'CHOST=aarch64-unknown-linux-gnu'
