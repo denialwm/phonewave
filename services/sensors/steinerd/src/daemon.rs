@@ -103,18 +103,12 @@ impl Source {
         })
     }
 
-    /// How to start it on USF: `None` on change, which also keeps a
-    /// one-shot sensor armed after it fires; else its slowest period, but
-    /// at least once a second for the barometer, whose slowest is 10 s.
+    /// How to start it on USF: `None` on change; else its slowest period,
+    /// but at least once a second for the barometer, whose slowest is 10 s.
     /// (The sensor core says which in its attributes.)
     fn usf_period(self, info: &usf::Info) -> Option<i64> {
         match self {
-            Source::Light
-            | Source::Proximity
-            | Source::StepCounter
-            | Source::Pickup
-            | Source::DoubleTwist
-            | Source::SignificantMotion => None,
+            _ if info.on_change() => None,
             Source::Pressure => Some(info.max_period_ns.min(NS as i64)),
             _ => Some(info.max_period_ns),
         }

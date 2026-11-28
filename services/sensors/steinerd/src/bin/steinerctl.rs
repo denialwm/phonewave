@@ -1,6 +1,8 @@
 //! steinerctl: what steinerd reports, and what the sensor core offers.
 
 use std::error::Error;
+use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -8,6 +10,7 @@ use futures_lite::{StreamExt, future};
 use steinerd::bus::{Kind, NAME, PATH};
 use steinerd::pb::{Reader, Value};
 use steinerd::ssc::{Core, attr};
+use steinerd::usf::{self, Hub, Registry};
 use zbus::MatchRule;
 use zbus::fdo::PropertiesProxy;
 use zbus::message::Type;
@@ -23,9 +26,13 @@ const USAGE: &str = "usage: steinerctl status
                                          significant-motion
        steinerctl list [DATA_TYPE]...    sensors the core offers
        steinerctl raw DATA_TYPE [HZ]     10 s of events, from the core
-                                         (HZ only for continuous sensors)";
+                                         (HZ only for continuous sensors)
+On the Pixel 6, list and raw speak to USF on the AoC, whose device only one
+client opens at a time: stop steinerd first. There a DATA_TYPE is a sensor
+id from list, a type (accel, gyro, mag, proximity, ambient_light, pressure,
+...), or part of a sensor's name; list without one shows every sensor.";
 
-/// What `list` looks up when given nothing.
+/// What `list` looks up on the sensor core when given nothing.
 const TYPES: &[&str] = &[
     "accel",
     "gyro",
@@ -51,8 +58,11 @@ fn main() {
             ["status"] => status().await,
             ["watch"] => watch(&Kind::ALL.map(Kind::name)).await,
             ["watch", ref sensors @ ..] => watch(sensors).await,
+            ["list", ref types @ ..] if on_usf() => usf_list(types).await,
             ["list"] => list(TYPES).await,
             ["list", ref types @ ..] => list(types).await,
+            ["raw", data_type] if on_usf() => usf_raw(data_type, None).await,
+            ["raw", data_type, hz] if on_usf() => usf_raw(data_type, Some(hz.parse()?)).await,
             ["raw", data_type] => raw(data_type, None).await,
             ["raw", data_type, hz] => raw(data_type, Some(hz.parse()?)).await,
             _ => {
@@ -222,5 +232,140 @@ async fn raw(data_type: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
         }
     }
     core.disable(uid).await?;
+    Ok(())
+}
+
+/// USF's sensor types by the names `list` and `raw` take, the sensor
+/// core's where it has the same sensor.
+const USF_TYPES: &[(&str, u32)] = &[
+    ("accel", usf::kind::ACCEL),
+    ("gyro", usf::kind::GYRO),
+    ("proximity", usf::kind::PROXIMITY),
+    ("pressure", usf::kind::PRESSURE),
+    ("mag", 6),
+    ("ambient_light", usf::kind::LIGHT),
+    ("double_twist", usf::kind::DOUBLE_TWIST),
+    ("game_rv", 20),
+    ("gravity", 22),
+    ("rotv", usf::kind::ROTATION_VECTOR),
+    ("significant_motion", usf::kind::SIGNIFICANT_MOTION),
+    ("step_detect", 29),
+    ("step_count", usf::kind::STEP_COUNTER),
+    ("tilt", 31),
+    ("pickup", usf::kind::QUICK_PICKUP),
+];
+
+/// Whether this phone's sensors are on USF rather than a sensor core.
+fn on_usf() -> bool {
+    Path::new(usf::DEVICE).exists()
+}
+
+fn usf_type_name(kind: u32) -> String {
+    USF_TYPES
+        .iter()
+        .find(|(_, k)| *k == kind)
+        .map_or_else(|| format!("type{kind}"), |(name, _)| (*name).to_owned())
+}
+
+/// Opens USF with the registry loaded, as steinerd does each time it
+/// starts: the AoC's sensor drivers wait for it.
+async fn usf_hub() -> Result<Hub, Box<dyn Error>> {
+    let hub = match Hub::open(usf::DEVICE).await {
+        Ok(hub) => hub,
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+            return Err(format!("{} is busy: stop steinerd first", usf::DEVICE).into());
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", usf::DEVICE)).into()),
+    };
+    if let Some(registry) = Registry::load() {
+        hub.load_registry(&registry).await?;
+    }
+    Ok(hub)
+}
+
+/// Whether a sensor is the one a DATA_TYPE argument names.
+fn usf_matches(info: &usf::Info, arg: &str) -> bool {
+    if let Ok(id) = arg.parse::<u32>() {
+        return info.id == id;
+    }
+    if let Some((_, kind)) = USF_TYPES.iter().find(|(name, _)| *name == arg) {
+        return info.kind == *kind;
+    }
+    info.name.to_lowercase().contains(&arg.to_lowercase())
+}
+
+async fn usf_list(types: &[&str]) -> Result<(), Box<dyn Error>> {
+    let hub = usf_hub().await?;
+    let mut ids = hub.sensors().await?;
+    ids.sort_unstable();
+    for id in ids {
+        let info = hub.info(id).await?;
+        if !types.is_empty() && !types.iter().any(|t| usf_matches(&info, t)) {
+            continue;
+        }
+        let mode = if info.on_change() {
+            "on-change".to_owned()
+        } else {
+            format!("continuous slowest={} ms", info.max_period_ns / 1_000_000)
+        };
+        println!(
+            "{id} {} {:?} {mode} range={}",
+            usf_type_name(info.kind),
+            info.name,
+            info.max_range,
+        );
+    }
+    Ok(())
+}
+
+/// Streams one USF sensor and prints each sample's values.
+async fn usf_raw(arg: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
+    let hub = usf_hub().await?;
+    let mut ids = hub.sensors().await?;
+    ids.sort_unstable();
+    let mut found = None;
+    for id in ids {
+        let info = hub.info(id).await?;
+        if usf_matches(&info, arg) {
+            found = Some(info);
+            break;
+        }
+    }
+    let info = found.ok_or("no such sensor")?;
+    if hz.is_some() && info.on_change() {
+        return Err(format!("{} reports on change and takes no rate", info.name).into());
+    }
+    let period = match hz {
+        Some(hz) if hz > 0.0 => Some((1e9 / f64::from(hz)) as i64),
+        Some(_) => return Err("HZ must be above 0".into()),
+        // Its slowest rate, but at least once a second.
+        None if !info.on_change() => Some(info.max_period_ns.min(1_000_000_000)),
+        None => None,
+    };
+    eprintln!("{} {:?}", info.id, info.name);
+    let handle = hub.start(info.id, period).await?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        // An on-change sensor may say nothing for the whole 10 s.
+        let samples = future::or(async { Some(hub.samples().await) }, async {
+            Timer::at(until).await;
+            None
+        })
+        .await;
+        let Some(samples) = samples else { break };
+        for s in samples?.iter().filter(|s| s.handle == handle) {
+            let values = if s.kind == usf::kind::STEP_COUNTER {
+                s.u64().map_or_else(String::new, |n| n.to_string())
+            } else {
+                s.floats()
+                    .iter()
+                    .map(|v| format!("{v:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            println!("{} {values}", s.timestamp);
+        }
+    }
+    hub.stop(info.id, handle).await?;
     Ok(())
 }

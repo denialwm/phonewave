@@ -63,8 +63,16 @@ through with a drop-in. When the AoC stops, steinerd reports the sensors
 gone and waits for it to come back. USF's gyroscope is calibrated already,
 so there is no `gyro_cal` there; its rotation vector gives the heading's
 accuracy in radians, which steinerd reports as `HeadingAccuracy`: 3 within
-10 degrees, 2 within 30, 1 beyond, 0 without an estimate. `steinerctl list`
-and `raw` speak to the Qualcomm sensor core only.
+10 degrees, 2 within 30, 1 beyond, 0 without an estimate.
+
+There `steinerctl list` and `raw` speak to USF. Its device takes one client
+at a time, so stop steinerd first; like steinerd, they load the registry
+before they ask. `list` shows every sensor the AoC offers, or those of the
+types, ids or names given: `steinerctl list accel pressure`. `raw` takes the
+same, starts the first match and prints its samples for 10 s; an on-change
+sensor takes no rate, and the AoC runs a slower rate than a sensor's
+slowest at its slowest: `steinerctl raw pressure`, `steinerctl raw accel
+25`.
 
 The barometer, step counter, pickup, double twist and significant motion
 come from USF only; on a Qualcomm phone their `Has` properties stay false.
