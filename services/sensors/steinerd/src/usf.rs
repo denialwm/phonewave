@@ -109,6 +109,8 @@ impl std::fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e)
@@ -206,6 +208,20 @@ pub struct Info {
     /// Its slowest sample period, in ns.
     pub max_period_ns: i64,
     pub max_range: f32,
+}
+
+impl Info {
+    /// Whether it reports on change rather than at a rate: the event
+    /// sensors, which have no period, and the light, proximity and step
+    /// counter, which have one but report as they change. Starting one on
+    /// change also keeps a one-shot sensor armed after it fires.
+    pub fn on_change(&self) -> bool {
+        self.max_period_ns == 0
+            || matches!(
+                self.kind,
+                kind::LIGHT | kind::PROXIMITY | kind::STEP_COUNTER
+            )
+    }
 }
 
 /// One reading of a sensor.
