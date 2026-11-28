@@ -347,8 +347,8 @@ last.
 | Battery | works | 2026-11-15, oriole branch, probe | max17042 |
 | Wi-Fi | partial | 2026-11-17, oriole 55bb88f0, probe | BCM4389 on brcmfmac: WPA2 and WPA3 on 2.4 and 5 GHz, 80 to 170 Mbit/s; US only so far, no 6 GHz |
 | Bluetooth | not started | | |
-| Speakers | not started | | |
-| Microphones | not started | | |
+| Speakers | works | 2026-11-27, devices-903 + oriole-aoc, user | Two CS35L41 on the AoC's TDM_0, the earpiece (top, left) and the loudspeaker (bottom, right); stock speaker protection with the factory calibration and stock levels, set up by the tail's oriole-speakers; PipeWire through the shared UCM profile. The earpiece alone as an Earpiece device, as stock's handset path (2026-11-28, user). Needs the kernel's AoC series, not merged yet |
+| Microphones | works | 2026-11-27, devices-903 + oriole-aoc, user | The three PDM mics through the AoC, as stock records them: spatial module (stereo), DC blocker, 22 dB record gain; PipeWire through the shared UCM profile |
 | Headphone jack | none | | |
 | Mobile data | not started | | |
 | SMS | not started | | |

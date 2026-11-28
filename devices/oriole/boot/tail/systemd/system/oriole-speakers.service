@@ -1,0 +1,19 @@
+# Set the speaker amplifiers up as the sound card comes: speaker protection
+# with the factory calibration from persist (the tail's
+# libexec/oriole-speakers). The card comes once the AoC runs.
+[Unit]
+Description=Pixel 6 speaker protection
+BindsTo=sys-devices-platform-sound-sound-card0-controlC0.device
+After=sys-devices-platform-sound-sound-card0-controlC0.device alsa-restore.service
+Requires=run-trusty-persist.mount
+After=run-trusty-persist.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'exec /usr/lib/modules/$(uname -r)/libexec/oriole-speakers'
+# The card comes about when the session does: a WirePlumber that read the
+# UCM profile before the speakers were ready offers no speakers, and does
+# not read it again by itself.
+ExecStartPost=/bin/sh -c 'for u in $(loginctl list-users --no-legend | awk "{print \\$2}"); do systemctl --user -M "$u@" try-restart wireplumber.service; done'
+ExecStopPost=/usr/bin/rm -f /run/oriole-speakers/ready
