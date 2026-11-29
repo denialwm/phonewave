@@ -1,0 +1,15 @@
+# Motorola Moto G42.
+codename = "hawao"
+model = "Motorola Moto G42"
+chassis = "handset"
+soc = "sm6225"
+dtb = "qcom/sm6225-motorola-hawao.dtb"
+
+[display]
+panel = "visionox,vtdr6110"
+resolution = [1080, 2400]
+refresh_hz = [60]
+
+[touch]
+controller = "focaltech,ft3518"
+
