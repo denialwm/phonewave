@@ -210,3 +210,11 @@ not part of any device's configuration.
   devices-321, on every boot checked: six seconds after the ADSP comes up
   the kernel logs `qcom-apm gprsvc:service:2:3: CMD timeout for [1001021]
   opcode`. The sound card appears all the same. Cause unknown.
+- **Display commit timeouts on the Pad 4.** Seen 2026-11-29 on devices-408
+  (up 3 days), none before that day: under a heavy game (Endfield in
+  Droidloom) the kernel logs `dpu_encoder_phys_vid_wait_for_commit_done`
+  `vblank timeout` and `wait for commit done returned -110`, twice 50 ms
+  apart (one per DSI encoder), every 8 to 14 s; 282 in the worst hour. One
+  burst came beside a GMU `delay in fenced register write`. None during video
+  playback or on the desktop. Each one stalls that commit; cause unknown,
+  likely the display's bandwidth vote while the GPU is busy.
