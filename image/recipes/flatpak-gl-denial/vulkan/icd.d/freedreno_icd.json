@@ -1,0 +1,7 @@
+{
+    "ICD": {
+        "api_version": "1.4.367",
+        "library_path": "/usr/lib/aarch64-linux-gnu/GL/denial/lib/libvulkan_freedreno.so"
+    },
+    "file_format_version": "1.0.1"
+}
