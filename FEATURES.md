@@ -361,7 +361,7 @@ last.
 | Rotation | not started | | |
 | Light and proximity | not started | | |
 | Compass and gyroscope | not started | | |
-| Fingerprint | not started | | |
+| Fingerprint | works | 2026-11-20, devices-26, user | Goodix G6 under the display, driven by Trusty's g6.app through tee-fp (linux-perpetua#57); enroll, unlock from a dark screen, other fingers rejected; the panel lights the circle while it scans. The PIN is kept in Trusty's Gatekeeper |
 | Suspend | not started | | |
 | Cooling | works | 2026-11-16, oriole branch, probe | TMU zones for the CPU clusters and the GPU; throttling tried with emulated temperatures |
 | Denial | works | 2026-11-18, perpetua 54b11399ccc0, user | The image's setup, then the home screen; the CPUs at full speed with linux-perpetua#43 |
