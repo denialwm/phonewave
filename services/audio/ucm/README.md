@@ -9,6 +9,7 @@ its own.
 | Card | Phone |
 |---|---|
 | `eliza/Motorola-Edge70` | Motorola Edge 70 |
+| `sm4250/Motorola-Moto-G42` | Motorola Moto G42 |
 | `sm7250/barbet` | Google Pixel 5a |
 | `sm8550/astonsnd` | OnePlus 12R |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
