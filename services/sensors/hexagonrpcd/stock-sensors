@@ -156,12 +156,20 @@ def main():
     if len(sys.argv) != 2:
         sys.exit("usage: stock-sensors DIR")
     booted = booted_slot()
-    other = {"_a": "_b", "_b": "_a"}.get(booted)
+    if not booted:
+        # A kernel that drops the bootloader's arguments (a device tree of
+        # its own, as on the Moto G42) is not told the slot: take the first
+        # one with a usable vendor.
+        for slot in ("_a", "_b"):
+            if stage(sys.argv[1], slot, " (the booted slot is unknown)"):
+                return
+        sys.exit("stock-sensors: no vendor with etc/sensors/config in super (slot unknown)")
+    other = {"_a": "_b", "_b": "_a"}[booted]
     if stage(sys.argv[1], booted):
         return
     # The stock system may live in the other slot than the one Linux booted
     # from: a phone installed on the active slot, with Android kept in the other.
-    if other and stage(sys.argv[1], other, f" (the other slot: vendor{booted} has none)"):
+    if stage(sys.argv[1], other, f" (the other slot: vendor{booted} has none)"):
         return
     sys.exit(f"stock-sensors: no vendor with etc/sensors/config in super (slot{booted or ' unknown'})")
 
