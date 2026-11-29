@@ -1,0 +1,10 @@
+// The phone's owner changes the charging bypass without a password: from
+// Settings, or from a shell over ssh, whose users come in by key. A login
+// over ssh belongs to no logind session, so it is never active, and the
+// rule asks for the group alone. The kernel's own floor keeps a bypass from
+// draining the battery, so the worst a caller can do is stop the charge.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.chargebypass.configure" && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

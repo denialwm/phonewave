@@ -1,0 +1,25 @@
+[package]
+name = "charge-bypass"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Charging bypass for phones whose kernel can hold the battery's charge while a charger powers the system"
+license = "MIT"
+
+[dependencies]
+async-io = "2.6"
+async-signal = "0.2"
+futures-lite = "2.6"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = "5.18"
+# Not used directly: zbus connects through its thread pool. In 1.7.0 an idle
+# pool thread never exits and wakes twice a second for good, which keeps an
+# idle phone from sleeping; 1.6.2 lets it end after half a second.
+blocking = "=1.6.2"
+
+[profile.release]
+lto = "thin"
+strip = true

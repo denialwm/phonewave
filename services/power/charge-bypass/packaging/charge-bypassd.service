@@ -1,0 +1,39 @@
+[Unit]
+Description=Charging bypass
+After=dbus.service
+# Only a phone whose kernel can hold the charge and says how far it lets a
+# hold drain the battery. The daemon checks it again, and exits cleanly.
+ConditionPathExistsGlob=/sys/class/power_supply/*/charge_hold_floor
+
+[Service]
+Type=dbus
+BusName=org.chargebypass
+ExecStart=/usr/bin/charge-bypassd
+# A stopped daemon lets the charge go, and a crashed one is started again.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=charge-bypass
+StateDirectoryMode=0755
+Nice=10
+NoNewPrivileges=yes
+# /sys stays writable: it is where the hold is written.
+ProtectSystem=strict
+# The launchers that each user chose apps from are in their home.
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+PrivateDevices=yes
+# Home directories are closed to others.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+# Netlink hears the kernel when a charger or a monitor comes or goes.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

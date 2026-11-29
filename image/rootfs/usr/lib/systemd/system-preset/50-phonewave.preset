@@ -13,6 +13,7 @@ enable systemd-timesyncd.service
 enable pacman-keyring.service
 enable zram-swap.service
 enable battery-statsd.service
+enable charge-bypassd.service
 enable hapticd.service
 enable phonewave-gatekeeper.socket
 enable phonewave-flashed-packages.service

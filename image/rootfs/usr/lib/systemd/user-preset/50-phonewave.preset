@@ -2,3 +2,4 @@
 # 50-phonewave.preset's system services, for every user.
 enable callaudio.service
 enable calls-manager.service
+enable charge-bypass-windows.service

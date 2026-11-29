@@ -1,0 +1,23 @@
+[Unit]
+Description=Charging bypass: which windows are open
+PartOf=denial-session.target
+After=graphical-session-pre.target
+# Only a phone whose kernel can hold the charge, where charge-bypassd runs.
+ConditionPathExistsGlob=/sys/class/power_supply/*/charge_hold_floor
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/charge-bypass-windows
+# It ends with the compositor; the next session starts it again.
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Not ProtectHome: it hides /run/user too, where the compositor's socket is.
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=denial-session.target

@@ -15,6 +15,7 @@ rmtfs
 tqftpserv
 dmail
 battery-stats
+charge-bypass
 hexagonrpcd
 fastrpc-audio
 steinerd

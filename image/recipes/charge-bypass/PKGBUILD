@@ -1,0 +1,15 @@
+# Phonewave's charge-bypass (services/power/charge-bypass) for the phones. Build: image/pack charge-bypass
+pkgname=charge-bypass
+pkgdesc='Charging bypass for phones whose kernel can hold the battery'
+license=(MIT)
+_src=$startdir/../../../services/power/charge-bypass
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs dbus polkit)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}
