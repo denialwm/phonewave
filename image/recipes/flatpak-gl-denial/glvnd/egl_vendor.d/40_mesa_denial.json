@@ -1,0 +1,6 @@
+{
+    "file_format_version" : "1.0.0",
+    "ICD" : {
+        "library_path" : "/usr/lib/aarch64-linux-gnu/GL/denial/lib/libEGL_mesa.so.0"
+    }
+}
