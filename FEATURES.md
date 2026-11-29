@@ -39,7 +39,7 @@ last.
 | USB device | works | probe | SSH over USB |
 | USB host | ? | | |
 | Video out (USB-C) | works | 2026-11-09, devices-310, user | DisplayPort; the phone's screen goes off and on while the monitor stays lit |
-| Charging | works | devices-130, probe; 2026-11-25, devices-402, probe | The firmware charges; USB PD 9 V at about 3 A. Charge separation: `charge_behaviour` `inhibit-charge` on qcom-battmgr-bat holds the battery (charge current 0, status Not charging) while USB carries the phone; tested on a 500 mA port only. Settings › Battery › Bypass charging switches it (denial-apps 025f684, not yet in the denial package) |
+| Charging | works | devices-130, probe; 2026-11-29, devices-412, user | The firmware charges; USB PD 9 V at about 3 A. Bypass charging: `charge_behaviour` `inhibit-charge` on qcom-battmgr-bat holds the battery (status Not charging) while the charger carries the phone; the kernel re-sends the hold while a charger is on, since the firmware drops it on a replug, and lets go under 15 %. Settings › Battery › Bypass charging is Denial's setting: alone it ends when the charger is pulled; with apps listed it holds while one of them is on screen and stays armed across replugs. The status bar shows a plug on a cyan battery while held. UPower offers its charge limit (hwdb); not yet checked that the firmware stops there. UPower's state says discharging while held |
 | Battery | works | 2026-11-09, devices-317, probe | battmgr; reports what it holds when full (6670 of 7500 mAh), which Settings needs to show it |
 | Wi-Fi | works | 2026-11-09, devices-310, user | WCN7860, ath12k |
 | Bluetooth | works | 2026-11-09, devices-310, user | On the image radio-addr gives the controller its address |
