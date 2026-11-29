@@ -32,9 +32,10 @@ something plays; re-enabling the device applies the file's value again.
 |---|---|---|---|---|
 | Speakers | `Speaker PCM Playback Volume`, `Earpiece PCM Playback Volume` | 0-360, 0.25 dB steps, 360 = 0 dB | 300 (-15 dB) | Both AW88261 amps play music, as a stereo pair. 0 dB and -3 dB were too loud. |
 | Headphones | `HPHL Volume`, `HPHR Volume` | 0-20, 20 the loudest | 8 | 20 and postmarketOS's 14 were far too loud, 10 still loud. |
+| Bottom and top mics | `TX_DEC0 Volume` (ADC gain `ADC1 Volume` left at 12) | 0-124, 1 dB steps, 84 = 0 dB | 102 (+18 dB) | At 0 dB normal speech peaked near -30 dBFS (RMS -47); at +18 dB, -6 to -13 dBFS (RMS -27). Set back to 84 on disable. |
 
 Calls set their own amplifier levels in `VoiceCall.conf` (speakerphone
-300, earpiece 270).
+300, earpiece 270), and keep the mic decimator at 0 dB.
 
 The card plays in S16LE (`51-phone-audio.conf`): in S24_32LE, which
 PipeWire otherwise picks, the DSP plays everything far quieter, and these
