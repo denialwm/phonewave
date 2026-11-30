@@ -1,0 +1,13 @@
+[package]
+name = "rfsd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Remote file system server for Samsung Shannon modems"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+lto = "thin"
+strip = true

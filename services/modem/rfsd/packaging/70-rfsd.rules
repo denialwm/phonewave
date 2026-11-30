@@ -1,0 +1,3 @@
+# A Shannon modem asks for its files over its RFS port, which exists while
+# the modem is online: rfsd serves it, and stops when the port goes away.
+ACTION=="add", SUBSYSTEM=="wwan", KERNEL=="wwan[0-9]*rfs[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rfsd@$kernel.service"
