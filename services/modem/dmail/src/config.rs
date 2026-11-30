@@ -1,5 +1,6 @@
 //! The device file, the APN override and the user's settings.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -17,11 +18,14 @@ pub const STATE_DIR: &str = "/var/lib/dmail";
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
+    /// QMI: the data path. Absent on a SIT modem.
     #[serde(default)]
     pub data: DataConfig,
     /// MediaTek / AT modem backend. When set, dmail uses AT over a char device
     /// and a pre-created raw-IP netdev (e.g. ccmni0) instead of QMI over QRTR.
     pub at: Option<AtConfig>,
+    /// A Samsung Shannon modem, driven over SIT instead of QMI.
+    pub sit: Option<SitConfig>,
     /// VoLTE: what the modem is told about the phone. None: no VoLTE.
     pub ims: Option<ImsConfig>,
 }
@@ -59,6 +63,34 @@ pub struct DataConfig {
     pub mtu_max: u32,
 }
 
+/// A SIT modem: its port and what the CP needs before it registers. See
+/// DESIGN.md, SIT.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SitConfig {
+    /// The WWAN port under /dev for logical SIM slot 0.
+    pub port: String,
+    /// The confpack as the CP sees it, over RFS.
+    pub confpack: String,
+    /// The confpack's carrier database as this side sees it.
+    pub cfg_db: PathBuf,
+    /// SET_NR_MODE: 1 keeps 5G to NSA.
+    pub nr_mode: u8,
+    /// SET_PREFERRED_NTW_TYPE, Android's network type numbers.
+    pub preferred_network_type: u32,
+    /// Extras by confpack entry name, such as `us_vzw`.
+    #[serde(default)]
+    pub carrier: BTreeMap<String, CarrierExtras>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarrierExtras {
+    /// An IMS profile in the modem's APN table, which some carrier configs
+    /// need before they attach.
+    pub ims_apn: Option<String>,
+}
+
 /// The hardware data port, as `qmicli --dpm-open-port` names its parts.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,10 +120,25 @@ impl Device {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let device: Device =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if device.at.is_some() && device.sit.is_some() {
+            return Err(format!(
+                "{}: [at] and [sit] are two kinds of modem: name one",
+                path.display()
+            ));
+        }
         if let Some(at) = &device.at {
             if at.port.is_empty() || at.interface.is_empty() {
                 return Err(format!(
                     "{}: [at] requires non-empty port and interface",
+                    path.display()
+                ));
+            }
+            return Ok(device);
+        }
+        if device.sit.is_some() {
+            if !device.data.ipa_netdev.is_empty() {
+                return Err(format!(
+                    "{}: [sit] and [data] are two kinds of modem: name one",
                     path.display()
                 ));
             }
@@ -195,6 +242,30 @@ mtu_max = 1492
         let device: Device = toml::from_str(text).unwrap();
         assert_eq!(device.data.dpm.tx, 24);
         assert_eq!(device.endpoint().unwrap().kind, ENDPOINT_EMBEDDED);
+    }
+
+    #[test]
+    fn reads_a_sit_device() {
+        let text = r#"
+[sit]
+port = "wwan0sit0"
+confpack = "/mnt/vendor/modem_img/images/default/confpack"
+cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+nr_mode = 1
+preferred_network_type = 9
+
+[sit.carrier.us_vzw]
+ims_apn = "VZWIMS"
+"#;
+        let path = std::env::temp_dir().join(format!("dmail-sit-{}.toml", std::process::id()));
+        fs::write(&path, text).unwrap();
+        let device = Device::load(&path).unwrap();
+        let sit = device.sit.unwrap();
+        assert_eq!(sit.preferred_network_type, 9);
+        assert_eq!(sit.carrier["us_vzw"].ims_apn.as_deref(), Some("VZWIMS"));
+        fs::write(&path, format!("{text}\n[data]\nipa_netdev = \"x\"\n")).unwrap();
+        assert!(Device::load(&path).is_err());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
