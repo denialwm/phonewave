@@ -1,6 +1,6 @@
 # Phonewave's dmail (services/modem/dmail) for the phones. Build: image/pack dmail
 pkgname=dmail
-pkgdesc='Modem service over QMI: SIM, calls, messages and mobile data'
+pkgdesc='Modem service over QMI and SIT: SIM, calls, messages and mobile data'
 license=(MIT)
 _src=$startdir/../../../services/modem/dmail
 . "$startdir/../recipe.sh"
