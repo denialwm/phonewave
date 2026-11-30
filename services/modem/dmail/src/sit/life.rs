@@ -1,0 +1,856 @@
+//! One life of a SIT modem: from the port appearing to it going away or
+//! dmail stopping. See DESIGN.md, SIT.
+//!
+//! The order the CP needs: the SIM mapped to logical slot 0, the SIM read,
+//! the carrier config picked from it and loaded, then the radio configured
+//! and turned on. Everything after that follows indications.
+
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use async_executor::Task;
+use async_io::{Async, Timer};
+use futures_lite::{StreamExt, future};
+
+use super::carrier;
+use super::msg::{self, CarrierStatus, Reg, id};
+use super::port::{Error as SitError, Port};
+use crate::bus::{Command, Error, LocationProps, ModemProps, now};
+use crate::config::{self, SitConfig};
+use crate::daemon::{Daemon, End, fail_send, log, run_setup};
+use crate::network::Reject;
+
+/// The card can read as absent for a while after the slot map, and its
+/// applications take up to about 30 s after a CP boot.
+const SIM_WAIT: Duration = Duration::from_secs(45);
+/// While waiting, the status is asked again this often, in case the CP does
+/// not say when the application turns ready.
+const SIM_ASK: Duration = Duration::from_secs(3);
+const CARRIER_WAIT: Duration = Duration::from_secs(40);
+/// Right after its carrier config loads, the CP still refuses packet
+/// service: asked too early, it never registers.
+const CARRIER_SETTLE: Duration = Duration::from_secs(5);
+/// Registration indications come in bursts.
+const CHECK_DELAY: Duration = Duration::from_millis(500);
+/// How long the radio stays off when it restarts.
+const RADIO_OFF: Duration = Duration::from_secs(2);
+const ASK: Duration = Duration::from_secs(10);
+/// The attach APN's context id.
+const ATTACH_CID: u8 = 1;
+
+enum Event {
+    Ind(u16, Vec<u8>),
+    Gone,
+    Command(Command),
+    Stop,
+    Timer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sim {
+    /// Not read as ready, locked or absent yet.
+    Unknown,
+    Missing,
+    Locked,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the SIM.
+    Sim,
+    /// The carrier config was sent: the CP is loading it.
+    Carrier,
+    /// Loaded; the CP refuses packet service for a moment.
+    Settle,
+    /// The radio is configured and on.
+    Up,
+}
+
+/// A request's failure: the port gone ends the life, anything else is the
+/// step's own business.
+type Result<T> = std::result::Result<T, SitError>;
+
+struct Life {
+    port: Rc<Port>,
+    cfg: SitConfig,
+    phase: Phase,
+    sim: Sim,
+    started: Instant,
+    /// The confpack entry picked for this SIM, such as `us_vzw`.
+    carrier: Option<String>,
+    deadline: Option<Instant>,
+    ask_at: Option<Instant>,
+    check_at: Option<Instant>,
+    /// The last refusal published, by domain and cause.
+    reject: Option<(u8, u8)>,
+    _forward: Task<()>,
+}
+
+impl Daemon<'_> {
+    /// One life of a SIT modem.
+    pub(crate) async fn life_sit(&mut self, cfg: SitConfig) -> std::result::Result<End, String> {
+        let mut props = ModemProps {
+            last_reject: self.bus.last_reject(),
+            ..ModemProps::starting(self.settings.sim_slot)
+        };
+        self.publish_modem(&props);
+        // Not on this modem: see DESIGN.md, SIT.
+        self.bus
+            .update_location(|p| *p = LocationProps::with_state("unavailable"));
+        self.publish_data("off");
+        run_setup().await?;
+        let path = Path::new("/dev").join(&cfg.port);
+        let port = Rc::new(Port::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let (tx, rx) = async_channel::unbounded();
+        let forward = {
+            let port = port.clone();
+            self.ex.spawn(async move {
+                loop {
+                    let event = match port.indication().await {
+                        Ok((id, payload)) => Event::Ind(id, payload),
+                        Err(e) => {
+                            log(format!("SIT: {e}"));
+                            Event::Gone
+                        }
+                    };
+                    let gone = matches!(event, Event::Gone);
+                    if tx.send(event).await.is_err() || gone {
+                        return;
+                    }
+                }
+            })
+        };
+        let mut life = Life {
+            port,
+            cfg,
+            phase: Phase::Sim,
+            sim: Sim::Unknown,
+            started: Instant::now(),
+            carrier: None,
+            deadline: None,
+            ask_at: None,
+            check_at: None,
+            reject: None,
+            _forward: forward,
+        };
+
+        let end = match life.start(self, &mut props).await {
+            Ok(()) => loop {
+                let commands = &self.commands;
+                let signals = &mut self.signals;
+                let next = life.next_timer();
+                let event = future::or(
+                    future::or(async { rx.recv().await.unwrap_or(Event::Gone) }, async {
+                        commands.recv().await.map_or(Event::Stop, Event::Command)
+                    }),
+                    future::or(
+                        async {
+                            signals.next().await;
+                            Event::Stop
+                        },
+                        async {
+                            match next {
+                                Some(at) => Timer::at(at).await,
+                                None => future::pending::<Instant>().await,
+                            };
+                            Event::Timer
+                        },
+                    ),
+                );
+                let done = match event.await {
+                    Event::Ind(id, payload) => life.on_ind(self, &mut props, id, &payload).await,
+                    Event::Timer => life.on_timer(self, &mut props).await,
+                    Event::Command(Command::Restart(reply)) => {
+                        let _ = reply.try_send(Ok(()));
+                        break Ok(End::Restart);
+                    }
+                    Event::Command(c) => life.on_command(self, &mut props, c).await,
+                    Event::Gone => break Ok(End::ModemGone),
+                    Event::Stop => break Ok(End::Stop),
+                };
+                match done {
+                    Ok(()) => {}
+                    Err(SitError::Gone) => break Ok(End::ModemGone),
+                    Err(e) => break Err(e.to_string()),
+                }
+            },
+            Err(SitError::Gone) => Ok(End::ModemGone),
+            Err(e) => Err(e.to_string()),
+        };
+        self.publish_data("off");
+        end
+    }
+}
+
+impl Life {
+    async fn ask(&self, id: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        self.port.request(id, payload, ASK).await
+    }
+
+    /// A step that may fail without ending anything: logged.
+    async fn step(&self, what: &str, id: u16, payload: &[u8], timeout: Duration) -> Result<bool> {
+        match self.port.request(id, payload, timeout).await {
+            Ok(_) => Ok(true),
+            Err(SitError::Gone) => Err(SitError::Gone),
+            Err(e) => {
+                log(format!("{what}: {e}"));
+                Ok(false)
+            }
+        }
+    }
+
+    fn next_timer(&self) -> Option<Instant> {
+        [self.deadline, self.ask_at, self.check_at]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    async fn start(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        // On a cold CP this answers late or not at all, but takes effect.
+        self.step(
+            "slot mapping",
+            id::SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING,
+            &msg::SLOT_MAP,
+            ASK,
+        )
+        .await?;
+        self.read_sim(d, props).await
+    }
+
+    async fn read_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        let status = match self.ask(id::GET_SIM_STATUS, &[]).await {
+            Ok(p) => msg::sim_status(&p),
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("SIM status: {e}"));
+                None
+            }
+        };
+        let read = match status {
+            Some(s) if s.card == msg::CARD_PRESENT && s.app == Some(msg::APP_READY) => Sim::Ready,
+            Some(s)
+                if s.card == msg::CARD_PRESENT
+                    && matches!(s.app, Some(msg::APP_PIN | msg::APP_PUK)) =>
+            {
+                props.pin_retries = s.pin1_retries.into();
+                Sim::Locked
+            }
+            _ if self.sim == Sim::Unknown && self.started.elapsed() < SIM_WAIT => Sim::Unknown,
+            _ => Sim::Missing,
+        };
+        self.ask_at = (read == Sim::Unknown).then(|| Instant::now() + SIM_ASK);
+        if read == self.sim {
+            return Ok(());
+        }
+        log(match read {
+            Sim::Unknown => "SIM: not read yet",
+            Sim::Missing => "SIM: none",
+            Sim::Locked => "SIM: locked",
+            Sim::Ready => "SIM: ready",
+        });
+        self.sim = read;
+        match read {
+            Sim::Unknown => Ok(()),
+            Sim::Ready => {
+                props.state = "searching".into();
+                d.publish_modem(props);
+                self.send_carrier_config(d, props).await
+            }
+            Sim::Locked | Sim::Missing => {
+                props.state = if read == Sim::Locked {
+                    "locked"
+                } else {
+                    "no-sim"
+                }
+                .into();
+                d.publish_modem(props);
+                self.carrier = None;
+                // Without a SIM the CP keeps its default config; the radio
+                // still comes on, for emergency calls once those exist.
+                if self.phase != Phase::Up {
+                    self.radio_up(d, props).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Picks the carrier config from the SIM and tells the CP. Anything that
+    /// fails leaves the CP's default config and turns the radio on.
+    async fn send_carrier_config(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        let sim = match self.sim_identity().await {
+            Ok(sim) => sim,
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!(
+                    "reading the SIM: {e}; the modem keeps its default carrier config"
+                ));
+                return self.radio_up(d, props).await;
+            }
+        };
+        let found = carrier::open(&self.cfg.cfg_db)
+            .map_err(|e| format!("{}: {e}", self.cfg.cfg_db.display()))
+            .and_then(|db| carrier::lookup(&db, &sim));
+        let c = match found {
+            Ok(c) => c,
+            Err(e) => {
+                log(format!("{e}; the modem keeps its default carrier config"));
+                return self.radio_up(d, props).await;
+            }
+        };
+        log(format!(
+            "SIM of {} ({}): carrier {} {:?}, confpack entry {} {:?}",
+            &sim.imsi[..sim.imsi.len().min(6)],
+            if sim.gid1.is_empty() {
+                "no GID1"
+            } else {
+                "GID1"
+            },
+            c.id,
+            c.name.as_deref().unwrap_or("?"),
+            c.config_id,
+            c.config_name.as_deref().unwrap_or("?")
+        ));
+        self.carrier = c.config_name;
+        let payload = msg::carrier_config(&self.cfg.confpack, &c.manifest);
+        if !self
+            .step(
+                "carrier config",
+                id::SET_CP_CARRIER_CONFIG,
+                &payload,
+                CARRIER_WAIT,
+            )
+            .await?
+        {
+            return self.radio_up(d, props).await;
+        }
+        self.phase = Phase::Carrier;
+        self.deadline = Some(Instant::now() + CARRIER_WAIT);
+        Ok(())
+    }
+
+    async fn sim_identity(&self) -> std::result::Result<carrier::Sim, SitError> {
+        let imsi = msg::digits(&self.ask(id::GET_IMSI, &msg::get_imsi()).await?)
+            .ok_or(SitError::Malformed("IMSI"))?;
+        let iccid = decode_iccid(&self.read_ef(0x08, [0x2f, 0xe2], 10).await?);
+        // EF_GID1 is optional: no file, no MVNO marker.
+        let gid1 = match self.read_ef(0x00, [0x6f, 0x3e], 0).await {
+            Ok(b) => b.iter().map(|b| format!("{b:02X}")).collect(),
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(_) => String::new(),
+        };
+        Ok(carrier::Sim { imsi, gid1, iccid })
+    }
+
+    /// Reads a transparent EF over a logical channel opened on the USIM, so
+    /// the CP's own selection on the basic channel is left alone. `p1` 0x08
+    /// selects by path from the MF, 0x00 by id under the USIM. `le` 0 reads
+    /// the whole file.
+    async fn read_ef(&self, p1: u8, file: [u8; 2], le: u8) -> Result<Vec<u8>> {
+        let open = self
+            .ask(id::OPEN_SIM_CHANNEL_WITH_P2, &msg::open_usim_channel())
+            .await?;
+        let ch = msg::channel(&open).ok_or(SitError::Malformed("SIM channel"))?;
+        let read = self.read_on(ch, p1, file, le).await;
+        if let Err(e) = self.ask(id::CLOSE_SIM_CHANNEL, &ch.to_le_bytes()).await {
+            log(format!("closing SIM channel {ch}: {e}"));
+        }
+        read
+    }
+
+    async fn read_on(&self, ch: u32, p1: u8, file: [u8; 2], mut le: u8) -> Result<Vec<u8>> {
+        // P2 0x04: return the FCP. 9000 or 61xx: selected either way.
+        let select = msg::apdu(ch, 0xa4, p1, 0x04, 2, &file);
+        let p = self.ask(id::TRANSMIT_SIM_APDU_CHANNEL, &select).await?;
+        match msg::apdu_answer(&p) {
+            Some((0x9000, _)) => {}
+            Some((sw, _)) if sw >> 8 == 0x61 => {}
+            _ => return Err(SitError::Malformed("SELECT refused")),
+        }
+        for _ in 0..2 {
+            let read = msg::apdu(ch, 0xb0, 0, 0, le, &[]);
+            let p = self.ask(id::TRANSMIT_SIM_APDU_CHANNEL, &read).await?;
+            match msg::apdu_answer(&p) {
+                Some((0x9000, data)) if !data.is_empty() => return Ok(data.to_vec()),
+                // Wrong length: the card names the right one.
+                Some((sw, _)) if sw >> 8 == 0x6c => le = sw as u8,
+                _ => break,
+            }
+        }
+        Err(SitError::Malformed("READ BINARY refused"))
+    }
+
+    /// Configures the radio and turns it on. Only radio on is fatal.
+    async fn radio_up(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        self.deadline = None;
+        let cfg = &self.cfg;
+        // The CP takes this config only with the radio off; a fresh CP may
+        // call its radio on already.
+        self.step(
+            "radio off",
+            id::SET_RADIO_POWER,
+            &msg::radio_power(false),
+            ASK * 2,
+        )
+        .await?;
+        self.step(
+            "indication filter",
+            id::SET_IND_FILTER,
+            &msg::IND_FILTER_ALL,
+            ASK,
+        )
+        .await?;
+        self.step("NR mode", id::SET_NR_MODE, &[cfg.nr_mode], ASK)
+            .await?;
+        let pref = cfg.preferred_network_type.to_le_bytes();
+        self.step(
+            "preferred network type",
+            id::SET_PREFERRED_NTW_TYPE,
+            &pref,
+            ASK,
+        )
+        .await?;
+        let extras = self.carrier.as_ref().and_then(|c| cfg.carrier.get(c));
+        if let Some(apn) = extras.and_then(|e| e.ims_apn.as_deref()) {
+            let profile = msg::ims_data_profile(apn);
+            self.step("IMS data profile", id::SET_DATA_PROFILE, &profile, ASK)
+                .await?;
+        }
+        // The attach APN is the network's unless apn.toml names one.
+        let apn = match config::apn_override(Path::new(config::APN_FILE)) {
+            Ok(apn) => apn.unwrap_or_default(),
+            Err(e) => {
+                log(e);
+                String::new()
+            }
+        };
+        let attach = msg::attach_apn(ATTACH_CID, &apn, msg::PDP_IPV4V6);
+        self.step(
+            "attach APN",
+            id::SET_INITIAL_ATTACH_APN,
+            &attach,
+            ASK + ASK / 2,
+        )
+        .await?;
+        // Busy right after a carrier config: a few tries. Without a SIM it
+        // is refused (0x20000) however often it is asked.
+        let tries = if self.sim == Sim::Ready { 6 } else { 1 };
+        for attempt in 0..tries {
+            if attempt > 0 {
+                Timer::after(Duration::from_secs(3)).await;
+            }
+            if self
+                .step("allowing data", id::SET_PS_SERVICE, &[1], ASK * 3)
+                .await?
+            {
+                break;
+            }
+        }
+        self.port
+            .request(id::SET_RADIO_POWER, &msg::radio_power(true), ASK * 2)
+            .await
+            .map_err(|e| match e {
+                SitError::Gone => SitError::Gone,
+                e => {
+                    log(format!("radio on: {e}"));
+                    e
+                }
+            })?;
+        log(format!(
+            "radio on, carrier config {}",
+            self.carrier.as_deref().unwrap_or("default")
+        ));
+        self.phase = Phase::Up;
+        self.refresh_network(d, props, true).await
+    }
+
+    /// Registration, network type, operator and refusals from the CS and PS
+    /// registration states.
+    async fn refresh_network(
+        &mut self,
+        d: &Daemon<'_>,
+        props: &mut ModemProps,
+        signal: bool,
+    ) -> Result<()> {
+        let state = |ps: bool| {
+            let port = &self.port;
+            async move {
+                let which = if ps {
+                    id::GET_PS_REG_STATE
+                } else {
+                    id::GET_CS_REG_STATE
+                };
+                match port.request(which, &[], ASK).await {
+                    Ok(p) => Ok(msg::reg_state(&p, ps)),
+                    Err(SitError::Gone) => Err(SitError::Gone),
+                    Err(e) => {
+                        let domain = if ps { "PS" } else { "CS" };
+                        log(format!("{domain} registration: {e}"));
+                        Ok(None)
+                    }
+                }
+            }
+        };
+        let ps = state(true).await?.unwrap_or_default();
+        let cs = state(false).await?.unwrap_or_default();
+        let on = |r: Reg| matches!(r, Reg::Home | Reg::Roaming);
+        let (ps_reg, cs_reg) = (msg::reg(ps.state), msg::reg(cs.state));
+        let registered = on(ps_reg) || on(cs_reg);
+        let technology = match () {
+            _ if on(ps_reg) => msg::technology(ps.rat),
+            _ if on(cs_reg) => msg::technology(cs.rat),
+            _ => "none",
+        };
+        let was = (
+            props.state.clone(),
+            props.technology.clone(),
+            props.attached,
+        );
+        props.attached = on(ps_reg);
+        props.roaming = ps_reg == Reg::Roaming || cs_reg == Reg::Roaming;
+        props.state = match self.sim {
+            Sim::Missing => "no-sim",
+            Sim::Locked => "locked",
+            Sim::Unknown => "starting",
+            Sim::Ready if registered => "registered",
+            Sim::Ready => "searching",
+        }
+        .into();
+        let radio_changed = technology != props.technology;
+        props.technology = technology.into();
+        props.operator = String::new();
+        if registered {
+            match self.ask(id::GET_OPERATOR, &[]).await {
+                Ok(p) => {
+                    if let Some((plmn, short, long)) = msg::operator(&p) {
+                        props.operator = long.or(short).or(plmn).unwrap_or_default();
+                    }
+                }
+                Err(SitError::Gone) => return Err(SitError::Gone),
+                Err(e) => log(format!("operator: {e}")),
+            }
+        }
+        for (domain, r) in [(2u8, ps), (1, cs)] {
+            if msg::reg(r.state) == Reg::Denied
+                && r.reject_cause != 0
+                && self.reject != Some((domain, r.reject_cause))
+            {
+                self.reject = Some((domain, r.reject_cause));
+                props.last_reject = (reject_words(domain, r.reject_cause, r.rat), now());
+                log(format!("network reject: {}", props.last_reject.0));
+            }
+        }
+        if registered {
+            self.reject = None;
+        }
+        if was
+            != (
+                props.state.clone(),
+                props.technology.clone(),
+                props.attached,
+            )
+        {
+            let packet = if props.attached {
+                "attached"
+            } else {
+                "detached"
+            };
+            log(format!(
+                "network: {}, {technology}, packet service {packet}",
+                props.state
+            ));
+        }
+        if signal || radio_changed {
+            props.signal = match self.ask(id::GET_SIGNAL_STRENGTH, &[]).await {
+                Ok(p) => msg::lte_signal(&p).unwrap_or(0),
+                Err(SitError::Gone) => return Err(SitError::Gone),
+                Err(e) => {
+                    log(format!("signal: {e}"));
+                    0
+                }
+            };
+        }
+        d.publish_modem(props);
+        Ok(())
+    }
+
+    async fn on_ind(
+        &mut self,
+        d: &Daemon<'_>,
+        props: &mut ModemProps,
+        id: u16,
+        p: &[u8],
+    ) -> Result<()> {
+        match id {
+            id::IND_SIM_STATUS_CHANGED | id::IND_SIM_SLOT_STATUS_CHANGED => {
+                self.read_sim(d, props).await?
+            }
+            id::IND_CP_CARRIER_CONFIG_STATUS if self.phase == Phase::Carrier => {
+                match msg::carrier_status(p) {
+                    CarrierStatus::Loading => log("carrier config loading"),
+                    CarrierStatus::Loaded => {
+                        log("carrier config loaded");
+                        self.phase = Phase::Settle;
+                        self.deadline = Some(Instant::now() + CARRIER_SETTLE);
+                    }
+                    CarrierStatus::Unchanged => {
+                        log("carrier config already loaded");
+                        self.radio_up(d, props).await?;
+                    }
+                    CarrierStatus::Other => {
+                        log(format!("carrier config status {}", hex(p)));
+                        self.radio_up(d, props).await?;
+                    }
+                }
+            }
+            id::IND_CP_CARRIER_SIM_INFO => log(format!("carrier SIM info, {} bytes", p.len())),
+            id::IND_NTW_STATE_CHANGED
+            | id::IND_REGISTRATION_FAILED
+            | id::IND_RADIO_STATE_CHANGED
+                if self.phase == Phase::Up && self.check_at.is_none() =>
+            {
+                self.check_at = Some(Instant::now() + CHECK_DELAY);
+            }
+            id::IND_SIGNAL_STRENGTH if self.phase == Phase::Up => {
+                if let Some(signal) = msg::lte_signal(p).filter(|&s| s != props.signal) {
+                    props.signal = signal;
+                    d.publish_modem(props);
+                }
+            }
+            id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
+                log(format!("the modem reports a reset ({id:#06x})"))
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn on_timer(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        let now = Instant::now();
+        let due = |t: Option<Instant>| t.is_some_and(|t| t <= now);
+        if due(self.ask_at) {
+            self.ask_at = None;
+            self.read_sim(d, props).await?;
+        }
+        if due(self.deadline) {
+            self.deadline = None;
+            match self.phase {
+                Phase::Carrier => {
+                    log("no carrier config status from the modem");
+                    self.radio_up(d, props).await?;
+                }
+                Phase::Settle => self.radio_up(d, props).await?,
+                Phase::Sim | Phase::Up => {}
+            }
+        }
+        if due(self.check_at) {
+            self.check_at = None;
+            self.refresh_network(d, props, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_command(
+        &mut self,
+        d: &mut Daemon<'_>,
+        props: &mut ModemProps,
+        command: Command,
+    ) -> Result<()> {
+        let not_yet = |what: &str| Error::NotSupported(format!("{what}: not on this modem yet"));
+        match command {
+            // TODO: the verify-PIN message is not known yet (DESIGN.md, SIT).
+            Command::UnlockPin(_, reply) => {
+                let _ = reply.try_send(Err(not_yet("SIM PIN")));
+            }
+            Command::SetData(enabled, reply) => {
+                d.settings.data_enabled = enabled;
+                d.save(config::DATA_ENABLED, enabled.into());
+                let _ = reply.try_send(Ok(()));
+                d.publish_data("off");
+            }
+            Command::Reconnect(reply) => {
+                let _ = reply.try_send(Err(not_yet("mobile data")));
+            }
+            Command::RestartRadio(reply) => {
+                if self.phase != Phase::Up {
+                    let _ = reply.try_send(Err(Error::NotReady("the radio is not up yet".into())));
+                    return Ok(());
+                }
+                log("restarting the radio, as asked");
+                self.step(
+                    "radio off",
+                    id::SET_RADIO_POWER,
+                    &msg::radio_power(false),
+                    ASK * 2,
+                )
+                .await?;
+                Timer::after(RADIO_OFF).await;
+                let up = self.radio_up(d, props).await;
+                let _ = reply.try_send(match &up {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(Error::Failed(e.to_string())),
+                });
+                up?;
+            }
+            // The life loop ends the life for it.
+            Command::Restart(reply) => {
+                let _ = reply.try_send(Err(Error::Failed("not here".into())));
+            }
+            Command::SetSimSlot(slot, reply) => {
+                // Slot 2 is the eSIM, which needs an LPA.
+                if slot != 1 {
+                    let _ = reply.try_send(Err(not_yet("the eSIM")));
+                    return Ok(());
+                }
+                d.set_sim_slot(slot);
+                props.sim_slot = slot;
+                let _ = reply.try_send(Ok(()));
+                d.publish_modem(props);
+            }
+            Command::SetDeliveryReports(enabled, reply) => {
+                d.set_delivery_reports(enabled, reply).await;
+            }
+            Command::Send(id) => fail_send(&d.bus, &d.store, id).await,
+            Command::Dial(_, reply) => {
+                let _ = reply.try_send(Err(not_yet("calls")));
+            }
+            Command::Answer(_, reply)
+            | Command::Hangup(_, reply)
+            | Command::SendDtmf(_, _, reply) => {
+                let _ = reply.try_send(Err(not_yet("calls")));
+            }
+            Command::LocationStart(_, reply) => {
+                let _ = reply.try_send(Err(Error::NotSupported(
+                    "this modem has no GNSS engine".into(),
+                )));
+            }
+            Command::LocationStop(name, reply) => {
+                d.location.remove(&name);
+                let _ = reply.try_send(Ok(()));
+            }
+            Command::NameLost(name) => {
+                d.location.remove(&name);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// "4G data: PS services not allowed (cause 7)", as for QMI.
+fn reject_words(domain: u8, cause: u8, rat: u8) -> String {
+    let words = Reject {
+        radio: 0,
+        domain,
+        cause,
+    }
+    .cause_name();
+    let what = if domain == 1 { "calls and SMS" } else { "data" };
+    match msg::technology(rat) {
+        "none" => format!("{what}: {words} (cause {cause})"),
+        t => format!("{} {what}: {words} (cause {cause})", t.to_uppercase()),
+    }
+}
+
+/// EF_ICCID: BCD, low nibble first, `F` ends it.
+fn decode_iccid(b: &[u8]) -> String {
+    b.iter()
+        .flat_map(|&b| [b & 0xf, b >> 4])
+        .take_while(|&n| n < 10)
+        .map(|n| char::from(b'0' + n))
+        .collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Resolves when `/dev/<port>` is created anew: the CP came back ONLINE.
+/// Never resolves if /dev cannot be watched.
+pub async fn port_appeared(port: &str) {
+    match watch_dev(port).await {
+        Ok(()) => {}
+        Err(e) => {
+            log(format!("watching /dev: {e}"));
+            future::pending::<()>().await
+        }
+    }
+}
+
+async fn watch_dev(port: &str) -> std::io::Result<()> {
+    // SAFETY: plain inotify(7) calls; the fd is owned from here on.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = Async::new(unsafe { OwnedFd::from_raw_fd(fd) })?;
+    let dev = c"/dev";
+    // SAFETY: a valid fd and a NUL-terminated path.
+    if unsafe {
+        libc::inotify_add_watch(
+            std::os::fd::AsRawFd::as_raw_fd(fd.get_ref()),
+            dev.as_ptr(),
+            libc::IN_CREATE,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = fd
+            .read_with(|f| {
+                // SAFETY: reads into a buffer of the given length.
+                let n = unsafe {
+                    libc::read(
+                        std::os::fd::AsRawFd::as_raw_fd(f),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            })
+            .await?;
+        let mut at = 0;
+        // struct inotify_event: wd, mask, cookie, len, then the name.
+        while at + 16 <= n {
+            let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap()) as usize;
+            let name = &buf[at + 16..(at + 16 + len).min(n)];
+            let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
+            if name == port.as_bytes() {
+                return Ok(());
+            }
+            at += 16 + len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iccids() {
+        assert_eq!(decode_iccid(&[0x98, 0x41, 0x08, 0xf1]), "8914801");
+        assert_eq!(decode_iccid(&[]), "");
+    }
+
+    #[test]
+    fn rejects_in_words() {
+        assert_eq!(
+            reject_words(2, 7, 14),
+            "4G data: PS services not allowed (cause 7)"
+        );
+        assert_eq!(
+            reject_words(1, 11, 0),
+            "calls and SMS: PLMN not allowed (cause 11)"
+        );
+    }
+}

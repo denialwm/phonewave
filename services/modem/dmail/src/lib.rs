@@ -1,5 +1,5 @@
-//! dmail: modem service for Qualcomm phones. It talks QMI to the modem over
-//! QRTR. See DESIGN.md.
+//! dmail: modem service for Qualcomm phones, which it talks QMI to over
+//! QRTR, and Samsung Shannon modems, which it talks SIT to. See DESIGN.md.
 
 pub mod apn;
 pub mod at_daemon;

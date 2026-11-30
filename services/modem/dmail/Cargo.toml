@@ -3,7 +3,7 @@ name = "dmail"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Modem service for Qualcomm phones: QMI over QRTR"
+description = "Modem service: QMI over QRTR for Qualcomm phones, SIT for Samsung Shannon"
 license = "MIT"
 
 [dependencies]
