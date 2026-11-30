@@ -1,12 +1,29 @@
 #!/bin/bash
-# What a Qualcomm modem needs before it answers. dmail runs this and waits
-# for the modem's services (DESIGN.md, Boot). With the modem up it changes
-# nothing; a phone without a modem remoteproc has nothing to set up.
+# What the modem needs before it answers. dmail runs this and waits for
+# the modem (DESIGN.md, Boot and SIT). With the modem up it changes
+# nothing; a phone with neither kind of modem has nothing to set up.
 #
 # Where the device tree gives the modem rmtfs memory, the modem keeps its
 # file system (EFS) on rmtfs, served read-only from the phone's own
 # partitions, and asks tqftpserv for its files (services/modem/linux-msm).
 set -euo pipefail
+
+# A Samsung Shannon modem (DESIGN.md, SIT): its control device sits on SPI,
+# and the kernel boots the CP on a devlink reload. Its ports exist only while
+# the CP is online; the first SIT port is what dmail opens.
+shannon=(/sys/bus/spi/drivers/shannon-ctrl/spi*)
+if [[ -e ${shannon[0]} ]]; then
+	port=/dev/wwan0sit0
+	if [[ ! -e $port ]]; then
+		devlink dev reload "spi/${shannon[0]##*/}" action driver_reinit
+	fi
+	for _ in {1..100}; do
+		[[ -e $port ]] && exit 0
+		sleep 0.2
+	done
+	echo "modem-setup: no $port 20 s after the modem's boot" >&2
+	exit 1
+fi
 
 mss=
 for p in /sys/class/remoteproc/remoteproc*; do

@@ -65,7 +65,7 @@ const GNSS_SESSION: u8 = 1;
 /// After a failed XTRA download or injection, the next try waits this long.
 const XTRA_RETRY: Duration = Duration::from_secs(600);
 
-fn log(what: impl std::fmt::Display) {
+pub(crate) fn log(what: impl std::fmt::Display) {
     eprintln!("dmail: {what}");
 }
 
@@ -104,7 +104,7 @@ enum Event {
 }
 
 /// How one life of the modem ended.
-enum End {
+pub(crate) enum End {
     Stop,
     ModemGone,
     /// Asked to start over.
@@ -171,7 +171,13 @@ impl Daemon<'_> {
             Restarted,
             Stop,
         }
-        let mut restarted = pin!(modem_restarted());
+        let sit_port = self.device.sit.as_ref().map(|s| s.port.clone());
+        let mut restarted = pin!(async move {
+            match sit_port {
+                Some(port) => crate::sit::life::port_appeared(&port).await,
+                None => modem_restarted().await,
+            }
+        });
         loop {
             let commands = &self.commands;
             let signals = &mut self.signals;
@@ -247,18 +253,18 @@ impl Daemon<'_> {
         }
     }
 
-    fn save(&self, name: &str, value: u8) {
+    pub(crate) fn save(&self, name: &str, value: u8) {
         if let Err(e) = config::save(&self.state_dir, name, value) {
             log(format!("saving {name}: {e}"));
         }
     }
 
-    fn set_sim_slot(&mut self, slot: u8) {
+    pub(crate) fn set_sim_slot(&mut self, slot: u8) {
         self.settings.sim_slot = slot;
         self.save(config::SIM_SLOT, slot);
     }
 
-    async fn set_delivery_reports(&mut self, enabled: bool, reply: Reply) {
+    pub(crate) async fn set_delivery_reports(&mut self, enabled: bool, reply: Reply) {
         self.settings.delivery_reports = enabled;
         self.save(config::DELIVERY_REPORTS, enabled.into());
         let _ = reply.try_send(Ok(()));
@@ -267,7 +273,7 @@ impl Daemon<'_> {
 
     /// Publishes Data1's state, with the switch; any state but `connected`
     /// clears the session's details. Off and failed wait for no retry.
-    fn publish_data(&self, state: &str) {
+    pub(crate) fn publish_data(&self, state: &str) {
         self.update_data(|p| {
             p.state = state.into();
             if state != "connected" {
@@ -287,13 +293,21 @@ impl Daemon<'_> {
         });
     }
 
-    fn publish_modem(&self, props: &ModemProps) {
+    pub(crate) fn publish_modem(&self, props: &ModemProps) {
         self.bus.publish_modem(props);
     }
 
     /// One life of the modem, from bringing it up to it going away or dmail
     /// stopping.
     async fn life(&mut self) -> Result<End, String> {
+        match self.device.sit.clone() {
+            Some(sit) => self.life_sit(sit).await,
+            None => self.life_qmi().await,
+        }
+    }
+
+    /// One life of a QMI modem.
+    async fn life_qmi(&mut self) -> Result<End, String> {
         let mut props = ModemProps {
             last_reject: self.bus.last_reject(),
             ..ModemProps::starting(self.settings.sim_slot)
@@ -581,7 +595,7 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
     }
 }
 
-async fn fail_send(bus: &Bus, store: &Mutex<Store>, id: u64) {
+pub(crate) async fn fail_send(bus: &Bus, store: &Mutex<Store>, id: u64) {
     if let Err(e) = store.lock().unwrap().set_state(id, "failed") {
         log(format!("SMS {id}: {e}"));
     }
@@ -589,7 +603,7 @@ async fn fail_send(bus: &Bus, store: &Mutex<Store>, id: u64) {
 }
 
 /// Runs the device's `modem-setup`, if it has one.
-async fn run_setup() -> Result<(), String> {
+pub(crate) async fn run_setup() -> Result<(), String> {
     if !Path::new(SETUP).exists() {
         return Ok(());
     }
