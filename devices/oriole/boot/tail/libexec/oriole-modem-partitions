@@ -1,0 +1,20 @@
+#!/bin/sh
+# Mount the stock partitions the modem boots from, read-only: the block
+# device is set read-only first, and ext4 does not replay its journal
+# (noload), so nothing on them changes. The booted slot's modem partition
+# holds the CP image and its carrier configurations; efs the NV the CP boots
+# with (always the stock copies: rfsd keeps the CP's writes in
+# /var/lib/rfsd), modem_userdata the replay region. The tail's
+# firmware/google/gs101-modem/ links to them, and to cpsha on persist, which
+# Trusty's run-trusty-persist.mount holds read-write.
+set -eu
+slot=$(sed -n 's/^androidboot\.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig)
+[ -n "$slot" ] || { echo "no androidboot.slot_suffix in /proc/bootconfig" >&2; exit 1; }
+for p in modem$slot:modem efs:efs modem_userdata:modem_userdata; do
+	dev=/dev/disk/by-partlabel/${p%%:*}
+	dir=/run/oriole/${p#*:}
+	mountpoint -q "$dir" && continue
+	blockdev --setro "$dev"
+	mkdir -p "$dir"
+	mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$dev" "$dir"
+done

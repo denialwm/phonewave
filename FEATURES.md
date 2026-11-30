@@ -350,7 +350,7 @@ last.
 | Speakers | works | 2026-11-27, devices-903 + oriole-aoc, user | Two CS35L41 on the AoC's TDM_0, the earpiece (top, left) and the loudspeaker (bottom, right); stock speaker protection with the factory calibration and stock levels, set up by the tail's oriole-speakers; PipeWire through the shared UCM profile. The earpiece alone as an Earpiece device, as stock's handset path (2026-11-28, user) |
 | Microphones | works | 2026-11-27, devices-903 + oriole-aoc, user | The three PDM mics through the AoC, as stock records them: spatial module (stereo), DC blocker, 22 dB record gain; PipeWire through the shared UCM profile |
 | Headphone jack | none | | |
-| Mobile data | not started | | |
+| Mobile data | not started | 2026-11-30, release 921 + shannon module, probe | dmail drives the CP over SIT from the tail's units: firmware from the phone's own partitions, rfsd, radio on; no SIM tried yet. The data path is kernel work still to do |
 | SMS | not started | | |
 | Calls | not started | | |
 | Call audio | not started | | |

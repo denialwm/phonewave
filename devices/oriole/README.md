@@ -167,6 +167,29 @@ puts the files `image/pack` built in the tail, and phonewave-system installs
 them at the first boot that lacks them (`image/README.md`). Run `image/pack
 trusty-storage trusty-keymaster` before `boot/build-boot.sh`.
 
+## Modem
+
+A Samsung Shannon 5123 on PCIe, with its control on SPI: linux-perpetua's
+shannon driver boots it when `modem-setup` asks (a devlink reload), and
+dmail drives it over SIT (`dmail/device.toml`). Nothing private ships: the
+kernel loads the CP's files through the tail's `firmware/google/gs101-modem/`
+links into the phone's own partitions, which `oriole-modem-partitions`
+sets read-only and mounts under `/run/oriole` before dmail starts:
+
+| File | From |
+| --- | --- |
+| `modem.bin` | the booted slot's `modem` partition, `images/default/`, beside the carrier configurations dmail reads |
+| `nv_normal.bin`, `nv_protected.bin` | `efs` |
+| `replay_region.bin` | `modem_userdata` |
+| `cpsha` | `persist/modem/`, through Trusty's `/run/trusty/persist` (without it the CP boots with a zero cpsha) |
+
+The CP always boots with the stock NV. While it runs, it saves its NV and
+its efs files over its RFS port: `rfsd` (services/modem/rfsd) serves them
+from `/var/lib/rfsd`, and reads its carrier configurations from the modem
+partition. udev starts `rfsd@wwan0rfs0` when the port appears; the tail's
+`rfsd@.service.d/oriole.conf` says where the partitions are. Android keeps
+the partitions as it left them.
+
 ## Denial
 
 exynosdrm drives the panel and has no render node; panfrost renders. The
