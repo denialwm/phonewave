@@ -1,7 +1,8 @@
 # dmail
 
-Modem service for Qualcomm phones. It talks QMI to the modem over QRTR and
-replaces ModemManager on Phonewave devices.
+Modem service for Phonewave phones. It talks QMI over QRTR to Qualcomm
+modems and SIT to Samsung Shannon modems (the Pixel 6), and replaces
+ModemManager on Phonewave devices.
 
 Named after D-Mail: in Steins;Gate, the Phonewave sends text messages.
 

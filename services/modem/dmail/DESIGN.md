@@ -424,6 +424,92 @@ coarse steps, so it reports 1 m where Location1 says about 10 m. GeoClue
 serves no app until an agent of the app's user approves it: Denial's is in
 denial-portal.
 
+## SIT (Samsung Shannon)
+
+The Pixel 6 (`oriole`) has a Samsung Shannon 5123 modem on PCIe. Its kernel
+driver (`shannon`, linux-perpetua) boots the CP and gives its channels as
+WWAN ports; dmail talks the CP's own protocol, SIT, on the first SIT port.
+A `[sit]` section in the device file picks this path (Device config); the D-Bus
+API, the store and the settings are the same as on QMI.
+
+Done: SIM, carrier config, radio, registration, network type, signal and
+operator. Next, in this order: mobile data, once the kernel has a data path;
+IMS, then SMS over IMS and over the CS path together (they share layouts, and
+the test SIM is Verizon, which has no CS SMS); CS calls. Until then `Data1`
+stays `off`, Messages fails sends, and calls answer "not supported".
+`Location1` stays `unavailable`: the Pixel 6's GNSS receiver is a separate
+chip, not the modem.
+
+Message layouts are written by hand in `sit/msg.rs`. The ids and offsets are
+facts from the stock RIL's SIT library, each named after its builder or
+adapter there, found and checked live for a ModemManager plugin for this
+modem (the pixel6-mainline-nura port, GPL; facts only, no code from it).
+
+| Module | Job |
+|---|---|
+| `sit::port` | the port: framing, tokens, timeouts, indications, the port going away |
+| `sit::msg` | the messages dmail uses |
+| `sit::carrier` | the confpack's `cfg.db`: SIM to carrier to manifest |
+| `sit::life` | one life of the modem: boot order, registration, signal |
+
+**The port.** `/dev/wwan0sit0` is the CP's FMT channel for logical SIM slot
+0. One read or write is one SIT frame, little endian: `u16` type (0 request,
+1 response, 2 indication), `u16` id, `u16` length with the header, `u16`
+token; a response then has a `u32` error, and a request a zero there. A
+response goes to the request with its token, else to the oldest request
+with its id. The port goes away when the CP leaves ONLINE, crashed or
+stopped: reads answer ENODEV or EIO, and that ends the life as QRTR services
+leaving do on QMI.
+
+**Boot.** Every step is safe to repeat, so dmail always runs all of them;
+a carrier config the CP already has answers "already loaded".
+
+1. `modem-setup`: with no `/dev/wwan0sit0`, a devlink reload of the control
+   device boots the CP (3.5 s on the Pixel 6); it waits up to 20 s for the
+   port. The stock partitions the CP's file server (rfsd) and the carrier
+   database need are the device's to mount, read-only.
+2. Slot map: the tray SIM (physical 0) to logical slot 0. Without it the
+   card never shows its applications. A cold CP does not answer it but takes
+   it.
+3. SIM: card status, followed by its indication, asked again every 3 s for
+   up to 45 s: after the slot map the card reads absent for a while, and its
+   applications take up to about 30 s. Absent after that: `no-sim`. Locked:
+   `locked`; the PIN message is not known yet, so `UnlockPin` answers "not
+   supported" (Open).
+4. Carrier config, with the SIM ready: IMSI, and ICCID and GID1 read on a
+   logical channel opened on the USIM, which leaves the CP's own selection
+   alone. The SIM is matched in the confpack's `cfg.db` as the stock RIL
+   does: MCC/MNC a prefix of the IMSI, the IMSI pattern, GID1 by prefix
+   (either case; the database pads with `0`, SIMs with `F`) and the ICCID
+   prefix, most specific row first. The first match whose carrier, or an
+   ancestor, has a confpack entry wins; none: the default entry. dmail sends
+   the entry's manifest and waits up to 40 s for the CP to load it over RFS,
+   then 5 s more: just loaded, it still refuses packet service, and asked
+   then it never registers. Without a SIM, or when anything here fails, the
+   CP keeps its default config.
+5. Radio: off, all indications on, NR mode and preferred network type from
+   the device file, the IMS profile where the carrier's extras name one (the
+   Verizon config does not attach without it), the attach APN (the network's
+   unless `apn.toml` names one), allow data (retried while the CP is busy
+   after a carrier config), radio on. Only radio on is fatal.
+6. Registration follows the network state, registration failed and radio
+   state indications, 500 ms after a burst: CS and PS registration states
+   and the operator. Signal follows its indication: 0–100 from LTE RSRP.
+
+`RestartRadio` turns the radio off for 2 s and runs step 5 again.
+`Restart` starts over from `modem-setup`. After `failed`, dmail waits for the
+port to be created again.
+
+| SIT RAT | Shows |
+|---|---|
+| 1, 2, 16 (GPRS, EDGE, GSM) | `2g` |
+| 3, 9–11, 15, 17, 19 (UMTS, HSPA, TD-SCDMA) | `3g` |
+| 14, 20 (LTE, LTE CA) | `4g` |
+| 21 (NR) | `5g` |
+
+SIM slot 2 is the eSIM, which needs an LPA: `SetSimSlot(2)` answers "not
+supported".
+
 ## D-Bus API
 
 System bus, name `org.dmail`, object `/org/dmail`. States are strings.
@@ -547,6 +633,22 @@ release = "16"
 sdk = "36"
 ```
 
+A Shannon modem has a `[sit]` section instead of `[data]`:
+
+```toml
+[sit]
+port = "wwan0sit0"
+# the confpack as the CP sees it (over RFS) and as dmail reads it
+confpack = "/mnt/vendor/modem_img/images/default/confpack"
+cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+nr_mode = 1                 # 5G NSA only
+preferred_network_type = 9  # LTE, WCDMA, GSM
+
+# per-carrier extras, by confpack entry name
+[sit.carrier.us_vzw]
+ims_apn = "VZWIMS"
+```
+
 `modem-setup` and the rmtfs and tqftpserv units live in the same device tree.
 They point at the phone's EFS copy, installed from `device-vault/<codename>/`;
 the copy never enters this repo.
@@ -589,7 +691,14 @@ removed on 2026-10-25.
    for the primary session is untested; only one SIM is at hand. Choosing a
    slot per message, as Android's picker does, would need clients bound to
    subscription 2 and a data subscription switch; not started.
-3. Location: no coarse position for the engine (the serving cell could give
+3. SIT: the PIN message, the 2G/3G/NR signal blocks and 5G (type 9 and NR
+   mode 1 are the tested values) are still to find. Without a SIM the CP
+   leaves PS registration state unanswered. Whether the SIM status
+   indication fires as the application turns ready is to see with a SIM;
+   until then dmail asks every 3 s while it waits. The Pixel 6's firmware
+   (`modem.bin` and NV) comes from the phone's own partitions: packaging
+   still to do.
+4. Location: no coarse position for the engine (the serving cell could give
    one), so a cold first fix still takes minutes. `Location1` has no per-app
    permission: anyone in group `dmail` can start the engine; GeoClue's apps
    go through Denial's agent. Not started: the Android GNSS HAL in Droidloom
