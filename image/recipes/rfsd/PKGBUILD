@@ -1,0 +1,15 @@
+# Phonewave's rfsd (services/modem/rfsd) for the phones. Build: image/pack rfsd
+pkgname=rfsd
+pkgdesc="Remote file system server for Samsung Shannon modems"
+license=(MIT)
+_src=$startdir/../../../services/modem/rfsd
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}

@@ -16,6 +16,7 @@ qrtr
 rmtfs
 tqftpserv
 dmail
+rfsd
 battery-stats
 hexagonrpcd
 fastrpc-audio
