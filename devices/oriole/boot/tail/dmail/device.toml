@@ -1,0 +1,13 @@
+# The Pixel 6's Shannon modem, driven over SIT (services/modem/dmail,
+# DESIGN.md). confpack is the CP's own path to its carrier configurations;
+# cfg_db, where the host reads them, on the booted slot's modem partition
+# (oriole-modem-partitions).
+[sit]
+port = "wwan0sit0"
+confpack = "/mnt/vendor/modem_img/images/default/confpack"
+cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+nr_mode = 1
+preferred_network_type = 9
+
+[sit.carrier.us_vzw]
+ims_apn = "VZWIMS"

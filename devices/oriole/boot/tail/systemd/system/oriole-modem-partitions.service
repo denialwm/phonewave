@@ -1,0 +1,14 @@
+# The stock partitions the modem boots from, read-only at /run/oriole
+# (libexec/oriole-modem-partitions). dmail and rfsd pull it in.
+[Unit]
+Description=Pixel 6 modem partitions, read-only
+DefaultDependencies=no
+Requires=dev-disk-by\x2dpartlabel-modem_a.device dev-disk-by\x2dpartlabel-modem_b.device dev-disk-by\x2dpartlabel-efs.device dev-disk-by\x2dpartlabel-modem_userdata.device
+After=dev-disk-by\x2dpartlabel-modem_a.device dev-disk-by\x2dpartlabel-modem_b.device dev-disk-by\x2dpartlabel-efs.device dev-disk-by\x2dpartlabel-modem_userdata.device
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/modules/%v/libexec/oriole-modem-partitions
