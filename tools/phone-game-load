@@ -43,6 +43,7 @@ raw = sys.argv[1]
 meta, policies, cpu, procs, vm, tt = {}, [], ({}, {}), ({}, {}), ({}, {}), {}
 samples, frames, gl, gm, rss, ns, vb, pw = [], set(), [], [], {}, {}, {}, []
 zones, temps = [], []
+gt, gu, ga = [], [], {}
 dp, dd = {}, {}
 dump = 0
 fd, fdt, period = ({}, {}), {}, None
@@ -69,6 +70,12 @@ for line in open(raw, errors="replace"):
         zones.append(w[1])
     elif k == "@th":
         temps.append(w[1:])
+    elif k == "@gt" and len(w) >= 5:
+        gt.append((float(w[1]), int(w[2]), int(w[3]), int(w[4]), w[5] if len(w) > 5 else "?"))
+    elif k == "@gu" and len(w) == 2:
+        gu.append(int(w[1]))
+    elif k == "@ga" and len(w) >= 3:
+        ga[int(w[1])] = (w[2], w[3] if len(w) > 3 else "?", w[4] if len(w) > 4 else "?")
     elif k == "@period":
         period = int(w[1])
     elif k == "@f" and len(w) == 4:
@@ -216,6 +223,42 @@ for i, (name, mx, gov, cpus) in enumerate(policies):
     p(f"  {name}: {sum(cur) / len(cur) / 1000:6.0f}  {min(cap) / 1000:6.0f}  {mx / 1000:6.0f}  {gov}")
 p("  THROTTLED: a cap fell below the hardware maximum during the window" if throttled else "  not throttled")
 p("")
+
+# Where the game's threads ran: each second's CPU time of a thread goes to
+# the CPU it last ran on, which is where it ran unless it moved within the
+# second.
+if gt:
+    policy_of = {c: name for name, _, _, cpus in policies for c in cpus}
+    order = [name for name, _, _, _ in policies]
+    span = {name: f"cpu{min(cpus)}-{max(cpus)}, {mx / 1e6:.2f} GHz" for name, mx, _, cpus in policies}
+    last, names, per = {}, {}, {}
+    for up, tid, c, ticks, comm in sorted(gt):
+        names[tid] = comm
+        if tid in last and ticks >= last[tid]:
+            d = per.setdefault(tid, {})
+            d[policy_of.get(c, "?")] = d.get(policy_of.get(c, "?"), 0) + ticks - last[tid]
+        last[tid] = ticks
+    p("GAME THREADS (CPU time by where it ran; utilization floor of 1024)")
+    p("  " + ", ".join(f"{n} = {span[n]}" for n in order))
+    if meta.get("game_cpuset"):
+        p(f"  cpuset {meta['game_cpuset']}")
+    if gu:
+        p(f"  floor on the game's threads: average {sum(gu) / len(gu):.0f}, peak {max(gu)}, "
+          f"raised {100 * sum(1 for v in gu if v > 0) / len(gu):.0f} % of the window")
+    total = {}
+    for d in per.values():
+        for n, t in d.items():
+            total[n] = total.get(n, 0) + t
+    whole = sum(total.values()) or 1
+    p("  all game threads: " + ", ".join(f"{n} {100 * total.get(n, 0) / whole:.0f} %" for n in order))
+    p("  busiest threads, % of one core, share on each policy, allowed CPUs, floor:")
+    busiest = sorted(per.items(), key=lambda kv: -sum(kv[1].values()))[:10]
+    for tid, d in busiest:
+        t = sum(d.values())
+        share = " ".join(f"{100 * d.get(n, 0) / t:3.0f}" for n in order) if t else ""
+        allowed, umin, ueff = ga.get(tid, ("?", "?", "?"))
+        p(f"    {100 * t / hz / win:6.1f}  {names[tid][:16]:16s} {tid:>7}  {share}  {allowed:10s} {ueff}")
+    p("")
 
 # GPU
 p("GPU")
@@ -473,6 +516,19 @@ temps() {
   echo "$line"
 }
 
+# The game's threads: the CPU each last ran on and its CPU time, each
+# second; the utilization floor of its main thread (the floor is given to
+# every thread alike); at the end each thread's allowed CPUs and floor.
+gthreads() {
+  cat /proc/$GAME/task/*/stat 2>/dev/null | awk -v s="$1" '{
+    if (match($0, /.*\) /)) {
+      i = index($0, "("); c = substr($0, i + 1, RLENGTH - 2 - i); gsub(/[ \t]/, "_", c)
+      split(substr($0, RSTART + RLENGTH), f, " ")
+      print "@gt", s, $1, f[37], f[12] + f[13], c
+    } }'
+  awk -F: '/^effective uclamp.min/ { gsub(/ /, "", $2); print "@gu", $2 }' /proc/$GAME/sched 2>/dev/null
+}
+echo "@meta game_cpuset $(cat /proc/$GAME/cpuset 2>/dev/null)"
 vmstat 0; procs 0; cpustat 0; stamp 0
 SINCE=$(date +%s.%N)
 asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
@@ -486,9 +542,13 @@ while [ "$(date +%s)" -lt $END ]; do
   echo "$line"
   power
   temps
+  gthreads "$(up)"
   sleep 1
 done
 stamp 1; cpustat 1; procs 1; vmstat 1
+for t in /proc/$GAME/task/*; do
+  echo "@ga ${t##*/} $(awk '/^Cpus_allowed_list:/{print $2}' $t/status 2>/dev/null) $(awk -F: '/^uclamp.min/{gsub(/ /,"",$2); m=$2} /^effective uclamp.min/{gsub(/ /,"",$2); e=$2} END{print (m == "" ? "?" : m), (e == "" ? "?" : e)}' $t/sched 2>/dev/null)"
+done
 UNTIL=$(date +%s.%N)
 if [ $PLAT = linux ]; then
   echo 0 > $TR/events/enable
