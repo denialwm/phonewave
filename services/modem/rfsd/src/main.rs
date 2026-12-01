@@ -20,6 +20,7 @@ struct Device(File);
 
 impl Port for Device {
     fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        trace('>', frame);
         let n = self.0.write(frame)?;
         if n != frame.len() {
             return Err(io::Error::other(format!(
@@ -29,6 +30,16 @@ impl Port for Device {
         }
         Ok(())
     }
+}
+
+/// With RFSD_TRACE set, logs each frame's first bytes.
+fn trace(dir: char, frame: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| env::var_os("RFSD_TRACE").is_some()) {
+        return;
+    }
+    let head: String = frame.iter().take(40).map(|b| format!("{b:02x}")).collect();
+    eprintln!("rfsd: {dir} {} bytes {head}", frame.len());
 }
 
 /// The errors of a port whose modem went away.
@@ -78,7 +89,10 @@ fn run() -> Result<(), String> {
     loop {
         let r = match rx.read(&mut buf) {
             Ok(0) => Err(io::Error::from_raw_os_error(5)),
-            Ok(n) => srv.handle(&buf[..n]),
+            Ok(n) => {
+                trace('<', &buf[..n]);
+                srv.handle(&buf[..n])
+            }
             Err(e) => Err(e),
         };
         match r {
