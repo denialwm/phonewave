@@ -54,7 +54,9 @@ and fprintd's `70-goodix.conf` drop-in.
 
 - `goodix-secure-storage` serves the trusted apps' protected files and RPMB
   callbacks. It keeps the files where stock does, under `data/` of `persist`,
-  mounted at `/run/goodix/persist`, and commits the trusted apps'
+  mounted at `/run/goodix/persist`, with the owner, mode and SELinux label
+  of the file each replaces, so Android on the other slot still reads them,
+  and commits the trusted apps'
   authenticated RPMB writes: the Gatekeeper PIN needs both. Factory
   calibration stays read-only, and nothing here programs an RPMB key.
 - `goodix-gatekeeper.socket` at `/run/gatekeeper/worker.sock`, one
