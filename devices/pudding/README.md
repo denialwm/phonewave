@@ -29,6 +29,14 @@ retries.
 
 ## Boot slot
 
+Before every slot switch, run `tools/phone-slot-check` from the running
+system and switch only when it reports no empty partitions and only the
+expected ones (`boot`, `init_boot`) differ. On 2026-12-01 slot B was found
+with twelve partitions blank, among them `imagefv_b`, `dtbo_b`,
+`vendor_boot_b` and `boot_b`; the bootloader fell back to A only because
+the boot image was empty. Fill such a partition from slot A's copy, read
+it back, and check again. Check again after any time spent in Android.
+
 Until slot B is marked successful, each boot of it uses one of the
 bootloader's retries; with none left, the phone boots Android from slot A.
 slot-success (services/boot/slot-success) marks it once Denial and SSH have

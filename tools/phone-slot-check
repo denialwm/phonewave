@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Check a phone's other slot before switching to it. Run it, read it, and
+# switch (fastboot set_active) only when it says the slot is ready.
+#
+#   phone-slot-check TARGET
+#
+# TARGET is "adb" or "adb:SERIAL" for rooted Android (su), or the SSH host of
+# a Linux phone. Reads only: it hashes every partition of both slots and
+# fails when a partition of the other slot has no data in its first MiB, or
+# in a MiB at its middle, where the running slot's has. A slot
+# left half written, or blanked by something else, fails here instead of in
+# the bootloader. It lists every partition that differs between the slots:
+# the boot images we put there should; anything else is worth a look.
+# Check again after any time spent in the other system.
+set -euo pipefail
+target=${1:?usage: phone-slot-check TARGET}
+if [[ $target == adb || $target == adb:* ]]; then
+    serial=${target#adb}; serial=${serial#:}
+    run() { adb ${serial:+-s "$serial"} shell "su -c 'sh -s'"; }
+else
+    run() {
+        ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+            'if [ "$(id -u)" = 0 ]; then sh -s; else sudo -n sh -s; fi'
+    }
+fi
+
+run <<'DEVICE'
+set -eu
+for dir in /dev/block/by-name /dev/disk/by-partlabel; do
+  [ -e "$dir/boot_a" ] && break
+done
+[ -e "$dir/boot_a" ] || { echo "no A/B partitions found" >&2; exit 2; }
+cd "$dir"
+running=
+for word in $(cat /proc/cmdline); do
+  case $word in androidboot.slot_suffix=*) running=${word#*=} ;; esac
+done
+[ -n "$running" ] || running=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
+if [ -z "$running" ] && command -v slot-success >/dev/null; then
+  running=_$(slot-success running)
+fi
+case $running in
+  _a) other=_b ;;
+  _b) other=_a ;;
+  *) echo "cannot tell which slot is running" >&2; exit 2 ;;
+esac
+sync
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+# Bytes that are not zero in the first MiB, and in a MiB at the middle.
+filled() {
+  size=$(blockdev --getsize64 "$1")
+  first=$(head -c 1048576 "$1" | od -An -v -tx1 | tr -d ' \n0' | wc -c)
+  mid=$(dd if="$1" bs=1048576 skip=$((size / 2097152)) count=1 2>/dev/null |
+    od -An -v -tx1 | tr -d ' \n0' | wc -c)
+  echo "$first $mid"
+}
+bad=0 differ=0 total=0
+for p in *"$other"; do
+  name=${p%"$other"}
+  here=$name$running
+  [ -e "$here" ] || continue
+  total=$((total + 1))
+  set -- $(filled "$here") $(filled "$p")
+  if { [ "$1" != 0 ] && [ "$3" = 0 ]; } || { [ "$2" != 0 ] && [ "$4" = 0 ]; }; then
+    echo "EMPTY   $p (the running $here is not)"
+    bad=$((bad + 1))
+  fi
+  if [ "$(blockdev --getsize64 "$here")" != "$(blockdev --getsize64 "$p")" ]; then
+    echo "SIZE    $p differs in size from $here"
+    bad=$((bad + 1))
+  elif [ "$(sha256sum < "$here")" != "$(sha256sum < "$p")" ]; then
+    echo "DIFFERS $p"
+    differ=$((differ + 1))
+  fi
+done
+echo "running slot ${running#_}, checked slot ${other#_}: $total partitions, $differ differ from the running slot, $bad empty or mismatched"
+if [ "$bad" != 0 ]; then
+  echo "NOT READY: do not switch to slot ${other#_}." >&2
+  exit 1
+fi
+echo "slot ${other#_} has no empty partitions; check that only the expected ones differ."
+DEVICE

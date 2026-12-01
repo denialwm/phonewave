@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# Measure a running Android game and the whole phone around it, the same way
+# on stock Android and on a Linux phone running Droidloom.
+#
+#   phone-game-load TARGET [SECONDS] [PACKAGE]   (defaults: 60, Arknights: Endfield)
+#   phone-game-load --report RAW                 (analyse a saved run again)
+#
+# TARGET is "adb" (stock Android over USB; "adb:SERIAL" picks one device) or
+# the SSH host of a Linux phone. Start the game and stand where you want to
+# measure first. Prints the report and keeps the raw data beside it, in
+# $PHONEWAVE_CACHE/game-load/.
+#
+# Both phones are read through the same kernel interfaces, over the same window:
+#   CPU      /proc/stat for the whole system, /proc/PID/stat for each process.
+#   GPU      the GPU's own busy counter: kgsl gpubusy on stock Android, the msm
+#            devfreq busy cycles (devfreq_monitor trace, one value per 50 ms)
+#            on Linux. Linux adds DRM fdinfo for a per-process split.
+#   Frames   when each of the game's frames reached the screen: Android's
+#            SurfaceFlinger present times for the game's layer, read once a
+#            second (it keeps the last 128 frames); on Linux, the compositor's
+#            presentation feedback for each frame Droidloom's presenter
+#            submitted, directly or on a frame lane, which it logs while
+#            started with DROIDLOOM_TRACE=presents. Display page flips are
+#            counted too, only as a cross-check: a flip need not carry a new
+#            game frame.
+#   Memory   /proc/meminfo and /proc/vmstat each second, VmRSS per process,
+#            dumpsys meminfo for the game.
+#   Clocks   each CPU policy's current and maximum frequency each second, so a
+#            throttled run shows itself.
+#   Battery  the battery's current and voltage each second, and its charge
+#            counter. Stock Android shows them only to root: with KernelSU or
+#            Magisk granting the shell, the phone side runs under su.
+#   Screen   the backlight's raw level, so two runs can be held to the same.
+set -euo pipefail
+
+analyse() {
+python3 - "$1" <<'PY'
+import re, sys
+
+raw = sys.argv[1]
+meta, policies, cpu, procs, vm, tt = {}, [], ({}, {}), ({}, {}), ({}, {}), {}
+samples, frames, gl, gm, rss, ns, vb, pw = [], set(), [], [], {}, {}, {}, []
+dp, dd = {}, {}
+dump = 0
+fd, fdt, period = ({}, {}), {}, None
+for line in open(raw, errors="replace"):
+    w = line.split()
+    if not w or not w[0].startswith("@"):
+        continue
+    k = w[0]
+    if k == "@meta":
+        meta[w[1]] = " ".join(w[2:])
+    elif k == "@policy":
+        policies.append((w[1], int(w[2]), w[3], [int(c) for c in w[4:]]))
+    elif k == "@t":
+        tt[int(w[1])] = float(w[3])
+    elif k == "@cpu":
+        cpu[int(w[1])][w[2]] = [int(x) for x in w[3:]]
+    elif k == "@p":
+        procs[int(w[1])][int(w[2])] = (int(w[3]), int(w[4]), int(w[5]), w[6] if len(w) > 6 else "?")
+    elif k == "@vm":
+        vm[int(w[1])][w[2]] = int(w[3])
+    elif k == "@s":
+        samples.append(w[1:])
+    elif k == "@period":
+        period = int(w[1])
+    elif k == "@f" and len(w) == 4:
+        frames.add((dump,) + tuple(int(x) for x in w[1:]))
+    elif k == "@mark":
+        dump += 1
+    elif k == "@dp" and len(w) == 4:
+        dp.setdefault(w[1], {})[int(w[2])] = int(w[3])
+    elif k == "@dd" and len(w) == 3:
+        dd.setdefault(w[1], set()).add(int(w[2]))
+    elif k == "@vb":
+        vb.setdefault(w[1], []).append(int(w[3]))
+    elif k == "@gl":
+        gl.append((float(w[1]), int(w[2]), int(w[3])))
+    elif k == "@fdt":
+        fdt[int(w[1])] = float(w[2])
+    elif k == "@fd" and len(w) == 5:
+        fd[int(w[1])].setdefault(w[3], (int(w[2]), int(w[4])))
+    elif k == "@r":
+        rss[int(w[1])] = int(w[2])
+    elif k == "@ns":
+        ns[int(w[1])] = w[2]
+    elif k == "@gm":
+        gm.append(" ".join(w[1:]))
+    elif k == "@pw" and len(w) >= 4:
+        pw.append((float(w[1]), int(w[2]), int(w[3]), int(w[4]) if len(w) > 4 else 0))
+
+if 0 not in tt or 1 not in tt:
+    sys.exit("raw file has no complete window")
+up0, up1 = tt[0], tt[1]
+win = up1 - up0
+hz = int(meta.get("hz", "100"))
+ncpu = len([c for c in cpu[0] if c != "cpu"])
+linux = meta.get("platform") == "linux"
+game = int(meta.get("game_pid", "0") or 0)
+out = []
+p = out.append
+
+def pct(x):
+    return f"{x:5.1f} %"
+
+p(f"{meta.get('model', '?')} ({meta.get('platform')}), Android {meta.get('android', '?')}, kernel {meta.get('kernel', '?')}")
+p(f"game {meta.get('package')} pid {game}, window {win:.1f} s, started {meta.get('date', '?')}")
+p(f"display period {period / 1e6:.2f} ms ({1e9 / period:.0f} Hz) as Android sees it" if period else "display period unknown")
+p(f"battery at start: {meta.get('battery', '?')}")
+if "backlight" in meta:
+    p(f"backlight: {meta['backlight']}")
+p("")
+
+# Frames
+# SurfaceFlinger keeps the last 128 frames: the first dump, at the start of
+# the window, only marks where the window begins.
+valid = [f for f in frames if 0 < f[2] < 9e18]
+start = max((f[2] for f in valid if f[0] == 0), default=0)
+vals = sorted({f[2] for f in valid if f[2] >= start})
+p("FRAMES (SurfaceFlinger present times of the game layer)")
+if not vals and dp:
+    # Frame lanes take the game's frames past SurfaceFlinger: the time the
+    # compositor presented each of them, from its presentation feedback to
+    # Droidloom's presenter. The window that presented the most is the game's.
+    task = max(dp, key=lambda t: len(dp[t]))
+    vals = sorted(dp[task].values())
+    out[-1] = f"FRAMES (compositor present times of the game's frames, window {task})"
+    dropped = len(dd.get(task, ()))
+    p(f"  frames presented {len(vals)}, frames the compositor replaced before showing them {dropped}")
+elif not vals:
+    p("  no per-frame present times: on Linux, start Droidloom with DROIDLOOM_TRACE=presents")
+if len(vals) > 2:
+    iv = [(b - a) / 1e6 for a, b in zip(vals, vals[1:])]
+    s = sorted(iv)
+    q = lambda f: s[min(len(s) - 1, int(f * len(s)))]
+    worst = s[-max(1, len(s) // 100):]
+    med = q(0.5)
+    p(f"  average {len(iv) / ((vals[-1] - vals[0]) / 1e9):6.2f} fps over {len(iv)} frames")
+    p(f"  1 % low {1000 / (sum(worst) / len(worst)):6.2f} fps   frame time p50 {med:.2f}  p95 {q(0.95):.2f}  p99 {q(0.99):.2f}  max {s[-1]:.2f} ms")
+    p(f"  frames over twice the median: {sum(1 for x in iv if x > 2 * med)}")
+    if s[-1] > 1000:
+        p("  WARNING: a gap over 1 s, frames may be missing from the record")
+else:
+    p("  no frames recorded")
+if vb:
+    crtc = max(vb, key=lambda c: len(vb[c]))
+    flips = sorted(vb[crtc])
+    if len(flips) > 1:
+        p(f"  cross-check: display page flips on crtc {crtc}: {(len(flips) - 1) / ((flips[-1] - flips[0]) / 1e9):.2f} a second")
+p("")
+
+# CPU
+def busy(c0, c1):
+    d = [b - a for a, b in zip(c0, c1)]
+    total = sum(d[:8])
+    return total - d[3] - d[4], total
+
+b, t = busy(cpu[0]["cpu"], cpu[1]["cpu"])
+p("CPU (whole system)")
+p(f"  busy {pct(100 * b / t)} of {ncpu} cores = {ncpu * b / t:.2f} cores")
+for name, mx, gov, cpus in policies:
+    bb = tt_ = 0
+    for c in cpus:
+        x, y = busy(cpu[0][f"cpu{c}"], cpu[1][f"cpu{c}"])
+        bb += x; tt_ += y
+    p(f"  {name} (cpu{cpus[0]}-{cpus[-1]}): busy {pct(100 * bb / tt_)}")
+
+def group(pid, ppid):
+    if pid == game:
+        return "game"
+    if pid == 2 or ppid == 2:
+        return "kernel threads"
+    if linux and ns.get(pid) != meta.get("android_ns"):
+        return "Linux userspace"
+    return "Android userspace"
+
+use, groups = [], {}
+for pid, (start, ppid, ticks, comm) in procs[1].items():
+    old = procs[0].get(pid)
+    if old and old[0] == start:
+        d = ticks - old[2]
+    elif start >= up0 * hz:
+        d = ticks
+    else:
+        continue
+    cores = d / hz / win
+    g = group(pid, ppid)
+    groups[g] = groups.get(g, 0) + cores
+    use.append((cores, pid, comm, g))
+known = sum(groups.values())
+p("  by group, in cores:")
+for g in ("game", "Android userspace", "Linux userspace", "kernel threads"):
+    if g in groups:
+        p(f"    {g:20s} {groups[g]:5.2f}")
+p(f"    {'interrupts, exited':20s} {ncpu * b / t - known:5.2f}")
+p(f"    {'everything but game':20s} {ncpu * b / t - groups.get('game', 0):5.2f}")
+p("  busiest processes, % of one core:")
+for cores, pid, comm, g in sorted(use, reverse=True)[:15]:
+    p(f"    {100 * cores:6.1f}  {comm:18s} {pid:>7}  {g}")
+p("")
+
+# Clocks
+p("CPU CLOCKS (MHz: average current, lowest cap seen, hardware maximum)")
+throttled = False
+for i, (name, mx, gov, cpus) in enumerate(policies):
+    cur = [int(s[3 + 2 * i]) for s in samples]
+    cap = [int(s[4 + 2 * i]) for s in samples]
+    throttled |= min(cap) < mx
+    p(f"  {name}: {sum(cur) / len(cur) / 1000:6.0f}  {min(cap) / 1000:6.0f}  {mx / 1000:6.0f}  {gov}")
+p("  THROTTLED: a cap fell below the hardware maximum during the window" if throttled else "  not throttled")
+p("")
+
+# GPU
+p("GPU")
+gi = 3 + 2 * len(policies)
+if not linux:
+    seen, bsum, tsum = None, 0, 0
+    for s in samples:
+        pair = (int(s[gi]), int(s[gi + 1]))
+        if pair != seen and pair[1] > 0:
+            bsum += pair[0]; tsum += pair[1]
+        seen = pair
+    p(f"  busy {pct(100 * bsum / tsum)} (kgsl gpubusy, hardware busy counter)" if tsum else "  no gpubusy samples")
+    # kgsl's current clock (gpuclk, root only), once a second; runs before it
+    # have no such column.
+    clocks = [int(s[gi + 2]) for s in samples if len(s) > gi + 2 and int(s[gi + 2]) > 0]
+    if clocks:
+        p(f"  clock average {sum(clocks) / len(clocks) / 1e6:.0f} MHz, highest seen {max(clocks) / 1e6:.0f} MHz (kgsl gpuclk, {len(clocks)} samples of 1 s)")
+else:
+    # A window whose busy time spans more than the window, as after the GPU
+    # idled between two samples, reads above 100 %: it measures nothing.
+    loads = [l for ts, f, l in gl if l <= 100]
+    spoilt = len(gl) - len(loads)
+    if loads:
+        p(f"  busy {pct(sum(loads) / len(loads))} (msm devfreq busy cycles, {len(loads)} samples of 50 ms; each rounds down, up to 1 point low)")
+        if spoilt:
+            p(f"  {spoilt} samples above 100 % left out: their busy time spans more than the window")
+    else:
+        p("  no devfreq samples: the GPU slept through the window")
+    freqs = [int(s[gi]) for s in samples]
+    # Runs before gpu_hw_max knew only the cap at the start.
+    hw = int(meta.get('gpu_hw_max', 0)) or max(max(freqs), int(meta.get('gpu_max', '0')))
+    cap = int(meta.get('gpu_max', '0'))
+    capped = f", capped at {cap / 1e6:.0f} MHz when the run started" if cap and cap < hw else ""
+    p(f"  clock average {sum(freqs) / len(freqs) / 1e6:.0f} MHz, highest seen {max(freqs) / 1e6:.0f} MHz, hardware maximum {hw / 1e6:.0f} MHz{capped}")
+    if 0 in fdt and 1 in fdt:
+        span = (fdt[1] - fdt[0]) * 1e9
+        per, total = {}, 0
+        for client, (pid, ns1) in fd[1].items():
+            if client in fd[0]:
+                d = ns1 - fd[0][client][1]
+                total += d
+                comm = procs[1].get(pid, (0, 0, 0, str(pid)))[3]
+                per[comm] = per.get(comm, 0) + d
+        p(f"  by DRM client (fdinfo, may overlap): total {pct(100 * total / span)}")
+        for comm, d in sorted(per.items(), key=lambda x: -x[1])[:6]:
+            if d > 0:
+                p(f"    {100 * d / span:5.1f} %  {comm}")
+p("")
+
+# Memory
+mt = int(meta["memtotal"])
+st = int(meta["swaptotal"])
+used = [mt - int(s[1]) for s in samples]
+swap = [st - int(s[2]) for s in samples]
+G = lambda kb: f"{kb / 1048576:5.2f} GiB"
+p("MEMORY")
+p(f"  RAM {G(mt)}, in use (total minus available) average {G(sum(used) / len(used))}, peak {G(max(used))}")
+p(f"  swap {G(st)}, in use average {G(sum(swap) / len(swap))}, peak {G(max(swap))}")
+for key in ("pswpin", "pswpout", "pgmajfault"):
+    if key in vm[0] and key in vm[1]:
+        p(f"  {key:11s} {(vm[1][key] - vm[0][key]) / win:9.1f} /s")
+for line in gm:
+    p(f"  game: {line}")
+rg = {}
+for pid, kb in rss.items():
+    info = procs[1].get(pid)
+    g = group(pid, info[1] if info else 0)
+    rg[g] = rg.get(g, 0) + kb
+p("  resident by group (VmRSS sums count shared pages more than once):")
+for g in ("game", "Android userspace", "Linux userspace"):
+    if g in rg:
+        p(f"    {g:20s} {G(rg[g])}")
+p("  largest processes by VmRSS:")
+for pid, kb in sorted(rss.items(), key=lambda x: -x[1])[:10]:
+    info = procs[1].get(pid)
+    p(f"    {kb / 1024:7.0f} MiB  {info[3] if info else '?':18s} {pid:>7}  {group(pid, info[1] if info else 0)}")
+
+p("")
+p("BATTERY (discharge, whole phone)")
+if len(pw) > 1:
+    # Drivers differ in the sign of a discharge current; on battery it is
+    # all discharge.
+    watts = [abs(i) * v / 1e12 for _, i, v, _ in pw]
+    amps = [abs(i) / 1e3 for _, i, _, _ in pw]
+    volts = [v / 1e6 for _, _, v, _ in pw]
+    p(f"  power average {sum(watts) / len(watts):5.2f} W, {sum(amps) / len(amps):5.0f} mA at {sum(volts) / len(volts):.3f} V, {len(pw)} samples of 1 s")
+    w = sorted(watts)
+    p(f"  power p5 / p50 / p95 {w[len(w) // 20]:.2f} / {w[len(w) // 2]:.2f} / {w[min(len(w) - 1, 19 * len(w) // 20)]:.2f} W")
+    c0, c1 = pw[0][3], pw[-1][3]
+    span = pw[-1][0] - pw[0][0]
+    if c0 and c1 and span > 0:
+        ma = (c0 - c1) / 1e3 * 3600 / span
+        # The averaged current lags the window; the counter does not.
+        p(f"  charge counter fell {(c0 - c1) / 1e3:.0f} mAh in {span:.0f} s = {ma:.0f} mA average,"
+          f" {ma * sum(volts) / len(volts) / 1e3:.2f} W at the average voltage")
+else:
+    p("  no battery current readable (stock Android shows it to root only)")
+
+print("\n".join(out))
+PY
+}
+
+if [[ ${1:-} == --report ]]; then
+    analyse "${2:?usage: phone-game-load --report RAW}"
+    exit
+fi
+
+target=${1:?usage: phone-game-load TARGET [SECONDS] [PACKAGE]}
+seconds=${2:-60}
+package=${3:-com.gryphline.endfield.gp}
+[[ $seconds =~ ^[0-9]+$ && $package =~ ^[A-Za-z0-9._]+$ ]] || {
+    echo "usage: phone-game-load TARGET [SECONDS] [PACKAGE]" >&2; exit 2; }
+if [[ $target == adb || $target == adb:* ]]; then
+    serial=${target#adb}; serial=${serial#:}
+    run() { adb ${serial:+-s "$serial"} shell "$@"; }
+    tmp=/data/local/tmp/game-load
+    # Root reads the battery; the rest reads the same either way.
+    su=
+    if run "su -c true" >/dev/null 2>&1; then su="su -c"; fi
+else
+    run() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "$@"; }
+    tmp=/tmp/game-load
+    su=
+fi
+dir=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}/game-load
+name=${target//[^A-Za-z0-9_-]/_}-$(date +%Y%m%d-%H%M%S)
+mkdir -p -- "$dir"
+
+run "mkdir -p $tmp && cat > $tmp/collect.sh" <<'DEVICE'
+# Runs on the phone: POSIX sh for Android's mksh and Linux alike.
+D=$1; PKG=$2; TMP=$3
+if [ -d /usr/bin ] && command -v nsenter >/dev/null 2>&1; then
+  PLAT=linux
+  A=$(pgrep -o -f '^/init second_stage')
+  [ -n "$A" ] || { echo "no Android container running" >&2; exit 1; }
+  asys() { nsenter -t "$A" -a /system/bin/sh -c "PATH=/system/bin:/system/xbin:/vendor/bin; $1"; }
+  GPUDF=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -1)
+  TR=/sys/kernel/tracing/instances/game-load
+else
+  PLAT=android
+  asys() { sh -c "$1"; }
+fi
+up() { cut -d' ' -f1 /proc/uptime; }
+BAT=
+for b in /sys/class/power_supply/*; do
+  [ "$(cat $b/type 2>/dev/null)" = Battery ] && { BAT=$b; break; }
+done
+power() {
+  [ -n "$BAT" ] || return 0
+  i=$(cat $BAT/current_now 2>/dev/null); v=$(cat $BAT/voltage_now 2>/dev/null)
+  # The coulomb counter: Android's charge_counter, or the gauge's charge_now
+  # on Linux, both in uAh.
+  c=$(cat $BAT/charge_counter 2>/dev/null || cat $BAT/charge_now 2>/dev/null)
+  [ -n "$i" ] && [ -n "$v" ] && echo "@pw $(up) $i $v ${c:-0}"
+  return 0
+}
+stamp() { echo "@t $1 $(date +%s%N) $(up)"; }
+cpustat() { grep '^cpu' /proc/stat | sed "s/^/@cpu $1 /"; }
+procs() {
+  cat /proc/[0-9]*/stat 2>/dev/null | awk -v s="$1" '{
+    if (match($0, /.*\) /)) {
+      i = index($0, "("); c = substr($0, i + 1, RLENGTH - 2 - i); gsub(/[ \t]/, "_", c)
+      split(substr($0, RSTART + RLENGTH), f, " ")
+      print "@p", s, $1, f[20], f[2], f[12] + f[13], c
+    } }'
+}
+vmstat() { grep -E '^(pswpin|pswpout|pgmajfault) ' /proc/vmstat | sed "s/^/@vm $1 /"; }
+fdscan() {
+  a=$(up)
+  find /proc/[0-9]*/fdinfo -type f 2>/dev/null | xargs grep -sH -E '^drm-(client-id|engine-gpu):' 2>/dev/null |
+    awk -v s="$1" '{ split($0, p, "/"); key = p[3] "/" p[5]; sub(/:.*/, "", key)
+      if ($0 ~ /drm-client-id:/) c[key] = $NF; else if ($0 ~ /drm-engine-gpu:/) e[key] = $(NF - 1); pid[key] = p[3] }
+      END { for (k in c) if (k in e) print "@fd", s, pid[k], c[k], e[k] }'
+  echo "@fdt $1 $(echo "$a $(up)" | awk '{print ($1 + $2) / 2}')"
+}
+
+GAME=$(pgrep -f "^$PKG\$" | head -1)
+[ -n "$GAME" ] || { echo "$PKG is not running: start the game first" >&2; exit 1; }
+L=$(asys "dumpsys SurfaceFlinger --list" | sed -n -e 's/^RequestedLayerState{//' -e 's/ parentId=.*//' -e 's/}$//' \
+  -e "/SurfaceView\[$PKG\/.*(BLAST)/p" | head -1)
+[ -n "$L" ] || echo "no SurfaceView layer for $PKG: frames will be missing" >&2
+
+echo "@meta platform $PLAT"
+echo "@meta package $PKG"
+echo "@meta game_pid $GAME"
+echo "@meta date $(date '+%Y-%m-%d %H:%M:%S')"
+echo "@meta layer $L"
+echo "@meta model $(asys 'getprop ro.product.manufacturer') $(asys 'getprop ro.product.model')"
+echo "@meta android $(asys 'getprop ro.build.version.release')"
+echo "@meta kernel $(uname -r)"
+echo "@meta hz $(getconf CLK_TCK 2>/dev/null || echo 100)"
+echo "@meta memtotal $(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+echo "@meta swaptotal $(awk '/^SwapTotal:/{print $2}' /proc/meminfo)"
+for l in /sys/class/backlight/*; do
+  [ -r $l/brightness ] && echo "@meta backlight $(cat $l/brightness) of $(cat $l/max_brightness) (${l##*/})"
+  break
+done
+POLICIES=$(ls -d /sys/devices/system/cpu/cpufreq/policy*)
+for p in $POLICIES; do
+  echo "@policy ${p##*/} $(cat $p/cpuinfo_max_freq) $(cat $p/scaling_governor) $(cat $p/related_cpus)"
+done
+echo "@period $(asys 'dumpsys SurfaceFlinger --latency' | head -1)"
+if [ $PLAT = linux ]; then
+  echo "@meta android_ns $(readlink /proc/$A/ns/pid)"
+  echo "@meta gpu_max $(cat $GPUDF/max_freq)"
+  echo "@meta gpu_hw_max $(tr ' ' '\n' < $GPUDF/available_frequencies | sort -n | tail -n 1)"
+  for b in /sys/class/power_supply/*; do
+    [ "$(cat $b/type 2>/dev/null)" = Battery ] || continue
+    echo "@meta battery $(cat $b/capacity) %, $(awk '{print $1 / 10}' $b/temp) C, $(cat $b/status)"
+    break
+  done
+  fdscan 0
+  rmdir $TR 2>/dev/null; mkdir $TR
+  trap 'echo 0 > $TR/events/enable; rmdir $TR' EXIT
+  echo 1 > $TR/events/devfreq/devfreq_monitor/enable
+  echo 1 > $TR/events/drm/drm_vblank_event/enable
+else
+  echo "@meta battery $(dumpsys battery | awk '/^ *level:/{l=$2} /^ *temperature:/{t=$2/10} /^ *status:/{s=$2} /^ *(AC|USB|Wireless) powered: true/{c=c $1} END{print l " %, " t " C, status " s ", powered by " (c ? c : "nothing")}')"
+fi
+
+vmstat 0; procs 0; cpustat 0; stamp 0
+SINCE=$(date +%s.%N)
+asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
+FRAMES=$!
+END=$(( $(date +%s) + D ))
+while [ "$(date +%s)" -lt $END ]; do
+  line="@s $(up) $(awk '/^MemAvailable:/{a=$2} /^SwapFree:/{s=$2} END{print a, s}' /proc/meminfo)"
+  for p in $POLICIES; do line="$line $(cat $p/scaling_cur_freq) $(cat $p/scaling_max_freq)"; done
+  if [ $PLAT = linux ]; then line="$line $(cat $GPUDF/cur_freq)"
+  else line="$line $(cat /sys/class/kgsl/kgsl-3d0/gpubusy) $(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null || cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null || echo 0)"; fi
+  echo "$line"
+  power
+  sleep 1
+done
+stamp 1; cpustat 1; procs 1; vmstat 1
+UNTIL=$(date +%s.%N)
+if [ $PLAT = linux ]; then
+  echo 0 > $TR/events/enable
+  fdscan 1
+  sed -n 's/.*drm_vblank_event: crtc=\([0-9]*\), seq=\([0-9]*\), time=\([0-9]*\).*/@vb \1 \2 \3/p' $TR/trace
+  sed -n "s/.* \([0-9.]*\): devfreq_monitor: dev_name=${GPUDF##*/} *freq=\([0-9]*\).*load=\([0-9]*\).*/@gl \1 \2 \3/p" $TR/trace
+  # Droidloom's presenter, a user service, logs each frame's presentation
+  # when started with DROIDLOOM_TRACE=presents.
+  journalctl -q -o cat --since "@$SINCE" --until "@$UNTIL" _COMM=droidloom-wayla 2>/dev/null |
+    sed -n -e 's/.* stage=frame_presented object=\([0-9]*\) frame=\([0-9]*\) .* display_ns=\([0-9]*\) .*/@dp \1 \2 \3/p' \
+      -e 's/.* stage=frame_discarded object=\([0-9]*\) frame=\([0-9]*\) .*/@dd \1 \2/p' \
+      -e 's/.* stage=lane_frame_presented object=\([0-9]*\) frame=\([0-9]*\) buffer=\([0-9]*\) .* display_ns=\([0-9]*\) .*/@dp \1-lane\3 \2 \4/p' \
+      -e 's/.* stage=lane_frame_discarded object=\([0-9]*\) frame=\([0-9]*\) buffer=\([0-9]*\) .*/@dd \1-lane\3 \2/p'
+  ls -l /proc/[0-9]*/ns/pid 2>/dev/null | awk '{ split($(NF - 2), p, "/"); print "@ns", p[3], $NF }'
+fi
+wait $FRAMES
+awk 'NF == 3 { print "@f", $0 } /^@mark/' $TMP/frames
+cat /proc/[0-9]*/status 2>/dev/null | awk '/^Pid:/{p=$2} /^VmRSS:/{print "@r", p, $2}'
+asys "dumpsys meminfo $PKG" | grep -E 'TOTAL (PSS|RSS|SWAP)' | sed 's/^ */@gm /'
+rm -f $TMP/frames
+DEVICE
+
+echo "measuring ${seconds} s of $package on $target" >&2
+if [[ -n $su ]]; then
+    run "su -c 'sh $tmp/collect.sh $seconds $package $tmp'" > "$dir/$name.raw"
+else
+    run "sh $tmp/collect.sh $seconds $package $tmp" > "$dir/$name.raw"
+fi
+analyse "$dir/$name.raw" | tee "$dir/$name.txt"
+echo "raw data: $dir/$name.raw" >&2
