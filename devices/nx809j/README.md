@@ -94,8 +94,10 @@ tools/phone-edl --loader DIR restore ~/.local/share/phonewave/slots/<GUID>/table
 ```
 
 DIR is the signed EDL loader for this phone (Sahara image set and
-`firehose-configure` with `Oem="ZTE"`); it is not shipped here. The phone
-needs a key combination to enter EDL (`fastboot oem edl` is refused).
+`firehose-configure` with `Oem="ZTE"`); it is not shipped here. To enter EDL
+(`fastboot oem edl` is refused): with the phone off, hold both volume keys
+while plugging in the USB cable. The screen stays black and the host sees
+`05c6:9008`.
 
 ## Installing
 
