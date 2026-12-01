@@ -482,9 +482,12 @@ a carrier config the CP already has answers "already loaded".
    does: MCC/MNC a prefix of the IMSI, the IMSI pattern, GID1 by prefix
    (either case; the database pads with `0`, SIMs with `F`) and the ICCID
    prefix, most specific row first. The first match whose carrier, or an
-   ancestor, has a confpack entry wins; none: the default entry. dmail sends
-   the entry's manifest and waits up to 40 s for the CP to load it over RFS,
-   then 5 s more: just loaded, it still refuses packet service, and asked
+   ancestor, has a confpack entry wins; none: the default entry. dmail turns
+   the radio off (a fresh CP's radio is in no state yet), sends the entry's
+   manifest and waits up to 40 s for the CP to load it over RFS. The CP
+   reads the confpack only as SIT requests come in, so dmail asks the radio
+   power every 200 ms meanwhile (about 7 s for Verizon's ten files). Then
+   5 s more: just loaded, it still refuses packet service, and asked
    then it never registers. Without a SIM, or when anything here fails, the
    CP keeps its default config.
 5. Radio: off, all indications on, NR mode and preferred network type from
