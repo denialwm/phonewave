@@ -87,7 +87,10 @@ leaves alone; it refuses when they differ between the slots.
 The first boot after a switch shows the boot logo twice: XBL still runs
 from the old boot LUN, the bootloader sees the other slot active, moves the
 boot LUN to it and resets. That reset costs one of the 7 tries; the second
-boot starts the new slot. Tested Linux on A to Android on B on 2026-12-01.
+boot starts the new slot. Once the slot is marked successful (Android does
+it, and slot-success on Linux) the bootloader stops counting, and every
+switch gives the target slot 7 tries again. Tested Linux on A to Android
+on B on 2026-12-01.
 
 If the target slot does not boot, the bootloader falls back by flipping
 only the attributes, and stops in fastboot. Then, over EDL:
