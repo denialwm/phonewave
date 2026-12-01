@@ -454,7 +454,8 @@ fi
 up() { cut -d' ' -f1 /proc/uptime; }
 BAT=
 for b in /sys/class/power_supply/*; do
-  [ "$(cat $b/type 2>/dev/null)" = Battery ] && { BAT=$b; break; }
+  # A controller's or a stylus's battery is a power supply too (scope Device).
+  [ "$(cat $b/type 2>/dev/null)" = Battery ] && [ "$(cat $b/scope 2>/dev/null)" != Device ] && { BAT=$b; break; }
 done
 power() {
   [ -n "$BAT" ] || return 0
@@ -530,7 +531,7 @@ if [ $PLAT = linux ]; then
   echo "@meta gpu_max $(cat $GPUDF/max_freq)"
   echo "@meta gpu_hw_max $(tr ' ' '\n' < $GPUDF/available_frequencies | sort -n | tail -n 1)"
   for b in /sys/class/power_supply/*; do
-    [ "$(cat $b/type 2>/dev/null)" = Battery ] || continue
+    [ "$(cat $b/type 2>/dev/null)" = Battery ] && [ "$(cat $b/scope 2>/dev/null)" != Device ] || continue
     echo "@meta battery $(cat $b/capacity) %, $(awk '{print $1 / 10}' $b/temp) C, $(cat $b/status)"
     break
   done
