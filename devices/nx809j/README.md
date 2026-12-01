@@ -84,6 +84,11 @@ it has run under the tool once. The XBL images (`xbl`, `xbl_config` and their
 companions on LUNs 1 and 2) are chosen by the UFS boot LUN, which the tool
 leaves alone; it refuses when they differ between the slots.
 
+The first boot after a switch shows the boot logo twice: XBL still runs
+from the old boot LUN, the bootloader sees the other slot active, moves the
+boot LUN to it and resets. That reset costs one of the 7 tries; the second
+boot starts the new slot. Tested Linux on A to Android on B on 2026-12-01.
+
 If the target slot does not boot, the bootloader falls back by flipping
 only the attributes, and stops in fastboot. Then, over EDL:
 

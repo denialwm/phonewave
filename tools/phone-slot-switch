@@ -58,7 +58,8 @@ echo "running $running"
 sync
 for d in /sys/block/sd*; do
   n=${d##*/}; p=$(dev $n)
-  ss=$(cat $d/queue/logical_block_size); total=$(( $(cat $d/size) * 512 / ss ))
+  # Divide, never multiply: Android's mksh counts in 32 bits.
+  ss=$(cat $d/queue/logical_block_size); total=$(( $(cat $d/size) / (ss / 512) ))
   blockdev --flushbufs $p 2>/dev/null || true
   # The protective MBR, the header and 128 entries; at the end the backup
   # entries and header.
@@ -79,6 +80,12 @@ class Phone:
         else:
             self.cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target,
                         'if [ "$(id -u)" = 0 ]; then sh -s; else sudo -n sh -s; fi']
+
+    @staticmethod
+    def reboot_cmd(target):
+        if target == "adb" or target.startswith("adb:"):
+            return ["adb"] + (["-s", target[4:]] if target[4:] else []) + ["reboot"]
+        return [os.path.join(HERE, "phone-reboot"), target, "--reboot"]
 
     def run(self, script):
         p = subprocess.run(self.cmd, input=script.encode(), capture_output=True)
@@ -263,10 +270,13 @@ def main():
     print(f"written and read back: slot {args.slot} active in both copies of "
           f"{len(new)} table(s); boot_{args.slot} {boot_state(after, args.slot)}")
     print(f"to undo before rebooting: phone-slot-switch {args.target} --restore {before}")
+    print("the first boot may show the boot logo twice: the bootloader moves the "
+          "UFS boot LUN to the new slot and resets once")
+    reboot = phone.reboot_cmd(args.target)
     if args.reboot:
-        subprocess.run([os.path.join(HERE, "phone-reboot"), args.target])
+        subprocess.run(reboot)
     else:
-        print(f"reboot when ready: phone-reboot {args.target}")
+        print("reboot when ready: " + " ".join(reboot))
 
 
 if __name__ == "__main__":
