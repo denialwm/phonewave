@@ -152,6 +152,7 @@ impl Port {
                 Err(e) if removed(&e) => return self.went_away(),
                 Err(e) => return Error::Io(e),
             };
+            trace('<', &buf[..n]);
             match decode(&buf[..n]) {
                 Ok(Frame::Response {
                     id,
@@ -218,6 +219,7 @@ impl Port {
             .push_back(Waiting { id, token, tx });
         let _forget = Forget { port: self, token };
         let frame = encode(id, token, payload);
+        trace('>', &frame);
         match self.dev.write_with(|f| (&*f).write(&frame)).await {
             Ok(n) if n == frame.len() => {}
             Ok(_) => return Err(Error::Malformed("short write")),
@@ -232,6 +234,16 @@ impl Port {
         };
         future::or(future::or(reply, pump), timer).await
     }
+}
+
+/// With DMAIL_SIT_TRACE set, logs each frame's first bytes.
+fn trace(dir: char, frame: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DMAIL_SIT_TRACE").is_some()) {
+        return;
+    }
+    let head: String = frame.iter().take(48).map(|b| format!("{b:02x}")).collect();
+    eprintln!("dmail: SIT {dir} {} bytes {head}", frame.len());
 }
 
 /// A port the kernel removed answers ENODEV, or EIO to a read that was
