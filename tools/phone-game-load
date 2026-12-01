@@ -31,6 +31,8 @@
 #            counter. Stock Android shows them only to root: with KernelSU or
 #            Magisk granting the shell, the phone side runs under su.
 #   Screen   the backlight's raw level, so two runs can be held to the same.
+#   Heat     each second, the battery's temperature and the SoC's CPU and GPU
+#            thermal zones (cpu-*, gpuss-*), reported as the hottest of each.
 set -euo pipefail
 
 analyse() {
@@ -40,6 +42,7 @@ import re, sys
 raw = sys.argv[1]
 meta, policies, cpu, procs, vm, tt = {}, [], ({}, {}), ({}, {}), ({}, {}), {}
 samples, frames, gl, gm, rss, ns, vb, pw = [], set(), [], [], {}, {}, {}, []
+zones, temps = [], []
 dp, dd = {}, {}
 dump = 0
 fd, fdt, period = ({}, {}), {}, None
@@ -62,6 +65,10 @@ for line in open(raw, errors="replace"):
         vm[int(w[1])][w[2]] = int(w[3])
     elif k == "@s":
         samples.append(w[1:])
+    elif k == "@tz":
+        zones.append(w[1])
+    elif k == "@th":
+        temps.append(w[1:])
     elif k == "@period":
         period = int(w[1])
     elif k == "@f" and len(w) == 4:
@@ -307,6 +314,25 @@ if len(pw) > 1:
 else:
     p("  no battery current readable (stock Android shows it to root only)")
 
+p("")
+p("TEMPERATURES (C: start, average, peak, end)")
+def degrees(values, scale):
+    v = [x / scale for x in values]
+    return f"{v[0]:5.1f} {sum(v) / len(v):6.1f} {max(v):6.1f} {v[-1]:6.1f}"
+if temps:
+    battery = [int(t[1]) for t in temps if t[1] != "x"]
+    if battery:
+        p(f"  battery              {degrees(battery, 10)}")
+    # The hottest sensor of each kind, each second: SoC zones are in m°C.
+    for kind in ("cpu", "gpu"):
+        cols = [i for i, z in enumerate(zones) if z.startswith(kind)]
+        hot = [max(int(t[2 + i]) for i in cols if t[2 + i] != "x") for t in temps
+               if any(t[2 + i] != "x" for i in cols)]
+        if hot:
+            p(f"  {kind.upper()} hottest sensor   {degrees(hot, 1000)}  ({len(cols)} sensors)")
+else:
+    p("  not recorded (runs before temperatures were sampled)")
+
 print("\n".join(out))
 PY
 }
@@ -429,6 +455,24 @@ else
   echo "@meta battery $(dumpsys battery | awk '/^ *level:/{l=$2} /^ *temperature:/{t=$2/10} /^ *status:/{s=$2} /^ *(AC|USB|Wireless) powered: true/{c=c $1} END{print l " %, " t " C, status " s ", powered by " (c ? c : "nothing")}')"
 fi
 
+# Temperatures: the CPU and GPU sensors of the SoC's own thermal zones and the
+# battery's, read each second. Both systems name the SoC zones after the
+# hardware (cpu-*, gpuss-*); other zones are left out, some of them sit behind
+# a slow ADC.
+ZONES=
+for z in /sys/class/thermal/thermal_zone*; do
+  t=$(cat $z/type 2>/dev/null)
+  case $t in *-trip*) ;; cpu*|gpu*) ZONES="$ZONES $z"; echo "@tz $t" ;; esac
+done
+temps() {
+  line="@th $(up)"
+  if [ -n "$BAT" ] && read v < $BAT/temp 2>/dev/null; then line="$line $v"; else line="$line x"; fi
+  for z in $ZONES; do
+    if read v < $z/temp 2>/dev/null; then line="$line $v"; else line="$line x"; fi
+  done
+  echo "$line"
+}
+
 vmstat 0; procs 0; cpustat 0; stamp 0
 SINCE=$(date +%s.%N)
 asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
@@ -441,6 +485,7 @@ while [ "$(date +%s)" -lt $END ]; do
   else line="$line $(cat /sys/class/kgsl/kgsl-3d0/gpubusy) $(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null || cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null || echo 0)"; fi
   echo "$line"
   power
+  temps
   sleep 1
 done
 stamp 1; cpustat 1; procs 1; vmstat 1
