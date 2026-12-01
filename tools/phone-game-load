@@ -26,7 +26,12 @@
 #   Memory   /proc/meminfo and /proc/vmstat each second, VmRSS per process,
 #            dumpsys meminfo for the game.
 #   Clocks   each CPU policy's current and maximum frequency each second, so a
-#            throttled run shows itself.
+#            throttled run shows itself, and its time at each frequency
+#            (cpufreq stats time_in_state) over the window: the true average,
+#            which one sample a second cannot give while the governor changes
+#            the clock many times a second.
+#   Swap     /proc/swaps at the start and the end: which devices (zram, a
+#            file such as Android's memory extension) and how much each held.
 #   Battery  the battery's current and voltage each second, and its charge
 #            counter. Stock Android shows them only to root: with KernelSU or
 #            Magisk granting the shell, the phone side runs under su.
@@ -46,6 +51,7 @@ zones, temps = [], []
 gt, gu, ga = [], [], {}
 dp, dd = {}, {}
 dump = 0
+tis, sw = ({}, {}), ({}, {})
 fd, fdt, period = ({}, {}), {}, None
 for line in open(raw, errors="replace"):
     w = line.split()
@@ -58,6 +64,10 @@ for line in open(raw, errors="replace"):
         policies.append((w[1], int(w[2]), w[3], [int(c) for c in w[4:]]))
     elif k == "@t":
         tt[int(w[1])] = float(w[3])
+    elif k == "@tis" and len(w) == 5:
+        tis[int(w[1])].setdefault(w[2], {})[int(w[3])] = int(w[4])
+    elif k == "@sw" and len(w) == 6:
+        sw[int(w[1])][w[2]] = (w[3], int(w[4]), int(w[5]))
     elif k == "@cpu":
         cpu[int(w[1])][w[2]] = [int(x) for x in w[3:]]
     elif k == "@p":
@@ -214,14 +224,27 @@ for cores, pid, comm, g in sorted(use, reverse=True)[:15]:
 p("")
 
 # Clocks
-p("CPU CLOCKS (MHz: average current, lowest cap seen, hardware maximum)")
+p("CPU CLOCKS (MHz: true average from time in state, average of one sample a second,")
+p("            lowest cap seen, hardware maximum)")
 throttled = False
+residency = {}
 for i, (name, mx, gov, cpus) in enumerate(policies):
     cur = [int(s[3 + 2 * i]) for s in samples]
     cap = [int(s[4 + 2 * i]) for s in samples]
     throttled |= min(cap) < mx
-    p(f"  {name}: {sum(cur) / len(cur) / 1000:6.0f}  {min(cap) / 1000:6.0f}  {mx / 1000:6.0f}  {gov}")
+    a, b = tis[0].get(name, {}), tis[1].get(name, {})
+    d = {f: b[f] - a.get(f, 0) for f in b if b[f] > a.get(f, 0)}
+    true = f"{sum(f * t for f, t in d.items()) / sum(d.values()) / 1000:6.0f}" if d else "     -"
+    if d:
+        residency[name] = d
+    p(f"  {name}: {true}  {sum(cur) / len(cur) / 1000:6.0f}  {min(cap) / 1000:6.0f}  {mx / 1000:6.0f}  {gov}")
 p("  THROTTLED: a cap fell below the hardware maximum during the window" if throttled else "  not throttled")
+if not residency:
+    p("  time in state not recorded: a run from before it was, or a kernel without cpufreq stats")
+for name, d in residency.items():
+    total = sum(d.values())
+    shown = [f"{f / 1000:.0f} {100 * t / total:.0f}%" for f, t in sorted(d.items()) if t / total >= 0.02]
+    p(f"  {name} time at each clock (2 % or more): " + ", ".join(shown))
 p("")
 
 # Where the game's threads ran: each second's CPU time of a thread goes to
@@ -317,6 +340,12 @@ G = lambda kb: f"{kb / 1048576:5.2f} GiB"
 p("MEMORY")
 p(f"  RAM {G(mt)}, in use (total minus available) average {G(sum(used) / len(used))}, peak {G(max(used))}")
 p(f"  swap {G(st)}, in use average {G(sum(swap) / len(swap))}, peak {G(max(swap))}")
+for dev in sorted(set(sw[0]) | set(sw[1])):
+    kind, size, _ = sw[0].get(dev) or sw[1][dev]
+    held = lambda x: G(x[dev][2]) if dev in x else "    -"
+    p(f"    {dev} ({kind}) {G(size)}, held {held(sw[0])} at the start, {held(sw[1])} at the end")
+if st and not sw[0] and not sw[1]:
+    p("    swap devices not recorded")
 for key in ("pswpin", "pswpout", "pgmajfault"):
     if key in vm[0] and key in vm[1]:
         p(f"  {key:11s} {(vm[1][key] - vm[0][key]) / win:9.1f} /s")
@@ -445,6 +474,12 @@ procs() {
     } }'
 }
 vmstat() { grep -E '^(pswpin|pswpout|pgmajfault) ' /proc/vmstat | sed "s/^/@vm $1 /"; }
+tis() {
+  for p in $POLICIES; do
+    awk -v s="$1" -v p="${p##*/}" 'NF == 2 { print "@tis", s, p, $1, $2 }' $p/stats/time_in_state 2>/dev/null
+  done
+}
+swaps() { awk -v s="$1" 'NR > 1 { print "@sw", s, $1, $2, $3, $4 }' /proc/swaps 2>/dev/null; }
 fdscan() {
   a=$(up)
   find /proc/[0-9]*/fdinfo -type f 2>/dev/null | xargs grep -sH -E '^drm-(client-id|engine-gpu):' 2>/dev/null |
@@ -529,7 +564,7 @@ gthreads() {
   awk -F: '/^effective uclamp.min/ { gsub(/ /, "", $2); print "@gu", $2 }' /proc/$GAME/sched 2>/dev/null
 }
 echo "@meta game_cpuset $(cat /proc/$GAME/cpuset 2>/dev/null)"
-vmstat 0; procs 0; cpustat 0; stamp 0
+swaps 0; vmstat 0; procs 0; tis 0; cpustat 0; stamp 0
 SINCE=$(date +%s.%N)
 asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
 FRAMES=$!
@@ -545,7 +580,7 @@ while [ "$(date +%s)" -lt $END ]; do
   gthreads "$(up)"
   sleep 1
 done
-stamp 1; cpustat 1; procs 1; vmstat 1
+stamp 1; cpustat 1; tis 1; procs 1; vmstat 1; swaps 1
 for t in /proc/$GAME/task/*; do
   echo "@ga ${t##*/} $(awk '/^Cpus_allowed_list:/{print $2}' $t/status 2>/dev/null) $(awk -F: '/^uclamp.min/{gsub(/ /,"",$2); m=$2} /^effective uclamp.min/{gsub(/ /,"",$2); e=$2} END{print (m == "" ? "?" : m), (e == "" ? "?" : e)}' $t/sched 2>/dev/null)"
 done
