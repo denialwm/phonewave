@@ -51,8 +51,11 @@ command", and fastbootd reports the device locked and refuses downloads.
 Images are written with `dd` from the running system, or with fastboot from
 the init_boot's rescue, which writes this slot's `boot` and `init_boot` and
 the `denial` partition. Before each write, check that the running slot is
-`_a`; read the partition back and compare hashes afterwards. If nothing
-boots, the partitions are restored over EDL.
+`_a`; read the partition back and compare hashes afterwards. A kernel that
+resets the phone before SSH starts: hold a volume key from the boot logo
+to stop in the rescue, then `fastboot flash boot boot-NNN.img` (a known-good
+release from the vault) and `fastboot reboot`. If nothing boots, the
+partitions are restored over EDL.
 
 ## Switching slots
 
