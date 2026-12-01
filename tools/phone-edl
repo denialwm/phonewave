@@ -229,6 +229,11 @@ class Firehose:
 
     def command(self, xml, raw_after=False):
         """Send one command; return its response attributes. Logs are kept."""
+        # Output left from the last command, such as logs after a NAK, would
+        # keep the loader from reading this one.
+        while self.usb.read(1 << 16, 50):
+            pass
+        self.pending = b""
         self.usb.write(f'<?xml version="1.0" ?><data>{xml}</data>'.encode())
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -250,7 +255,10 @@ class Firehose:
 
     def storage(self):
         self.logs = []
-        self.command('<getstorageinfo physical_partition_number="0"/>')
+        try:
+            self.command('<getstorageinfo physical_partition_number="0"/>')
+        except IOError:
+            pass  # some loaders NAK it after printing the information
         info = {}
         for line in self.logs:
             m = re.search(r'(\{"storage_info".*\})', line)
