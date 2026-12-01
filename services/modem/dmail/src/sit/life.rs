@@ -29,6 +29,9 @@ const SIM_WAIT: Duration = Duration::from_secs(45);
 /// not say when the application turns ready.
 const SIM_ASK: Duration = Duration::from_secs(3);
 const CARRIER_WAIT: Duration = Duration::from_secs(40);
+/// The CP reads the confpack only as SIT requests come in: without them it
+/// stops after opening the manifest. Any request will do.
+const CARRIER_POKE: Duration = Duration::from_millis(200);
 /// Right after its carrier config loads, the CP still refuses packet
 /// service: asked too early, it never registers.
 const CARRIER_SETTLE: Duration = Duration::from_secs(5);
@@ -84,6 +87,7 @@ struct Life {
     deadline: Option<Instant>,
     ask_at: Option<Instant>,
     check_at: Option<Instant>,
+    poke_at: Option<Instant>,
     /// The last refusal published, by domain and cause.
     reject: Option<(u8, u8)>,
     _forward: Task<()>,
@@ -133,6 +137,7 @@ impl Daemon<'_> {
             deadline: None,
             ask_at: None,
             check_at: None,
+            poke_at: None,
             reject: None,
             _forward: forward,
         };
@@ -203,7 +208,7 @@ impl Life {
     }
 
     fn next_timer(&self) -> Option<Instant> {
-        [self.deadline, self.ask_at, self.check_at]
+        [self.deadline, self.ask_at, self.check_at, self.poke_at]
             .into_iter()
             .flatten()
             .min()
@@ -316,6 +321,16 @@ impl Life {
             c.config_name.as_deref().unwrap_or("?")
         ));
         self.carrier = c.config_name;
+        // A fresh CP's radio is in no state yet (IND_RADIO_STATE_CHANGED 0):
+        // it accepts the config but reads the confpack only once the radio
+        // is off.
+        self.step(
+            "radio off",
+            id::SET_RADIO_POWER,
+            &msg::radio_power(false),
+            ASK * 2,
+        )
+        .await?;
         let payload = msg::carrier_config(&self.cfg.confpack, &c.manifest);
         if !self
             .step(
@@ -330,6 +345,7 @@ impl Life {
         }
         self.phase = Phase::Carrier;
         self.deadline = Some(Instant::now() + CARRIER_WAIT);
+        self.poke_at = Some(Instant::now() + CARRIER_POKE);
         Ok(())
     }
 
@@ -650,6 +666,15 @@ impl Life {
         if due(self.check_at) {
             self.check_at = None;
             self.refresh_network(d, props, false).await?;
+        }
+        if due(self.poke_at) {
+            self.poke_at = None;
+            if self.phase == Phase::Carrier {
+                match self.ask(id::GET_RADIO_POWER, &[]).await {
+                    Err(SitError::Gone) => return Err(SitError::Gone),
+                    _ => self.poke_at = Some(Instant::now() + CARRIER_POKE),
+                }
+            }
         }
         Ok(())
     }
