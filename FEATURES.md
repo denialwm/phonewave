@@ -31,7 +31,7 @@ last.
 | Display | works | 2026-11-09, devices-314, user | RM692H5, 60 to 144 Hz (devices-128); Denial runs it at 144 Hz. Two boots came up with a corrupted screen (devices-130, 2026-10-28); cause unknown |
 | Brightness | works | 2026-11-09, devices-310, user | |
 | Wake from screen off | works | 2026-11-02, devices-222, user | Power key; also double tap and the fingerprint area. The panel stays in standby and wakes in 12 to 23 ms. Beside a monitor the phone sleeps to its always-on picture without locking |
-| GPU | works | 2026-10-27, devices-126, user | Adreno 840: freedreno GLES 3.2, turnip |
+| GPU | works | 2026-12-01, devices-456, probe | Adreno 840: freedreno GLES 3.2, turnip. ACD on, every level 160 to 1200 MHz delivers its clock; the first GMU boot at probe fails and the next open brings the GPU up (linux-perpetua `devices/nx809j/gpu-acd.md`) |
 | Touch | works | 2026-11-09, devices-310, user | Synaptics S3910, reporting at 240 Hz; its firmware starts at 120 Hz |
 | Keys | works | 2026-11-09, devices-310, user | |
 | Haptics | works | devices-130, user | AW86938, hapticd |

@@ -10,6 +10,15 @@ not part of any device's configuration.
   with the block's power or clock off), and the phone reset. The console log
   is in the vault, `nx809j/crashes/ramoops-iris-20261130.txt`. Find which
   register `iris_vpu_prepare_pc` reads on SM8850 and what must be on first.
+- **RedMagic backlight restore fails at boot.** On 2026-12-01,
+  devices-440: `systemd-backlight@backlight:9ac0000.dsi.0` fails at every
+  boot with EINVAL, while the screen still shows the bootloader's splash. The
+  rm692h5 panel's `update_status` sends the DCS brightness command while
+  msm's DSI host is not powered yet, and `dsi_host_transfer` returns EINVAL
+  (`!msm_host->power_on`); the same happens with the screen off. The system
+  is then degraded, and `slot-success` will not mark a slot after a switch
+  (each unmarked reboot spends a boot try). Keep the value while the panel
+  is not enabled and apply it at enable.
 - **USB charging current.** On the Motorola Edge 70 the ADSP starts a
   computer's USB port (SDP) at 100 mA, less than the phone draws. A udev rule
   used to raise it to the 500 mA USB 2.0 allows. Fix it in the kernel's
