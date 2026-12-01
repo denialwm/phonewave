@@ -30,10 +30,12 @@
 #            (cpufreq stats time_in_state) over the window: the true average,
 #            which one sample a second cannot give while the governor changes
 #            the clock many times a second.
+#   Charts   each second also every CPU's busy time and each policy's time in
+#            state, for charts over the run (game-load-charts).
 #   Swap     /proc/swaps at the start and the end: which devices (zram, a
 #            file such as Android's memory extension) and how much each held.
-#   Battery  the battery's current and voltage each second, and its charge
-#            counter. Stock Android shows them only to root: with KernelSU or
+#   Battery  the battery's current, voltage, charge counter and level each
+#            second. Stock Android shows them only to root: with KernelSU or
 #            Magisk granting the shell, the phone side runs under su.
 #   Screen   the backlight's raw level, so two runs can be held to the same.
 #   Heat     each second, the battery's temperature and the SoC's CPU and GPU
@@ -460,7 +462,7 @@ power() {
   # The coulomb counter: Android's charge_counter, or the gauge's charge_now
   # on Linux, both in uAh.
   c=$(cat $BAT/charge_counter 2>/dev/null || cat $BAT/charge_now 2>/dev/null)
-  [ -n "$i" ] && [ -n "$v" ] && echo "@pw $(up) $i $v ${c:-0}"
+  [ -n "$i" ] && [ -n "$v" ] && echo "@pw $(up) $i $v ${c:-0} $(cat $BAT/capacity 2>/dev/null || echo 0)"
   return 0
 }
 stamp() { echo "@t $1 $(date +%s%N) $(up)"; }
@@ -477,6 +479,14 @@ vmstat() { grep -E '^(pswpin|pswpout|pgmajfault) ' /proc/vmstat | sed "s/^/@vm $
 tis() {
   for p in $POLICIES; do
     awk -v s="$1" -v p="${p##*/}" 'NF == 2 { print "@tis", s, p, $1, $2 }' $p/stats/time_in_state 2>/dev/null
+  done
+}
+# Each second for charts: every CPU's busy and total ticks, and each
+# policy's time in state.
+persecond() {
+  awk -v u="$1" '/^cpu[0-9]/ { b = $2 + $3 + $4 + $7 + $8 + $9; printf "%s %s:%d:%d", (n++ ? "" : "@cs " u), $1, b, b + $5 + $6 } END { print "" }' /proc/stat
+  for p in $POLICIES; do
+    awk -v u="$1" -v p="${p##*/}" 'NF == 2 { printf "%s %s:%s", (n++ ? "" : "@ts " u " " p), $1, $2 } END { if (n) print "" }' $p/stats/time_in_state 2>/dev/null
   done
 }
 swaps() { awk -v s="$1" 'NR > 1 { print "@sw", s, $1, $2, $3, $4 }' /proc/swaps 2>/dev/null; }
@@ -577,7 +587,7 @@ while [ "$(date +%s)" -lt $END ]; do
   echo "$line"
   power
   temps
-  gthreads "$(up)"
+  u=$(up); persecond "$u"; gthreads "$u"
   sleep 1
 done
 stamp 1; cpustat 1; tis 1; procs 1; vmstat 1; swaps 1
