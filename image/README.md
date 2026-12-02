@@ -173,6 +173,15 @@ points `firmware_class.path` at its `firmware/` and
 hands its `systemd/system/` to systemd through `/run`. Nothing is copied;
 the image holds an empty `/usr/lib/modules`.
 
+A package only some phones need stays out of `packages/` and goes in the
+tail: the device's `tail-packages` names it, one name a line, and
+`boot-tail` copies the newest file `image/pack` built for it into the
+tail's `packages/`. At boot, phonewave-system's
+`phonewave-tail-packages.service` installs the ones the phone does not
+have yet, then starts the units the tail's own `<target>.wants/` links name
+from them, which systemd could not see when it planned the boot. From then
+on they are packages like any other, and `pacman -Syu` keeps them current.
+
 The kernel, its modules and their firmware are one partition write, so they
 never disagree. Writing a new `boot.img` changes the files under the mounted
 filesystem: reboot right after.

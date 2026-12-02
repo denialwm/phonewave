@@ -1,0 +1,33 @@
+#!/bin/sh
+# Installs the packages the boot image's tail carries (image/boot-tail,
+# packages/) that the phone does not have yet: what only some phones need,
+# such as the Pixel 6's Trusty services, stays out of the image every phone
+# shares. Once installed they are packages like any other, and pacman -Syu
+# keeps them current; a phone that has one never takes the tail's again.
+# The tail's own links turn their services on, but systemd planned the boot
+# before the units were there: those links' units start here.
+# Usage: install-tail-packages [TAIL]   (default: the running kernel's tail)
+set -u
+tail=${1:-/usr/lib/modules/$(uname -r)}
+installed=
+for package in "$tail"/packages/*.pkg.tar.zst; do
+  [ -e "$package" ] || continue
+  name=$(pacman -Qqp "$package") || continue
+  pacman -Qq "$name" > /dev/null 2>&1 && continue
+  if pacman -U --noconfirm "$package"; then
+    installed="$installed $name"
+  else
+    echo "could not install $package" >&2
+  fi
+done
+[ -n "$installed" ] || exit 0
+systemctl daemon-reload
+units=$(pacman -Qlq $installed | sed -n 's|^/usr/lib/systemd/system/\([^/]*\)$|\1|p')
+start=
+for link in "$tail"/systemd/system/*.wants/*; do
+  unit=${link##*/}
+  for new in $units; do
+    [ "$new" != "$unit" ] || start="$start $unit"
+  done
+done
+[ -z "$start" ] || exec systemctl start --no-block $start
