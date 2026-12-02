@@ -193,7 +193,7 @@ last.
 | Native apps | works | 2026-10-28, devices-14, user | |
 | Android apps | works | 2026-11-12, devices-354, Droidloom 0.1.0-33.4, user | Droidloom with the Google apps package. Minimizing and restoring a game quickly, again and again, never leaves it frozen |
 | Pen | ? | | |
-| Keyboard cover | ? | | |
+| Keyboard cover | untested | 2026-12-02, devices-466, probe | The pogo-pin keyboard: linux-perpetua oneplus-pogo-kbd on the QUP3 SE4 UART, wired from the stock device tree. Without a keyboard the driver binds, the attach line (GPIO 151) reads high, the supply stays off; keys, touchpad, battery, caps lock and the backlight (`serial0-0::kbd_backlight`, 0 to 100) wait for someone with the keyboard |
 
 ## tb373fu: Lenovo Idea Tab Pro (MT6897)
 
