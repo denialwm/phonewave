@@ -261,6 +261,13 @@ class Run:
             self.gpu_t = [self.x(k) for k in keys]
             self.gpu_mhz = [mean([f for f, _ in sec[k]]) / 1e6 for k in keys]
             self.gpu_busy = [mean([l for _, l in sec[k]]) for k in keys]
+            if not keys:
+                # No devfreq trace in the run: the clock still comes from the
+                # sample each second, as the report reads it; busy stays unknown.
+                rows = [s for s in r["s"] if len(s) > n]
+                self.gpu_t = [self.x(s[0]) for s in rows]
+                self.gpu_mhz = [s[n] / 1e6 for s in rows]
+                self.gpu_busy = [None for _ in rows]
         else:
             rows = [s for s in r["s"] if len(s) > n + 2]
             self.gpu_t = [self.x(s[0]) for s in rows]
@@ -472,7 +479,8 @@ class Charts:
         self.lines("10-gpu-clock", "GPU clock", "Each second, 5 s average",
                    "MHz", lambda r: (r.gpu_t, r.gpu_mhz), lambda v: f"avg {v:.0f}", ylim=(0, None), n=5)
         self.lines("11-gpu-busy", "GPU busy", "Share of each second the GPU worked · 5 s average",
-                   "%", lambda r: (r.gpu_t, r.gpu_busy), lambda v: f"avg {v:.0f} %", ylim=(0, 100), n=5)
+                   "%", lambda r: (r.gpu_t, r.gpu_busy) if any(v is not None for v in r.gpu_busy) else ([], []),
+                   lambda v: f"avg {v:.0f} %", ylim=(0, 100), n=5)
 
     def power(self):
         self.lines("12-power", "Whole-phone power",
