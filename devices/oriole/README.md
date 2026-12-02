@@ -112,6 +112,12 @@ with. Android kept the rest of Trusty's storage on `userdata`, so the
 install reset it, as a factory reset would. Device names under `/dev/sd*`
 change between boots: name partitions by label or PARTUUID only.
 
+The `trusty-storage` and `trusty-keymaster` packages are not in the image
+every phone shares: the tail's `tail-packages` names them, `image/boot-tail`
+puts the files `image/pack` built in the tail, and phonewave-system installs
+them at the first boot that lacks them (`image/README.md`). Run `image/pack
+trusty-storage trusty-keymaster` before `boot/build-boot.sh`.
+
 ## Denial
 
 exynosdrm drives the panel and has no render node; panfrost renders. The

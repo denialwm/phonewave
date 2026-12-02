@@ -1,0 +1,5 @@
+# Trusty's storage proxy and Keymaster setup, which only Tensor phones
+# need: image/boot-tail puts them in the tail, phonewave-system installs
+# them at boot.
+trusty-storage
+trusty-keymaster
