@@ -23,3 +23,8 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictSUIDSGID=yes
 LockPersonality=yes
 UMask=0077
+
+[Install]
+# A device whose touch controller brokers an OPP stylus links the unit here
+# from its boot image's tail.
+WantedBy=multi-user.target

@@ -401,6 +401,29 @@ fn controller() -> Option<PathBuf> {
     Some(device.syspath().to_owned())
 }
 
+/// The touch controller, once its driver has bound: the service starts
+/// with the boot, maybe before the driver's module is loaded.
+fn wait_for_controller() -> Result<PathBuf, Box<dyn Error>> {
+    // listening first, so that a bind between the look and the monitor is not lost
+    let monitor = udev::MonitorBuilder::new()?
+        .match_subsystem("spi")?
+        .listen()?;
+    if let Some(found) = controller() {
+        return Ok(found);
+    }
+    log("waiting for a touch controller with pen_uplink");
+    let socket = Async::new(monitor)?;
+    future::block_on(async {
+        loop {
+            socket.readable().await?;
+            for _ in socket.get_ref().iter() {}
+            if let Some(found) = controller() {
+                return Ok(found);
+            }
+        }
+    })
+}
+
 async fn watch_udev(
     controller: PathBuf,
     tx: async_channel::Sender<Event>,
@@ -493,10 +516,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    let Some(controller) = controller() else {
-        log("no touch controller with pen_uplink: nothing to do");
-        return Ok(());
-    };
+    let controller = wait_for_controller()?;
     let state = std::env::var_os("STATE_DIRECTORY")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/var/lib/stylus-link".into());

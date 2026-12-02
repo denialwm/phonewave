@@ -1,5 +1,0 @@
-# A touch controller that brokers an OPP stylus' handshake (pen_uplink):
-# start the service that passes it to the stylus over Bluetooth. "add" comes
-# with the boot's coldplug, once the driver is bound; "bind" with a driver
-# loaded later.
-ACTION=="add|bind", SUBSYSTEM=="spi", TEST=="pen_uplink", RUN+="/usr/bin/systemctl --no-block start stylus-link.service"

@@ -301,7 +301,8 @@ its setup instead of the lock screen. No "configured" flag.
   keyboard off Bluetooth so its keys arrive once.
 - stylus-link passes an OPP stylus' handshake between a touch controller
   that has `pen_uplink` and the stylus over Bluetooth, and its pressure and
-  barrel button into the pen input device.
+  barrel button into the pen input device. A device turns it on from its
+  tail.
 - Always-on display: a phone whose panel can hold a picture while off says
   how in its tail, `denial/ambient-display.json`, which phonewave-system
   copies to `/etc/denial` at boot; the panel driver's `ambient` switch is the

@@ -44,8 +44,10 @@ proved on the Pad 4 in his `iceland-pen` daemon.
 - Sends the timing again 400 ms after the stylus' console prints
   `sleep exit`: it applies the timing only while awake.
 
-The udev rule starts it when such a controller appears; on any other device
-it never runs.
+Every image carries it; a device whose touch controller brokers an OPP
+stylus turns it on from its boot image's tail
+(`systemd/system/multi-user.target.wants/stylus-link.service`). Started
+before the touch driver has bound, it waits for the controller.
 
 ## Build and install
 
