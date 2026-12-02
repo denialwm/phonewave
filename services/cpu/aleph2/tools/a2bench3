@@ -1,0 +1,17 @@
+#!/bin/sh
+# a2bench3 SECS E|S|G|H|L|R...: turn 3 loads against whatever is loaded.
+# On the phone in /root/a2 (as b3.sh), with a2load3 built from a2load.c.
+T=${1:-20}; shift
+cd /root/a2
+echo "sched: $(cat /sys/kernel/sched_ext/state) $(cat /sys/kernel/sched_ext/root/ops 2>/dev/null)"
+for s in "$@"; do
+case $s in
+E) a="-f 60 -w 4 -j 1500 -r 400 -V 40 -H 5 -b 2 -i";;
+S) a="-f 60 -w 4 -j 1750 -r 500 -V 30 -H 8 -S 16 -b 4 -i";;
+G) a="-f 60 -w 4 -j 900 -r 300 -V 40 -H 5 -b 2 -i";;
+H) a="-f 60 -w 3 -j 400 -g 8 -i";;
+L) a="-b 3 -i";;
+R) a="-R -f 90 -w 3 -j 750 -r 220 -V 25 -S 10 -b 2 -i";;
+esac
+echo -n "$s: "; A2PROFILE=1 ./a2measure ./a2energy ./a2load3 -t $T $a 2>&1 | tr '\n' ' '; echo
+done

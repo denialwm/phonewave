@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Run a2load -i under a private tracefs instance. Split each timer wake
+into timer delivery and scheduler delay, both measured with CLOCK_MONOTONIC.
+Usage on the phone: ./a2wake ./a2load -i -b 3 -t 30
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+trace = Path("/sys/kernel/tracing/instances") / f"a2wake-{os.getpid()}"
+trace.mkdir()
+try:
+    (trace / "trace_clock").write_text("mono")
+    with subprocess.Popen(sys.argv[1:]) as load:
+        tasks = Path(f"/proc/{load.pid}/task")
+        for _ in range(100):
+            tid = next((p.name for p in tasks.iterdir()
+                        if (p / "comm").read_text().strip() == "a2-inter"), None)
+            if tid:
+                break
+            time.sleep(0.01)
+        if not tid:
+            sys.exit("a2-inter thread not found")
+        for event, filt in [("timer/hrtimer_start", f"common_pid == {tid}"),
+                            ("sched/sched_waking", f"pid == {tid}"),
+                            ("sched/sched_switch", f"next_pid == {tid}")]:
+            event_dir = trace / "events" / event
+            (event_dir / "filter").write_text(filt)
+            (event_dir / "enable").write_text("1")
+        if load.wait():
+            sys.exit("load failed")
+    (trace / "tracing_on").write_text("0")
+    lines = (trace / "trace").read_text().splitlines()
+finally:
+    trace.rmdir()
+
+deadline = wake = None
+samples = []
+for line in lines:
+    match = re.search(r'(\d+\.\d+): (hrtimer_start|sched_waking|sched_switch): (.*)', line)
+    if not match:
+        continue
+    ts, event, msg = match.groups()
+    ns = round(float(ts) * 1e9)
+    if event == "hrtimer_start" and "function=hrtimer_wakeup " in msg:
+        deadline = int(re.search(r'softexpires=(\d+)', msg)[1])
+        wake = None
+    elif event == "sched_waking" and deadline:
+        wake = ns
+    elif event == "sched_switch" and wake:
+        samples.append(((wake - deadline) / 1e6, (ns - wake) / 1e6))
+        deadline = wake = None
+
+if not samples:
+    sys.exit("no complete timer wakes")
+for name, data in zip(("timer", "dispatch"), zip(*samples)):
+    data = sorted(data)
+    print(f"{name}_ms p50={data[len(data)//2]:.3f} "
+          f"p99={data[len(data)*99//100]:.3f} max={data[-1]:.3f}")
+print(f"complete_wakes={len(samples)}")

@@ -1,0 +1,10 @@
+#!/bin/sh
+# a2bench [SECS]: run on the phone in /root/a2 (a2load built there, a2measure
+# beside it): four scenarios, SECS seconds each, against whatever is loaded.
+T=${1:-15}
+cd /root/a2
+echo "sched: $(cat /sys/kernel/sched_ext/state) $(cat /sys/kernel/sched_ext/root/ops 2>/dev/null)"
+echo -n "game:   "; ./a2measure ./a2load -t $T -f 60 -w 4 -j 900 -r 300 -V 40 -H 5 -b 2 -i | tr '\n' ' '; echo
+echo -n "spikes: "; ./a2measure ./a2load -t $T -f 60 -w 4 -j 900 -r 300 -V 40 -H 5 -S 15 -b 4 -i | tr '\n' ' '; echo
+echo -n "high:   "; ./a2measure ./a2load -t $T -f 60 -w 3 -j 400 -g 8 -i | tr '\n' ' '; echo
+echo -n "light:  "; ./a2measure ./a2load -t $T -b 3 -i | tr '\n' ' '; echo

@@ -1,0 +1,21 @@
+# Phonewave's aleph2 (services/cpu/aleph2) for the phones. Build: image/pack aleph2
+pkgname=aleph2
+pkgdesc='A frame-aware CPU scheduler for phones (sched_ext)'
+license=(GPL-2.0-only)
+_src=$startdir/../../../services/cpu/aleph2
+. "$startdir/../recipe.sh"
+depends=(glibc libbpf libelf zlib)
+# The BPF program and its skeleton are built here, the loader for the phones.
+makedepends=(clang lld bpf xz)
+
+# Built in a copy, so no ARM binary lands in the checkout.
+build() {
+  rm -rf "$srcdir/aleph2"
+  cp -r "$_src" "$srcdir/aleph2"
+  rm -rf "$srcdir/aleph2/build"
+  make -C "$srcdir/aleph2" SYSROOT="$sysroot"
+}
+
+package() {
+  make -C "$srcdir/aleph2" install DESTDIR="$pkgdir"
+}

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Integrate busy CPU time at each policy OPP during CMD (run as root).
+Uses a private tracefs instance. No sampling loop wakes the phone during CMD.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+syscpu = Path("/sys/devices/system/cpu")
+owner, power, freq = {}, {}, {}
+for policy in (syscpu / "cpufreq").glob("policy*"):
+    cpus = [int(c) for c in (policy / "related_cpus").read_text().split()]
+    em = Path(f"/sys/kernel/debug/energy_model/cpu{cpus[0]}")
+    values = {int(d.name[3:]): int((d / "power").read_text()) for d in em.glob("ps:*")}
+    if not values:
+        sys.exit(f"missing EM for {policy}")
+    power[policy] = values
+    owner.update(dict.fromkeys(cpus, policy))
+
+def busy_ticks():
+    ticks = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        field = line.split()
+        if field and re.fullmatch(r"cpu\d+", field[0]):
+            v = list(map(int, field[1:9]))
+            ticks[int(field[0][3:])] = sum(v) - v[3] - v[4]
+    return ticks
+
+trace = Path("/sys/kernel/tracing/instances") / f"a2energy-{os.getpid()}"
+trace.mkdir()
+events = []
+first_busy = {}
+try:
+    (trace / "trace_clock").write_text("mono")
+    (trace / "buffer_size_kb").write_text("8192")  # per CPU
+    sw = trace / "events/sched/sched_switch"
+    (sw / "filter").write_text("prev_pid == 0 || next_pid == 0")
+    (sw / "enable").write_text("1")
+    (trace / "events/power/cpu_frequency/enable").write_text("1")
+    for policy in power:
+        freq[policy] = int((policy / "scaling_cur_freq").read_text())
+    first_ticks = busy_ticks()
+    start = time.monotonic()
+    rc = subprocess.call(sys.argv[1:])
+    end = time.monotonic()
+    last_ticks = busy_ticks()
+    (trace / "tracing_on").write_text("0")
+    pattern = re.compile(r'\[(\d+)\]\s+\S+\s+(\d+\.\d+): (sched_switch|cpu_frequency): (.*)')
+    with (trace / "trace").open() as stream:
+        for line in stream:
+            if "entries-in-buffer/entries-written:" in line:
+                counts = re.search(r': (\d+)/(\d+)', line)
+                if counts and counts[1] != counts[2]:
+                    sys.exit("trace overran; use a shorter run")
+            m = pattern.search(line)
+            if not m:
+                continue
+            cpu, ts, kind, fields = m.groups()
+            cpu, ts = int(cpu), float(ts)
+            if kind == "sched_switch":
+                running = not re.search(r'\bnext_pid=0\b', fields)
+                first_busy.setdefault(cpu, not running)
+                events.append((ts, owner[cpu], cpu, int(running)))
+            else:
+                f, target = re.search(r'state=(\d+) cpu_id=(\d+)', fields).groups()
+                events.append((ts, owner[int(target)], None, int(f)))
+finally:
+    trace.rmdir()
+
+# A CPU with no transition was busy or idle for the full run. Use its CPU
+# ticks for this one case (also handles CPUs that were offline throughout).
+hz = os.sysconf("SC_CLK_TCK")
+busy = {c: first_busy.get(c, (last_ticks.get(c, 0) - first_ticks.get(c, 0))
+                          > (end - start) * hz / 2) for c in owner}
+count = {p: sum(busy[c] for c in owner if owner[c] == p) for p in power}
+last = dict.fromkeys(power, start)
+energy = busy_time = 0.0
+def integrate(p, ts):
+    global energy, busy_time
+    dt = max(0, min(ts, end) - last[p])
+    if dt:
+        f = freq[p]
+        if f not in power[p]:
+            sys.exit(f"no EM power for {p.name} at {f} kHz")
+        busy_time += dt * count[p]
+        energy += dt * count[p] * power[p][f]
+        last[p] += dt
+
+for ts, p, cpu, value in events:
+    integrate(p, ts)
+    if cpu is None:
+        freq[p] = value
+    else:
+        count[p] += value - busy[cpu]
+        busy[cpu] = value
+for p in power:
+    integrate(p, end)
+print(f"joint_busy_cores={busy_time/(end-start):.3f} "
+      f"joint_cpu_mw_est={energy/(end-start)/1000:.1f}")
+sys.exit(rc)

@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+# a2measure CMD...: run CMD on the phone and report, next to its own output,
+# the busy cores, each policy's average clock and the CPU power estimated
+# from busy time and the energy model at the clocks used.
+import glob, os, subprocess, sys, time
+
+def policies():
+    out = {}
+    for d in sorted(glob.glob('/sys/devices/system/cpu/cpufreq/policy*')):
+        cpus = [int(c) for c in open(d + '/related_cpus').read().split()]
+        tis = {}
+        for line in open(d + '/stats/time_in_state'):
+            f, t = line.split()
+            tis[int(f)] = int(t)
+        out[os.path.basename(d)] = (cpus, tis)
+    return out
+
+def busy():
+    out = {}
+    for line in open('/proc/stat'):
+        if line.startswith('cpu') and line[3].isdigit():
+            v = line.split()
+            n = [int(x) for x in v[1:9]]
+            out[int(v[0][3:])] = (sum(n) - n[3] - n[4], sum(n))
+    return out
+
+def power(cpu):
+    out = {}
+    for d in glob.glob('/sys/kernel/debug/energy_model/cpu%d/ps:*' % cpu):
+        out[int(d.rsplit(':', 1)[1])] = int(open(d + '/power').read())
+    return out
+
+p0, b0, t0 = policies(), busy(), time.time()
+rc = subprocess.call(sys.argv[1:])
+p1, b1, t1 = policies(), busy(), time.time()
+hz = os.sysconf('SC_CLK_TCK')
+el = t1 - t0
+total_busy = total_mw = 0.0
+clocks = []
+for name, (cpus, tis1) in p1.items():
+    tis0 = p0[name][1]
+    d = {f: tis1[f] - tis0.get(f, 0) for f in tis1}
+    tot = sum(d.values()) or 1
+    em = power(cpus[0])
+    avg_uw = sum(d[f] * em.get(f, 0) for f in d) / tot
+    cores = sum(b1[c][0] - b0[c][0] for c in cpus) / hz / el
+    total_busy += cores
+    total_mw += cores * avg_uw / 1000
+    clocks.append('%s=%.2f' % (name, sum(f * d[f] for f in d) / tot / 1e6))
+print('busy_cores=%.2f cpu_mw_est=%.1f avg_clock_ghz %s' % (total_busy, total_mw, ' '.join(clocks)))
+sys.exit(rc)
