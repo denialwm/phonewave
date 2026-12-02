@@ -192,8 +192,8 @@ if len(vals) > 2:
     p(f"  frames over twice the median: {sum(1 for x in iv if x > 2 * med)}")
     held = held_refreshes(vb, tx, seq)
     if held:
-        n, out, source = held
-        p(f"  refreshes {n}, new frames on the panel {out} ({source}): {n - out} refreshes repeated a frame")
+        n, shown, source = held
+        p(f"  refreshes {n}, new frames on the panel {shown} ({source}): {n - shown} refreshes repeated a frame")
 else:
     p("  no frames recorded")
 if vb:
@@ -571,6 +571,9 @@ if [ $PLAT = linux ]; then
   rmdir $TR 2>/dev/null; mkdir $TR
   trap 'echo 0 > $TR/events/enable; rmdir $TR' EXIT
   echo mono > $TR/trace_clock
+  # Room for a long run: a refresh, a flip and a transfer every frame
+  # fill the default 1.4 MB per CPU in about six minutes.
+  echo 8192 > $TR/buffer_size_kb
   if [ $FULL = 1 ]; then
     echo 1 > $TR/events/devfreq/devfreq_monitor/enable
     echo 1 > $TR/events/drm/drm_vblank_event/enable
@@ -642,6 +645,8 @@ done
 UNTIL=$(date +%s.%N)
 if [ $PLAT = linux ]; then
   echo 0 > $TR/events/enable
+  lost=$(cat $TR/per_cpu/cpu*/stats 2>/dev/null | awk '/^overrun:/ {n += $2} END {print n + 0}')
+  [ "$lost" = 0 ] || echo "trace buffer overran: $lost events lost, the earliest part of the run is missing" >&2
   [ $FULL = 1 ] && fdscan 1
   sed -n 's/.* \([0-9]*\)\.\([0-9]*\): drm_vblank_event_delivered: .*crtc=\([0-9]*\), seq=\([0-9]*\).*/@dp flips-crtc\3 \4 \1\2000/p' $TR/trace
   sed -n 's/.*drm_vblank_event: crtc=\([0-9]*\), seq=\([0-9]*\), time=\([0-9]*\).*/@vb \1 \2 \3/p' $TR/trace
