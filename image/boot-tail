@@ -33,6 +33,9 @@ if [ -f "$device/stock-firmware.conf" ]; then
   install -Dm755 "$(dirname "$0")/stock-firmware" "$stage/$name/libexec/stock-firmware"
   mkdir -p "$stage/$name/firmware/$target"
 fi
-# The modules are zstd files already: erofs stores them as they are.
-mkfs.erofs --quiet -b4096 --all-root -T0 "$output" "$stage" >/dev/null
+# Compressed with LZ4: the firmware and System.map shrink by about half,
+# which a boot partition with little room left needs (the RedMagic's, once
+# its kernel carries BTF). Every perpetua kernel reads it (EROFS_FS_ZIP);
+# erofs stores the zstd modules as they are, since they do not shrink.
+mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$output" "$stage" >/dev/null
 echo "$output: $name, $(($(stat -c %s "$output") / 1048576)) MiB"
