@@ -4,6 +4,7 @@ phonewave-system
 phonewave-image
 hapticd
 zram-swap
+aleph2
 rtc-offset
 radio-addr
 accessory-pair
