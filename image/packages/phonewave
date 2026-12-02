@@ -7,6 +7,7 @@ zram-swap
 rtc-offset
 radio-addr
 accessory-pair
+stylus-link
 alsa-ucm-phonewave
 callaudio
 calls-manager

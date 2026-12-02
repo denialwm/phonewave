@@ -1,0 +1,25 @@
+[Unit]
+Description=Pass the stylus' handshake between the touch controller and Bluetooth
+Wants=bluetooth.service
+After=bluetooth.service dbus.service
+
+[Service]
+ExecStart=/usr/bin/stylus-link
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+# Root: BlueZ's bus policy and the touch controller's sysfs attributes. No
+# capabilities are needed for either.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+StateDirectory=stylus-link
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
