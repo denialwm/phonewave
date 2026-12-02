@@ -57,7 +57,7 @@ plt.rcParams.update({
 
 def parse(path):
     r = {"meta": {}, "policies": [], "t": {}, "s": [], "pw": [], "gl": [], "th": [], "tz": [],
-         "f": set(), "dump": 0, "dp": {}, "dd": {}, "cs": [], "ts": {}, "gt": {}, "sw": ({}, {}), "cpu": ({}, {})}
+         "f": set(), "dump": 0, "dp": {}, "dd": {}, "seq": {}, "cs": [], "ts": {}, "gt": {}, "sw": ({}, {}), "cpu": ({}, {})}
     for line in open(path, errors="replace"):
         w = line.split()
         if not w or not w[0].startswith("@"):
@@ -83,6 +83,11 @@ def parse(path):
             r["f"].add((r["dump"],) + tuple(int(x) for x in w[1:]))
         elif k == "@mark":
             r["dump"] += 1
+        elif k == "@dp" and len(w) == 4 and w[1].startswith("flips-"):
+            # Kernel page flips: key by time, since a stopped vblank counter
+            # repeats one sequence; keep the sequence to count held refreshes.
+            r["dp"].setdefault(w[1], {})[int(w[3])] = int(w[3])
+            r["seq"].setdefault(w[1], []).append((int(w[3]), int(w[2])))
         elif k == "@dp" and len(w) == 4:
             r["dp"].setdefault(w[1], {})[int(w[2])] = int(w[3])
         elif k == "@dd" and len(w) == 3:
@@ -109,6 +114,19 @@ def presents(r):
     valid = [f for f in r["f"] if 0 < f[2] < 9e18]
     start = max((f[2] for f in valid if f[0] == 0), default=0)
     return sorted({f[2] for f in valid if f[2] >= start})
+
+
+def held_refreshes(r):
+    """Refreshes that repeated a frame, from the vblank sequence of the kernel's
+    page flips; None when there is none or it did not advance."""
+    if not r["dp"]:
+        return None
+    task = max(r["dp"], key=lambda t: len(r["dp"][t]))
+    pairs = sorted(r["seq"].get(task, ()))
+    steps = [b[1] - a[1] for a, b in zip(pairs, pairs[1:])]
+    if not steps or sum(1 for d in steps if d <= 0) > len(steps) // 100:
+        return None
+    return sum(d - 1 for d in steps if d > 1)
 
 
 def smooth(values, n):
@@ -159,7 +177,8 @@ class Run:
         self.fps = len(s) / ((v[-1] - v[0]) / 1e9)
         self.low1 = 1000 / mean(worst)
         self.p99 = s[int(0.99 * (len(s) - 1))]
-        self.late = sum(1 for x in self.frame_ms if x > 2 * med)
+        held = held_refreshes(self.r)
+        self.late = held if held is not None else sum(1 for x in self.frame_ms if x > 1.5 * med)
         counts = {}
         for t in v:
             counts[int((t - v[0]) / 1e9)] = counts.get(int((t - v[0]) / 1e9), 0) + 1

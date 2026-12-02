@@ -51,7 +51,7 @@ meta, policies, cpu, procs, vm, tt = {}, [], ({}, {}), ({}, {}), ({}, {}), {}
 samples, frames, gl, gm, rss, ns, vb, pw = [], set(), [], [], {}, {}, {}, []
 zones, temps = [], []
 gt, gu, ga = [], [], {}
-dp, dd = {}, {}
+dp, dd, seq = {}, {}, {}
 dump = 0
 tis, sw = ({}, {}), ({}, {})
 fd, fdt, period = ({}, {}), {}, None
@@ -94,6 +94,11 @@ for line in open(raw, errors="replace"):
         frames.add((dump,) + tuple(int(x) for x in w[1:]))
     elif k == "@mark":
         dump += 1
+    elif k == "@dp" and len(w) == 4 and w[1].startswith("flips-"):
+        # Kernel page flips: key by time, since a stopped vblank counter
+        # repeats one sequence; keep the sequence to count held refreshes.
+        dp.setdefault(w[1], {})[int(w[3])] = int(w[3])
+        seq.setdefault(w[1], []).append((int(w[3]), int(w[2])))
     elif k == "@dp" and len(w) == 4:
         dp.setdefault(w[1], {})[int(w[2])] = int(w[3])
     elif k == "@dd" and len(w) == 3:
@@ -164,6 +169,15 @@ if len(vals) > 2:
     p(f"  average {len(iv) / ((vals[-1] - vals[0]) / 1e9):6.2f} fps over {len(iv)} frames")
     p(f"  1 % low {1000 / (sum(worst) / len(worst)):6.2f} fps   frame time p50 {med:.2f}  p95 {q(0.95):.2f}  p99 {q(0.99):.2f}  max {s[-1]:.2f} ms")
     p(f"  frames over twice the median: {sum(1 for x in iv if x > 2 * med)}")
+    pairs = sorted(seq[max(seq, key=lambda t: len(seq[t]))]) if seq and not frames else []
+    steps = [b[1] - a[1] for a, b in zip(pairs, pairs[1:])]
+    if steps:
+        stuck = sum(1 for d in steps if d <= 0)
+        if stuck > len(steps) // 100:
+            p(f"  WARNING: the vblank sequence did not advance on {stuck} of {len(steps)} flips;"
+              f" refreshes held by time, over 1.5 times the median: {sum(1 for x in iv if x > 1.5 * med)}")
+        else:
+            p(f"  refreshes that repeated a frame, by vblank sequence: {sum(d - 1 for d in steps if d > 1)}")
     if s[-1] > 1000:
         p("  WARNING: a gap over 1 s, frames may be missing from the record")
 else:
@@ -439,7 +453,11 @@ mkdir -p -- "$dir"
 
 run "mkdir -p $tmp && cat > $tmp/collect.sh" <<'DEVICE'
 # Runs on the phone: POSIX sh for Android's mksh and Linux alike.
-D=$1; PKG=$2; TMP=$3
+D=$1; PKG=$2; TMP=$3; FULL=${4:-0}
+# Lean (default on Linux): only what the Android side also reads, plus the
+# kernel's own record of delivered page flips. FULL=1 adds per-thread stats,
+# DRM fdinfo, the GPU governor trace and Droidloom's per-frame journal lines.
+[ "$FULL" = 1 ] || FULL=0
 if [ -d /usr/bin ] && command -v nsenter >/dev/null 2>&1; then
   PLAT=linux
   A=$(pgrep -o -f '^/init second_stage')
@@ -535,11 +553,18 @@ if [ $PLAT = linux ]; then
     echo "@meta battery $(cat $b/capacity) %, $(awk '{print $1 / 10}' $b/temp) C, $(cat $b/status)"
     break
   done
-  fdscan 0
+  [ $FULL = 1 ] && fdscan 0
   rmdir $TR 2>/dev/null; mkdir $TR
   trap 'echo 0 > $TR/events/enable; rmdir $TR' EXIT
-  echo 1 > $TR/events/devfreq/devfreq_monitor/enable
-  echo 1 > $TR/events/drm/drm_vblank_event/enable
+  echo mono > $TR/trace_clock
+  if [ $FULL = 1 ]; then
+    echo 1 > $TR/events/devfreq/devfreq_monitor/enable
+    echo 1 > $TR/events/drm/drm_vblank_event/enable
+  else
+    # One event per page flip the compositor gets back: the frames that
+    # reached the panel, as SurfaceFlinger's present times are on Android.
+    echo 1 > $TR/events/drm/drm_vblank_event_delivered/enable
+  fi
 else
   echo "@meta battery $(dumpsys battery | awk '/^ *level:/{l=$2} /^ *temperature:/{t=$2/10} /^ *status:/{s=$2} /^ *(AC|USB|Wireless) powered: true/{c=c $1} END{print l " %, " t " C, status " s ", powered by " (c ? c : "nothing")}')"
 fi
@@ -577,7 +602,8 @@ gthreads() {
 echo "@meta game_cpuset $(cat /proc/$GAME/cpuset 2>/dev/null)"
 swaps 0; vmstat 0; procs 0; tis 0; cpustat 0; stamp 0
 SINCE=$(date +%s.%N)
-asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
+: > $TMP/frames
+[ $PLAT = linux ] && [ $FULL = 0 ] || asys "e=\$((\$(date +%s) + $D)); while [ \$(date +%s) -lt \$e ]; do dumpsys SurfaceFlinger --latency '$L'; echo @mark; sleep 1; done" > $TMP/frames 2>&1 &
 FRAMES=$!
 END=$(( $(date +%s) + D ))
 while [ "$(date +%s)" -lt $END ]; do
@@ -588,7 +614,7 @@ while [ "$(date +%s)" -lt $END ]; do
   echo "$line"
   power
   temps
-  u=$(up); persecond "$u"; gthreads "$u"
+  u=$(up); persecond "$u"; [ $FULL = 1 ] && gthreads "$u"
   sleep 1
 done
 stamp 1; cpustat 1; tis 1; procs 1; vmstat 1; swaps 1
@@ -598,12 +624,13 @@ done
 UNTIL=$(date +%s.%N)
 if [ $PLAT = linux ]; then
   echo 0 > $TR/events/enable
-  fdscan 1
+  [ $FULL = 1 ] && fdscan 1
+  sed -n 's/.* \([0-9]*\)\.\([0-9]*\): drm_vblank_event_delivered: .*crtc=\([0-9]*\), seq=\([0-9]*\).*/@dp flips-crtc\3 \4 \1\2000/p' $TR/trace
   sed -n 's/.*drm_vblank_event: crtc=\([0-9]*\), seq=\([0-9]*\), time=\([0-9]*\).*/@vb \1 \2 \3/p' $TR/trace
   sed -n "s/.* \([0-9.]*\): devfreq_monitor: dev_name=${GPUDF##*/} *freq=\([0-9]*\).*load=\([0-9]*\).*/@gl \1 \2 \3/p" $TR/trace
   # Droidloom's presenter, a user service, logs each frame's presentation
   # when started with DROIDLOOM_TRACE=presents.
-  journalctl -q -o cat --since "@$SINCE" --until "@$UNTIL" _COMM=droidloom-wayla 2>/dev/null |
+  [ $FULL = 1 ] && journalctl -q -o cat --since "@$SINCE" --until "@$UNTIL" _COMM=droidloom-wayla 2>/dev/null |
     sed -n -e 's/.* stage=frame_presented object=\([0-9]*\) frame=\([0-9]*\) .* display_ns=\([0-9]*\) .*/@dp \1 \2 \3/p' \
       -e 's/.* stage=frame_discarded object=\([0-9]*\) frame=\([0-9]*\) .*/@dd \1 \2/p' \
       -e 's/.* stage=lane_frame_presented object=\([0-9]*\) frame=\([0-9]*\) buffer=\([0-9]*\) .* display_ns=\([0-9]*\) .*/@dp \1-lane\3 \2 \4/p' \
@@ -619,9 +646,9 @@ DEVICE
 
 echo "measuring ${seconds} s of $package on $target" >&2
 if [[ -n $su ]]; then
-    run "su -c 'sh $tmp/collect.sh $seconds $package $tmp'" > "$dir/$name.raw"
+    run "su -c 'sh $tmp/collect.sh $seconds $package $tmp ${PHONE_GAME_LOAD_FULL:-0}'" > "$dir/$name.raw"
 else
-    run "sh $tmp/collect.sh $seconds $package $tmp" > "$dir/$name.raw"
+    run "sh $tmp/collect.sh $seconds $package $tmp ${PHONE_GAME_LOAD_FULL:-0}" > "$dir/$name.raw"
 fi
 analyse "$dir/$name.raw" | tee "$dir/$name.txt"
 echo "raw data: $dir/$name.raw" >&2
