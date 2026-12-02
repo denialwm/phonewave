@@ -57,7 +57,7 @@ plt.rcParams.update({
 
 def parse(path):
     r = {"meta": {}, "policies": [], "t": {}, "s": [], "pw": [], "gl": [], "th": [], "tz": [],
-         "f": set(), "dump": 0, "dp": {}, "dd": {}, "seq": {}, "cs": [], "ts": {}, "gt": {}, "sw": ({}, {}), "cpu": ({}, {})}
+         "f": set(), "dump": 0, "dp": {}, "dd": {}, "seq": {}, "vb": {}, "tx": [], "cs": [], "ts": {}, "gt": {}, "sw": ({}, {}), "cpu": ({}, {})}
     for line in open(path, errors="replace"):
         w = line.split()
         if not w or not w[0].startswith("@"):
@@ -90,6 +90,10 @@ def parse(path):
             r["seq"].setdefault(w[1], []).append((int(w[3]), int(w[2])))
         elif k == "@dp" and len(w) == 4:
             r["dp"].setdefault(w[1], {})[int(w[2])] = int(w[3])
+        elif k == "@vb" and len(w) == 4:
+            r["vb"].setdefault(w[1], []).append(int(w[3]))
+        elif k == "@tx" and len(w) == 2:
+            r["tx"].append(int(w[1]))
         elif k == "@dd" and len(w) == 3:
             r["dd"].setdefault(w[1], set()).add(int(w[2]))
         elif k == "@cpu":
@@ -117,16 +121,23 @@ def presents(r):
 
 
 def held_refreshes(r):
-    """Refreshes that repeated a frame, from the vblank sequence of the kernel's
-    page flips; None when there is none or it did not advance."""
-    if not r["dp"]:
+    """Refreshes that repeated a frame: the busiest CRTC's refreshes over the
+    window, less the new frames it showed (frame transfers where the driver
+    reports them, otherwise page flips). A gap with vblank off counts its
+    missed refreshes. None without refresh events."""
+    flips = max(r["seq"].values(), key=len, default=[])
+    if not r["vb"] or not (r["tx"] or flips):
         return None
-    task = max(r["dp"], key=lambda t: len(r["dp"][t]))
-    pairs = sorted(r["seq"].get(task, ()))
-    steps = [b[1] - a[1] for a, b in zip(pairs, pairs[1:])]
-    if not steps or sum(1 for d in steps if d <= 0) > len(steps) // 100:
+    edges = sorted(max(r["vb"].values(), key=len))
+    gaps = [b - a for a, b in zip(edges, edges[1:])]
+    if not gaps:
         return None
-    return sum(d - 1 for d in steps if d > 1)
+    period = sorted(gaps)[len(gaps) // 2]
+    n = 1 + sum(max(1, round(g / period)) for g in gaps)
+    lo, hi = edges[0], edges[-1] + period
+    if r["tx"]:
+        return n - sum(1 for t in r["tx"] if lo < t <= hi)
+    return n - sum(1 for t, _ in flips if lo <= t < hi)
 
 
 def smooth(values, n):

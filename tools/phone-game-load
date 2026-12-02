@@ -51,7 +51,7 @@ meta, policies, cpu, procs, vm, tt = {}, [], ({}, {}), ({}, {}), ({}, {}), {}
 samples, frames, gl, gm, rss, ns, vb, pw = [], set(), [], [], {}, {}, {}, []
 zones, temps = [], []
 gt, gu, ga = [], [], {}
-dp, dd, seq = {}, {}, {}
+dp, dd, seq, tx = {}, {}, {}, []
 dump = 0
 tis, sw = ({}, {}), ({}, {})
 fd, fdt, period = ({}, {}), {}, None
@@ -105,6 +105,8 @@ for line in open(raw, errors="replace"):
         dd.setdefault(w[1], set()).add(int(w[2]))
     elif k == "@vb":
         vb.setdefault(w[1], []).append(int(w[3]))
+    elif k == "@tx":
+        tx.append(int(w[1]))
     elif k == "@gl":
         gl.append((float(w[1]), int(w[2]), int(w[3])))
     elif k == "@fdt":
@@ -148,6 +150,25 @@ p("")
 valid = [f for f in frames if 0 < f[2] < 9e18]
 start = max((f[2] for f in valid if f[0] == 0), default=0)
 vals = sorted({f[2] for f in valid if f[2] >= start})
+def held_refreshes(vb, tx, seq):
+    """Refreshes of the busiest CRTC over the window, and how many of them
+    showed a new frame: frame transfers where the driver reports them,
+    otherwise page flips. A gap with vblank off counts its missed refreshes.
+    None without refresh events."""
+    if not vb or not (tx or seq):
+        return None
+    edges = sorted(vb[max(vb, key=lambda c: len(vb[c]))])
+    gaps = [b - a for a, b in zip(edges, edges[1:])]
+    if not gaps:
+        return None
+    period = sorted(gaps)[len(gaps) // 2]
+    n = 1 + sum(max(1, round(g / period)) for g in gaps)
+    lo, hi = edges[0], edges[-1] + period
+    if tx:
+        return n, sum(1 for t in tx if lo < t <= hi), "frame transfers"
+    flips = seq[max(seq, key=lambda t: len(seq[t]))]
+    return n, sum(1 for t, _ in flips if lo <= t < hi), "page flips"
+
 p("FRAMES (SurfaceFlinger present times of the game layer)")
 if not vals and dp:
     # Frame lanes take the game's frames past SurfaceFlinger: the time the
@@ -169,24 +190,17 @@ if len(vals) > 2:
     p(f"  average {len(iv) / ((vals[-1] - vals[0]) / 1e9):6.2f} fps over {len(iv)} frames")
     p(f"  1 % low {1000 / (sum(worst) / len(worst)):6.2f} fps   frame time p50 {med:.2f}  p95 {q(0.95):.2f}  p99 {q(0.99):.2f}  max {s[-1]:.2f} ms")
     p(f"  frames over twice the median: {sum(1 for x in iv if x > 2 * med)}")
-    pairs = sorted(seq[max(seq, key=lambda t: len(seq[t]))]) if seq and not frames else []
-    steps = [b[1] - a[1] for a, b in zip(pairs, pairs[1:])]
-    if steps:
-        stuck = sum(1 for d in steps if d <= 0)
-        if stuck > len(steps) // 100:
-            p(f"  WARNING: the vblank sequence did not advance on {stuck} of {len(steps)} flips;"
-              f" refreshes held by time, over 1.5 times the median: {sum(1 for x in iv if x > 1.5 * med)}")
-        else:
-            p(f"  refreshes that repeated a frame, by vblank sequence: {sum(d - 1 for d in steps if d > 1)}")
-    if s[-1] > 1000:
-        p("  WARNING: a gap over 1 s, frames may be missing from the record")
+    held = held_refreshes(vb, tx, seq)
+    if held:
+        n, out, source = held
+        p(f"  refreshes {n}, new frames on the panel {out} ({source}): {n - out} refreshes repeated a frame")
 else:
     p("  no frames recorded")
 if vb:
     crtc = max(vb, key=lambda c: len(vb[c]))
     flips = sorted(vb[crtc])
     if len(flips) > 1:
-        p(f"  cross-check: display page flips on crtc {crtc}: {(len(flips) - 1) / ((flips[-1] - flips[0]) / 1e9):.2f} a second")
+        p(f"  cross-check: refreshes on crtc {crtc}: {(len(flips) - 1) / ((flips[-1] - flips[0]) / 1e9):.2f} a second")
 p("")
 
 # CPU
@@ -561,9 +575,13 @@ if [ $PLAT = linux ]; then
     echo 1 > $TR/events/devfreq/devfreq_monitor/enable
     echo 1 > $TR/events/drm/drm_vblank_event/enable
   else
-    # One event per page flip the compositor gets back: the frames that
-    # reached the panel, as SurfaceFlinger's present times are on Android.
+    # One event per page flip the compositor gets back and one per refresh:
+    # a refresh without a new frame repeated the last one. Where the driver
+    # reports each frame's transfer to a command-mode panel, that counts the
+    # frames that went out exactly; a flip can complete without one.
     echo 1 > $TR/events/drm/drm_vblank_event_delivered/enable
+    echo 1 > $TR/events/drm/drm_vblank_event/enable
+    [ -d $TR/events/dpu/dpu_enc_phys_cmd_pp_tx_done ] && echo 1 > $TR/events/dpu/dpu_enc_phys_cmd_pp_tx_done/enable
   fi
 else
   echo "@meta battery $(dumpsys battery | awk '/^ *level:/{l=$2} /^ *temperature:/{t=$2/10} /^ *status:/{s=$2} /^ *(AC|USB|Wireless) powered: true/{c=c $1} END{print l " %, " t " C, status " s ", powered by " (c ? c : "nothing")}')"
@@ -627,6 +645,7 @@ if [ $PLAT = linux ]; then
   [ $FULL = 1 ] && fdscan 1
   sed -n 's/.* \([0-9]*\)\.\([0-9]*\): drm_vblank_event_delivered: .*crtc=\([0-9]*\), seq=\([0-9]*\).*/@dp flips-crtc\3 \4 \1\2000/p' $TR/trace
   sed -n 's/.*drm_vblank_event: crtc=\([0-9]*\), seq=\([0-9]*\), time=\([0-9]*\).*/@vb \1 \2 \3/p' $TR/trace
+  sed -n 's/.* \([0-9]*\)\.\([0-9]*\): dpu_enc_phys_cmd_pp_tx_done: .*/@tx \1\2000/p' $TR/trace
   sed -n "s/.* \([0-9.]*\): devfreq_monitor: dev_name=${GPUDF##*/} *freq=\([0-9]*\).*load=\([0-9]*\).*/@gl \1 \2 \3/p" $TR/trace
   # Droidloom's presenter, a user service, logs each frame's presentation
   # when started with DROIDLOOM_TRACE=presents.
