@@ -8,12 +8,17 @@ ExecStart=/usr/bin/stylus-link
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
-# Root: BlueZ's bus policy and the touch controller's sysfs attributes. No
-# capabilities are needed for either.
-CapabilityBoundingSet=
+# Root: BlueZ's bus policy and the touch controller's sysfs attributes.
+# CAP_DAC_OVERRIDE reaches each user's Denial control socket
+# (/run/user/UID/denial/control.sock, the user's own), which holds the
+# panel's refresh rate while the stylus is awake; /run stays read-only and
+# connecting to a socket needs no writable mount.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
+ReadOnlyPaths=/run
+PrivateDevices=yes
 PrivateTmp=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes

@@ -44,6 +44,14 @@ pub const AFTER_TIMING: [&str; 5] = [
 /// What the stylus prints on its console when it wakes. It applies the
 /// timing only while awake, so the handshake is sent again.
 pub const WAKE_WORDS: [&str; 1] = ["sleep exit"];
+/// What the stylus prints on its console when it goes to sleep.
+pub const SLEEP_WORDS: [&str; 1] = ["sleep enter"];
+
+/// The refresh rate, in mHz, an OPP stylus syncs with the panel at: at
+/// another rate the controller does not sense it.
+pub const STYLUS_MILLIHERTZ: u32 = 120_000;
+/// Who holds the rate on Denial's control socket.
+pub const HOLDER: &str = "stylus-link";
 
 /// The barrel button's pressed code on `UUID_BUTTON`.
 const BUTTON_PRESSED: u8 = 0x02;
@@ -101,6 +109,23 @@ pub fn pressure(data: &[u8]) -> Option<u16> {
 
 pub fn is_wake(console: &str) -> bool {
     WAKE_WORDS.iter().any(|w| console.contains(w))
+}
+
+pub fn is_sleep(console: &str) -> bool {
+    SLEEP_WORDS.iter().any(|w| console.contains(w))
+}
+
+/// Denial's control request (protocol 1) that holds the built-in panels at
+/// `millihertz` without a modeset, or releases them for None.
+pub fn hold_request(millihertz: Option<u32>) -> String {
+    match millihertz {
+        Some(rate) => format!(
+            r#"{{"version":1,"id":1,"method":"refresh.hold","params":{{"holder":"{HOLDER}","millihertz":{rate}}}}}"#
+        ),
+        None => format!(
+            r#"{{"version":1,"id":1,"method":"refresh.release","params":{{"holder":"{HOLDER}"}}}}"#
+        ),
+    }
 }
 
 /// The device object of a GATT characteristic,
@@ -269,5 +294,19 @@ mod tests {
     fn wake() {
         assert!(is_wake("[I] sleep exit\r\n"));
         assert!(!is_wake("mcu set timing"));
+        assert!(is_sleep("[I] sleep enter\r\n"));
+        assert!(!is_sleep("[I] sleep exit\r\n"));
+    }
+
+    #[test]
+    fn hold_requests() {
+        assert_eq!(
+            hold_request(Some(120_000)),
+            r#"{"version":1,"id":1,"method":"refresh.hold","params":{"holder":"stylus-link","millihertz":120000}}"#
+        );
+        assert_eq!(
+            hold_request(None),
+            r#"{"version":1,"id":1,"method":"refresh.release","params":{"holder":"stylus-link"}}"#
+        );
     }
 }

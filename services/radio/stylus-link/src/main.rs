@@ -1,4 +1,5 @@
 mod bluez;
+mod denial;
 
 use async_io::{Async, Timer};
 use futures_lite::{FutureExt, StreamExt, future};
@@ -11,7 +12,8 @@ use std::{
 };
 use stylus_link::{
     AFTER_TIMING, ATTR_DOWNLINK, ATTR_INPUT, ATTR_UPLINK, Action, Mirror, NOTIFY_UUIDS,
-    UUID_BUTTON, UUID_CONSOLE, UUID_TIMING, Uplink, device_of, hex, is_wake, pressure,
+    STYLUS_MILLIHERTZ, UUID_BUTTON, UUID_CONSOLE, UUID_TIMING, Uplink, device_of, hex, is_sleep,
+    is_wake, pressure,
 };
 use zbus::{
     Connection, MatchRule, MessageStream, fdo::ManagedObjects, message::Type, zvariant::OwnedValue,
@@ -60,6 +62,19 @@ struct Daemon {
     last_seq: Option<u32>,
     next_connect: Instant,
     replay_at: Option<Instant>,
+    /// Whether Denial holds the panel at the stylus' rate for us.
+    held: bool,
+}
+
+/// Holds the panel at the stylus' rate, or lets it go, through Denial.
+fn hold_panel(on: bool) {
+    let rate = on.then_some(STYLUS_MILLIHERTZ);
+    for result in denial::hold(rate) {
+        log(format!(
+            "refresh {} {result}",
+            if on { "hold" } else { "release" }
+        ));
+    }
 }
 
 /// The stylus among BlueZ's devices: a bonded device with the timing
@@ -143,6 +158,15 @@ impl Daemon {
                 Action::Inject(line) => self.inject(&line),
                 Action::Downlink(line) => self.downlink(&line).await,
             }
+        }
+    }
+
+    /// The panel at the stylus' rate while it is awake, so the controller
+    /// senses it; back to the user's rate once it sleeps or goes.
+    fn awake(&mut self, awake: bool) {
+        if self.held != awake {
+            self.held = awake;
+            hold_panel(awake);
         }
     }
 
@@ -285,12 +309,15 @@ impl Daemon {
             chars,
             timing,
         });
+        // it answered, so it is awake
+        self.awake(true);
         self.replay().await;
     }
 
     async fn drop_link(&mut self) {
         if self.link.take().is_some() {
             log("stylus disconnected");
+            self.awake(false);
             let actions = self.mirror.reset();
             self.apply(actions).await;
             self.next_connect = Instant::now() + CONNECT_EVERY;
@@ -315,7 +342,10 @@ impl Daemon {
                 let text = String::from_utf8_lossy(data);
                 log(format!("stylus: {}", text.trim_end()));
                 if is_wake(&text) {
+                    self.awake(true);
                     self.replay_at = Some(Instant::now() + WAKE_REPLAY);
+                } else if is_sleep(&text) {
+                    self.awake(false);
                 }
                 return;
             }
@@ -387,7 +417,10 @@ impl Daemon {
                     self.refresh().await;
                 }
                 Event::Tick => self.tick().await,
-                Event::Quit => return,
+                Event::Quit => {
+                    self.awake(false);
+                    return;
+                }
             }
         }
     }
@@ -542,7 +575,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             last_seq: None,
             next_connect: Instant::now(),
             replay_at: None,
+            held: false,
         };
+        // a hold an earlier run left behind
+        hold_panel(false);
         let work = async {
             daemon.refresh().await;
             daemon.run(rx).await;

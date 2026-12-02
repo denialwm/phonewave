@@ -43,6 +43,12 @@ proved on the Pad 4 in his `iceland-pen` daemon.
   `BTN_STYLUS`.
 - Sends the timing again 400 ms after the stylus' console prints
   `sleep exit`: it applies the timing only while awake.
+- While the stylus is awake (connected, or from `sleep exit` to `sleep
+  enter`), holds the built-in panels at 120 Hz through Denial's control
+  socket (`refresh.hold`, protocol 1): the controller senses the stylus only
+  at that rate. Denial switches only where the panel does so without a
+  modeset, so the screen never blanks; once the stylus sleeps or goes, the
+  panel returns to the user's rate. Without Denial nothing happens.
 
 Every image carries it; a device whose touch controller brokers an OPP
 stylus turns it on from its boot image's tail
