@@ -192,7 +192,7 @@ last.
 | Denial | works | 2026-11-11, devices-337, user | The published image's `denial` package (0.6.3), on the `denial` partition |
 | Native apps | works | 2026-10-28, devices-14, user | |
 | Android apps | works | 2026-11-12, devices-354, Droidloom 0.1.0-33.4, user | Droidloom with the Google apps package. Minimizing and restoring a game quickly, again and again, never leaves it frozen |
-| Pen | ? | | |
+| Pen | partial | 2026-12-02, devices-470, probe | The Stylo Pro is an OPP stylus: the NT36536 emits a 20-byte timing block after the stylus enable (`pen_uplink`) and takes the downlink commands; stylus-link passes the block to the pen over Bluetooth and its pressure and barrel button into the pen input device. The MT5806 stylus charger (`mt5806-stylus`) probes and finds its firmware (0x20022) current; accessory-pair pairs the pen when it docks. Not checked with a pen yet: drawing, pressure, button, charging |
 | Keyboard cover | works | 2026-12-02, devices-467, user | The pogo-pin keyboard: linux-perpetua oneplus-pogo-kbd on the QUP3 SE4 UART. Keys and touchpad work; the keyboard sends them only once the tablet asks for its serial number and version after its power-up frame. Backlight at `serial0-0::kbd_backlight` (0 to 100); battery and caps lock not checked |
 
 ## tb373fu: Lenovo Idea Tab Pro (MT6897)

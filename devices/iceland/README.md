@@ -22,7 +22,9 @@ authorized_keys, which init_boot also carries, and sudoers.
 
 Packaging a kernel release N: `boot/build-boot.sh N [--name NAME]` builds it
 through linux-perpetua-build unless the release exists, and writes the
-vault's boot/boot-NAME.img. The ADSP firmware is not in the tail: it comes
+vault's boot/boot-NAME.img. The tail carries the stylus charger's firmware,
+`wireless_pen/25978/mt5806_firmware.bin`, taken from the stock odm
+partition's `/firmware/`. The ADSP firmware is not in the tail: it comes
 from the tablet's own modem partition (`image/stock-firmware`).
 
 ## Partitions

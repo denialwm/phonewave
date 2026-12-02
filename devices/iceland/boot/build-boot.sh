@@ -31,12 +31,13 @@ mkdir $T/device
 cp -a $HERE/tail/. $T/device/
 # The GPU microcode and the board's zap shader, the touchscreen's firmware,
 # the audio topology, the Bluetooth and Peri patches and NVM, and the Wi-Fi
-# firmware and board data, laid out as the tail's firmware/. The ADSP
+# firmware and board data, and the stylus charger's MT5806 firmware, laid
+# out as the tail's firmware/. The ADSP
 # firmware comes from the tablet's own modem partition
 # (tail/stock-firmware.conf).
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir $T/device/firmware
-(cd $V/firmware/tail && find qcom qca novatek ath12k -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+(cd $V/firmware/tail && find qcom qca novatek ath12k wireless_pen -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 cd $V/boot
