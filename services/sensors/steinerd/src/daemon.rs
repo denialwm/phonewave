@@ -487,7 +487,11 @@ mod tests {
 
         let mut state = State::default();
         assert!(!state.suspended);
-        assert!(state.command(Command::Claim(Kind::Orientation, ":1.1".into())).is_none());
+        assert!(
+            state
+                .command(Command::Claim(Kind::Orientation, ":1.1".into()))
+                .is_none()
+        );
 
         let (tx, _rx) = async_channel::bounded(1);
         assert!(state.command(Command::Suspend(tx)).is_some());
