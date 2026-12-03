@@ -452,3 +452,45 @@ last.
 | Denial | works | 2026-11-17, pong build 49, user | |
 | Native apps | works | 2026-11-17, pong build 49, user | |
 | Android apps | works | 2026-11-17, pong build 49, user | Droidloom |
+
+## rtwo: Motorola Edge 40 Pro (SM8550)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | partial | 2026-12-02, 7.3.0+, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`. Tried with the root on `system_b` in super; the shared image on `userdata` is untested |
+| Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
+| Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
+| Wake from screen off | ? | | |
+| GPU | works | 2026-12-02, 7.3.0+, user | Adreno 740 with the image's mesa-denial; linux-firmware's microcode, the zap shader from `modem_b` |
+| Touch | works | 2026-12-03, perpetua 3b15d65f3c04, user | Goodix GT9916 |
+| Keys | works | 2026-12-02, 7.3.0+, user | |
+| Haptics | works | 2026-12-02, 7.3.0+, user | PM8550B LRA, hapticd |
+| Storage | works | 2026-12-02, 7.3.0+, probe | UFS |
+| USB device | works | 2026-12-02, 7.3.0+, probe | SSH over USB; USB 2.0 only |
+| USB host | ? | | |
+| Video out (USB-C) | not started | | The PS5169 SuperSpeed redriver has no driver |
+| Charging | works | 2026-12-02, 7.3.0+, probe | Through the ADSP's pmic-glink, at its default (9 V, 3 A). The firmware ignores charge thresholds; the kernel holds the limit itself |
+| Battery | works | 2026-12-02, 7.3.0+, probe | battmgr |
+| Wi-Fi | works | 2026-12-02, 7.3.0+, probe | WCN7850 |
+| Bluetooth | works | 2026-12-02, 7.3.0+, probe | WCN7850 |
+| Speakers | works | 2026-12-02, 7.3.0+, user | Two WSA883x; no speaker protection, so the stream gain is capped at unity and the UCM profile keeps the amplifiers under the kernel's caps. Left is the top speaker |
+| Microphones | not started | | |
+| Headphone jack | none | | |
+| Mobile data | works | 2026-12-02, 7.3.0+, probe | dmail on giffgaff, 5G; ping and HTTPS |
+| SMS | works | 2026-12-02, 7.3.0+, user | Sent and received |
+| Calls | partial | 2026-12-02, 7.3.0+, user | A call to voicemail connects; no call audio |
+| Call audio | not started | | |
+| VoLTE | works | 2026-12-02, 7.3.0+, probe | IMS registers on giffgaff through dmail's `[ims]` |
+| GNSS | ? | | |
+| NFC | ? | | |
+| Camera | not started | | |
+| Video decode | ? | | |
+| Rotation | partial | 2026-12-02, 7.3.0+, probe | lsm6dso through the ADSP; the rotation direction is unchecked |
+| Light and proximity | partial | 2026-12-02, 7.3.0+, probe | tcs3720 through the ADSP; light reports, proximity untested |
+| Compass and gyroscope | works | 2026-12-02, 7.3.0+, probe | lsm6dso and qmc6308 through the ADSP |
+| Fingerprint | not started | | Goodix |
+| Suspend | not started | | |
+| Cooling | ? | | |
+| Denial | works | 2026-12-02, 7.3.0+, user | |
+| Native apps | ? | | |
+| Android apps | ? | | |
