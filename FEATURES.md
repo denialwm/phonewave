@@ -287,7 +287,7 @@ last.
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Boot | works | 2026-11-17, devices-71, user, probe | The shared image on `userdata`; shared init_boot, whose rescue fastboot writes this slot's `boot` and `init_boot` |
-| Display | works | 2026-11-17, devices-71, user, probe | Bonded dual XN242, both DSI links, DSC 1.2, 144 Hz over the quad-pipe path; the stream taken over from the bootloader as it runs |
+| Display | works | 2026-12-03, devices-145, user, probe | Bonded dual XN242, both DSI links, DSC 1.2, 30–144 Hz over the quad-pipe path; bootloader stream taken over seamlessly. Stepped hardware AVR/VRR via DPU `INTF_AVR_*` (`avr_step_lines=vtotal`) + DSI `AVR_SUPPORT_ENABLE` (`vrr_capable=1`) + EDID 1.4 (`0xFD` Display Range Limits 30–144 Hz): Denial scales live refresh (120→60→30→120 Hz) and idle floor to 30 Hz (`from_edid=true`), saving ~1 W+ at fixed brightness with 0 underruns and intact NT36536 touch/pen sync; NT36536 CABC (`off`/`ui`/`still`/`moving`) exposed via panel debugfs (modulates KTZ8868 `PWM2DIG` 2047→1926, ~150 mW saved in `moving`) |
 | Brightness | works | 2026-11-17, devices-71, user | KTZ8868 backlight |
 | Wake from screen off | works | 2026-11-17, devices-71, user | Power key |
 | GPU | works | 2026-11-17, devices-71, user, probe | Adreno 830 (Turnip) |
@@ -298,7 +298,7 @@ last.
 | USB device | works | 2026-11-17, devices-71, probe | SSH over USB, 10.77.71.2. Data over Type-C while SuperVOOC holds D+/D- (the wcd939x mux): untested |
 | USB host | works | 2026-11-17, devices-71, probe | dwc3 role-switches to host on a UFP connect (a Wooting Two HE keyboard enumerates at full speed, its keyboard and mouse interfaces register as input devices) and back to device when a host is plugged in |
 | Video out (USB-C) | works | 2026-11-17, devices-71, user | DisplayPort over Type-C |
-| Charging | works | 2026-11-17, devices-71, user | 80 W SuperVOOC (sc8547_svooc, the stock charge strategy); the pogo dock's stylus charger (cps8601) |
+| Charging | works | 2026-12-03, devices-141, user, probe | 80 W SuperVOOC (sc8547_svooc, the stock charge strategy), 9 V / 3 A (~26 W) USB-PD via qcom_battmgr, and the pogo dock's stylus charger (cps8601) |
 | Battery | works | 2026-11-17, devices-71, user, probe | qcom_battmgr over pmic_glink, the data from the stock charger firmware |
 | Wi-Fi | works | 2026-11-17, devices-71, user, probe | WCN7860, ath12k |
 | Bluetooth | works | 2026-11-17, devices-71, user | WCN7860, hci_qca; the docked accessories pair by accessory-pair |
@@ -318,7 +318,7 @@ last.
 | Light and proximity | works | 2026-11-17, devices-71, user | stk3b6x |
 | Compass and gyroscope | works | 2026-11-17, devices-71, user, probe | steinerd: bmi3x0, mxg4300, bu52053nvx hall |
 | Fingerprint | none | | |
-| Suspend | not working | 2026-11-17, devices-71, probe | s2idle and deep both take the screen black, but a short press of the power key does not wake this unit (wakeup is enabled on the pmic_pwrkey); the long press cold-reboots. No completed round trip yet |
+| Suspend | works | 2026-12-03, devices-145, user, probe | s2idle enabled (`s2idle`), round trips reliably with 99.9%+ CX collapse & DDR (`0xd4`) low-power residency, UFS `spm_lvl=5`, WCN7860 stock AUTO/LPM rails + automatic WLAN power-off in D3cold (`pci_host_common_d3cold_possible` endpoint-only wakeup fix), `clk-rpmh` active-only sleep vote fix, and `steinerd` `PrepareForSleep` sensor pause (0 `adsp_island` wakeups). Steady-state unplugged drain ~0.23%/hr (`voltage_ocv` -0.30 mV over 10 min with Keyboard + Stylo 2 docked) |
 | Cooling | works | 2026-11-17, devices-71, user | The image's user-space thermal governor |
 | Denial | works | 2026-11-17, devices-71, user | The published image's `denial` package, on `userdata` |
 | Native apps | works | 2026-11-17, devices-71, user | |
