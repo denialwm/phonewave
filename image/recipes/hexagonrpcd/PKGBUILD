@@ -27,6 +27,12 @@ prepare() {
 c = 'aarch64-linux-gnu-gcc'
 ar = 'aarch64-linux-gnu-ar'
 strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+# sscregistrygen needs json-c: find it in the ARM root, never the host's.
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
 
 [built-in options]
 c_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
