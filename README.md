@@ -49,6 +49,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | `roadstr` | Motorola Edge 70 | Eliza |
 | `iceland` | OnePlus Pad 4 | Kaanapali (SM8850) |
 | `pong` | Nothing Phone (2) | SM8475 |
+| `rtwo` | Motorola Edge 40 Pro | SM8550 |
 
 ## Services
 
