@@ -13,20 +13,37 @@ needs it running from boot on every phone whose sensors live on the ADSP.
 | `0002-rpcd-Serve-odm-etc-sensor-config-too.patch` | OnePlus's ADSP firmware reads them from `/odm/etc/sensor/config`, without the s: served from `odm/sensor/config/` the same way. |
 | `0003-rpcd-Open-the-non-secure-node-when-the-secure-one-is-missing.patch` | The kernel gives a DSP one FastRPC node: `/dev/fastrpc-adsp` where the device tree marks the ADSP's domain non-secure, as SM8550's does, else `/dev/fastrpc-adsp-secure`. Asked for the secure node where it is missing, hexagonrpcd opens the other, so the unit is the same on every phone. |
 | `0004-rpcd-Answer-a-call-it-cannot-take-with-its-error.patch` | Motorola's ADSP opens an apps-side `sns_registry` interface, which Android serves from a vendor library, and calls the handle even when the open fails. Upstream ends the listener, and hexagonrpcd with it, on any call it cannot take, so the sensors never came up. The call gets its error, and hexagonrpcd keeps serving. |
+| `0005-hexagonfs-refuse-fd-numbers-that-alias-an-assigned-descriptor.patch` | A path walk can land back on a descriptor that already has an fd number (a trailing `..` at the session root, or a `..` out of a session dirfd). It was handed a second fd number, so closing one number freed the descriptor under the other and the next open read freed memory. The walk is refused with `-EBADF`, and `openat()` no longer aliases its out-parameter. Pixel 5a's sensor process hit this within seconds of attaching. |
+| `0006-apps_std-hand-back-defined-handles-never-close-the-root-fd.patch` | `opendir` and `fopen_with_env` returned failure without writing the out-parameter, leaving stale RPC-buffer contents (zero on a session's first request). The ADSP closes the handle unconditionally, so a failed open became `close(0)` — fd 0 is the session root — and every later open walked into freed memory. Failure paths write an invalid handle, and the closers refuse fd 0. |
+| `0007-hexagonrpcd-serve-factory_data-to-the-sensor-PD.patch` | The sensor process reads its per-device factory calibration from `/mnt/vendor/persist/sensors/registry/factory_data` (proximity, ambient light and pressure, written at the factory). The served tree had no mapping for it, so the sensors came up uncalibrated. It is mapped beside the registry entries. |
 
 ## On the phones
 
-`image/recipes/hexagonrpcd` builds upstream `da7a374` with the patches. A
-phone whose sensors live on the ADSP turns on `hexagonrpcd.service` from its
-boot image's tail. Before each start, `hexagonrpcd-stock-sensors.service`
-runs `stock-sensors`, which copies what the ADSP reads from the phone's own
-partitions, read-only, into `/run/hexagonrpcd`, the folder hexagonrpcd
-serves: the booted slot's vendor (`etc/sensors/config`,
-`etc/sensors/sns_reg_config`) and odm (`etc/sensors/config` or
-`etc/sensor/config`, where the phone has one) inside super, and persist (`sensors/registry/registry`), read where
-it is already mounted, as under the fingerprint secure storage. The files
-are the phone's own and never enter this repo. The ADSP reads them only when
-it starts.
+`image/recipes/hexagonrpcd` builds upstream `da7a374` with the patches and
+`sscregistrygen` from its `tools/`. A phone whose sensors live on the ADSP
+turns on `hexagonrpcd.service` from its boot image's tail. Before each start,
+`hexagonrpcd-stock-sensors.service` runs `stock-sensors`, which copies what
+the ADSP reads from the phone's own partitions, read-only, into
+`/run/hexagonrpcd`, the folder hexagonrpcd serves: the booted slot's vendor
+(`etc/sensors/config`, `etc/sensors/sns_reg_config`) and odm
+(`etc/sensors/config` or `etc/sensor/config`, where the phone has one)
+inside super, and persist (`sensors/registry/registry` and
+`sensors/registry/factory_data`, where it has one), read where it is already
+mounted, as under the fingerprint secure storage. The files are the phone's
+own and never enter this repo. The ADSP reads them only when it starts.
+
+The tail can say more about the phone, under `hexagonrpcd/`:
+
+- `registry.conf` with `platform=` and `soc_id=` makes `stock-sensors`
+  generate the registry from the vendor's sensor JSONs with
+  `sscregistrygen` instead of copying persist's. A phone whose sensor process
+  compiles the JSONs itself must not be served persist's registry: it
+  asserts in `SNS_REG_INIT`. Other phones keep the copy.
+- `socinfo/` holds the platform attributes the ADSP expects beyond the
+  kernel's `soc_id` and `revision`, which `stock-sensors` writes from
+  `/sys/devices/soc0`; the tail's files are laid over them.
+
+`sscregistrygen` links `json-c`, so the package depends on it.
 
 ## License
 
