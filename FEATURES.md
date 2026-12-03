@@ -460,7 +460,7 @@ last.
 | Boot | partial | 2026-12-02, 7.3.0+, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`. Tried with the root on `system_b` in super; the shared image on `userdata` is untested |
 | Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
 | Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
-| Wake from screen off | ? | | |
+| Wake from screen off | works | 2026-12-03, 7.3.0+, user | Power key |
 | GPU | works | 2026-12-02, 7.3.0+, user | Adreno 740 with the image's mesa-denial; linux-firmware's microcode, the zap shader from `modem_b` |
 | Touch | works | 2026-12-03, perpetua 3b15d65f3c04, user | Goodix GT9916 |
 | Keys | works | 2026-12-02, 7.3.0+, user | |

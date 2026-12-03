@@ -56,7 +56,9 @@ before rebooting.
 - Linux does not start: slot B is not marked successful until it is, so
   after the bootloader's tries run out it starts Android on slot A. To try
   slot B again, `fastboot --set-active=b` from the bootloader. Never set the
-  slot from Linux.
+  slot from Linux. With the root on `userdata`, Android on slot A cannot
+  mount its data there and asks, from its recovery, to wipe it: decline,
+  or the Linux root goes with it.
 - The kernel starts but the root does not: the shared rescue serves fastboot
   and SSH at 10.77.71.2. A volume key held from the bootloader's logo until
   the install screen stops there on purpose.
