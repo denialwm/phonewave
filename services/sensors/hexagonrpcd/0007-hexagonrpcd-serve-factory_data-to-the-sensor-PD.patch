@@ -1,0 +1,72 @@
+From e7f0a8c7f4dbdbe6fda00d983533bf02371cdaae Mon Sep 17 00:00:00 2001
+From: Bronson <bronsonmathews@gmail.com>
+Date: Thu, 3 Dec 2026 17:40:33 +1030
+Subject: [PATCH] hexagonrpcd: serve factory_data to the sensor PD
+
+The sensor process reads its per-device factory calibration from
+/mnt/vendor/persist/sensors/registry/factory_data (proximity, ambient
+light and pressure calibration written at the factory). The served
+tree had no mapping for it, so every request failed and the sensors
+came up uncalibrated. Map it alongside the registry entries; the
+operator stages the directory from the phone's own persist partition.
+---
+ hexagonrpcd/rpcd_builder.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index dd16e4e..95afa15 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -32,6 +32,7 @@
+ #define ODM_SENSORS_CONFIG	"/odm/sensors/config/"
+ #define SENSORS_CONFIG		"/sensors/config/"
+ #define SENSORS_REGISTRY	"/sensors/registry/"
++#define SENSORS_FACTORY_DATA	"/sensors/registry/factory_data"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
+ #define SYSFS_SOCINFO		"/socinfo/"
+ 
+@@ -113,7 +114,8 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
+  */
+ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ {
+-	char *acdbdata, *dsp_libs, *odm_sensor_cfg, *odm_sns_cfg, *sns_cfg, *sns_reg, *sns_reg_config, *socinfo;
++	char *acdbdata, *dsp_libs, *odm_sensor_cfg, *odm_sns_cfg, *sns_cfg,
++	     *sns_reg, *sns_reg_config, *factory_data, *socinfo;
+ 	size_t n_prefix;
+ 	struct hexagonfs_dirent *persist_dir, *vendor_dir;
+ 
+@@ -125,6 +127,7 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	sns_cfg = malloc(n_prefix + strlen(SENSORS_CONFIG) + 1);
+ 	sns_reg = malloc(n_prefix + strlen(SENSORS_REGISTRY) + 1);
+ 	sns_reg_config = malloc(n_prefix + strlen(SNS_REG_CONFIG) + 1);
++	factory_data = malloc(n_prefix + strlen(SENSORS_FACTORY_DATA) + 1);
+ 	socinfo = malloc(n_prefix + strlen(SYSFS_SOCINFO) + 1);
+ 
+ 	dsp_libs = malloc(n_prefix + strlen(DSP_LIBS) + strlen(dsp) + 1);
+@@ -159,6 +162,11 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 		strcat(sns_reg_config, SNS_REG_CONFIG);
+ 	}
+ 
++	if (factory_data != NULL) {
++		strcpy(factory_data, prefix);
++		strcat(factory_data, SENSORS_FACTORY_DATA);
++	}
++
+ 	if (socinfo != NULL) {
+ 		strcpy(socinfo, prefix);
+ 		strcat(socinfo, SYSFS_SOCINFO);
+@@ -176,8 +184,9 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	 */
+ 	persist_dir = hfs_mkdir("persist", 1,
+ 				hfs_mkdir("sensors", 1,
+-					hfs_mkdir("registry", 1,
+-						hfs_map("registry", sns_reg)
++					hfs_mkdir("registry", 2,
++						hfs_map("registry", sns_reg),
++						hfs_map("factory_data", factory_data)
+ 					)
+ 				)
+ 		      );
+-- 
+2.56.1
+
