@@ -119,12 +119,12 @@ bring-up.
 ## Sensors
 
 The LSM6DSR accelerometer and gyroscope, TCS3701 ambient light and
-proximity, and MMC56X3X magnetometer run on the ADSP's sensor process,
-served by the shared `hexagonrpcd`. The tail turns the service on, asks
-for the registry to be generated from the vendor's sensor JSONs, carries
-the ADSP's platform attributes, and names the screen's top axis for
-steinerd. steinerd serves `org.steinerd.Sensors1`; Denial takes rotation
-and brightness from it. See `devices/barbet/sensors/README.md`.
+proximity, MMC56X3X magnetometer and ICP101XX pressure sensor run on the
+ADSP's sensor process, served by the shared `hexagonrpcd`. The tail turns
+the service on, asks for the registry to be generated from the vendor's
+sensor JSONs, carries the ADSP's platform attributes, and names the screen's
+top axis for steinerd. steinerd serves `org.steinerd.Sensors1`; Denial takes
+rotation and brightness from it. See `devices/barbet/sensors/README.md`.
 
 ## Bluetooth
 

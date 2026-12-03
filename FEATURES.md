@@ -402,8 +402,8 @@ last.
 | Camera | not started | | |
 | Video decode | ? | | |
 | Rotation | works | 2026-11-30, 7.3.0+, user | steinerd through the ADSP; portrait, both landscape directions and back, with the tail's `steinerd/top` `-x` |
-| Light and proximity | works | 2026-11-30, 7.3.0+, user, probe | TCS3701 through the ADSP; automatic brightness follows the light (user), proximity answers (probe) |
-| Compass and gyroscope | works | 2026-11-30, 7.3.0+, probe | MMC56X3X magnetometer and LSM6DSR gyroscope through the ADSP; heading not calibrated against a real compass |
+| Light and proximity | works | 2026-12-03, 7.3.0+, user, probe | TCS3701 through the shared `hexagonrpcd`; automatic brightness follows the light (user), proximity answers (probe) |
+| Compass and gyroscope | works | 2026-12-03, 7.3.0+, probe | MMC56X3X magnetometer, LSM6DSR gyroscope and ICP101XX pressure through the shared `hexagonrpcd`; heading not calibrated against a real compass |
 | Fingerprint | not started | | |
 | Suspend | works | 2026-11-21, perpetua 328f3b32e09b, probe | s2idle, one RTC-wake cycle; power savings unmeasured. Userspace has no idle policy yet |
 | Cooling | ? | | |

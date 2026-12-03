@@ -36,11 +36,12 @@ steinerctl list                      # what the sensor core offers
 busctl get-property org.steinerd /org/steinerd org.steinerd.Sensors1 Orientation
 ```
 
-Verified on the device (2026-11-30, kernel 7.3.0+): portrait, both landscape
-directions and the return to portrait rotate the screen correctly with the
-rotation lock off; automatic brightness follows the ambient light;
-accelerometer, gyroscope, magnetometer (ASH_CAL), proximity and ambient light
-all stream.
+Verified on the device (2026-12-03, kernel 7.3.0+) with the shared
+`hexagonrpcd`: accelerometer, gyroscope, magnetometer, proximity, ambient
+light and pressure all stream, and automatic brightness follows the light.
+Screen rotation was verified on 2026-11-30 and uses the same steinerd service.
+After the ADSP restarts, the core takes about a minute before it lists the
+physical sensors.
 
 ## Known limitations
 
@@ -48,6 +49,3 @@ all stream.
   the identity matrix, which matches this device.
 - Compass is a fused virtual sensor; it needs a magnetometer calibration pass
   before its heading is usable.
-- The pressure sensor (ICP101XX) does not appear in the sensor list yet; its
-  config JSON is served, so it is a steinerd sensor-type gap, not a serving
-  one.
