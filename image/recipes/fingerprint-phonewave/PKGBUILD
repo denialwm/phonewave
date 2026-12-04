@@ -147,6 +147,12 @@ build() {
     "$_src/g6/g6-worker.c" -o "$out/g6-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     "$_src/uff/uff-touch-contact.c" -o "$out/touch"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    "$_src/uff/uff-idle-contact.c" -o "$out/idle"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
+    -I"$_src/fpc/include" \
+    "$_src"/fpc/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates}.c \
+    -o "$out/fpc-worker"
 
   cargo build --release --locked --target "$TARGET" \
     --manifest-path "$_src/uff/helper/Cargo.toml" --target-dir "$srcdir/helper-target"
@@ -200,7 +206,8 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/presentation uff/touch \
-    uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/trusty-gatekeeper-worker -t "$lib"
+    uff/idle uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/trusty-gatekeeper-worker \
+    fpc/fpc-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,run-goodix-persist.mount,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
