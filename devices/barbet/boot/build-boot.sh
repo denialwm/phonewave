@@ -46,13 +46,17 @@ VENDOR_FW=$V/firmware/tail
 FW=$T/device/firmware
 ADSP=$FW/qcom/sm7250/google/barbet/adsp
 ATH=$FW/ath10k/WCN3990/hw1.0
-mkdir -p "$ADSP" "$ATH/barbet" "$FW/qca"
+FPC=$FW/qcom/sm7250/google/barbet
+mkdir -p "$ADSP" "$ATH/barbet" "$FW/qca" "$FPC"
 install -m644 "$VENDOR_FW/adsp.mdt" "$VENDOR_FW"/adsp.b* "$ADSP/"
 # tqftpserv scans every remoteproc's firmware folder, so the WLAN firmware
 # the modem asks for is found beside the ADSP's files.
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.mbn"
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.otaupdate"
 install -m644 "$VENDOR_FW/bdwlan-barbet.bin" "$ADSP/bdwlan.bin"
+# The FPC1020's trusted application, which the fingerprint driver loads at
+# runtime and the helper reads from the same file in the tail.
+install -m644 "$VENDOR_FW/fpctzappfingerprint.mbn" "$FPC/fpctzappfingerprint.mbn"
 # The RT5514P requests its DSP blobs by bare name.
 install -m644 "$VENDOR_FW"/rt5514p_dsp_fw*.bin "$FW/"
 # The WCN3990 patch and NVM.
