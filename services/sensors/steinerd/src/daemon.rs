@@ -289,9 +289,12 @@ impl State {
                     sensor.on = false;
                 }
             }
-            if source == Source::Proximity && !sensor.on {
-                // Nothing reads it any more: the next claim starts far.
-                self.props.near = false;
+            // Nothing reads a stopped sensor: the next claim starts without
+            // the last one's reading.
+            match source {
+                Source::Proximity if !sensor.on => self.props.near = false,
+                Source::Light if !sensor.on => self.props.light = -1.0,
+                _ => {}
             }
         }
     }

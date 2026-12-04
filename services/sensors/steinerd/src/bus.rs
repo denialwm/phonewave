@@ -82,6 +82,7 @@ pub struct Props {
     pub has_orientation: bool,
     pub orientation: Orientation,
     pub has_light: bool,
+    /// Lux; -1 before the first reading since the sensor started.
     pub light: f64,
     pub has_proximity: bool,
     pub near: bool,
@@ -104,7 +105,7 @@ impl Default for Props {
             has_orientation: false,
             orientation: Orientation::Undefined,
             has_light: false,
-            light: 0.0,
+            light: -1.0,
             has_proximity: false,
             near: false,
             has_accel: false,
@@ -173,7 +174,7 @@ impl Sensors {
         self.props.has_light
     }
 
-    /// Ambient light in lux.
+    /// Ambient light in lux; -1 before the first reading.
     #[zbus(property)]
     fn light(&self) -> f64 {
         self.props.light
