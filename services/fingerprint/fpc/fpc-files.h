@@ -15,6 +15,7 @@
 #define FPC_FS_NAME 256      /* TZ_CM_MAX_NAME_LEN */
 #define FPC_FS_DATA 20000    /* TZ_CM_MAX_DATA_LEN */
 #define FPC_FS_MAX_FDS 16
+#define FPC_FS_LISTENER_ID 0xa
 
 /* Opcodes from Qualcomm's minkipc listeners/libfsservice/fs/fs_msg.h. */
 #define FS_OPEN		0x202
