@@ -129,7 +129,12 @@ static int resident_client(int argc,char **argv,FILE *records)
         if (worker_stopping && !cancelled) {shutdown(fd,SHUT_WR);cancelled=true;deadline=milliseconds()+15000;}
         if (milliseconds()>=deadline) break;
         struct pollfd p[2]={{.fd=fd,.events=POLLIN},{.fd=cancelled || !interactive?-1:STDIN_FILENO,.events=POLLIN}};
-        int ready=poll(p,2,100);
+        int timeout=-1;
+        if (deadline!=INT64_MAX) {
+            int64_t left=deadline-milliseconds();
+            timeout=left>0?(left>1000?1000:(int)left):0;
+        }
+        int ready=poll(p,2,timeout);
         if (ready<0 && errno==EINTR) continue;
         if (ready<0 || p[0].revents&(POLLERR|POLLNVAL)) break;
         if (p[0].revents&(POLLIN|POLLHUP)) {

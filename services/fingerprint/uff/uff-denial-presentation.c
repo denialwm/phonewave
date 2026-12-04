@@ -210,7 +210,11 @@ static int control_command(const char *command, bool *finish_requested, bool *pr
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    signal(SIGINT, signal_stop); signal(SIGTERM, signal_stop); signal(SIGHUP, signal_stop);
+    struct sigaction sa = {.sa_handler = signal_stop};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) return 2;
     /* The root helper names the sensor's Denial profile and its lighting
@@ -271,7 +275,7 @@ int main(void) {
             {.fd = suspended ? -1 : inputs[1], .events = POLLIN},
             {.fd = STDIN_FILENO, .events = POLLIN},
         };
-        int count = poll(fds, 4, 100);
+        int count = poll(fds, 4, -1);
         if (count < 0 && errno != EINTR) { wl_display_cancel_read(display); goto fail; }
         if (count > 0 && (fds[0].revents & POLLIN)) {
             if (wl_display_read_events(display) < 0) goto fail;
