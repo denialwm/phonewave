@@ -20,6 +20,9 @@
 #define FPC_AUTH_GROUP 941004u
 #define FPC_AUTH_TOKEN_SIZE 69u
 
+/* The including worker defines this. */
+extern volatile sig_atomic_t worker_stopping;
+
 static int fpc_authorization_available(void)
 {
 	struct stat parent, socket_node;
