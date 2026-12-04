@@ -334,6 +334,7 @@ void fpc_files_stop(struct fpc_files *f)
 
 	if (f->fd < 0)
 		return;
+	*f->stop = 1;
 	pthread_join(f->thread, NULL);
 	close(f->fd);
 	f->fd = -1;
