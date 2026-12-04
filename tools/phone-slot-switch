@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Switch a Qualcomm phone's active slot from the running system, safely.
+
+    phone-slot-switch TARGET            show the slots, save the running one
+    phone-slot-switch TARGET a|b        switch, after phone-slot-check
+        --dry-run   plan and show, write nothing
+        --yes       do not ask
+        --reboot    reboot once the switch is written and read back
+    phone-slot-switch TARGET --restore DIR   write back tables saved before
+
+TARGET is "adb" or "adb:SERIAL" for rooted Android (su), or the SSH host of
+a Linux phone. Where fastboot has set_active, fastboot is simpler; this is
+for phones without it, such as Nubia's NX809J.
+
+The bootloader marks the active slot by the attributes of every _a/_b
+entry and, on many phones, by which member of each pair carries which type
+GUID. qbootctl moves only a fixed list of partitions; this tool moves every
+pair, in both copies of every table, and reads the result back before it
+says done. Each slot's type layout comes from a table that booted: every
+run saves the running slot's table when it agrees with itself, so the tool
+switches only to a slot this phone has run under it (or whose layout comes
+with --layout). If the target slot then fails to boot, the bootloader's own
+fallback moves only the attributes, and a phone whose fastboot cannot write
+stops there: phone-edl writes the saved tables back.
+
+State, per phone: ~/.local/share/phonewave/slots/<GUID of boot_a's disk>/
+  layout-a.json, layout-b.json   the types of each pair with that slot active
+  tables-a/, tables-b/           the last table seen while that slot ran
+  before-switch/                 the tables before the last switch
+"""
+import argparse
+import base64
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import gptslots as g  # noqa: E402
+
+sys.stdout.reconfigure(line_buffering=True)
+
+PRELUDE = r"""
+set -eu
+dev() { if [ -e /dev/block/$1 ]; then echo /dev/block/$1; else echo /dev/$1; fi; }
+"""
+
+READ = PRELUDE + r"""
+running=
+for f in /proc/bootconfig /proc/cmdline; do
+  [ -r $f ] || continue
+  s=$(grep -o 'androidboot.slot_suffix[ ="]*_[ab]' $f | head -n1 | sed 's/.*_//')
+  [ -n "$s" ] && { running=$s; break; }
+done
+[ -n "$running" ] || running=$(getprop ro.boot.slot_suffix 2>/dev/null | tr -d _ || true)
+echo "running $running"
+sync
+for d in /sys/block/sd*; do
+  n=${d##*/}; p=$(dev $n)
+  # Divide, never multiply: Android's mksh counts in 32 bits.
+  ss=$(cat $d/queue/logical_block_size); total=$(( $(cat $d/size) / (ss / 512) ))
+  blockdev --flushbufs $p 2>/dev/null || true
+  # The protective MBR, the header and 128 entries; at the end the backup
+  # entries and header.
+  if [ "$ss" = 4096 ]; then head=6; tail=5; else head=34; tail=33; fi
+  echo "disk $n $ss"
+  echo main; dd if=$p bs=$ss count=$head 2>/dev/null | base64
+  echo backup; dd if=$p bs=$ss skip=$(( total - tail )) count=$tail 2>/dev/null | base64
+  echo end
+done
+"""
+
+
+class Phone:
+    def __init__(self, target):
+        if target == "adb" or target.startswith("adb:"):
+            serial = target[4:]
+            self.cmd = ["adb"] + (["-s", serial] if serial else []) + ["shell", "su -c 'sh -s'"]
+        else:
+            self.cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target,
+                        'if [ "$(id -u)" = 0 ]; then sh -s; else sudo -n sh -s; fi']
+
+    @staticmethod
+    def reboot_cmd(target):
+        if target == "adb" or target.startswith("adb:"):
+            return ["adb"] + (["-s", target[4:]] if target[4:] else []) + ["reboot"]
+        return [os.path.join(HERE, "phone-reboot"), target, "--reboot"]
+
+    def run(self, script):
+        p = subprocess.run(self.cmd, input=script.encode(), capture_output=True)
+        if p.returncode:
+            sys.exit(f"phone: {p.stderr.decode(errors='replace').strip()}")
+        return p.stdout.decode(errors="replace")
+
+    def read(self):
+        running, disks, cur, part = None, [], None, None
+        for line in self.run(READ).splitlines():
+            line = line.strip()
+            words = line.split()
+            if words[:1] == ["running"]:
+                running = words[1] if len(words) > 1 else None
+            elif words[:1] == ["disk"]:
+                cur = {"name": words[1], "ss": int(words[2]), "main": [], "backup": []}
+            elif line in ("main", "backup"):
+                part = line
+            elif line == "end":
+                disks.append(cur)
+                cur = part = None
+            elif cur is not None and part:
+                cur[part].append(line)
+        parsed = []
+        for d in disks:
+            main = base64.b64decode("".join(d["main"]))
+            backup = base64.b64decode("".join(d["backup"]))
+            if b"EFI PART" not in main[:2 * d["ss"]]:
+                continue
+            try:
+                parsed.append(g.parse_disk(d["name"], d["ss"], main, backup))
+            except g.TableError as e:
+                sys.exit(str(e))
+        if not parsed:
+            sys.exit("no partition tables read")
+        return running, g.Tables(parsed)
+
+    def write(self, regions):
+        """regions: [(disk, lba, bytes)], staged first, then written in one
+        call, then the block caches dropped."""
+        script = PRELUDE + "t=$(mktemp -d)\ntrap 'rm -rf $t' EXIT\n"
+        for i, (d, lba, data) in enumerate(regions):
+            script += (f"base64 -d > $t/{i} <<'EOF'\n{base64.b64encode(data).decode()}\nEOF\n"
+                       f"[ $(wc -c < $t/{i}) = {len(data)} ]\n")
+        for i, (d, lba, data) in enumerate(regions):
+            script += (f"dd if=$t/{i} of=$(dev {d.key}) bs={d.sector} seek={lba} "
+                       f"count={len(data) // d.sector} conv=notrunc,fsync 2>/dev/null\n")
+        script += ("sync\nfor d in /sys/block/sd*; do "
+                   "blockdev --flushbufs $(dev ${d##*/}) 2>/dev/null || true; done\necho written\n")
+        if "written" not in self.run(script):
+            sys.exit("the write did not finish: read the tables before anything else")
+
+
+def early_chain_differs(phone, tables):
+    """Pairs whose members sit on different disks (xbl and its companions)
+    are chosen by the UFS boot LUN, which this tool does not move: they
+    must hold the same bytes."""
+    names = [(a.name, b.name) for _, (da, a), (db, b) in tables.pairs() if da is not db]
+    if not names:
+        return []
+    script = PRELUDE + "for n in " + " ".join(f"{a} {b}" for a, b in names) + r"""; do
+  for dir in /dev/block/by-name /dev/disk/by-partlabel; do [ -e $dir/$n ] && break; done
+  echo "$n $(sha256sum < $dir/$n | cut -c1-64)"
+done
+"""
+    sums = dict(line.split() for line in phone.run(script).splitlines() if line.strip())
+    return [f"{a} and {b} differ" for a, b in names if sums.get(a) != sums.get(b)]
+
+
+def boot_state(tables, slot):
+    return g.describe(g.slot_byte(tables.by_name[f"boot_{slot}"][1].attr))
+
+
+def confirm(args, question, answer):
+    if args.yes:
+        return
+    if not sys.stdin.isatty():
+        sys.exit("not a terminal: pass --yes to write")
+    if input(f"{question} type {answer}: ").strip() != answer:
+        sys.exit("nothing written")
+
+
+def restore(phone, tables, path, args):
+    try:
+        regions = g.restore_regions(tables.disks, path)
+    except (g.TableError, OSError) as e:
+        sys.exit(f"cannot restore {path}: {e}")
+    if not regions:
+        print("the phone already has these tables")
+        return
+    confirm(args, f"write {len(regions) // 2} saved table(s) back?", "yes")
+    phone.write(regions)
+    _, after = phone.read()
+    left = g.restore_regions(after.disks, path)
+    if left:
+        sys.exit(f"read back differs from {path} on " + ", ".join(sorted({d.key for d, _, _ in left})))
+    print(f"restored and read back: {len(regions) // 2} table(s) from {path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1])
+    ap.add_argument("target")
+    ap.add_argument("slot", nargs="?", choices=["a", "b"])
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--reboot", action="store_true")
+    ap.add_argument("--layout")
+    ap.add_argument("--restore", metavar="DIR")
+    args = ap.parse_args()
+    phone = Phone(args.target)
+
+    running, tables = phone.read()
+    if running not in ("a", "b"):
+        sys.exit("cannot tell which slot is running")
+    udir = g.unit_dir(tables)
+    print(f"running slot {running}; boot_a {boot_state(tables, 'a')}; "
+          f"boot_b {boot_state(tables, 'b')}")
+    problems = g.remember(tables, running)
+    if problems:
+        print(f"the table does not agree with the running slot {running}:")
+        for p in problems[:20]:
+            print("  " + p)
+        if not args.restore:
+            sys.exit("nothing written")
+    else:
+        print(f"slot {running}'s table agrees with itself; saved in {udir}")
+
+    if args.restore:
+        restore(phone, tables, args.restore, args)
+        return
+    if not args.slot:
+        for s in "ab":
+            have = os.path.exists(os.path.join(udir, f"layout-{s}.json"))
+            print(f"slot {s} layout: {'saved' if have else 'none yet'}")
+        return
+    if args.slot == running:
+        print(f"slot {args.slot} is running; nothing to do")
+        return
+
+    lpath = args.layout or os.path.join(udir, f"layout-{args.slot}.json")
+    if not os.path.exists(lpath):
+        sys.exit(f"no layout of slot {args.slot} for this phone ({lpath}): it is saved "
+                 f"when this tool runs while slot {args.slot} runs, or given with --layout")
+    layout = g.load_layout(lpath)
+
+    print("phone-slot-check:")
+    if subprocess.run([os.path.join(HERE, "phone-slot-check"), args.target]).returncode:
+        sys.exit("phone-slot-check failed; nothing written")
+    differs = early_chain_differs(phone, tables)
+    if differs:
+        sys.exit("the boot LUN's images differ between the slots, and this tool does "
+                 "not move the boot LUN: " + "; ".join(differs))
+
+    new, changes = tables.plan(args.slot, layout)
+    swaps = sum(1 for c in changes if c[1] != c[2])
+    print(f"plan: slot {args.slot} active; {len(changes)} entries change on "
+          f"{len(new)} table(s), {swaps} of them swap type")
+    for name, _, _, old, nb in changes:
+        if name.startswith("boot_"):
+            print(f"  {name}: {old} -> {nb}")
+    left = g.with_entries(tables, new).problems(args.slot, layout)
+    if left:
+        sys.exit("the plan does not agree with itself: " + "; ".join(left[:5]))
+    if args.dry_run:
+        print("dry run: nothing written")
+        return
+    confirm(args, f"make slot {args.slot} active?", args.slot)
+
+    before = os.path.join(udir, "before-switch")
+    g.save_tables(tables.disks, before)
+    regions = [(d, lba, data) for d in tables.disks if d.key in new
+               for lba, data in g.writes_for(d, new[d.key])]
+    phone.write(regions)
+    _, after = phone.read()
+    bad = g.verify(after, new, args.slot, layout)
+    if bad:
+        print("READ BACK DIFFERS: " + "; ".join(bad[:5]))
+        print(f"writing back the tables from before the switch ({before})")
+        args.yes = True
+        restore(phone, after, before, args)
+        sys.exit("switch not done")
+    print(f"written and read back: slot {args.slot} active in both copies of "
+          f"{len(new)} table(s); boot_{args.slot} {boot_state(after, args.slot)}")
+    print(f"to undo before rebooting: phone-slot-switch {args.target} --restore {before}")
+    print("the first boot may show the boot logo twice: the bootloader moves the "
+          "UFS boot LUN to the new slot and resets once")
+    reboot = phone.reboot_cmd(args.target)
+    if args.reboot:
+        subprocess.run(reboot)
+    else:
+        print("reboot when ready: " + " ".join(reboot))
+
+
+if __name__ == "__main__":
+    main()

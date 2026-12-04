@@ -5,7 +5,9 @@
 # the sysroot first. -B names usr/lib, not the lib symlink: ld maps the
 # absolute paths in glibc's linker scripts into the sysroot only for scripts
 # it found under the sysroot's real path.
-# PHONEWAVE_SYSROOT names another copy, as on the package builder.
+# PHONEWAVE_SYSROOT names another copy, as on the package builder. Both are
+# pacman roots kept by denial/tools/alarm-sysroot: image/pack and
+# denial-builder bring them to the live repositories before they build.
 sysroot=${PHONEWAVE_SYSROOT:-/mnt/development/denial-os/cross/alarm-sysroot}
 export TARGET=aarch64-unknown-linux-gnu
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc

@@ -22,7 +22,9 @@ authorized_keys, which init_boot also carries, and sudoers.
 
 Packaging a kernel release N: `boot/build-boot.sh N [--name NAME]` builds it
 through linux-perpetua-build unless the release exists, and writes the
-vault's boot/boot-NAME.img. The ADSP firmware is not in the tail: it comes
+vault's boot/boot-NAME.img. The tail carries the stylus charger's firmware,
+`wireless_pen/25978/mt5806_firmware.bin`, taken from the stock odm
+partition's `/firmware/`. The ADSP firmware is not in the tail: it comes
 from the tablet's own modem partition (`image/stock-firmware`).
 
 ## Partitions
@@ -103,6 +105,12 @@ hall. The tail turns on `hexagonrpcd.service` (services/sensors/hexagonrpcd),
 which serves the ADSP its configuration from the stock `vendor_b`, `odm_b`
 and persist. The tablet's own sensors are described in odm's
 `etc/sensor/config`; with vendor's alone the core finds none.
+
+The Stylo Pro is an OPP stylus: the touch controller's timing block reaches
+it over Bluetooth, and its pressure and barrel button come back that way.
+The tail turns on `stylus-link.service` (services/radio/stylus-link), which
+passes them; accessory-pair pairs the pen when it docks on the MT5806
+charger.
 The sensor core's x axis points to the screen's top edge, the long one
 with the camera's side up in landscape as the panel scans out: the tail's
 `steinerd/top` says `+x`.

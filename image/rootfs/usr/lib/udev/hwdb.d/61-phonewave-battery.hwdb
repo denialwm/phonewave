@@ -1,0 +1,8 @@
+# UPower offers a charge limit only for a battery its hardware database
+# names, and upstream names batteries by the PC's DMI string. A phone has no
+# DMI, so its match string ends after the model name. Every phone battery
+# whose driver keeps charge thresholds gets UPower's default limit; the user
+# turns it on and changes it in Settings.
+
+battery:*:*:
+ CHARGE_LIMIT=75,80

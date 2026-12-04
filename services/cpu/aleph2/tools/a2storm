@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Thirty-second bounded fork, yield, timer and affinity progress test."""
+from collections import Counter
+import ctypes
+import multiprocessing as mp
+import os
+import sys
+import time
+
+def hammer(kind, mask, index, counters, until):
+    os.sched_setaffinity(0, mask)
+    n = 0
+    while time.monotonic() < until:
+        if kind == "fork":
+            child = os.fork()
+            if child == 0:
+                os._exit(0)
+            _, status = os.waitpid(child, 0)
+            if status:
+                raise RuntimeError(f"child exit {status}")
+        elif kind == "yield":
+            for _ in range(32):
+                os.sched_yield()
+        elif kind == "timer":
+            time.sleep(0.0002 + n % 17 * 0.0001)
+        else:
+            sum(i * i for i in range(1024))
+        n += 1
+        counters[index * 8] = n
+
+if __name__ == "__main__":
+    duration = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+    cpus = sorted(os.sched_getaffinity(0))
+    masks = [cpus[:1], cpus[:2], cpus[-2:], cpus]
+    kinds = ["fork", "yield", "timer", "busy", "yield", "busy"] * 4
+    context = mp.get_context("fork")
+    counts = context.RawArray(ctypes.c_uint64, len(kinds) * 8)
+    start = time.monotonic()
+    until = start + duration
+    children = [context.Process(target=hammer, args=(k, masks[i % 4], i, counts, until))
+                for i, k in enumerate(kinds)]
+    for p in children:
+        p.start()
+    seen = [0] * len(kinds)
+    changed = [start] * len(kinds)
+    max_gap = 0.0
+    while time.monotonic() < until:
+        time.sleep(0.1)
+        now = time.monotonic()
+        for i in range(len(kinds)):
+            max_gap = max(max_gap, now - changed[i])
+            if counts[8*i] != seen[i]:
+                seen[i], changed[i] = counts[8*i], now
+    deadline = time.monotonic() + 3
+    for p in children:
+        p.join(max(0, deadline - time.monotonic()))
+    for p in children:
+        if p.is_alive():
+            p.kill()
+            p.join()
+    totals = Counter()
+    for i, k in enumerate(kinds):
+        totals[k] += counts[8*i]
+    print(dict(totals), f"worst_observed_progress_gap_s={max_gap:.3f}")
+    sys.exit(int(any(p.exitcode != 0 for p in children) or min(seen) == 0 or max_gap >= 3))

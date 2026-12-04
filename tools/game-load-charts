@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Charts for a video from two phone-game-load runs: stock Android against
+Denial OS, the same game and scene on one phone.
+
+    game-load-charts ANDROID_RAW DENIAL_RAW OUT_DIR
+
+Writes 1920x1080 PNGs on a dark background, one per chart, and the data of
+each chart as CSV beside them, so an editor can animate the same series.
+Clocks come from each policy's time in state each second when the run has it
+(phone-game-load records it since 2026-12-01); older runs fall back to one
+sample a second, and the charts say so.
+"""
+import csv
+import os
+import statistics
+import sys
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
+
+# Dark surface and the categorical blue and orange stepped for it (checked
+# for colour-blind separation and contrast on this surface).
+SURFACE, INK, INK2, MUTED, GRID = "#1a1a19", "#f0efec", "#c3c2b7", "#8a8984", "#33332f"
+ANDROID, DENIAL = "#3987e5", "#d95926"
+NAMES = ("Android (stock)", "Denial OS")
+COLORS = (ANDROID, DENIAL)
+
+plt.rcParams.update({
+    "font.family": ["Noto Sans", "DejaVu Sans"],
+    "font.size": 22,
+    "figure.facecolor": SURFACE,
+    "axes.facecolor": SURFACE,
+    "savefig.facecolor": SURFACE,
+    "axes.edgecolor": MUTED,
+    "axes.labelcolor": INK2,
+    "axes.titlesize": 26,
+    "axes.titlecolor": INK2,
+    "axes.titlelocation": "left",
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "grid.color": GRID,
+    "grid.linewidth": 1.2,
+    "xtick.color": INK2,
+    "ytick.color": INK2,
+    "legend.frameon": False,
+    "legend.labelcolor": INK,
+    "lines.linewidth": 3,
+    "lines.solid_capstyle": "round",
+})
+
+
+# ---------------------------------------------------------------- parsing
+
+def parse(path):
+    r = {"meta": {}, "policies": [], "t": {}, "s": [], "pw": [], "gl": [], "th": [], "tz": [],
+         "f": set(), "dump": 0, "dp": {}, "dd": {}, "seq": {}, "vb": {}, "tx": [], "cs": [], "ts": {}, "gt": {}, "sw": ({}, {}), "cpu": ({}, {})}
+    for line in open(path, errors="replace"):
+        w = line.split()
+        if not w or not w[0].startswith("@"):
+            continue
+        k = w[0]
+        if k == "@meta":
+            r["meta"][w[1]] = " ".join(w[2:])
+        elif k == "@policy":
+            r["policies"].append((w[1], int(w[2]), [int(c) for c in w[4:]]))
+        elif k == "@t":
+            r["t"][int(w[1])] = float(w[3])
+        elif k == "@s":
+            r["s"].append([float(x) for x in w[1:]])
+        elif k == "@pw" and len(w) >= 4:
+            r["pw"].append([float(x) for x in w[1:]])
+        elif k == "@gl":
+            r["gl"].append((float(w[1]), int(w[2]), int(w[3])))
+        elif k == "@tz":
+            r["tz"].append(w[1])
+        elif k == "@th":
+            r["th"].append(w[1:])
+        elif k == "@f" and len(w) == 4:
+            r["f"].add((r["dump"],) + tuple(int(x) for x in w[1:]))
+        elif k == "@mark":
+            r["dump"] += 1
+        elif k == "@dp" and len(w) == 4 and w[1].startswith("flips-"):
+            # Kernel page flips: key by time, since a stopped vblank counter
+            # repeats one sequence; keep the sequence to count held refreshes.
+            r["dp"].setdefault(w[1], {})[int(w[3])] = int(w[3])
+            r["seq"].setdefault(w[1], []).append((int(w[3]), int(w[2])))
+        elif k == "@dp" and len(w) == 4:
+            r["dp"].setdefault(w[1], {})[int(w[2])] = int(w[3])
+        elif k == "@vb" and len(w) == 4:
+            r["vb"].setdefault(w[1], []).append(int(w[3]))
+        elif k == "@tx" and len(w) == 2:
+            r["tx"].append(int(w[1]))
+        elif k == "@dd" and len(w) == 3:
+            r["dd"].setdefault(w[1], set()).add(int(w[2]))
+        elif k == "@cpu":
+            r["cpu"][int(w[1])][w[2]] = [int(x) for x in w[3:]]
+        elif k == "@cs":
+            r["cs"].append((float(w[1]), {c: (int(b), int(t)) for c, b, t in (x.split(":") for x in w[2:])}))
+        elif k == "@ts":
+            r["ts"].setdefault(w[2], []).append((float(w[1]), {int(f): int(t) for f, t in (x.split(":") for x in w[3:])}))
+        elif k == "@gt" and len(w) >= 5:
+            r["gt"].setdefault(float(w[1]), {})[int(w[2])] = int(w[4])
+        elif k == "@sw" and len(w) == 6:
+            r["sw"][int(w[1])][w[2]] = int(w[5])
+    if 0 not in r["t"]:
+        sys.exit(f"{path}: no complete window")
+    return r
+
+
+def presents(r):
+    if r["dp"]:
+        task = max(r["dp"], key=lambda t: len(r["dp"][t]))
+        return sorted(r["dp"][task].values())
+    valid = [f for f in r["f"] if 0 < f[2] < 9e18]
+    start = max((f[2] for f in valid if f[0] == 0), default=0)
+    return sorted({f[2] for f in valid if f[2] >= start})
+
+
+def held_refreshes(r):
+    """Refreshes that repeated a frame: the busiest CRTC's refreshes over the
+    window, less the new frames it showed (frame transfers where the driver
+    reports them, otherwise page flips). A gap with vblank off counts its
+    missed refreshes. None without refresh events."""
+    flips = max(r["seq"].values(), key=len, default=[])
+    if not r["vb"] or not (r["tx"] or flips):
+        return None
+    edges = sorted(max(r["vb"].values(), key=len))
+    gaps = [b - a for a, b in zip(edges, edges[1:])]
+    if not gaps:
+        return None
+    period = sorted(gaps)[len(gaps) // 2]
+    n = 1 + sum(max(1, round(g / period)) for g in gaps)
+    lo, hi = edges[0], edges[-1] + period
+    if r["tx"]:
+        return n - sum(1 for t in r["tx"] if lo < t <= hi)
+    return n - sum(1 for t, _ in flips if lo <= t < hi)
+
+
+def smooth(values, n):
+    out = []
+    for i in range(len(values)):
+        win = [v for v in values[max(0, i - n // 2):i + n // 2 + 1] if v is not None]
+        out.append(sum(win) / len(win) if win else None)
+    return out
+
+
+def mean(values):
+    values = [v for v in values if v is not None]
+    return sum(values) / len(values) if values else 0
+
+
+class Run:
+    def __init__(self, path):
+        r = self.r = parse(path)
+        m = r["meta"]
+        self.linux = m.get("platform") == "linux"
+        self.t0 = r["t"][0]
+        self.window = r["t"][1] - self.t0
+        self.hz = int(m.get("hz", "100"))
+        self.policies = r["policies"]
+        self.frames()
+        self.cpu()
+        self.gpu()
+        self.power()
+        self.heat()
+        self.memory()
+
+    def x(self, up):
+        return (up - self.t0) / 60
+
+    def frames(self):
+        v = presents(self.r)
+        self.frame_t, self.frame_ms = [], []
+        if len(v) < 3:
+            self.fps = self.low1 = self.late = self.p99 = 0
+            self.fps_t, self.fps_v = [], []
+            return
+        for a, b in zip(v, v[1:]):
+            self.frame_t.append((b - v[0]) / 60e9)
+            self.frame_ms.append((b - a) / 1e6)
+        s = sorted(self.frame_ms)
+        med = s[len(s) // 2]
+        worst = s[-max(1, len(s) // 100):]
+        self.fps = len(s) / ((v[-1] - v[0]) / 1e9)
+        self.low1 = 1000 / mean(worst)
+        self.p99 = s[int(0.99 * (len(s) - 1))]
+        held = held_refreshes(self.r)
+        self.late = held if held is not None else sum(1 for x in self.frame_ms if x > 1.5 * med)
+        counts = {}
+        for t in v:
+            counts[int((t - v[0]) / 1e9)] = counts.get(int((t - v[0]) / 1e9), 0) + 1
+        secs = sorted(counts)[:-1]
+        self.fps_t = [k / 60 for k in secs]
+        self.fps_v = [counts[k] for k in secs]
+
+    def cpu(self):
+        r = self.r
+        # Cores busy each second, whole phone and each policy.
+        self.cores_t, self.cores, self.cores_by = [], [], {p[0]: [] for p in self.policies}
+        for (u0, a), (u1, b) in zip(r["cs"], r["cs"][1:]):
+            self.cores_t.append(self.x(u1))
+            def busy(cpus):
+                tot = 0.0
+                for c in cpus:
+                    k = f"cpu{c}"
+                    db, dt = b[k][0] - a[k][0], b[k][1] - a[k][1]
+                    tot += db / dt if dt > 0 else 0
+                return tot
+            self.cores.append(busy(range(len(a))))
+            for name, _, cpus in self.policies:
+                self.cores_by[name].append(busy(cpus))
+        # The game's own CPU each second, from its threads' ticks.
+        self.game_t, self.game = [], []
+        stamps = sorted(r["gt"])
+        for u0, u1 in zip(stamps, stamps[1:]):
+            a, b = r["gt"][u0], r["gt"][u1]
+            d = sum(b[t] - a[t] for t in b if t in a and b[t] >= a[t])
+            self.game_t.append(self.x(u1))
+            self.game.append(d / self.hz / (u1 - u0))
+        # Clocks: true averages from time in state, else one sample a second.
+        self.clock_t, self.clock, self.residency = {}, {}, {}
+        self.true_clocks = bool(r["ts"])
+        for i, (name, mx, _) in enumerate(self.policies):
+            series = r["ts"].get(name, [])
+            if series:
+                ts, vs, total = [], [], {}
+                for (u0, a), (u1, b) in zip(series, series[1:]):
+                    d = {f: b[f] - a.get(f, 0) for f in b if b[f] > a.get(f, 0)}
+                    for f, t in d.items():
+                        total[f] = total.get(f, 0) + t
+                    if d:
+                        ts.append(self.x(u1))
+                        vs.append(sum(f * t for f, t in d.items()) / sum(d.values()) / 1000)
+                self.clock_t[name], self.clock[name], self.residency[name] = ts, vs, total
+            else:
+                self.clock_t[name] = [self.x(s[0]) for s in r["s"]]
+                self.clock[name] = [s[3 + 2 * i] / 1000 for s in r["s"]]
+        # The run's average from /proc/stat at its start and end.
+        c0, c1 = r["cpu"]
+        if "cpu" in c0 and "cpu" in c1:
+            d = [b - a for a, b in zip(c0["cpu"], c1["cpu"])]
+            total = sum(d[:8])
+            self.cores_avg = (total - d[3] - d[4]) / total * len([k for k in c0 if k != "cpu"])
+        else:
+            self.cores_avg = mean(self.cores)
+        self.game_avg = mean(self.game)
+
+    def gpu(self):
+        r, n = self.r, 3 + 2 * len(self.policies)
+        if self.linux:
+            sec = {}
+            # The devfreq monitor now and then logs a load over 100: not a reading.
+            for ts, f, load in r["gl"]:
+                if load <= 100:
+                    sec.setdefault(int(ts), []).append((f, load))
+            keys = sorted(sec)
+            self.gpu_t = [self.x(k) for k in keys]
+            self.gpu_mhz = [mean([f for f, _ in sec[k]]) / 1e6 for k in keys]
+            self.gpu_busy = [mean([l for _, l in sec[k]]) for k in keys]
+            if not keys:
+                # No devfreq trace in the run: the clock still comes from the
+                # sample each second, as the report reads it; busy stays unknown.
+                rows = [s for s in r["s"] if len(s) > n]
+                self.gpu_t = [self.x(s[0]) for s in rows]
+                self.gpu_mhz = [s[n] / 1e6 for s in rows]
+                self.gpu_busy = [None for _ in rows]
+        else:
+            rows = [s for s in r["s"] if len(s) > n + 2]
+            self.gpu_t = [self.x(s[0]) for s in rows]
+            self.gpu_busy = [100 * s[n] / s[n + 1] if s[n + 1] else None for s in rows]
+            self.gpu_mhz = [s[n + 2] / 1e6 for s in rows]
+
+    def power(self):
+        pw = self.r["pw"]
+        self.pw_t = [self.x(p[0]) for p in pw]
+        self.pw = [abs(p[1]) * p[2] / 1e12 for p in pw]
+        self.battery_pct = [p[4] for p in pw] if pw and len(pw[0]) > 4 else []
+        c = [(p[0], p[3], p[2]) for p in pw if len(p) > 3 and p[3]]
+        self.used_t, self.used_mah = [], []
+        self.counter_w = self.counter_mah = 0
+        if len(c) > 1:
+            self.used_t = [self.x(u) for u, _, _ in c]
+            self.used_mah = [(c[0][1] - q) / 1000 for _, q, _ in c]
+            self.counter_mah = self.used_mah[-1]
+            volts = mean([v for _, _, v in c]) / 1e6
+            self.counter_w = self.counter_mah / 1000 * 3600 / (c[-1][0] - c[0][0]) * volts
+
+    def heat(self):
+        r = self.r
+        self.heat_t = [self.x(float(row[0])) for row in r["th"]]
+        self.bat_c = [int(row[1]) / 10 if row[1] != "x" else None for row in r["th"]]
+        self.cpu_c, self.gpu_c = [], []
+        for kind, out in (("cpu", self.cpu_c), ("gpu", self.gpu_c)):
+            cols = [i for i, z in enumerate(r["tz"]) if z.startswith(kind)]
+            for row in r["th"]:
+                vals = [int(row[2 + i]) for i in cols if 2 + i < len(row) and row[2 + i] != "x"]
+                out.append(max(vals) / 1000 if vals else None)
+
+    def memory(self):
+        m = self.r["meta"]
+        mt, st = int(m["memtotal"]), int(m.get("swaptotal", "0"))
+        self.mem_t = [self.x(s[0]) for s in self.r["s"]]
+        self.ram = [(mt - s[1]) / 1048576 for s in self.r["s"]]
+        self.swap = [(st - s[2]) / 1048576 for s in self.r["s"]]
+
+
+# ---------------------------------------------------------------- drawing
+
+class Charts:
+    def __init__(self, runs, out):
+        self.runs, self.out = runs, out
+        self.minutes = max(r.window for r in runs) / 60
+        os.makedirs(out, exist_ok=True)
+
+    def figure(self, title, subtitle, rows=1):
+        fig, axes = plt.subplots(rows, 1, figsize=(19.2, 10.8), dpi=100, squeeze=False)
+        fig.subplots_adjust(left=0.075, right=0.86, top=0.76 if rows == 1 else 0.71,
+                            bottom=0.10, hspace=0.55)
+        fig.text(0.075, 0.93, title, fontsize=44, fontweight="bold", color=INK, va="baseline")
+        fig.text(0.075, 0.875, subtitle, fontsize=24, color=INK2, va="baseline")
+        return fig, [a[0] for a in axes]
+
+    def legend(self, fig, labels):
+        handles = [plt.Line2D([], [], color=c, lw=6) for c in COLORS]
+        fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.068, 0.86), ncol=2,
+                   fontsize=24, handlelength=1.4, columnspacing=2.0)
+
+    def end_labels(self, ax, ends):
+        """Label each line at its end, spread apart where two ends are close."""
+        ends = [e for e in ends if e[0]]
+        (x0, x1), (lo, hi) = ax.get_xlim(), ax.get_ylim()
+        gap, placed = (hi - lo) * 0.06, []
+        for (x, y), text, i in sorted(ends, key=lambda e: e[0][1]):
+            ty = y if not placed or y - placed[-1] >= gap else placed[-1] + gap
+            placed.append(ty)
+            ax.plot([x], [y], "o", ms=10, color=COLORS[i], mec=SURFACE, mew=2.5, zorder=5, clip_on=False)
+            if text:
+                ax.text(x1 + (x1 - x0) * 0.015, ty, text, color=INK, fontsize=22, va="center", clip_on=False)
+
+    def time_axis(self, ax):
+        ax.set_xlim(0, self.minutes)
+        ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(1 if self.minutes <= 12 else 2))
+        ax.set_xlabel("minutes")
+
+    def save(self, fig, name, columns):
+        fig.savefig(os.path.join(self.out, name + ".png"))
+        plt.close(fig)
+        with open(os.path.join(self.out, name + ".csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["series", "minute", "value"])
+            for label, xs, ys in columns:
+                for x, y in zip(xs, ys):
+                    if y is not None:
+                        w.writerow([label, f"{x:.4f}", f"{y:.4f}"])
+
+    def lines(self, name, title, subtitle, unit, get, avg_fmt, ylim=None, n=1):
+        if not all(get(run)[0] for run in self.runs):
+            print(f"{name}: not in both runs, left out", file=sys.stderr)
+            return
+        fig, (ax,) = self.figure(title, subtitle)
+        columns, ends = [], []
+        for i, run in enumerate(self.runs):
+            x, y = get(run)
+            ys = smooth(y, n) if n > 1 else y
+            ax.plot(x, ys, color=COLORS[i], zorder=3 + i)
+            pts = [(a, b) for a, b in zip(x, ys) if b is not None]
+            ends.append((pts[-1] if pts else None, avg_fmt(mean(y)), i))
+            columns.append((NAMES[i], x, ys))
+        self.legend(fig, NAMES)
+        ax.set_ylabel(unit)
+        if ylim:
+            ax.set_ylim(*ylim)
+        self.time_axis(ax)
+        self.end_labels(ax, ends)
+        self.save(fig, name, columns)
+
+    # Each chart -----------------------------------------------------------
+
+    def fps(self):
+        a, d = self.runs
+        self.lines("02-fps", "Frames each second",
+                   f"Both locked to 60 Hz · average {a.fps:.2f} and {d.fps:.2f} fps",
+                   "fps", lambda r: (r.fps_t, r.fps_v), lambda v: f"avg {v:.1f}",
+                   ylim=(min([40] + [v - 2 for r in self.runs for v in r.fps_v]), 62))
+
+    def frametimes(self):
+        fig, axes = self.figure(
+            "Time between frames",
+            "Every frame · 16.7 ms is one refresh at 60 Hz, 33.3 ms a frame shown twice",
+            rows=2)
+        columns = []
+        for i, (run, ax) in enumerate(zip(self.runs, axes)):
+            ax.plot(run.frame_t, [min(v, 100) for v in run.frame_ms], color=COLORS[i], lw=1.6)
+            for ref in (16.7, 33.3):
+                ax.axhline(ref, color=MUTED, lw=1.2, ls=(0, (4, 4)), zorder=1)
+            ax.set_ylim(0, 100)
+            ax.set_yticks([0, 16.7, 33.3, 50, 100], ["0", "16.7", "33.3", "50", "100"])
+            ax.set_ylabel("ms")
+            ax.set_title(f"{NAMES[i]}:  {run.late} late frames (over twice the usual),"
+                         f"  1 % low {run.low1:.1f} fps", color=INK, fontsize=24, pad=12)
+            self.time_axis(ax)
+            if i == 0:
+                ax.set_xlabel("")
+            columns.append((NAMES[i], run.frame_t, run.frame_ms))
+        self.legend(fig, NAMES)
+        self.save(fig, "03-frame-times", columns)
+
+    def frame_histogram(self):
+        import numpy as np
+        a, d = self.runs
+        fig, (ax,) = self.figure("How long frames took",
+                                 "Share of frames by time between frames · log scale")
+        bins = [0, 12, 20, 28, 37, 45, 55, 10000]
+        labels = ["under 12", "16.7", "about 25", "33.3", "about 42", "50", "over 55"]
+        x = np.arange(len(labels))
+        columns = []
+        for i, run in enumerate(self.runs):
+            h, _ = np.histogram(run.frame_ms, bins=bins)
+            h = h / max(1, len(run.frame_ms)) * 100
+            ax.bar(x + (i - 0.5) * 0.4, h, 0.38, color=COLORS[i], edgecolor=SURFACE, linewidth=2, zorder=3)
+            columns.append((NAMES[i], list(x), list(h)))
+        ax.set_yscale("log")
+        ax.set_ylim(0.005, 150)
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g} %"))
+        ax.set_xticks(x, labels)
+        ax.set_xlabel("ms between frames")
+        ax.grid(axis="x", visible=False)
+        self.legend(fig, NAMES)
+        self.save(fig, "04-frame-time-shares", columns)
+
+    def clocks(self):
+        for idx, (name, mx, cpus) in enumerate(self.runs[0].policies):
+            label = "main cores" if idx == 0 else "prime cores"
+            how = "true average each second (time in state)" if all(r.true_clocks for r in self.runs) \
+                else "one sample a second"
+            self.lines(f"0{5 + idx}-cpu-clock-{label.split()[0]}",
+                       f"CPU clock, {label} (cpu{cpus[0]}–{cpus[-1]})",
+                       f"{how}, 5 s average · maximum {mx / 1e6:.2f} GHz",
+                       "MHz", lambda r, n=name: (r.clock_t[n], r.clock[n]),
+                       lambda v: f"avg {v:,.0f}", ylim=(0, mx / 1000), n=5)
+
+    def residency(self):
+        if not all(r.residency for r in self.runs):
+            return
+        import numpy as np
+        name, mx, cpus = self.runs[0].policies[0]
+        fig, (ax,) = self.figure(f"Where the main cores spent their time (cpu{cpus[0]}–{cpus[-1]})",
+                                 "Share of the run at each clock, in 400 MHz steps")
+        step = 400
+        edges = list(range(0, int(mx / 1000) + step, step))
+        x = np.arange(len(edges) - 1)
+        columns = []
+        for i, run in enumerate(self.runs):
+            res = run.residency.get(name, {})
+            total = sum(res.values()) or 1
+            h = [sum(t for f, t in res.items() if lo <= f / 1000 < lo + step) / total * 100 for lo in edges[:-1]]
+            ax.bar(x + (i - 0.5) * 0.4, h, 0.38, color=COLORS[i], edgecolor=SURFACE, linewidth=2, zorder=3)
+            columns.append((NAMES[i], [e / 1000 for e in edges[:-1]], h))
+        ax.set_xticks(x, [f"{e / 1000:.1f}" for e in edges[:-1]])
+        ax.set_xlabel("GHz (from)")
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g} %"))
+        ax.grid(axis="x", visible=False)
+        self.legend(fig, NAMES)
+        self.save(fig, "07-cpu-time-at-clock", columns)
+
+    def cores(self):
+        self.lines("08-cpu-cores-busy", "CPU work, in busy cores",
+                   "Whole phone, 8 cores · 5 s average",
+                   "cores", lambda r: (r.cores_t, r.cores), lambda v: f"avg {v:.2f}", ylim=(0, None), n=5)
+        self.lines("09-game-cpu", "The game's own CPU work, in busy cores",
+                   "All of the game's threads · 5 s average",
+                   "cores", lambda r: (r.game_t, r.game), lambda v: f"avg {v:.2f}", ylim=(0, None), n=5)
+
+    def gpu(self):
+        self.lines("10-gpu-clock", "GPU clock", "Each second, 5 s average",
+                   "MHz", lambda r: (r.gpu_t, r.gpu_mhz), lambda v: f"avg {v:.0f}", ylim=(0, None), n=5)
+        self.lines("11-gpu-busy", "GPU busy", "Share of each second the GPU worked · 5 s average",
+                   "%", lambda r: (r.gpu_t, r.gpu_busy) if any(v is not None for v in r.gpu_busy) else ([], []),
+                   lambda v: f"avg {v:.0f} %", ylim=(0, 100), n=5)
+
+    def power(self):
+        self.lines("12-power", "Whole-phone power",
+                   "Battery gauge current × voltage, 10 s average · each phone's own gauge",
+                   "W", lambda r: (r.pw_t, r.pw), lambda v: f"avg {v:.2f} W", ylim=(0, None), n=10)
+        if all(r.used_mah for r in self.runs):
+            a, d = self.runs
+            self.lines("13-battery-used", "Battery charge used",
+                       f"Battery charge counter · {a.counter_mah:.0f} and {d.counter_mah:.0f} mAh over the run",
+                       "mAh", lambda r: (r.used_t, r.used_mah), lambda v: "", ylim=(0, None))
+        if all(r.battery_pct for r in self.runs):
+            self.lines("14-battery-level", "Battery level", "As each phone reports it",
+                       "%", lambda r: (r.pw_t, r.battery_pct), lambda v: "", ylim=(None, None))
+
+    def heat(self):
+        self.lines("15-cpu-temperature", "CPU temperature", "Hottest CPU sensor · 5 s average",
+                   "°C", lambda r: (r.heat_t, r.cpu_c), lambda v: f"avg {v:.1f} °C", n=5)
+        self.lines("16-battery-temperature", "Battery temperature", "As each phone reports it",
+                   "°C", lambda r: (r.heat_t, r.bat_c), lambda v: f"avg {v:.1f} °C")
+
+    def memory(self):
+        self.lines("17-ram", "Memory in use", "Total minus available",
+                   "GiB", lambda r: (r.mem_t, r.ram), lambda v: f"avg {v:.2f}", ylim=(0, None))
+        self.lines("18-swap", "Memory moved to swap", "zram and any swap file (Android's memory extension)",
+                   "GiB", lambda r: (r.mem_t, r.swap), lambda v: f"avg {v:.2f}", ylim=(0, None))
+
+    def summary(self):
+        a, d = self.runs
+        rows = [
+            ("Average frame rate", f"{a.fps:.2f} fps", f"{d.fps:.2f} fps"),
+            ("1 % low", f"{a.low1:.1f} fps", f"{d.low1:.1f} fps"),
+            ("Late frames", f"{a.late}", f"{d.late}"),
+            ("CPU work (busy cores)", f"{a.cores_avg:.2f}", f"{d.cores_avg:.2f}"),
+        ]
+        for name, _, cpus in a.policies:
+            rows.append((f"CPU clock cpu{cpus[0]}–{cpus[-1]}", f"{mean(a.clock[name]):,.0f} MHz",
+                         f"{mean(d.clock[name]):,.0f} MHz"))
+        rows += [
+            ("GPU clock", f"{mean(a.gpu_mhz):.0f} MHz", f"{mean(d.gpu_mhz):.0f} MHz"),
+            ("Power, battery gauge", f"{mean(a.pw):.2f} W", f"{mean(d.pw):.2f} W"),
+            ("Power, charge counter", f"{a.counter_w:.2f} W", f"{d.counter_w:.2f} W"),
+            ("Hottest CPU sensor, average", f"{mean(a.cpu_c):.1f} °C", f"{mean(d.cpu_c):.1f} °C"),
+            ("Memory in use", f"{mean(a.ram):.2f} GiB", f"{mean(d.ram):.2f} GiB"),
+            ("Swap in use", f"{mean(a.swap):.2f} GiB", f"{mean(d.swap):.2f} GiB"),
+        ]
+        fig = plt.figure(figsize=(19.2, 10.8), dpi=100)
+        fig.text(0.075, 0.90, "Same phone, same scene", fontsize=44, fontweight="bold", color=INK)
+        fig.text(0.075, 0.845, f"{a.minutes_label()} · {a.r['meta'].get('model', '').strip()} · 60 Hz",
+                 fontsize=24, color=INK2)
+        top, step = 0.74, 0.052
+        fig.text(0.52, top + 0.04, NAMES[0], fontsize=26, color=INK, fontweight="bold", ha="right")
+        fig.text(0.80, top + 0.04, NAMES[1], fontsize=26, color=INK, fontweight="bold", ha="right")
+        fig.add_artist(plt.Line2D([0.38, 0.52], [top + 0.025] * 2, color=ANDROID, lw=6))
+        fig.add_artist(plt.Line2D([0.66, 0.80], [top + 0.025] * 2, color=DENIAL, lw=6))
+        for k, (label, va, vd) in enumerate(rows):
+            y = top - k * step
+            fig.text(0.075, y, label, fontsize=24, color=INK2, va="center")
+            fig.text(0.52, y, va, fontsize=26, color=INK, ha="right", va="center")
+            fig.text(0.80, y, vd, fontsize=26, color=INK, ha="right", va="center")
+            fig.add_artist(plt.Line2D([0.075, 0.80], [y - step / 2] * 2, color=GRID, lw=1))
+        fig.savefig(os.path.join(self.out, "01-summary.png"))
+        plt.close(fig)
+        with open(os.path.join(self.out, "01-summary.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["measure", NAMES[0], NAMES[1]])
+            w.writerows(rows)
+
+
+def minutes_label(self):
+    return f"{self.window / 60:.0f} minutes"
+
+
+Run.minutes_label = minutes_label
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    runs = [Run(sys.argv[1]), Run(sys.argv[2])]
+    c = Charts(runs, sys.argv[3])
+    for chart in (c.summary, c.fps, c.frametimes, c.frame_histogram, c.clocks, c.residency,
+                  c.cores, c.gpu, c.power, c.heat, c.memory):
+        chart()
+    print(f"charts in {sys.argv[3]}")
+
+
+if __name__ == "__main__":
+    main()

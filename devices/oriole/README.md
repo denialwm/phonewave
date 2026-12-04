@@ -23,8 +23,10 @@ Private inputs live in the vault,
 stock/ the factory boot image of the tested release (CP1A.260405.005), the
 template of the header and footer; firmware/tail/ the Wi-Fi firmware, laid
 out as the tail's firmware/ (the stock vendor image's fw_bcmdhd.bin,
-bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names); boot/ the built
-images.
+bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names; at the top its
+cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
+haptics DSP's firmware, tuning and wavetable; and under trusty/ its g6.app,
+the fingerprint sensor's signed trusted app); boot/ the built images.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
 NAME]` builds it through linux-perpetua-build unless the release exists,
@@ -89,6 +91,32 @@ reset from Android's recovery does the same).
 A BCM4389 on PCIe, on brcmfmac. The address is the bootloader's, handed off
 from its `/chosen/config`. WPA2 and WPA3-Personal work on 2.4 and 5 GHz;
 the firmware leaves SAE to wpa_supplicant.
+
+## USB
+
+dwc3 keeps the USB controller powered until userspace allows runtime PM.
+The tail's `usb-runtime-pm.service` allows it, so the controller suspends
+5 s after the cable is gone.
+
+## Trusty
+
+The bootloader starts Trusty, the secure OS, beside Linux; linux-perpetua's
+Trusty driver reaches it, and `trusty-storage` serves its storage
+(`services/trusty/trusty-storage`). The tail mounts `persist` at
+`/run/trusty/persist`, where Trusty's storage that outlives a reset
+lives, and `trusty-apploader` then loads the tail's `firmware/trusty/`
+apps. `trusty-keymaster` then configures Keymaster with the stock build's
+versions (the tail's `trusty-keymaster.service.d/oriole.conf`: only ever
+raise them) and agrees the shared HMAC key that auth tokens are signed
+with. Android kept the rest of Trusty's storage on `userdata`, so the
+install reset it, as a factory reset would. Device names under `/dev/sd*`
+change between boots: name partitions by label or PARTUUID only.
+
+The `trusty-storage` and `trusty-keymaster` packages are not in the image
+every phone shares: the tail's `tail-packages` names them, `image/boot-tail`
+puts the files `image/pack` built in the tail, and phonewave-system installs
+them at the first boot that lacks them (`image/README.md`). Run `image/pack
+trusty-storage trusty-keymaster` before `boot/build-boot.sh`.
 
 ## Denial
 

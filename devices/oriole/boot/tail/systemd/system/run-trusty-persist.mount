@@ -1,0 +1,12 @@
+# The persist partition, where Trusty keeps the storage that outlives a
+# reset (tdp, ss/0), as stock Android mounts it at /mnt/vendor/persist. It
+# also holds the factory calibrations, which nothing here writes.
+[Unit]
+Description=Pixel persist partition for Trusty
+Before=trusty-storage.service
+
+[Mount]
+What=/dev/disk/by-partlabel/persist
+Where=/run/trusty/persist
+Type=ext4
+Options=rw,nosuid,nodev,noexec

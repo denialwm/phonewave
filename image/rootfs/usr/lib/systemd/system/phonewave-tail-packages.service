@@ -1,0 +1,12 @@
+[Unit]
+Description=Install the packages the boot image carries for this phone
+ConditionDirectoryNotEmpty=/usr/lib/modules/%v/packages
+After=pacman-keyring.service phonewave-flashed-packages.service
+Before=phonewave-droidloom.service denial.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/phonewave-system/install-tail-packages
+
+[Install]
+WantedBy=multi-user.target

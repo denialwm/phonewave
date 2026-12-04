@@ -17,13 +17,6 @@ with tempfile.TemporaryDirectory(prefix="goodix-gatekeeper-test-") as directory:
     ], check=True)
     subprocess.run([str(binary)], check=True)
 
-    dependencies = Path(os.environ.get("PHONEWAVE_DEPENDENCIES", str(Path.home() / ".cache/phonewave/src")))
-    worker_test = Path(directory) / "test-gatekeeper-worker"
-    subprocess.run([
-        os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-        "-O1", "-g", "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-        "-I" + str(dependencies / "quic-teec/libqcomtee/include"),
-        str(source / "test_gatekeeper_worker.c"), "-o", str(worker_test),
-    ], check=True)
-    subprocess.run([str(worker_test)], check=True)
+
+# The worker that serves this Gatekeeper, and the Trusty one, share their core.
+subprocess.run([os.environ.get("PYTHON", "python3"), str(source.parent / "gatekeeper/test_gatekeeper.py")], check=True)

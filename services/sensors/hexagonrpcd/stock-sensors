@@ -11,10 +11,22 @@ copies what the ADSP's sensor drivers read into DIR:
 
     sensors/config        vendor's etc/sensors/config
     sensors/sns_reg.conf  vendor's etc/sensors/sns_reg_config
-    sensors/registry      persist's sensors/registry/registry
+    sensors/registry      persist's sensors/registry/registry, or the
+                          registry generated from sensors/config when the
+                          tail's hexagonrpcd/registry.conf asks for one
+    sensors/registry/factory_data
+                          persist's sensors/registry/factory_data, where the
+                          phone has one
+    socinfo               soc_id and revision from /sys/devices/soc0,
+                          overlaid with the tail's hexagonrpcd/socinfo/
     odm/sensors/config    odm's etc/sensors/config, where the phone has one
     odm/sensor/config     odm's etc/sensor/config, where the phone has one
     dsp                   empty
+
+The tail is the filesystem the boot image mounts at /usr/lib/modules/RELEASE:
+a phone that compiles its own registry says so in
+hexagonrpcd/registry.conf (platform=... and soc_id=...), and the platform
+attributes its ADSP expects in hexagonrpcd/socinfo/.
 
 A copy, not the partitions: the ADSP may write its registry, and those
 writes stay in DIR until the next start.
@@ -29,6 +41,48 @@ import tempfile
 
 SUPER = "/dev/disk/by-partlabel/super"
 PERSIST = "/dev/disk/by-partlabel/persist"
+TAIL = os.path.join("/usr/lib/modules", os.uname().release)
+SSCREGISTRYGEN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+			      "sscregistrygen")
+
+
+def registry_request():
+    """The platform and SoC id the tail asks a registry to be generated for."""
+    try:
+        text = open(os.path.join(TAIL, "hexagonrpcd/registry.conf")).read()
+    except OSError:
+        return None
+
+    values = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            sys.exit("stock-sensors: hexagonrpcd/registry.conf needs key=value lines")
+        values[key.strip()] = value.strip()
+
+    if not values.get("platform") or not values.get("soc_id"):
+        sys.exit("stock-sensors: hexagonrpcd/registry.conf needs platform= and soc_id=")
+
+    return values["platform"], values["soc_id"]
+
+
+def stage_socinfo(out):
+    """The soc0 files the ADSP reads: the kernel's, then the tail's over them."""
+    dest = os.path.join(out, "socinfo")
+    os.makedirs(dest, exist_ok=True)
+    for name in ("soc_id", "revision"):
+        try:
+            shutil.copyfile(os.path.join("/sys/devices/soc0", name),
+                            os.path.join(dest, name))
+        except OSError:
+            pass
+
+    overlay = os.path.join(TAIL, "hexagonrpcd/socinfo")
+    if os.path.isdir(overlay):
+        shutil.copytree(overlay, dest, dirs_exist_ok=True)
 
 
 def booted_slot():
@@ -134,8 +188,27 @@ def stage(out, slot, note=""):
             shutil.copytree(os.path.join(vendor, "etc/sensors/config"), os.path.join(sensors, "config"))
             shutil.copyfile(os.path.join(vendor, "etc/sensors/sns_reg_config"),
                             os.path.join(sensors, "sns_reg.conf"))
-            shutil.copytree(os.path.join(persist, "sensors/registry/registry"),
-                            os.path.join(sensors, "registry"))
+
+            registry = os.path.join(sensors, "registry")
+            request = registry_request()
+            if request is None:
+                shutil.copytree(os.path.join(persist, "sensors/registry/registry"), registry)
+            else:
+                # The phone compiles its own registry: serving persist's makes
+                # its sensor process assert in SNS_REG_INIT.
+                if not os.access(SSCREGISTRYGEN, os.X_OK):
+                    sys.exit(f"stock-sensors: {SSCREGISTRYGEN} is missing")
+                os.mkdir(registry)
+                subprocess.run([SSCREGISTRYGEN, "-p", request[0], "-s", request[1],
+                                os.path.join(sensors, "config"), registry], check=True)
+                if not os.listdir(registry):
+                    sys.exit("stock-sensors: sscregistrygen generated no registry entries")
+
+            factory = os.path.join(persist, "sensors/registry/factory_data")
+            if os.path.isdir(factory):
+                shutil.copytree(factory, os.path.join(registry, "factory_data"))
+
+            stage_socinfo(out)
             # Xiaomi's odm says sensors, OnePlus's sensor.
             for name in ("sensors", "sensor"):
                 odm = os.path.join(work, "odm/etc", name, "config")
@@ -148,7 +221,9 @@ def stage(out, slot, note=""):
             for dm in mapped:
                 subprocess.run(["dmsetup", "remove", dm], check=False)
     print(f"stock-sensors: vendor{slot}"
-          + (f", odm{slot}" if tables["odm"] else "") + " and persist" + note)
+          + (f", odm{slot}" if tables["odm"] else "") + " and persist"
+          + (", generated registry" if request is not None else "")
+          + note)
     return True
 
 

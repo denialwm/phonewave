@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Show what uses a phone's GPU memory, every buffer counted once.
+
+    phone-gpu-memory HOST [--min MIB] [--save DIR]
+
+Per-process GPU tools (nvtop, fdinfo) count a shared buffer in full in every
+process that holds it, and a GPU handle passed on (logind to the compositor,
+logind's copy in systemd's descriptor store) under each holder. This reads the
+same sources once and splits them:
+
+- own: memory only that process's GPU clients hold (DRM fdinfo, total minus
+  shared, each client counted once however many processes hold it);
+- shared buffers: every DMA-BUF once, by inode, with the processes that hold
+  a descriptor or a mapping of it; a process's share is the size divided by
+  its holders;
+- with the kernel's GPU object list (msm debugfs `gem`), every buffer once by
+  the GPU address spaces that map it, and what the kernel and firmware hold.
+
+--min hides rows below MIB (default 50). --save keeps the raw files in DIR.
+"""
+import collections
+import io
+import re
+import subprocess
+import sys
+import tarfile
+
+MIB = 1048576
+
+# Runs as root on the phone; writes a tar of the raw sources to stdout.
+COLLECT = r'''
+set -u
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+# One GPU appears under several debugfs folders; read its object list once.
+for f in /sys/kernel/debug/dri/*/gem; do [ -r "$f" ] && cat "$f" && break; done >"$d/gem" 2>/dev/null
+cat /sys/kernel/debug/dma_buf/bufinfo >"$d/bufinfo" 2>/dev/null
+for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  for fd in "$p"/fd/*; do
+    l=$(readlink "$fd" 2>/dev/null) || continue
+    case $l in
+      /dev/dri/*|/dmabuf:*|anon_inode:dmabuf)
+        printf '== %s %s\n' "$pid" "${fd##*/}"; cat "$p/fdinfo/${fd##*/}";;
+    esac
+  done 2>/dev/null
+  grep -s ' /dmabuf:' "$p/maps" | sed "s/^/$pid /"
+  printf '%s ' "$pid" >>"$d/names"
+  { tr '\0' ' ' <"$p/cmdline" | cut -c1-120; echo; } >>"$d/names" 2>/dev/null
+done >"$d/fds" 2>/dev/null
+grep -h ' /dmabuf:' "$d/fds" >"$d/maps"
+tar -C "$d" -cf - gem bufinfo fds maps names
+'''
+AS_ROOT = 'if [ "$(id -u)" = 0 ]; then exec "$@"; else exec sudo -n "$@"; fi'
+
+
+def mib(n):
+    return f"{n / MIB:8.1f}"
+
+
+def collect(host):
+    out = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+         f"sh -c '{AS_ROOT}' sh sh -c {shlex_quote(COLLECT)}"],
+        check=True, stdout=subprocess.PIPE).stdout
+    with tarfile.open(fileobj=io.BytesIO(out)) as tar:
+        return {m.name: tar.extractfile(m).read().decode(errors="replace")
+                for m in tar.getmembers()}, out
+
+
+def shlex_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def process_names(text):
+    names = {}
+    for line in text.splitlines():
+        pid, _, cmd = line.partition(" ")
+        cmd = cmd.strip().split(" ")[0] if cmd.strip() else ""
+        if pid.isdigit() and cmd:
+            names[int(pid)] = cmd.rsplit("/", 1)[-1]
+    return names
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0].startswith("-"):
+        sys.exit("usage: phone-gpu-memory HOST [--min MIB] [--save DIR]")
+    host, minimum, save = args[0], 50 * MIB, None
+    rest = args[1:]
+    while rest:
+        flag, value, rest = rest[0], rest[1], rest[2:]
+        if flag == "--min":
+            minimum = float(value) * MIB
+        elif flag == "--save":
+            save = value
+        else:
+            sys.exit(f"unknown option {flag}")
+    files, raw = collect(host)
+    if save:
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            tar.extractall(save, filter="data")
+
+    names = process_names(files.get("names", ""))
+    name = lambda pid: names.get(pid, str(pid))
+
+    # DRM clients from fdinfo: one entry per client ID, whoever holds it.
+    clients = {}
+    dmabuf_holders = collections.defaultdict(set)
+    for block in re.split(r"^== ", files.get("fds", ""), flags=re.M)[1:]:
+        head, *lines = block.splitlines()
+        pid = int(head.split()[0])
+        info = {}
+        for line in lines:
+            key, sep, value = line.partition(":")
+            if sep:
+                info[key.strip()] = value.strip()
+        if "drm-client-id" in info:
+            def size(key):
+                value, _, unit = info.get(key, "0").partition(" ")
+                return int(value) * {"": 1, "KiB": 1024, "MiB": MIB,
+                                     "GiB": 1024 * MIB}[unit.strip()]
+            entry = clients.setdefault(info["drm-client-id"], {
+                "total": size("drm-total-memory"),
+                "shared": size("drm-shared-memory"), "pids": set()})
+            entry["pids"].add(pid)
+        elif "ino" in info:
+            dmabuf_holders[int(info["ino"])].add(pid)
+    for line in files.get("maps", "").splitlines():
+        fields = line.split()
+        if len(fields) >= 7 and fields[0].isdigit():
+            dmabuf_holders[int(fields[5])].add(int(fields[0]))
+
+    # A client passed on by logind belongs to the process that is neither
+    # systemd nor logind.
+    def owner(pids):
+        users = [p for p in pids
+                 if name(p) not in ("systemd", "systemd-logind")]
+        return min(users or pids)
+
+    own = collections.Counter()
+    client_count = collections.Counter()
+    for entry in clients.values():
+        pid = owner(entry["pids"])
+        own[pid] += entry["total"] - entry["shared"]
+        client_count[pid] += 1
+
+    buffers = {}
+    for line in files.get("bufinfo", "").splitlines():
+        f = line.split()
+        if len(f) >= 6 and f[0].isdigit():
+            buffers[int(f[5])] = (int(f[0]), f[4])
+    share = collections.Counter()
+    by_holders = collections.defaultdict(lambda: [0, 0])
+    unheld = [0, 0]
+    for ino, (size, exporter) in buffers.items():
+        holders = dmabuf_holders.get(ino)
+        if not holders:
+            unheld[0] += size
+            unheld[1] += 1
+            continue
+        for pid in holders:
+            share[pid] += size / len(holders)
+        key = " + ".join(sorted({name(p) for p in holders}))
+        if exporter != "msm":
+            key += f" ({exporter})"
+        by_holders[key][0] += size
+        by_holders[key][1] += 1
+
+    print(f"GPU memory on {host}, every buffer once (MiB)\n")
+    print("     own   shared  clients  process")
+    rows = sorted(set(own) | set(share), key=lambda p: -(own[p] + share[p]))
+    for pid in rows:
+        if own[pid] + share[pid] < minimum:
+            continue
+        print(f"{mib(own[pid])} {mib(share[pid])} {client_count[pid]:8}  "
+              f"{name(pid)} ({pid})")
+    print("\nShared buffers by the processes holding them:")
+    for key, (size, count) in sorted(by_holders.items(), key=lambda x: -x[1][0]):
+        if size >= minimum:
+            print(f"{mib(size)}  {count:4} buffers  {key}")
+    if unheld[0]:
+        print(f"{mib(unheld[0])}  {unheld[1]:4} buffers  held only through "
+              "GPU handles, no descriptor or mapping")
+
+    gem = files.get("gem", "").splitlines()
+    if not gem:
+        print("\nNo kernel GPU object list on this phone (msm debugfs gem).")
+        return
+    groups = collections.defaultdict(collections.Counter)
+    total = 0
+    for i, line in enumerate(gem):
+        m = re.match(r"\s+[0-9a-f]+: [A-Z]\s+\d+ \(\s*\d+\) [0-9a-f]+ "
+                     r"[0-9a-f]+ (\d+)\s*(.*)$", line)
+        if not m:
+            continue
+        size = int(m.group(1))
+        total += size
+        vmas = gem[i + 1] if i + 1 < len(gem) and "vmas:" in gem[i + 1] else ""
+        spaces = sorted(set(re.findall(r"\[(gpu:[^:\]\s]+|mdp_kms|gmu)[:\s]", vmas)))
+        if vmas and not any(s.startswith("gpu:") for s in spaces):
+            label = m.group(2).split()[0] if m.group(2).split() else "unnamed"
+            key = f"kernel and firmware: {re.sub(r'[0-9]+$', '', label)}"
+        else:
+            key = " + ".join(spaces) or "no GPU mapping (imported, unused by the GPU)"
+        groups[key][size] += 1
+    print(f"\nKernel GPU object list: {mib(total).strip()} MiB in all, by the "
+          "GPU address spaces mapping it\n(gpu:NAME is the thread that "
+          "opened the address space, mdp_kms the display):")
+    for key, sizes in sorted(groups.items(),
+                             key=lambda x: -sum(k * n for k, n in x[1].items())):
+        size = sum(k * n for k, n in sizes.items())
+        if size < minimum:
+            continue
+        largest = ", ".join(f"{n}×{k / MIB:.1f}" for k, n in
+                            sorted(sizes.items(), key=lambda x: -x[0] * x[1])[:4])
+        print(f"{mib(size)}  {sum(sizes.values()):4} buffers  {key}  [{largest}]")
+
+
+if __name__ == "__main__":
+    main()

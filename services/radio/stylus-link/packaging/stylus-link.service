@@ -1,0 +1,35 @@
+[Unit]
+Description=Pass the stylus' handshake between the touch controller and Bluetooth
+Wants=bluetooth.service
+After=bluetooth.service dbus.service
+
+[Service]
+ExecStart=/usr/bin/stylus-link
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+# Root: BlueZ's bus policy and the touch controller's sysfs attributes.
+# CAP_DAC_OVERRIDE reaches each user's Denial control socket
+# (/run/user/UID/denial/control.sock, the user's own), which holds the
+# panel's refresh rate while the stylus is awake; /run stays read-only and
+# connecting to a socket needs no writable mount.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/run
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+StateDirectory=stylus-link
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+# A device whose touch controller brokers an OPP stylus links the unit here
+# from its boot image's tail.
+WantedBy=multi-user.target

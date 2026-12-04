@@ -12,7 +12,7 @@ arch=(aarch64)
 url="https://github.com/linux-msm/hexagonrpc"
 license=(GPL-3.0-or-later)
 options=(!strip !debug !lto)
-depends=(glibc python device-mapper util-linux)
+depends=(glibc python device-mapper util-linux json-c)
 source=("hexagonrpc-$_commit.tar.gz::https://github.com/linux-msm/hexagonrpc/archive/$_commit.tar.gz")
 sha256sums=('651ab53dcf92a2766ba6ec42cac2ccdbd67382da5211b14c5fa33b618153c435')
 . "$startdir/../../cross.sh"
@@ -27,6 +27,12 @@ prepare() {
 c = 'aarch64-linux-gnu-gcc'
 ar = 'aarch64-linux-gnu-ar'
 strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+# sscregistrygen needs json-c: find it in the ARM root, never the host's.
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
 
 [built-in options]
 c_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
@@ -45,7 +51,7 @@ build() {
   rm -rf build
   meson setup build hexagonrpc-$_commit --cross-file cross.ini \
     --prefix=/usr --libexecdir=lib --buildtype=release
-  meson compile -C build -j "$(($(nproc) - 2))" hexagonrpcd
+  meson compile -C build -j "$(($(nproc) - 2))" hexagonrpcd sscregistrygen
 }
 
 package() {
@@ -53,6 +59,7 @@ package() {
   mkdir -p "$pkgdir/usr/lib"
   install -m755 build/libhexagonrpc/libhexagonrpc.so.0.5 "$pkgdir/usr/lib/"
   install -Dm755 "$_src/stock-sensors" -t "$pkgdir/usr/lib/hexagonrpcd"
+  install -m755 build/tools/sscregistrygen "$pkgdir/usr/lib/hexagonrpcd/"
   install -Dm644 "$_src"/{hexagonrpcd,hexagonrpcd-stock-sensors}.service -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/70-hexagonrpcd.rules" -t "$pkgdir/usr/lib/udev/rules.d"
   install -Dm644 hexagonrpc-$_commit/COPYING "$pkgdir/usr/share/licenses/hexagonrpcd/COPYING"

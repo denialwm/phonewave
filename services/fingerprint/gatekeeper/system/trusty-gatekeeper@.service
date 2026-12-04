@@ -1,0 +1,23 @@
+[Unit]
+Description=One Trusty Gatekeeper PIN request
+# Gatekeeper signs tokens with the key Keymaster agrees at boot.
+Requires=trusty-keymaster.service
+After=trusty-keymaster.service
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/lib/phonewave-fingerprint/trusty-gatekeeper-worker
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=35
+RuntimeMaxSec=35
+LimitCORE=0
+LimitMEMLOCK=1M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+# The enrolled PIN's secure ID and handle; removing it allows a new PIN.
+StateDirectory=trusty-gatekeeper
+StateDirectoryMode=0700

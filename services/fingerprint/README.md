@@ -1,7 +1,7 @@
 # Fingerprint
 
 Under-display fingerprint sensors that are only reachable through a signed
-trusted app in the Qualcomm TEE. One package serves every phone: the
+trusted app in the TEE: the Qualcomm TEE, or Trusty on the Pixel 6. One package serves every phone: the
 `fingerprint-phonewave` recipe (`image/recipes/fingerprint-phonewave`) builds
 libfprint with the uff driver, the helper the driver starts, a worker for
 each sensor family and the contact children.
@@ -11,6 +11,7 @@ each sensor family and the contact children.
 | [`uff`](uff) | OPLUS UFF with a Goodix G7s optical sensor | `uff_gx` | `aston` |
 | [`goodix`](goodix) | Goodix GUM5228 ultrasonic | `goodixfp64` | `nx809j` |
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
+| [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
@@ -24,9 +25,10 @@ calibration import and fprintd's drop-in.
 - **Helper** (`uff/helper/`): reads the phone's `fingerprint/sensor.conf`,
   runs the worker it names and the contact child, and checks every message
   between them and the driver.
-- **Worker** (`uff-worker`, `goodix-worker`, `jiiov-worker`): loads the
-  vendor's signed trusted app unchanged through qcomtee and serves its file
-  callbacks. Calibration stays read-only.
+- **Worker** (`uff-worker`, `goodix-worker`, `jiiov-worker`, `g6-worker`):
+  loads the vendor's signed trusted app unchanged through qcomtee and serves
+  its file callbacks, or, for Trusty, opens the app that `trusty-apploader`
+  loaded at boot. Calibration stays read-only.
 - **Contact**: `presentation` asks Denial, through `denial-fingerprint-v1`,
   to light the sensor area while a finger is down, with the screen on or
   off; `touch` waits for the touchscreen to report a finger on the mark and
@@ -54,7 +56,9 @@ and fprintd's `70-goodix.conf` drop-in.
 
 - `goodix-secure-storage` serves the trusted apps' protected files and RPMB
   callbacks. It keeps the files where stock does, under `data/` of `persist`,
-  mounted at `/run/goodix/persist`, and commits the trusted apps'
+  mounted at `/run/goodix/persist`, with the owner, mode and SELinux label
+  of the file each replaces, so Android on the other slot still reads them,
+  and commits the trusted apps'
   authenticated RPMB writes: the Gatekeeper PIN needs both. Factory
   calibration stays read-only, and nothing here programs an RPMB key.
 - `goodix-gatekeeper.socket` at `/run/gatekeeper/worker.sock`, one
@@ -68,6 +72,18 @@ and fprintd's `70-goodix.conf` drop-in.
 - The phone's user is in the `gatekeeper` group, which reaches the socket
   and may start Denial's PIN-gated fingerprint session for Settings
   (`/etc/sudoers.d/20-phone-fingerprint`).
+
+A Trusty phone (oriole) keeps the PIN in Trusty's Gatekeeper the same way:
+its tail links `trusty-gatekeeper.socket`, at the same
+`/run/gatekeeper/worker.sock`, and `trusty-gatekeeper-worker` keeps the
+SID and handle in `/var/lib/trusty-gatekeeper`. Its tokens are signed with
+the key `trusty-keymaster` agrees at boot (`services/trusty`).
+
+The two workers are one program, [`gatekeeper/gatekeeper-worker.c`](gatekeeper):
+the framing, the one-PIN rule and the kept enrollment, with a backend for its
+TEE behind `gatekeeper/gatekeeper-backend.h`: `goodix/gatekeeper-qcomtee.c`
+for Gatekeeper in the Qualcomm TEE's keymaster64, `gatekeeper/gatekeeper-trusty.c`
+for Trusty's Gatekeeper app, after AOSP's trusty Gatekeeper HAL.
 
 How `persist` is mounted is the mode. An owner who wants neither written
 overrides the mount in `/etc/systemd/system/run-goodix-persist.mount.d/`
@@ -86,7 +102,8 @@ needs a worker for its trusted app, which the helper starts as
 Every build of the recipe runs the host tests of the wire formats
 and the JIIOV worker's file service under ASan and UBSan. The helper's
 tests run with `cargo test` in `uff/helper/`, the Goodix ones with
-`goodix/test_*.py`. `uff/` names the tests that run on a phone.
+`goodix/test_*.py`, the Gatekeeper worker's and its Trusty backend's with
+`gatekeeper/test_gatekeeper.py` (the recipe runs those too). `uff/` names the tests that run on a phone.
 
 ## Licenses
 

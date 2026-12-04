@@ -1,12 +1,14 @@
 # Nubia RedMagic 11 Pro (nx809j)
 
-The phone runs Arch Linux on linux-perpetua from slot B, from the image every
-phone shares (`image/`), on a partition of its own named `denial`; Android
-keeps `userdata`. The kernel replaces the bootloader's device tree with its
-own (FDT handoff). boot_b holds the kernel and after it the tail: modules,
-the GPU, video, Wi-Fi, Bluetooth and fingerprint firmware and boot/tail/. init_boot_b
-holds the init_boot every phone shares (`image/init-boot`). `ssh nx809j`
-reaches the phone as root over USB at 10.77.71.2.
+The phone dual-boots: Arch Linux on linux-perpetua from slot A, stock Android
+(rooted) from slot B. Linux runs the image every phone shares (`image/`), on a
+partition of its own named `denial`; Android keeps `userdata`. The kernel
+replaces the bootloader's device tree with its own (FDT handoff). boot_a holds
+the kernel and after it the tail: modules, the GPU, video, Wi-Fi, Bluetooth
+and fingerprint firmware and boot/tail/. init_boot_a holds the init_boot every
+phone shares (`image/init-boot`). Every other `_a` partition is a copy of its
+`_b` one. `ssh nx809j` reaches Linux as root over USB at 10.77.71.2. Android
+must stay on B: its dynamic partitions exist only for slot B in `super`.
 
 The phone moved to the image on 2026-11-06. What the old root held and where
 each piece went is in REMINDERS.md.
@@ -31,12 +33,10 @@ not fit beside the rest, and come from the phone's own modem partition
 
 ## Partitions
 
-Only `boot_b` and `init_boot_b` are written, one at a time. Never write
-an `_a` partition, never switch the active slot, and never write vbmeta,
-dtbo, vendor_boot, bootloader, firmware or calibration partitions. Slot A
-is marked unbootable by the bootloader; if slot B ever becomes unbootable
-too, ask the user before any slot command. The rollback for each partition
-is its stock copy in `backups/slot_b/`.
+Only `boot_a` and `init_boot_a` are written, one at a time, and only from
+Linux on slot A or its rescue. Never write vbmeta, dtbo, vendor_boot,
+bootloader, firmware or calibration partitions. The rollback for each
+partition is its stock copy in `backups/slot_b/`. Switching slots: see below.
 
 Native credential storage has one exception, the package's default on
 every Goodix phone: `goodix-secure-storage.service` updates encrypted secure
@@ -51,12 +51,64 @@ command", and fastbootd reports the device locked and refuses downloads.
 Images are written with `dd` from the running system, or with fastboot from
 the init_boot's rescue, which writes this slot's `boot` and `init_boot` and
 the `denial` partition. Before each write, check that the running slot is
-`_b`; read the partition back and compare hashes afterwards. If nothing
-boots, the partitions are restored over EDL.
+`_a`; read the partition back and compare hashes afterwards. A kernel that
+resets the phone before SSH starts: hold a volume key from the boot logo
+to stop in the rescue, then `fastboot flash boot boot-NNN.img` (a known-good
+release from the vault) and `fastboot reboot`. If nothing boots, the
+partitions are restored over EDL.
 
-Slot B's boot attributes live in the GPT entry of `boot_b` on `sde`. This
-bootloader leaves the successful bit set on every boot, so rescue boots
-do not use up retries.
+## Switching slots
+
+This bootloader's fastboot has no `set_active`, and it marks the active
+slot twice in the partition table of the LUN that holds `boot_a` and
+`boot_b`: by the slot attributes of every `_a`/`_b` entry, and by which
+member of each pair carries which type GUID. The firmware finds `uefi`,
+`abl`, `boot` and the rest by type. A table where the two disagree stops in
+the bootloader's fastboot within seconds, and that fastboot can neither
+switch nor write: only EDL reaches the table then.
+
+qbootctl and `bootctl` move only the attributes and GUIDs of a fixed list of
+about 20 partitions, with one retry. Do not use them here. Switch with
+`tools/phone-slot-switch`, from Linux or from rooted Android:
+
+```sh
+tools/phone-slot-switch nx809j b --dry-run   # Linux, to Android
+tools/phone-slot-switch nx809j b --reboot
+tools/phone-slot-switch adb a --reboot       # Android, to Linux
+```
+
+It runs `phone-slot-check`, then moves every pair as Android's boot HAL
+does: the target slot's members take the types they had when that slot
+last booted, priority 3, 7 retries and the active bit; the other slot's
+lose the active bit. It writes both copies of every table, reads them back,
+and writes the old tables back when they differ. Each run saves the running
+slot's table when it agrees with itself, so a phone switches only to a slot
+it has run under the tool once. The XBL images (`xbl`, `xbl_config` and their
+companions on LUNs 1 and 2) are chosen by the UFS boot LUN, which the tool
+leaves alone; it refuses when they differ between the slots.
+
+The first boot after a switch shows the boot logo twice: XBL still runs
+from the old boot LUN, the bootloader sees the other slot active, moves the
+boot LUN to it and resets. That reset costs one of the 7 tries; the second
+boot starts the new slot. Once the slot is marked successful (Android does
+it, and slot-success on Linux) the bootloader stops counting, and every
+switch gives the target slot 7 tries again. Tested both ways on
+2026-12-01: Linux on A to Android on B, and Android back to Linux.
+
+If the target slot does not boot, the bootloader falls back by flipping
+only the attributes, and stops in fastboot. Then, over EDL:
+
+```sh
+tools/phone-edl --loader DIR info                     # read only
+tools/phone-edl --loader DIR slot a --reset           # the last layout slot A booted with
+tools/phone-edl --loader DIR restore ~/.local/share/phonewave/slots/<GUID>/tables-a --reset
+```
+
+DIR is the signed EDL loader for this phone (Sahara image set and
+`firehose-configure` with `Oem="ZTE"`); it is not shipped here. To enter EDL
+(`fastboot oem edl` is refused): with the phone off, hold both volume keys
+while plugging in the USB cable. The screen stays black and the host sees
+`05c6:9008`.
 
 ## Installing
 
@@ -69,8 +121,8 @@ from slot B's stock images; formatting `userdata` from Android is its own
 recovery and leaves `denial` alone.
 
 `image/build` builds the shared image; its `userdata.img` goes on
-`denial`, where `flash.sh` puts it. With boot-NAME.img on boot_b and the shared
-init_boot on init_boot_b, a phone whose `denial` holds no image stops in the
+`denial`, where `flash.sh` puts it. With boot-NAME.img on boot_a and the shared
+init_boot on init_boot_a, a phone whose `denial` holds no image stops in the
 rescue (SSH at 10.77.71.2, fastboot), and from there:
 
 ```sh

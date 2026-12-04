@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #undef MSGV
 #undef MSGD
@@ -36,6 +37,16 @@ static int names(const char *path,char dir[COMPONENT],char file[COMPONENT])
     }
     memcpy(dir,path,a);dir[a]=0;memcpy(file,slash+1,b);file[b]=0;return 0;
 }
+/* Android reads persist under SELinux: a file it finds without its label is
+ * unreadable to the stock secure-storage service, and the Gatekeeper PIN
+ * fails there. Give what we create the label of what it replaces. */
+static int same_label(int from,int to)
+{
+    char label[256];
+    ssize_t n=fgetxattr(from,"security.selinux",label,sizeof(label));
+    if(n<0)return errno==ENODATA || errno==ENOTSUP?0:-1;
+    return fsetxattr(to,"security.selinux",label,n,0);
+}
 static int private_dir(int root,const char *name,int create)
 {
     if(create && mkdirat(root,name,0700) && errno!=EEXIST)return -1;
@@ -55,8 +66,8 @@ static int canonical_dir(int root,const char *name,int create)
     if(fd>=0 && (fstat(fd,&st) || (st.st_uid!=parent.st_uid && st.st_uid!=geteuid()) || (st.st_mode&0002))){close(fd);errno=EACCES;return -1;}
     if(fd>=0 && create){
         /* Newly created directories retain the canonical parent's owner,
-         * allowing the stock secure-storage service to read them later. */
-        if((created && fchown(fd,parent.st_uid,parent.st_gid)) || fsync(root)){
+         * and label, allowing the stock secure-storage service to read them later. */
+        if((created && (fchown(fd,parent.st_uid,parent.st_gid) || same_label(root,fd))) || fsync(root)){
             int e=errno;close(fd);errno=e;return -1;}
     }
     return fd;
@@ -126,7 +137,7 @@ static int replace(int dir,const char *file,int previous,const void *data,size_t
         struct stat owner;
         int inherited=previous>=0?previous:dir;
         if(fstat(inherited,&owner) || fchown(fd,owner.st_uid,owner.st_gid) ||
-            fchmod(fd,previous>=0?(owner.st_mode&0777):0600))ret=-1;
+            fchmod(fd,previous>=0?(owner.st_mode&0777):0600) || same_label(inherited,fd))ret=-1;
     }
     if(!ret)ret=fsync(fd);
     int e=errno;

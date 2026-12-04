@@ -5,6 +5,9 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    io,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +33,23 @@ pub enum Command {
     },
     Disconnect(String),
     List(Reply<Vec<DeviceInfo>>),
+    PlayEffect {
+        owner: String,
+        alive: Arc<AtomicBool>,
+        device: String,
+        effect: String,
+        intensity: f64,
+        reply: Reply<u64>,
+    },
+    Effects {
+        device: String,
+        reply: Reply<Vec<String>>,
+    },
     Rescan(Reply<()>),
+    /// A tagged actuator appeared after startup.
+    Added(backend::Tagged),
+    /// An input event node went away.
+    Removed(PathBuf),
     Shutdown,
 }
 
@@ -58,12 +77,20 @@ struct Effect {
     steps: Vec<Step>,
     index: usize,
     deadline: Instant,
+    /// A stored waveform: it ends by itself, `deadline` only bounds its owner.
+    waveform: bool,
 }
+
+/// How long a stored waveform's caller may still cancel it; stock click and
+/// tick waveforms last tens of milliseconds.
+const WAVEFORM_HOLD: Duration = Duration::from_secs(1);
 pub struct Engine {
     devices: BTreeMap<String, Device>,
     effects: BTreeMap<String, Effect>,
     default_device: String,
     next_id: u64,
+    /// `Config::effects`, for devices that appear later.
+    stored: BTreeMap<String, String>,
 }
 
 impl Engine {
@@ -73,6 +100,7 @@ impl Engine {
             default_device,
             effects: BTreeMap::new(),
             next_id: 1,
+            stored: BTreeMap::new(),
         }
     }
     fn play(
@@ -83,15 +111,7 @@ impl Engine {
         now: Instant,
     ) -> Result<u64, String> {
         validate_pattern(&steps)?;
-        let selected = if !device.is_empty() {
-            device
-        } else if !self.default_device.is_empty() {
-            self.default_device.clone()
-        } else if self.devices.len() == 1 {
-            self.devices.keys().next().unwrap().clone()
-        } else {
-            return Err("no unambiguous default device; choose an ID".into());
-        };
+        let selected = self.select(device)?;
         let device = self
             .devices
             .get_mut(&selected)
@@ -113,6 +133,70 @@ impl Engine {
                 deadline: now + Duration::from_millis(steps[0].0.into()),
                 steps,
                 index: 0,
+                waveform: false,
+            },
+        );
+        Ok(id)
+    }
+    fn select(&self, device: String) -> Result<String, String> {
+        if !device.is_empty() {
+            Ok(device)
+        } else if !self.default_device.is_empty() {
+            Ok(self.default_device.clone())
+        } else if self.devices.len() == 1 {
+            Ok(self.devices.keys().next().unwrap().clone())
+        } else {
+            Err("no unambiguous default device; choose an ID".into())
+        }
+    }
+    fn stored_effects(&self, device: String) -> Result<Vec<String>, String> {
+        let selected = self.select(device)?;
+        let device = self
+            .devices
+            .get(&selected)
+            .ok_or("haptic device is unavailable")?;
+        Ok(device.effects.keys().cloned().collect())
+    }
+    fn play_effect(
+        &mut self,
+        owner: String,
+        device: String,
+        effect: &str,
+        intensity: f64,
+        now: Instant,
+    ) -> Result<u64, String> {
+        if !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
+            return Err("intensity must be finite, within 0..=1".into());
+        }
+        let selected = self.select(device)?;
+        let device = self
+            .devices
+            .get_mut(&selected)
+            .ok_or("haptic device is unavailable")?;
+        // Clients fall back to their own pattern where a device lacks it.
+        let waveform = *device
+            .effects
+            .get(effect)
+            .ok_or("effect is not stored by this device")?;
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or("effect IDs exhausted")?;
+        self.effects.remove(&selected);
+        if let Err(error) = device
+            .backend
+            .play_waveform(waveform.index, intensity * waveform.scale)
+        {
+            let _ = device.backend.stop();
+            return Err(error.to_string());
+        }
+        self.effects.insert(
+            selected,
+            Effect {
+                id,
+                owner,
+                steps: Vec::new(),
+                index: 0,
+                deadline: now + WAVEFORM_HOLD,
+                waveform: true,
             },
         );
         Ok(id)
@@ -147,6 +231,35 @@ impl Engine {
             }
         }
     }
+    fn add(&mut self, found: backend::Tagged) {
+        // Startup discovery or a rescan may already hold it.
+        if self.devices.contains_key(&found.id)
+            || self.devices.values().any(|d| d.node == found.node)
+        {
+            return;
+        }
+        match backend::open_tagged(&found, self.stored.get(&found.id)) {
+            Ok(device) => {
+                eprintln!("hapticd: {} added", found.id);
+                self.devices.insert(found.id, device);
+            }
+            Err(error) => eprintln!("hapticd: {}: {error}", found.id),
+        }
+    }
+    fn remove(&mut self, node: &Path) {
+        let Some(id) = self
+            .devices
+            .iter()
+            .find(|(_, d)| d.tagged && d.node == node)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        // The node is gone: its effect cannot be stopped, only forgotten.
+        self.effects.remove(&id);
+        self.devices.remove(&id);
+        eprintln!("hapticd: {id} removed");
+    }
     fn tick(&mut self, now: Instant) {
         let due: Vec<_> = self
             .effects
@@ -156,6 +269,9 @@ impl Engine {
             .collect();
         for id in due {
             let mut effect = self.effects.remove(&id).unwrap();
+            if effect.waveform {
+                continue;
+            }
             let device = self.devices.get_mut(&id).unwrap();
             effect.index += 1;
             // Skip elapsed steps after a scheduler stall rather than replaying
@@ -196,10 +312,35 @@ impl Drop for Engine {
 }
 
 pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    // Listen before the first scan, so an actuator whose driver is still
+    // probing (one loading DSP firmware, say) is not missed in between. The
+    // socket cannot move between threads, so its thread opens it.
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let hotplug = tx.clone();
+    thread::Builder::new()
+        .name("haptic-hotplug".into())
+        .spawn(move || {
+            let socket = udev::MonitorBuilder::new()
+                .and_then(|b| b.match_subsystem("input"))
+                .and_then(|b| b.listen());
+            match socket {
+                Ok(socket) => {
+                    let _ = ready_tx.send(());
+                    watch(&socket, &hotplug);
+                }
+                Err(error) => {
+                    eprintln!("hapticd: no hotplug: {error}");
+                    let _ = ready_tx.send(());
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = ready_rx.recv();
     let devices = backend::discover(&config).map_err(|e| e.to_string())?;
     eprintln!("hapticd: {} actuator(s) available", devices.len());
     let mut engine = Engine::new(devices, config.default_device.clone());
-    let (tx, rx) = mpsc::sync_channel(64);
+    engine.stored = config.effects.clone();
     let worker = thread::Builder::new()
         .name("haptic-output".into())
         .spawn(move || {
@@ -234,6 +375,24 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
                         };
                         let _ = reply.try_send(result);
                     }
+                    Command::PlayEffect {
+                        owner,
+                        alive,
+                        device,
+                        effect,
+                        intensity,
+                        reply,
+                    } => {
+                        let result = if alive.load(Ordering::Acquire) {
+                            engine.play_effect(owner, device, &effect, intensity, Instant::now())
+                        } else {
+                            Err("caller disconnected before playback".into())
+                        };
+                        let _ = reply.try_send(result);
+                    }
+                    Command::Effects { device, reply } => {
+                        let _ = reply.try_send(engine.stored_effects(device));
+                    }
                     Command::Cancel { owner, id, reply } => {
                         let _ = reply.try_send(engine.cancel(&owner, id));
                     }
@@ -255,12 +414,46 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
                         };
                         let _ = reply.try_send(result);
                     }
+                    Command::Added(found) => engine.add(found),
+                    Command::Removed(node) => engine.remove(&node),
                     Command::Shutdown => break,
                 }
             }
         })
         .map_err(|e| e.to_string())?;
     Ok((Handle(tx), worker))
+}
+
+/// Forwards tagged input arrivals and node removals until the engine stops.
+fn watch(socket: &udev::MonitorSocket, tx: &mpsc::SyncSender<Command>) {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd, owned by this frame, for the call.
+        if unsafe { libc::poll(&mut fd, 1, -1) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("hapticd: hotplug stopped: {error}");
+            return;
+        }
+        for event in socket.iter() {
+            let command = match event.event_type() {
+                udev::EventType::Add => backend::tagged(&event).map(Command::Added),
+                udev::EventType::Remove => event.devnode().map(|n| Command::Removed(n.into())),
+                _ => None,
+            };
+            if let Some(command) = command {
+                if tx.send(command).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +468,14 @@ mod tests {
     impl Backend for Recorder {
         fn play(&mut self, ms: u32, strength: f64) -> io::Result<()> {
             self.0.lock().unwrap().push((ms, strength));
+            Ok(())
+        }
+        // Recorded as (index + 1000, intensity).
+        fn play_waveform(&mut self, index: u16, strength: f64) -> io::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((1000 + u32::from(index), strength));
             Ok(())
         }
         fn stop(&mut self) -> io::Result<()> {
@@ -292,6 +493,9 @@ mod tests {
                 intensity: true,
             },
             backend: Box::new(Recorder(log.clone())),
+            node: "/dev/input/event9".into(),
+            tagged: true,
+            effects: crate::parse_effects("click=2@0.5 tick=9").unwrap(),
         };
         (
             Engine::new(BTreeMap::from([("builtin".into(), device)]), String::new()),
@@ -352,5 +556,58 @@ mod tests {
         assert_eq!(engine.effects.len(), 1);
         engine.tick(now + Duration::from_secs(1));
         assert!(engine.effects.is_empty());
+    }
+    #[test]
+    fn hotplug_removes_only_its_node_and_skips_known_devices() {
+        let (mut engine, _) = fixture();
+        let now = Instant::now();
+        engine
+            .play(":1.1".into(), "".into(), vec![(100, 1.0)], now)
+            .unwrap();
+        // Already held under this ID or node: never reopened.
+        engine.add(backend::Tagged {
+            id: "builtin".into(),
+            node: "/dev/input/event3".into(),
+        });
+        engine.add(backend::Tagged {
+            id: "other".into(),
+            node: "/dev/input/event9".into(),
+        });
+        assert_eq!(engine.devices.len(), 1);
+        engine.remove(Path::new("/dev/input/event3"));
+        assert_eq!(engine.devices.len(), 1);
+        engine.remove(Path::new("/dev/input/event9"));
+        assert!(engine.devices.is_empty());
+        assert!(engine.effects.is_empty());
+    }
+    #[test]
+    fn stored_effects_scale_end_by_themselves_and_reject_unknown_names() {
+        let (mut engine, log) = fixture();
+        let now = Instant::now();
+        assert_eq!(engine.stored_effects("".into()).unwrap(), ["click", "tick"]);
+        engine
+            .play_effect(":1.1".into(), "".into(), "click", 0.8, now)
+            .unwrap();
+        assert!(
+            engine
+                .play_effect(":1.1".into(), "".into(), "thud", 1.0, now)
+                .is_err()
+        );
+        assert!(
+            engine
+                .play_effect(":1.1".into(), "".into(), "click", 1.5, now)
+                .is_err()
+        );
+        // Neither error replaced the click; its end stops nothing.
+        assert_eq!(engine.effects.len(), 1);
+        engine.tick(now + WAVEFORM_HOLD);
+        assert!(engine.effects.is_empty());
+        assert_eq!(*log.lock().unwrap(), vec![(1002, 0.4)]);
+        // A pattern after it plays as before.
+        engine
+            .play(":1.1".into(), "".into(), vec![(10, 1.0)], now)
+            .unwrap();
+        engine.tick(now + Duration::from_millis(10));
+        assert_eq!(log.lock().unwrap()[1..], [(10, 1.0), (0, 0.0)]);
     }
 }

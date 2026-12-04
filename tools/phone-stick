@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Hold a virtual game controller's right stick tilted, so a game's camera
+# turns at a steady pace through a whole measurement, the same on stock
+# Android and on a Linux phone running Droidloom.
+#
+#   phone-stick TARGET [PERCENT] [SECONDS]   (defaults: 85 % to the right, 600 s)
+#
+# TARGET is "adb" (stock Android over USB or adb over Wi-Fi; "adb:SERIAL"
+# picks one device) or the SSH host of a Linux phone. A negative PERCENT
+# tilts left. The controller exists while this runs: Ctrl-C, or the end of
+# SECONDS, unplugs it and the stick returns to the middle.
+#
+# Both phones see one device, a copy of an Xbox Wireless Controller over
+# Bluetooth (045e:02fd) as Linux and Android see the real one: games that
+# know only the pads they support take it (Arknights: Endfield ignored an
+# Xbox 360 pad). Its right stick's X axis (ABS_Z, Android's AXIS_Z) is held
+# at PERCENT of its travel, everything else in the middle or at rest.
+#   Android  its own uinput command (/system/bin/uinput), which the adb
+#            shell may use, registers the pad with the kernel.
+#   Linux    a /dev/uinput pad made as root; Droidloom's presenter hands
+#            controllers to Android and routes their input to the window
+#            that has Denial's focus, so the game must have it.
+set -euo pipefail
+
+target=${1:?usage: phone-stick TARGET [PERCENT] [SECONDS]}
+percent=${2:-85}
+seconds=${3:-600}
+[[ $percent =~ ^-?[0-9]+$ && $seconds =~ ^[0-9]+$ ]] && (( percent >= -100 && percent <= 100 )) || {
+    echo "usage: phone-stick TARGET [PERCENT] [SECONDS]  (PERCENT from -100 to 100)" >&2; exit 2; }
+CENTER=32768
+value=$(( CENTER + percent * 32767 / 100 ))
+# The stick is held still, as a hand holds a real one: one event, nothing
+# after. A game that knows the pad reads the held position (Endfield does).
+
+# The pad, as the real controller reports itself.
+NAME="Xbox Wireless Controller"
+BUS=5 VENDOR=1118 PRODUCT=765 VERSION=2307    # Bluetooth, 045e:02fd, 0x0903
+# KEY_BACK KEY_HOMEPAGE BTN_SOUTH EAST C NORTH WEST Z TL TR TL2 TR2 SELECT
+# START MODE THUMBL THUMBR
+KEYS="158 172 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318"
+# code minimum maximum fuzz flat rest: X Y Z RZ GAS BRAKE HAT0X HAT0Y
+AXES="0 0 65535 255 4095 $CENTER
+1 0 65535 255 4095 $CENTER
+2 0 65535 255 4095 $CENTER
+5 0 65535 255 4095 $CENTER
+9 0 1023 3 63 0
+10 0 1023 3 63 0
+16 -1 1 0 0 0
+17 -1 1 0 0 0"
+RIGHT_X=2
+
+if [[ $target == adb || $target == adb:* ]]; then
+    serial=${target#adb}; serial=${serial#:}
+    json_keys=$(tr ' ' ',' <<<"$KEYS")
+    json_axes=$(awk '{printf "%s%s", (NR > 1 ? "," : ""), $1}' <<<"$AXES")
+    abs_info=$(awk '{printf "%s{\"code\":%s,\"info\":{\"value\":%s,\"minimum\":%s,\"maximum\":%s,\"fuzz\":%s,\"flat\":%s,\"resolution\":0}}", (NR > 1 ? "," : ""), $1, $6, $2, $3, $4, $5}' <<<"$AXES")
+    rest=$(awk '{printf "3,%s,%s,", $1, $6}' <<<"$AXES")
+    # adb becomes this process, so stopping it unplugs the pad.
+    exec adb ${serial:+-s "$serial"} shell /system/bin/uinput - < <(
+        # UI_SET_EVBIT (100) EV_KEY EV_ABS, UI_SET_KEYBIT (101), UI_SET_ABSBIT (103)
+        echo "{\"id\":1,\"command\":\"register\",\"name\":\"$NAME\",\"vid\":$VENDOR,\"pid\":$PRODUCT,\"bus\":\"bluetooth\",\"configuration\":[{\"type\":100,\"data\":[1,3]},{\"type\":101,\"data\":[$json_keys]},{\"type\":103,\"data\":[$json_axes]}],\"abs_info\":[$abs_info]}"
+        echo '{"id":1,"command":"delay","duration":1000}'
+        echo "{\"id\":1,\"command\":\"inject\",\"events\":[${rest}0,0,0]}"
+        echo "{\"id\":1,\"command\":\"inject\",\"events\":[3,$RIGHT_X,$value,0,0,0]}"
+        echo "right stick at $percent % for $seconds s on $target" >&2
+        exec sleep "$seconds"
+    )
+fi
+
+echo "right stick at $percent % for $seconds s on $target" >&2
+exec ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+    python3 - "$value" "$seconds" "'$NAME'" "'$KEYS'" "'$(tr '\n' ';' <<<"$AXES")'" \
+    "$BUS" "$VENDOR" "$PRODUCT" "$VERSION" "$RIGHT_X" <<'PY'
+import fcntl, os, signal, struct, sys, time
+
+value, seconds, name, keys, axes = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+bus, vendor, product, version, right_x = (int(x) for x in sys.argv[6:11])
+axes = [[int(x) for x in a.split()] for a in axes.split(";") if a.strip()]
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_ABSBIT = 0x40045564, 0x40045565, 0x40045567
+UI_DEV_CREATE, UI_DEV_DESTROY = 0x5501, 0x5502
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+
+
+def event(kind, code, v):
+    return struct.pack("llHHi", 0, 0, kind, code, v)
+
+
+fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+for key in keys.split():
+    fcntl.ioctl(fd, UI_SET_KEYBIT, int(key))
+lo, hi, fuzz, flat = ([0] * 64 for _ in range(4))
+for code, mn, mx, fz, fl, _ in axes:
+    fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+    lo[code], hi[code], fuzz[code], flat[code] = mn, mx, fz, fl
+# struct uinput_user_dev: name, input_id (bus, vendor, product, version),
+# ff_effects_max, absmax, absmin, absfuzz, absflat.
+os.write(fd, struct.pack("80sHHHHi64i64i64i64i", name.encode(), bus, vendor, product, version, 0,
+                         *hi, *lo, *fuzz, *flat))
+fcntl.ioctl(fd, UI_DEV_CREATE)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+try:
+    # Every axis at rest: a new device starts each axis at 0, a stick's corner.
+    os.write(fd, b"".join(event(EV_ABS, code, rest) for code, *_, rest in axes) + event(EV_SYN, 0, 0))
+    time.sleep(1)  # Droidloom hands the new pad to Android
+    # Without a terminal a dropped SSH session sends no hangup: the pad goes
+    # when this process loses the session that started it.
+    parent, end = os.getppid(), time.monotonic() + seconds
+    os.write(fd, event(EV_ABS, right_x, value) + event(EV_SYN, 0, 0))
+    while time.monotonic() < end and os.getppid() == parent:
+        time.sleep(1)
+finally:
+    fcntl.ioctl(fd, UI_DEV_DESTROY)
+    os.close(fd)
+PY

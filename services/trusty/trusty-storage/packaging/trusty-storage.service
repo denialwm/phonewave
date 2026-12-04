@@ -1,0 +1,40 @@
+[Unit]
+Description=Trusty secure storage proxy
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/trusty/trusty-storage
+# The device's tail mounts the partition that holds Trusty's persistent
+# storage at /run/trusty/persist.
+RequiresMountsFor=/run/trusty/persist /var/lib
+BindsTo=dev-trusty\x2dipc\x2ddev0.device
+After=dev-trusty\x2dipc\x2ddev0.device
+
+[Service]
+Type=notify
+NotifyAccess=main
+StateDirectory=trusty-storage
+StateDirectoryMode=0700
+ExecStart=/usr/bin/trusty-storage --data /var/lib/trusty-storage --persist /run/trusty/persist/ss --write
+Restart=on-failure
+ProtectSystem=strict
+ReadWritePaths=/run/trusty/persist
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+DevicePolicy=closed
+DeviceAllow=/dev/trusty-ipc-dev0 rw
+DeviceAllow=/dev/bsg/0:0:0:49476 rw
+# SECURITY PROTOCOL commands through bsg need CAP_SYS_RAWIO; Trusty's
+# files on persist keep stock Android's owner, which root reaches through
+# CAP_DAC_OVERRIDE.
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target

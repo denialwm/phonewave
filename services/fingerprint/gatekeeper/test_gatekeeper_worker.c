@@ -1,9 +1,21 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Exercise the real private framing helpers without TEE access or root. */
+#define GATEKEEPER_STATE_DIRECTORY "/nonexistent/gatekeeper-test"
 #define main gatekeeper_child_main
 #include "gatekeeper-worker.c"
 #undef main
 #include <assert.h>
+
+/* No TEE here: the framing and the kept enrollment never reach a backend. */
+int gatekeeper_backend_open(struct gatekeeper_backend **backend) { *backend = NULL; return -ENODEV; }
+void gatekeeper_backend_close(struct gatekeeper_backend *backend) { (void)backend; }
+int gatekeeper_backend_enroll(struct gatekeeper_backend *b, uint32_t uid,
+    const struct gatekeeper_credential *c, const uint8_t *p, size_t ps, const uint8_t *d, size_t ds,
+    struct gatekeeper_credential *o, struct gatekeeper_result *r)
+{ (void)b; (void)uid; (void)c; (void)p; (void)ps; (void)d; (void)ds; (void)o; (void)r; return -ENODEV; }
+int gatekeeper_backend_verify(struct gatekeeper_backend *b, const struct gatekeeper_credential *c,
+    uint64_t ch, const uint8_t *p, size_t ps, uint8_t t[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *r)
+{ (void)b; (void)c; (void)ch; (void)p; (void)ps; (void)t; (void)r; return -ENODEV; }
 
 int main(void)
 {
@@ -47,7 +59,7 @@ int main(void)
     assert(!write_private(fds[1], h, sizeof(h))); uint8_t copy[HEADER_SIZE];
     assert(read(fds[0], copy, sizeof(copy)) == sizeof(copy)); assert(!memcmp(h, copy, sizeof(h)));
     signal(SIGPIPE, SIG_IGN); close(fds[0]); assert(write_private(fds[1], h, sizeof(h)) == -EPIPE); close(fds[1]);
-    char state[] = "/tmp/goodix-gatekeeper-state-XXXXXX";
+    char state[] = "/tmp/gatekeeper-state-XXXXXX";
     assert(mkdtemp(state));
     int directory = open(state, O_RDONLY | O_DIRECTORY);
     assert(directory >= 0);

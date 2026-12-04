@@ -166,6 +166,9 @@ modules() {
 		grep -qx 'PARTNAME=boot\(_[ab]\)\{0,1\}' $b/uevent 2>/dev/null || continue
 		boot=/dev/${b##*/}
 		offset=$(tail_offset $boot) || continue
+		# Only a filesystem there, with erofs's magic 1 KiB in: mounting a
+		# slot without one, such as stock's, makes erofs complain.
+		[ "$(dd if=$boot bs=4 skip=$(( (offset + 1024) / 4 )) count=1 2>/dev/null | od -An -tx4 | tr -d ' ')" = e0f5e1e2 ] || continue
 		mount -t erofs -o ro,fsoffset=$offset $boot /newroot/usr/lib/modules 2>/dev/null || continue
 		[ -d /newroot/usr/lib/modules/$release ] &&
 			slot=$(sed -n 's/^PARTNAME=boot//p' $b/uevent) && return 0

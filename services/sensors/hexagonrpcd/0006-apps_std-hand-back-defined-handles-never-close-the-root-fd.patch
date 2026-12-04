@@ -1,0 +1,60 @@
+From 2d59d3eb57d42ca97f0c3d135c278d6823f19121 Mon Sep 17 00:00:00 2001
+From: Bronson <bronsonmathews@gmail.com>
+Date: Thu, 3 Dec 2026 17:35:55 +1030
+Subject: [PATCH 2/3] apps_std: hand back defined handles; never close the root
+ fd
+
+opendir and fopen_with_env returned failure without writing the
+out-parameter, leaving whatever the shared RPC buffer held from
+before - which for the first request of a session is zero. The ADSP
+closes the handle it believes it received unconditionally, so a failed
+open turned into close(0): fd 0 is the session root, and every later
+open walked into freed memory.
+
+Write an invalid handle (UINT32_MAX / UINT64_MAX) on the failure paths,
+and refuse to close fd 0 in the closers.
+---
+ hexagonrpcd/apps_std.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/hexagonrpcd/apps_std.c b/hexagonrpcd/apps_std.c
+index 7172bf0..62af94e 100644
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -73,6 +73,10 @@ static uint32_t apps_std_fclose(void *data,
+ 	const uint32_t *first_in = inbufs[0].p;
+ 	int ret;
+ 
++	/* fd 0 is the session root; the ADSP must not close it. */
++	if (*first_in == 0)
++		return AEE_EBADPARM;
++
+ 	ret = hexagonfs_close(ctx->fds, *first_in);
+ 	if (ret) {
+ 		fprintf(stderr, "Could not close: %s\n", strerror(-ret));
+@@ -159,6 +163,10 @@ static uint32_t apps_std_fopen_with_env(void *data,
+ 	char rw_mode;
+ 	int dirfd, fd;
+ 
++	/* The caller closes the returned handle even on failure; stale buffer
++	 * contents could name the session's root fd. */
++	*out = UINT32_MAX;
++
+ 	// The name and environment variable must also be NULL-terminated
+ 	if (((const char *) inbufs[1].p)[inbufs[1].s - 1] != 0
+ 	 || ((const char *) inbufs[3].p)[inbufs[3].s - 1] != 0
+@@ -216,6 +224,11 @@ static uint32_t apps_std_opendir(void *data,
+ 	uint64_t *dir_out = outbufs[0].p;
+ 	int ret;
+ 
++	/* The caller closes the returned handle even when the open failed, so
++	 * hand back an invalid marker instead of stale buffer contents (a
++	 * stale 0 is the session's root fd). */
++	*dir_out = UINT64_MAX;
++
+ 	// The name must be NULL-terminated
+ 	if (((const char *) inbufs[1].p)[inbufs[1].s - 1] != 0)
+ 		return AEE_EBADPARM;
+-- 
+2.56.1
+

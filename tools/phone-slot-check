@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Check a phone's other slot before switching to it. Run it, read it, and
+# switch (fastboot set_active, or phone-slot-switch where fastboot cannot)
+# only when it says the slot is ready.
+#
+#   phone-slot-check [--full] TARGET
+#
+# TARGET is "adb" or "adb:SERIAL" for rooted Android (su), or the SSH host of
+# a Linux phone. Reads only, and quick: a safety check before a switch, not
+# an examination. It lists every partition that differs between the slots
+# (the boot images we put there should; anything else is worth a look) and
+# fails when one of those has only zeros in its first MiB where the running
+# slot's has data, or when the slots' sizes differ. Only the start: a boot
+# image smaller than its partition, such as Android's kernel-only boot, ends
+# in zeros where a larger one has data.
+# A slot left half written, or blanked by something else, fails here instead
+# of in the bootloader. Partitions up to 16 MiB are hashed whole, larger ones
+# compared on a MiB at their start, middle and end, in seconds;
+# --full hashes every byte.
+# Check again after any time spent in the other system.
+set -euo pipefail
+full=0
+[[ ${1-} == --full ]] && { full=1; shift; }
+target=${1:?usage: phone-slot-check [--full] TARGET}
+if [[ $target == adb || $target == adb:* ]]; then
+    serial=${target#adb}; serial=${serial#:}
+    run() { adb ${serial:+-s "$serial"} shell "su -c 'sh -s'"; }
+else
+    run() {
+        ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+            'if [ "$(id -u)" = 0 ]; then sh -s; else sudo -n sh -s; fi'
+    }
+fi
+
+{ echo "full=$full"; cat <<'DEVICE'; } | run
+set -eu
+for dir in /dev/block/by-name /dev/disk/by-partlabel; do
+  [ -e "$dir/boot_a" ] && break
+done
+[ -e "$dir/boot_a" ] || { echo "no A/B partitions found" >&2; exit 2; }
+cd "$dir"
+running=
+for word in $(cat /proc/cmdline); do
+  case $word in androidboot.slot_suffix=*) running=${word#*=} ;; esac
+done
+[ -n "$running" ] || running=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
+if [ -z "$running" ] && command -v slot-success >/dev/null; then
+  running=_$(slot-success running)
+fi
+case $running in
+  _a) other=_b ;;
+  _b) other=_a ;;
+  *) echo "cannot tell which slot is running" >&2; exit 2 ;;
+esac
+sync
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+# Starting a process costs tens of milliseconds on a phone: read every size
+# in one awk, hash the small partitions in one sha256sum, sample the large
+# with cmp.
+pairs=$(awk -v run="$running" -v oth="$other" '
+  /^PARTNAME=/ {
+    name = substr($0, 10); f = FILENAME; sub(/uevent$/, "size", f)
+    if ((getline s < f) > 0 && !(name in size)) size[name] = s * 512
+    close(f)
+  }
+  END {
+    l = length(oth)
+    for (n in size) {
+      if (substr(n, length(n) - l + 1) != oth) continue
+      b = substr(n, 1, length(n) - l)
+      if ((b run) in size) print b, size[b run], size[n]
+    }
+  }' /sys/class/block/*/uevent | sort)
+limit=16777216
+[ "$full" = 1 ] && limit=9223372036854775807
+total=0 bad=0 differ=0 small= large=
+while read -r base here there; do
+  [ -n "$base" ] || continue
+  total=$((total + 1))
+  if [ "$here" != "$there" ]; then
+    echo "SIZE    $base$other differs in size from $base$running"
+    bad=$((bad + 1))
+  elif [ "$here" -le "$limit" ]; then
+    small="$small $base"
+  else
+    large="$large $base:$here"
+  fi
+done <<PAIRS
+$pairs
+PAIRS
+changed=
+if [ -n "$small" ]; then
+  changed=$(sha256sum $(for b in $small; do echo "$b$running" "$b$other"; done) |
+    awk -v l=${#running} 'NR % 2 { h = $1; next }
+      $1 != h { print substr($2, 1, length($2) - l) }')
+fi
+# cmp compares a range in one process: a MiB at the start, middle and end.
+same() {
+  mib=$(($1 / 1048576)) i=0
+  for at in 0 $((mib / 2)) $((mib - 1)); do
+    off=$((at * 1048576))
+    cmp -s -n 1048576 "$2" "$3" "$off" "$off" || return 1
+  done
+}
+for item in $large; do
+  b=${item%%:*} size=${item#*:}
+  same "$size" "$b$running" "$b$other" || changed="$changed $b"
+done
+# Whether the first MiB holds anything but zeros.
+filled() {
+  size=$(blockdev --getsize64 "$1")
+  n=1048576
+  [ "$size" -lt "$n" ] && n=$size
+  if cmp -s -n "$n" "$1" /dev/zero; then echo 0; else echo 1; fi
+}
+for b in $changed; do
+  echo "DIFFERS $b$other"
+  differ=$((differ + 1))
+  if [ "$(filled "$b$running")" = 1 ] && [ "$(filled "$b$other")" = 0 ]; then
+    echo "EMPTY   $b$other (the running $b$running is not)"
+    bad=$((bad + 1))
+  fi
+done
+echo "running slot ${running#_}, checked slot ${other#_}: $total partitions, $differ differ from the running slot, $bad empty or mismatched"
+if [ "$bad" != 0 ]; then
+  echo "NOT READY: do not switch to slot ${other#_}." >&2
+  exit 1
+fi
+echo "slot ${other#_} has no empty partitions; check that only the expected ones differ."
+DEVICE

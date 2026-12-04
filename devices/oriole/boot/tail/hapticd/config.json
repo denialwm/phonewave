@@ -1,0 +1,5 @@
+{
+  "effects": {
+    "builtin": "tick=2@0.5 click=2@0.7 heavy-click=2 texture-tick=9@0.5"
+  }
+}

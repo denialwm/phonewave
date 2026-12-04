@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+# What Mesa's Turnip driver does for an Android game running in Droidloom on
+# a Linux phone: its render passes, where they render (tile memory or system
+# memory), which images are compressed (UBWC), its own performance warnings,
+# and what the GPU and memory pay for each frame.
+#
+#   phone-mesa-probe HOST arm [PACKAGE]
+#       Turns on Turnip's render-pass trace and performance warnings in the
+#       Android cell and closes the game: Mesa reads them when the game
+#       starts. Then open the game and get into play.
+#   phone-mesa-probe HOST run [SECONDS] [PACKAGE]      (defaults: 30, Endfield)
+#       While the game plays: the game's GPU cycles and busy time, every DRM
+#       client's GPU time, the GPU clock, the DDR clock's residency, battery
+#       power, page flips and the framebuffers the display holds; then the
+#       trace written in that window and the warnings. Turns the trace off,
+#       closes the game (the trace stays in it until it restarts) and
+#       reports. Without arm it reads the counters alone and leaves the
+#       game running. Both sample the game's CPU cycles
+#       for up to 15 s with Android's simpleperf: by thread, by library, by
+#       function. Set PHONE_MESA_SYMBOLS to directories holding unstripped
+#       libraries (Droidloom's Android build: .../symbols) for Turnip's
+#       function names; they are matched by build ID and copied once.
+#   phone-mesa-probe HOST off [PACKAGE]
+#       Turns the trace off without measuring.
+#   phone-mesa-probe --report DIR
+#       Reports a saved run again.
+#
+# The trace costs the game a little CPU and a GPU timestamp per traced event:
+# power from an armed run is not comparable with phone-game-load's. Runs land
+# in $PHONEWAVE_CACHE/mesa-probe/HOST-DATE/ (default /mnt/development/phonewave-cache).
+set -euo pipefail
+
+usage() { sed -n '7,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+analyse() {
+python3 - "$1" <<'PY'
+import collections, glob, os, re, statistics, sys
+
+d = sys.argv[1]
+out = []
+def p(s=""):
+    out.append(s)
+
+def read(name):
+    try:
+        with open(os.path.join(d, name), errors="replace") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+meta = {}
+samples = []
+for line in read("samples.txt").splitlines():
+    w = line.split()
+    if not w:
+        continue
+    if w[0] == "@meta" and len(w) >= 3:
+        meta[w[1]] = " ".join(w[2:])
+    elif w[0] == "@s" and len(w) == 5:
+        try:
+            samples.append(tuple(float(x) for x in w[1:]))
+        except ValueError:
+            pass
+
+p(f"Mesa probe: {meta.get('package', '?')} on {meta.get('host', '?')}, kernel {meta.get('kernel', '?')}")
+p(f"  game {meta.get('version', '?')}, cell pid {meta.get('cellpid', '?')}, host pid {meta.get('hostpid', '?')}, "
+  f"trace {'on' if meta.get('armed') == '1' else 'off'}")
+t0, t1 = float(meta.get("t0", 0)), float(meta.get("t1", 0))
+span = t1 - t0
+p(f"  window {span:.1f} s")
+p()
+
+# Frames the display took: page flips on the busiest CRTC.
+flips = collections.defaultdict(list)
+for line in read("flips.txt").splitlines():
+    m = re.search(r"\s(\d+\.\d+): drm_vblank_event_delivered: .*crtc=(\d+), seq=(\d+)", line)
+    if m:
+        flips[m.group(2)].append(float(m.group(1)))
+flip_rate = None
+if flips:
+    crtc, ts = max(flips.items(), key=lambda kv: len(kv[1]))
+    if len(ts) > 1:
+        flip_rate = (len(ts) - 1) / (ts[-1] - ts[0])
+        p(f"Page flips: {flip_rate:.2f} a second on crtc {crtc}")
+
+# Power, one sample a second.
+if samples:
+    w = [abs(i * v) / 1e12 for _, i, v, _ in samples]
+    f = [g / 1e6 for *_, g in samples if g > 0]
+    p(f"Battery power: {statistics.mean(w):.2f} W average ({min(w):.2f}-{max(w):.2f})")
+    if f:
+        p(f"GPU clock, sampled: {statistics.mean(f):.0f} MHz average")
+
+# GPU clock from devfreq's time in state: exact over the window.
+def trans(name):
+    r = {}
+    for line in read(name).splitlines():
+        m = re.match(r"\s*\*?\s*(\d+):\s+(.*)", line)
+        if m:
+            cols = m.group(2).split()
+            r[int(m.group(1))] = int(cols[-1])
+    return r
+a, b = trans("gpu-trans-0.txt"), trans("gpu-trans-1.txt")
+if a and b:
+    dt = {f: b[f] - a.get(f, 0) for f in b}
+    tot = sum(dt.values())
+    if tot > 0:
+        avg = sum(f * t for f, t in dt.items()) / tot
+        top = sorted(((t, f) for f, t in dt.items() if t), reverse=True)[:4]
+        p(f"GPU clock, time in state: {avg / 1e6:.0f} MHz average; "
+          + ", ".join(f"{f / 1e6:.0f} MHz {100 * t / tot:.0f} %" for t, f in top))
+
+# DDR clock residency (qcom_stats, XO ticks at 19.2 MHz).
+def ddr(name):
+    r = {}
+    for line in read(name).splitlines():
+        m = re.match(r"DDR Freq (\d+)Mhz:.*Duration \(ticks\):(\d+)", line)
+        if m:
+            r[int(m.group(1))] = int(m.group(2))
+    return r
+a, b = ddr("ddr-0.txt"), ddr("ddr-1.txt")
+if a and b:
+    dt = {f: b[f] - a.get(f, 0) for f in b}
+    tot = sum(dt.values())
+    if tot > 0:
+        avg = sum(f * t for f, t in dt.items()) / tot
+        p(f"DDR clock: {avg:.0f} MHz average over {tot / 19.2e6:.1f} s of active DDR; "
+          + ", ".join(f"{f} {100 * t / tot:.0f} %" for f, t in sorted(dt.items()) if 100 * t / tot >= 1))
+p()
+
+# GPU time by DRM client (fdinfo). A client may be open in several fds and
+# processes; it is counted once.
+def fdinfo(name):
+    per = {}
+    for line in read(name).splitlines():
+        m = re.match(r"/proc/(\d+)/fdinfo/(\d+):(drm-[\w-]+):\s+(\d+)", line)
+        if m:
+            per.setdefault((m.group(1), m.group(2)), {})[m.group(3)] = int(m.group(4))
+    clients = {}
+    for (pid, _), kv in per.items():
+        cid = kv.get("drm-client-id")
+        if cid is None or "drm-engine-gpu" not in kv:
+            continue
+        c = clients.setdefault(cid, {"pids": set(), "ns": kv["drm-engine-gpu"], "cycles": kv.get("drm-cycles-gpu", 0)})
+        c["pids"].add(pid)
+    return clients
+comm = {}
+for line in read("comm.txt").splitlines():
+    w = line.split(None, 1)
+    if len(w) == 2:
+        comm[w[0]] = w[1]
+a, b = fdinfo("fdinfo-0.txt"), fdinfo("fdinfo-1.txt")
+game_pid = meta.get("hostpid")
+game_cycles = game_ns = 0
+rows = []
+for cid, c in b.items():
+    if cid not in a:
+        continue
+    dns = c["ns"] - a[cid]["ns"]
+    dcy = c["cycles"] - a[cid]["cycles"]
+    if dns <= 0:
+        continue
+    names = sorted({comm.get(x, x) for x in c["pids"]})
+    rows.append((dns, dcy, cid, ",".join(names)))
+    if game_pid in c["pids"]:
+        game_cycles += dcy
+        game_ns += dns
+rows.sort(reverse=True)
+if rows and span > 0:
+    total = sum(r[0] for r in rows)
+    p(f"GPU busy, every DRM client: {100 * total / 1e9 / span:.1f} % of the window")
+    for dns, dcy, cid, names in rows[:6]:
+        p(f"  client {cid:>4}  {100 * dns / 1e9 / span:5.1f} %  {dcy / span / 1e6:7.1f} M cycles/s  {names}")
+    if game_ns:
+        p(f"The game: busy {100 * game_ns / 1e9 / span:.1f} %, {game_cycles / span / 1e6:.1f} M GPU cycles a second, "
+          f"{game_cycles / max(game_ns, 1):.3f} cycles per busy ns (the clock while busy, GHz)")
+p()
+
+# CPU: the game's cycles, sampled.
+def table(name, rows=15):
+    t = read(name).splitlines()
+    head = next((i for i, l in enumerate(t) if l.startswith("Overhead")), None)
+    if head is None:
+        return []
+    return [l for l in t[head:] if l.strip()][: rows + 1]
+cpu = table("cpu-dso.txt", 12)
+if cpu:
+    m = re.search(r"Samples: (\d+)", read("cpu-dso.txt"))
+    p(f"CPU, the game's cycles by library ({m.group(1) if m else '?'} samples):")
+    for l in cpu: p("  " + l)
+    mesa = sum(float(l.split("%")[0]) for l in cpu[1:] if re.search(r"freedreno|libvulkan|mesa|gallium|libdrm|minigbm|gralloc", l))
+    p(f"  driver side (Turnip, Vulkan loader, DRM, gralloc): {mesa:.1f} % of the game's cycles")
+    p()
+    p("CPU, by thread:")
+    for l in table("cpu-comm.txt", 15): p("  " + l)
+    p()
+    p("CPU, by thread and library:")
+    for l in table("cpu-comm-dso.txt", 25): p("  " + l)
+    p()
+    p("CPU, by function:")
+    for l in table("cpu-dso-symbol.txt", 40): p("  " + l[:160])
+    p()
+elif read("cpu-record.txt"):
+    p("CPU profile failed: " + read("cpu-record.txt").strip().splitlines()[-1])
+    p()
+
+# Turnip's trace, the window only.
+events = collections.defaultdict(list)   # name -> [interval]
+stacks = collections.defaultdict(list)
+singles = collections.Counter()          # (ctx, warning_*) -> count
+argre = re.compile(r"(\w+)=([^,]*)")
+lines = read("trace.csv").splitlines()[1:]   # the first may be cut
+for line in lines:
+    w = line.split(",", 4)
+    if len(w) < 5 or not w[0].isdigit():
+        continue
+    frame, ns, ev, rest = int(w[0]), int(w[2]), w[3], w[4]
+    m = re.search(r"ctx=(\d+)\s*$", rest)
+    ctx = int(m.group(1)) if m else 0
+    args = {k: v.strip() for k, v in argre.findall(rest)}
+    if ev.startswith("warning_"):
+        singles[(ctx, ev)] += 1
+    elif ev.startswith("start_"):
+        stacks[(ctx, ev[6:])].append((frame, ns, args))
+    elif ev.startswith("end_"):
+        st = stacks.get((ctx, ev[4:]))
+        if st:
+            f0, n0, a0 = st.pop()
+            merged = dict(a0); merged.update(args)
+            events[ev[4:]].append({"ctx": ctx, "frame": f0, "t": n0, "dur": ns - n0, "args": merged})
+
+if not events:
+    p("Turnip trace: none in the window (run without arm, or the game wrote none).")
+else:
+    cb = events.get("cmd_buffer", [])
+    ctxs = collections.Counter(e["ctx"] for e in cb)
+    main = ctxs.most_common(1)[0][0] if ctxs else 0
+    frames = sorted({e["frame"] for e in cb if e["ctx"] == main})
+    # A swapchain present advances Turnip's frame number. Android's own UI
+    # presents without one and stays on frame 0: then a frame is a page flip.
+    by_flip = len(frames) < 4
+    keep = set(frames) if by_flip else set(frames[1:-1])
+    def mine(name):
+        return [e for e in events.get(name, []) if e["ctx"] == main and e["frame"] in keep]
+    cbs = mine("cmd_buffer")
+    nf = 0
+    if cbs:
+        tstart = min(e["t"] for e in cbs); tend = max(e["t"] + e["dur"] for e in cbs)
+        if not by_flip:
+            nf = len(keep)
+        elif flip_rate:
+            nf = max(1, round(flip_rate * (tend - tstart) / 1e9))
+    if nf < 2:
+        p("Turnip trace: too few frames in the window.")
+    else:
+        fps = nf / ((tend - tstart) / 1e9)
+        p(f"Turnip trace: {nf} frames on context {main} ({len(ctxs)} contexts traced), {fps:.1f} frames a second by GPU time"
+          + (" (no swapchain: frames counted as page flips)" if by_flip else ""))
+        if by_flip:
+            p(f"  GPU time a frame (command buffers): {sum(e['dur'] for e in cbs) / nf / 1e6:.2f} ms average, "
+              f"{len(cbs) / nf:.1f} command buffers")
+        else:
+            per = collections.defaultdict(int)
+            for e in cbs:
+                per[e["frame"]] += e["dur"]
+            gpu = sorted(per.values())
+            p(f"  GPU time a frame (command buffers): {statistics.mean(gpu) / 1e6:.2f} ms average, "
+              f"median {gpu[len(gpu) // 2] / 1e6:.2f}, p95 {gpu[int(len(gpu) * 0.95)] / 1e6:.2f}, "
+              f"{len(cbs) / nf:.1f} command buffers")
+        warns = [(c, ev) for (cx, ev), c in singles.items() if cx == main]
+        if warns:
+            p("  Turnip warnings a frame: " + "; ".join(f"{ev[8:]} x{c / nf:.1f}" for c, ev in sorted(warns, reverse=True)))
+        rps = mine("render_pass")
+        if rps:
+            tiled = [e for e in rps if e["args"].get("tiledRender") == "true"]
+            sysm = [e for e in rps if e["args"].get("tiledRender") != "true"]
+            p(f"  render passes a frame: {len(rps) / nf:.1f}; tile memory (GMEM) {len(tiled) / nf:.1f} taking "
+              f"{sum(e['dur'] for e in tiled) / nf / 1e6:.2f} ms, system memory {len(sysm) / nf:.1f} taking "
+              f"{sum(e['dur'] for e in sysm) / nf / 1e6:.2f} ms")
+            atts = "".join(e["args"].get("ubwc", "").replace("|", "") for e in rps)
+            if atts:
+                p(f"  attachments compressed (UBWC): {100 * atts.count('y') / len(atts):.0f} % of {len(atts) / nf:.1f} a frame")
+            reasons = collections.Counter(e["args"].get("forceRenderModeReason", "") or "(none given)" for e in sysm)
+            if sysm:
+                p("  why system memory: " + "; ".join(f"{r} x{c / nf:.1f}" for r, c in reasons.most_common(6)))
+            lrz = collections.Counter(e["args"].get("lrzDisableReason", "") for e in rps if e["args"].get("lrz") == "false")
+            if lrz:
+                p("  depth pre-test (LRZ) off: " + "; ".join(f"{r or '(none given)'} x{c / nf:.1f}" for r, c in lrz.most_common(5)))
+            p()
+            p("  render passes by GPU time (a frame):")
+            p("    ms/frame  count   avg us  draws  mode  size        att bins   ubwc        reason")
+            kinds = collections.defaultdict(list)
+            for e in rps:
+                a_ = e["args"]
+                k = (a_.get("width", "?") + "x" + a_.get("height", "?"),
+                     "gmem" if a_.get("tiledRender") == "true" else "sys",
+                     a_.get("attachment_count", "?"), a_.get("numberOfBins", "?"),
+                     a_.get("ubwc", "?"), a_.get("forceRenderModeReason", ""))
+                kinds[k].append(e)
+            ranked = sorted(kinds.items(), key=lambda kv: -sum(e["dur"] for e in kv[1]))
+            for k, es in ranked[:15]:
+                tot = sum(e["dur"] for e in es)
+                draws = statistics.mean(int(e["args"].get("drawCount", "0") or 0) for e in es)
+                p(f"    {tot / nf / 1e6:8.3f} {len(es) / nf:6.1f} {tot / len(es) / 1e3:8.0f} {draws:6.0f}  "
+                  f"{k[1]:<4}  {k[0]:<11} {k[2]:>3} {k[3]:>4}   {k[4]:<11} {k[5]}")
+            if len(ranked) > 15:
+                rest_ = sum(sum(e["dur"] for e in es) for _, es in ranked[15:])
+                p(f"    {rest_ / nf / 1e6:8.3f}  in {len(ranked) - 15} more kinds")
+        p()
+        p("  other GPU work a frame:")
+        p("    ms/frame  count  event            detail")
+        others = []
+        for name in events:
+            if name in ("cmd_buffer", "render_pass"):
+                continue
+            es = mine(name)
+            if not es:
+                continue
+            det = collections.Counter(
+                ",".join(f"{k}={v}" for k, v in sorted(e["args"].items()) if k in ("format", "fast_path", "unaligned", "force_load", "ubwc", "samples"))
+                for e in es)
+            for dkey, c in det.most_common(4):
+                sel = [e for e in es if ",".join(f"{k}={v}" for k, v in sorted(e["args"].items()) if k in ("format", "fast_path", "unaligned", "force_load", "ubwc", "samples")) == dkey]
+                others.append((sum(e["dur"] for e in sel), len(sel), name, dkey))
+        for tot, c, name, dkey in sorted(others, reverse=True)[:20]:
+            p(f"    {tot / nf / 1e6:8.3f} {c / nf:6.1f}  {name:<16} {dkey}")
+p()
+
+# Turnip's own log: the device it found and its performance warnings.
+log = read("log.txt").splitlines()
+dev = [l for l in log if re.search(r" TU\s*: (?!.*perf)", l)]
+if dev:
+    p("Turnip at start (first lines):")
+    seen = set()
+    for l in dev:
+        msg = l.split(": ", 1)[-1].strip()
+        if msg not in seen:
+            seen.add(msg); p(f"  {msg}")
+        if len(seen) >= 12:
+            break
+    p()
+warn = collections.Counter()
+for l in log:
+    m = re.search(r"\s([WIEDV])\s+(TU|MESA|freedreno)\s*: (.*)", l)
+    if not m:
+        continue
+    msg = re.sub(r"0x[0-9a-fA-F]+", "X", m.group(3))
+    msg = re.sub(r"\d+", "N", msg).strip()
+    warn[msg] += 1
+if warn:
+    p("Mesa log, by message (numbers as N):")
+    for msg, c in warn.most_common(25):
+        p(f"  {c:7}  {msg[:150]}")
+    p()
+
+# The framebuffers the display holds, mid-run: who made them, their format
+# and layout. The game's buffers reach the display through the compositor.
+mods = {"0x0": "linear", "0x500000000000001": "UBWC (QCOM compressed)", "0xffffffffffffff": "invalid"}
+fbs = collections.Counter()
+for blk in re.split(r"\n(?=framebuffer\[)", read("framebuffers.txt")):
+    if not blk.startswith("framebuffer["):
+        continue
+    g = lambda k: (re.search(rf"^\s*{k}\s*=\s*(.*)$", blk, re.M) or [None, "?"])[1].strip()
+    fmt = g("format").split()[0]
+    mod = g("modifier")
+    fbs[(g("allocated by"), fmt, g("size"), mods.get(mod, mod), g("imported"))] += 1
+if fbs:
+    p("Framebuffers held by the display (mid-run):")
+    for (who, fmt, size, mod, imp), c in sorted(fbs.items(), key=lambda kv: -kv[1]):
+        p(f"  {c:3} x {size:<10} {fmt:<5} {mod:<24} by {who}{', imported' if imp == 'yes' else ''}")
+    p()
+
+text = "\n".join(out)
+print(text)
+with open(os.path.join(d, "report.txt"), "w") as f:
+    f.write(text + "\n")
+PY
+}
+
+if [[ ${1:-} == --report ]]; then
+    analyse "${2:?usage: phone-mesa-probe --report DIR}"
+    exit
+fi
+
+host=${1:-}; mode=${2:-}
+[[ -n $host && $mode =~ ^(arm|run|off)$ ]] || usage
+if [[ $mode == run ]]; then
+    seconds=${3:-30}; package=${4:-com.gryphline.endfield.gp}
+else
+    seconds=0; package=${3:-com.gryphline.endfield.gp}
+fi
+[[ $seconds =~ ^[0-9]+$ && $package =~ ^[A-Za-z0-9._]+$ ]] || usage
+
+run() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" "$@"; }
+
+# Unstripped libraries for function names, copied into the cell once each,
+# named by build ID; simpleperf matches them by build ID.
+if [[ $mode == run && -n ${PHONE_MESA_SYMBOLS:-} ]]; then
+    cell='S=; [ "$(id -u)" = 0 ] || S="sudo -n"; A=$(pgrep -o -f "^/init second_stage"); R=/proc/$A/root/data/local/tmp/mesa-probe-symbols'
+    have=$(run "$cell; \$S ls \$R 2>/dev/null" || true)
+    want=$(run "$cell; for f in /vendor/lib64/hw/vulkan.freedreno.so /system/lib64/libvulkan.so; do \$S readelf -n /proc/\$A/root\$f 2>/dev/null | sed -n 's/.*Build ID: //p'; done" || true)
+    IFS=: read -ra symdirs <<< "$PHONE_MESA_SYMBOLS"
+    for lib in vulkan.freedreno.so libvulkan.so; do
+        while IFS= read -r f; do
+            id=$(readelf -n "$f" 2>/dev/null | sed -n 's/.*Build ID: //p')
+            [[ -n $id ]] && grep -qx "$id" <<< "$want" || continue
+            grep -qx "$id-$lib" <<< "$have" && continue
+            echo "copying symbols: $f" >&2
+            run "$cell; \$S mkdir -p \$R && \$S sh -c 'cat > '\$R/$id-$lib" < "$f"
+            have+=$'\n'"$id-$lib"
+        done < <(find "${symdirs[@]}" -name "$lib" -type f 2>/dev/null)
+    done
+fi
+
+# Every mode runs this on the phone, as root.
+run 'S=; [ "$(id -u)" = 0 ] || S="sudo -n"; mkdir -p /tmp/mesa-probe && cat > /tmp/mesa-probe/probe.sh && $S bash /tmp/mesa-probe/probe.sh '"$mode $package $seconds" <<'DEVICE'
+set -u
+MODE=$1; PKG=$2; SECS=$3
+W=/tmp/mesa-probe           # on the phone
+D=/data/local/tmp/mesa-probe  # in the cell, where the game writes
+A=$(pgrep -o -f '^/init second_stage')
+[ -n "$A" ] || { echo "no Android cell running" >&2; exit 1; }
+asys() { nsenter -t "$A" -a /system/bin/sh -c "PATH=/system/bin:/system/xbin:/vendor/bin; $1"; }
+up() { cut -d' ' -f1 /proc/uptime; }
+
+disarm() {
+  asys "setprop debug.mesa.tu.debug ''; setprop debug.mesa.gpu.traces ''; setprop debug.mesa.gpu.tracefile ''
+        [ -f $D/logcat.pid ] && kill \$(cat $D/logcat.pid) 2>/dev/null; true"
+}
+
+case $MODE in
+arm)
+  asys "am force-stop $PKG; [ -f $D/logcat.pid ] && kill \$(cat $D/logcat.pid) 2>/dev/null; rm -rf $D; mkdir -p $D; chmod 777 $D
+        setprop debug.mesa.tu.debug startup,perf
+        setprop debug.mesa.gpu.traces print_csv
+        setprop debug.mesa.gpu.tracefile $D/trace-%p.csv"
+  asys "nohup logcat -v threadtime -s TU:V MESA:V freedreno:V > $D/log.txt 2>/dev/null < /dev/null & echo \$! > $D/logcat.pid"
+  echo "armed: open $PKG now and get into play, then run phone-mesa-probe HOST run"
+  exit 0 ;;
+off)
+  disarm
+  asys "rm -rf $D"
+  echo "trace off"
+  exit 0 ;;
+esac
+
+# run
+rm -f $W/*.txt $W/trace.csv
+CP=$(asys "pidof $PKG" | cut -d' ' -f1)
+[ -n "$CP" ] || { echo "$PKG is not running" >&2; disarm; exit 1; }
+HP=$(awk -v c="$CP" '/^NSpid:/ && NF == 3 && $3 == c { split(FILENAME, a, "/"); print a[3]; exit }' /proc/[0-9]*/status 2>/dev/null)
+TRACE=$D/trace-$CP.csv
+armed=0; [ -n "$(asys "getprop debug.mesa.gpu.traces")" ] && armed=1
+GPUDF=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -1)
+DRI=$(dirname "$(ls /sys/kernel/debug/dri/*/state 2>/dev/null | head -1)")
+TR=/sys/kernel/tracing/instances/mesa-probe
+
+{
+  echo "@meta host $(cat /proc/sys/kernel/hostname)"
+  echo "@meta kernel $(uname -r)"
+  echo "@meta package $PKG"
+  echo "@meta version $(asys "dumpsys package $PKG" | sed -n 's/^ *versionName=//p' | head -1)"
+  echo "@meta cellpid $CP"
+  echo "@meta hostpid $HP"
+  echo "@meta armed $armed"
+} > $W/samples.txt
+
+snap() {
+  find /proc/[0-9]*/fdinfo -type f 2>/dev/null | xargs grep -sH -E '^drm-(client-id|engine-gpu|cycles-gpu):' > $W/fdinfo-$1.txt 2>/dev/null
+  [ -n "$GPUDF" ] && cat $GPUDF/trans_stat > $W/gpu-trans-$1.txt 2>/dev/null
+  cat /sys/kernel/debug/qcom_stats/ddr_stats > $W/ddr-$1.txt 2>/dev/null
+  true
+}
+
+BAT=
+for b in /sys/class/power_supply/*; do
+  [ "$(cat $b/type 2>/dev/null)" = Battery ] && [ "$(cat $b/scope 2>/dev/null)" != Device ] && { BAT=$b; break; }
+done
+
+[ -d $TR ] && rmdir $TR 2>/dev/null
+mkdir $TR && echo 1 > $TR/events/drm/drm_vblank_event_delivered/enable
+
+S0=0; [ $armed = 1 ] && S0=$(asys "wc -c < $TRACE 2>/dev/null" | tr -d ' ')
+snap 0
+echo "@meta t0 $(up)" >> $W/samples.txt
+# CPU profile of the game: hardware cycles, 1000 samples a second, for up to
+# 15 s. simpleperf in the cell cannot lower perf_event_paranoid itself.
+P=/data/local/tmp/mesa-probe-perf
+PS=$SECS; [ "$PS" -gt 15 ] && PS=15
+OLDPAR=$(cat /proc/sys/kernel/perf_event_paranoid)
+trap 'echo $OLDPAR > /proc/sys/kernel/perf_event_paranoid' EXIT
+echo -1 > /proc/sys/kernel/perf_event_paranoid
+asys "rm -rf $P; mkdir -p $P; simpleperf record -p $CP -e cpu-cycles -f 1000 --duration $PS -o $P/perf.data" > $W/cpu-record.txt 2>&1 &
+PJ=$!
+i=0
+while [ $i -lt "$SECS" ]; do
+  sleep 1
+  i=$((i + 1))
+  echo "@s $(up) $(cat $BAT/current_now 2>/dev/null || echo 0) $(cat $BAT/voltage_now 2>/dev/null || echo 0) $(cat $GPUDF/cur_freq 2>/dev/null || echo 0)" >> $W/samples.txt
+  [ $i = $((SECS / 2)) ] && [ -n "$DRI" ] && cat $DRI/framebuffer > $W/framebuffers.txt 2>/dev/null
+done
+echo "@meta t1 $(up)" >> $W/samples.txt
+snap 1
+wait $PJ
+echo $OLDPAR > /proc/sys/kernel/perf_event_paranoid
+SD=/data/local/tmp/mesa-probe-symbols
+SYM=; asys "[ -d $SD ]" && SYM="--symdir $SD"
+for k in comm dso comm,dso dso,symbol; do
+  asys "simpleperf report -i $P/perf.data --sort $k $SYM --percent-limit 0.2" > $W/cpu-${k/,/-}.txt 2>&1
+done
+asys "rm -rf $P"
+S1=0; [ $armed = 1 ] && S1=$(asys "wc -c < $TRACE 2>/dev/null" | tr -d ' ')
+
+cat $TR/trace > $W/flips.txt
+echo 0 > $TR/events/drm/drm_vblank_event_delivered/enable
+rmdir $TR
+
+for p in $(sed -n 's|^/proc/\([0-9]*\)/.*|\1|p' $W/fdinfo-1.txt | sort -u); do
+  echo "$p $(cat /proc/$p/comm 2>/dev/null)"
+done > $W/comm.txt
+
+if [ $armed = 1 ] && [ "${S1:-0}" -gt "${S0:-0}" ]; then
+  asys "tail -c +$((S0 + 1)) $TRACE | head -c $((S1 - S0))" > $W/trace.csv
+fi
+asys "cat $D/log.txt 2>/dev/null" > $W/log.txt
+disarm
+if [ $armed = 1 ]; then
+  asys "am force-stop $PKG; rm -rf $D"
+  echo "measured ${SECS}s; trace $((S1 - S0)) bytes; trace off, game closed"
+else
+  echo "measured ${SECS}s, counters only"
+fi
+DEVICE
+
+[[ $mode == run ]] || exit 0
+
+dir=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}/mesa-probe/${host//[^A-Za-z0-9_-]/_}-$(date +%Y%m%d-%H%M%S)
+mkdir -p -- "$dir"
+run 'S=; [ "$(id -u)" = 0 ] || S="sudo -n"; cd /tmp/mesa-probe && $S tar -cf - --exclude=probe.sh . && $S rm -f /tmp/mesa-probe/*.txt /tmp/mesa-probe/trace.csv' | tar -C "$dir" -xf -
+analyse "$dir"
+echo "saved: $dir"

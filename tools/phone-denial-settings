@@ -11,6 +11,8 @@ set -euo pipefail
 host=${1:?usage: phone-denial-settings HOST}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 export DENIAL_TARGET_ARCH=aarch64 DENIAL_ARM64_SYSROOT=$root/cross/alarm-sysroot
+# Never link against a root older than the live Arch Linux ARM repositories.
+"$root/denial/tools/alarm-sysroot" update "$DENIAL_ARM64_SYSROOT"
 # The build root of tools/build's Denial packages: one Cargo target for both.
 export DENIAL_PC_BUILD_ROOT=${XDG_CACHE_HOME:-$HOME/.cache}/denial/pc-build-aarch64
 # DENIAL_SETTINGS_SOURCE_ROOT may name another folder holding denial-apps and

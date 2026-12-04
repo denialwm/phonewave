@@ -1,0 +1,18 @@
+[Unit]
+Description=aleph2, a frame-aware CPU scheduler (sched_ext)
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/cpu/aleph2
+# A kernel without sched_ext or BTF keeps its own scheduler.
+ConditionPathExists=/sys/kernel/sched_ext/state
+ConditionPathExists=/sys/kernel/btf/vmlinux
+# The kernel ends a scheduler that stalls a task and the kernel's own takes
+# over; three such ends in ten minutes and it stays off until the next boot.
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/bin/aleph2
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

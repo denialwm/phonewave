@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Read and repair a Qualcomm phone's partition tables over EDL (9008).
+
+    phone-edl --loader DIR info              storage, LUNs, boot LUN
+    phone-edl --loader DIR tables OUT        save every LUN's two table copies
+    phone-edl --loader DIR slot a|b          make a slot active, both copies
+    phone-edl --loader DIR restore SAVED     write back saved tables
+    phone-edl --loader DIR reset             restart the phone
+        --dry-run   plan and show, write nothing
+        --yes       do not ask
+        --reset     restart the phone after a write that read back right
+
+For a phone whose fastboot cannot switch slots or write, such as Nubia's
+NX809J: when a slot switch leaves the slot attributes and the type GUIDs
+disagreeing, its bootloader stops in fastboot and only EDL reaches the
+tables. `slot` writes the target slot's layout, saved by phone-slot-switch
+from a table that booted, over every pair, the same way phone-slot-switch
+does from a running system; `restore` writes back a saved table as it was,
+such as ~/.local/share/phonewave/slots/<GUID>/tables-a. Nothing here moves
+the UFS boot LUN: `slot` refuses when the early boot images it selects
+differ between the slots.
+
+DIR holds the phone's signed loader: either qsahara_device_programmer.xml
+(Sahara image IDs and files) or one prog_firehose*.elf|.mbn|.melf, and
+optionally firehose-configure, extra <configure> attributes such as
+Oem="ZTE". Loaders are the vendor's; keep them out of public repositories.
+
+Put the phone in EDL by its key combination; the 9008 device needs to be
+yours (a udev rule with TAG+="uaccess" for 05c6:9008). libusb-1.0 only.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import gptslots as g  # noqa: E402
+
+sys.stdout.reconfigure(line_buffering=True)
+
+VID, PID = 0x05C6, 0x9008
+TIMEOUT = -7
+
+
+class EndpointDesc(ctypes.Structure):
+    _fields_ = [("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
+                ("bEndpointAddress", ctypes.c_uint8), ("bmAttributes", ctypes.c_uint8),
+                ("wMaxPacketSize", ctypes.c_uint16), ("bInterval", ctypes.c_uint8),
+                ("bRefresh", ctypes.c_uint8), ("bSynchAddress", ctypes.c_uint8),
+                ("extra", ctypes.c_void_p), ("extra_length", ctypes.c_int)]
+
+
+class InterfaceDesc(ctypes.Structure):
+    _fields_ = [("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
+                ("bInterfaceNumber", ctypes.c_uint8), ("bAlternateSetting", ctypes.c_uint8),
+                ("bNumEndpoints", ctypes.c_uint8), ("bInterfaceClass", ctypes.c_uint8),
+                ("bInterfaceSubClass", ctypes.c_uint8), ("bInterfaceProtocol", ctypes.c_uint8),
+                ("iInterface", ctypes.c_uint8), ("endpoint", ctypes.POINTER(EndpointDesc)),
+                ("extra", ctypes.c_void_p), ("extra_length", ctypes.c_int)]
+
+
+class Interface(ctypes.Structure):
+    _fields_ = [("altsetting", ctypes.POINTER(InterfaceDesc)), ("num_altsetting", ctypes.c_int)]
+
+
+class ConfigDesc(ctypes.Structure):
+    _fields_ = [("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
+                ("wTotalLength", ctypes.c_uint16), ("bNumInterfaces", ctypes.c_uint8),
+                ("bConfigurationValue", ctypes.c_uint8), ("iConfiguration", ctypes.c_uint8),
+                ("bmAttributes", ctypes.c_uint8), ("MaxPower", ctypes.c_uint8),
+                ("interface", ctypes.POINTER(Interface)),
+                ("extra", ctypes.c_void_p), ("extra_length", ctypes.c_int)]
+
+
+class Usb:
+    """The 9008 device's two bulk endpoints, through libusb."""
+
+    def __init__(self):
+        lib = ctypes.CDLL(ctypes.util.find_library("usb-1.0") or "libusb-1.0.so.0")
+        lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+        lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+        lib.libusb_get_device.restype = ctypes.c_void_p
+        lib.libusb_get_device.argtypes = [ctypes.c_void_p]
+        lib.libusb_get_active_config_descriptor.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ConfigDesc))]
+        lib.libusb_bulk_transfer.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p,
+                                             ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_uint]
+        for f in ("libusb_set_auto_detach_kernel_driver", "libusb_claim_interface",
+                  "libusb_release_interface"):
+            getattr(lib, f).argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.libusb_close.argtypes = [ctypes.c_void_p]
+        self.lib = lib
+        if lib.libusb_init(None):
+            sys.exit("libusb_init failed")
+        self.h = lib.libusb_open_device_with_vid_pid(None, VID, PID)
+        if not self.h:
+            sys.exit("no 05c6:9008 device that this user can open: is the phone in EDL, "
+                     "and does a udev rule give you the device?")
+        cfg = ctypes.POINTER(ConfigDesc)()
+        if lib.libusb_get_active_config_descriptor(lib.libusb_get_device(self.h), ctypes.byref(cfg)):
+            sys.exit("cannot read the USB configuration")
+        alt = cfg.contents.interface[0].altsetting[0]
+        self.intf = alt.bInterfaceNumber
+        for i in range(alt.bNumEndpoints):
+            ep = alt.endpoint[i]
+            if ep.bmAttributes & 3 == 2:
+                if ep.bEndpointAddress & 0x80:
+                    self.ep_in = ep.bEndpointAddress
+                else:
+                    self.ep_out, self.maxpkt = ep.bEndpointAddress, ep.wMaxPacketSize
+        lib.libusb_set_auto_detach_kernel_driver(self.h, 1)
+        if lib.libusb_claim_interface(self.h, self.intf):
+            sys.exit("cannot claim the 9008 interface")
+
+    def write(self, data):
+        done = ctypes.c_int()
+        buf = ctypes.create_string_buffer(bytes(data), len(data))
+        off = 0
+        while off < len(data):
+            n = min(len(data) - off, 1 << 20)
+            rc = self.lib.libusb_bulk_transfer(self.h, self.ep_out, ctypes.byref(buf, off), n,
+                                               ctypes.byref(done), 10000)
+            if rc:
+                raise IOError(f"USB write failed ({rc})")
+            off += done.value
+        if len(data) % self.maxpkt == 0:
+            self.lib.libusb_bulk_transfer(self.h, self.ep_out, None, 0, ctypes.byref(done), 1000)
+
+    def read(self, size=1 << 20, timeout=5000):
+        buf = ctypes.create_string_buffer(size)
+        done = ctypes.c_int()
+        rc = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, size, ctypes.byref(done), timeout)
+        if rc == TIMEOUT and not done.value:
+            return b""
+        if rc and rc != TIMEOUT:
+            raise IOError(f"USB read failed ({rc})")
+        return buf.raw[:done.value]
+
+    def close(self):
+        self.lib.libusb_release_interface(self.h, self.intf)
+        self.lib.libusb_close(self.h)
+
+
+def loader_images(path):
+    xml = os.path.join(path, "qsahara_device_programmer.xml")
+    if os.path.exists(xml):
+        root = ET.parse(xml).getroot()
+        return {int(i.get("image_id")): os.path.join(path, i.get("image_path"))
+                for i in root.iter("image")}
+    progs = [f for f in sorted(os.listdir(path))
+             if re.match(r"prog_.*\.(elf|mbn|melf)$", f)]
+    if len(progs) != 1:
+        sys.exit(f"{path}: no qsahara_device_programmer.xml and not exactly one prog_* loader")
+    return {13: os.path.join(path, progs[0])}
+
+
+def sahara(usb, images, first):
+    """Answer the boot ROM's image requests until it starts the loader."""
+    pkt = first
+    blobs = {}
+    while True:
+        if not pkt:
+            pkt = usb.read(4096, 3000)
+            if not pkt:
+                return
+        if pkt.lstrip().startswith(b"<?xml"):
+            return
+        cmd, length = struct.unpack_from("<II", pkt)
+        if cmd == 1:  # hello
+            version, _, _, mode = struct.unpack_from("<IIII", pkt, 8)
+            usb.write(struct.pack("<IIIIII", 2, 0x30, 2, 1, 0, mode) + b"\0" * 24)
+        elif cmd in (3, 0x12):  # read data, 32 or 64 bit
+            if cmd == 3:
+                image, off, size = struct.unpack_from("<III", pkt, 8)
+            else:
+                image, off, size = struct.unpack_from("<QQQ", pkt, 8)
+            if image not in images:
+                sys.exit(f"the phone asks for Sahara image {image}, which the loader set lacks; "
+                         "re-enter EDL before trying again")
+            if image not in blobs:
+                blobs[image] = open(images[image], "rb").read()
+                print(f"  sending image {image} ({os.path.basename(images[image])})")
+            usb.write(blobs[image][off:off + size])
+        elif cmd == 4:  # end of image
+            image, status = struct.unpack_from("<II", pkt, 8)
+            if status:
+                sys.exit(f"the phone refused Sahara image {image} (status {status})")
+            usb.write(struct.pack("<II", 5, 8))
+        elif cmd == 6:  # done response
+            if struct.unpack_from("<I", pkt, 8)[0] == 1:
+                return
+        else:
+            sys.exit(f"unexpected Sahara packet {cmd:#x}")
+        pkt = b""
+
+
+class Firehose:
+    def __init__(self, usb, extra):
+        self.usb, self.extra = usb, extra
+        self.payload = 1 << 20
+        self.logs = []
+        self.pending = b""
+
+    def _docs(self, timeout=10000):
+        data, self.pending = self.pending, b""
+        if not data:
+            data = self.usb.read(1 << 16, timeout)
+        if not data:
+            return []
+        out = []
+        for doc in re.findall(rb"<\?xml.*?</data>", data, re.S):
+            try:
+                out.append(ET.fromstring(doc))
+            except ET.ParseError:
+                continue
+        return out
+
+    def drain(self):
+        while self._docs(500):
+            pass
+
+    def command(self, xml, raw_after=False):
+        """Send one command; return its response attributes. Logs are kept."""
+        # Output left from the last command, such as logs after a NAK, would
+        # keep the loader from reading this one.
+        while self.usb.read(1 << 16, 50):
+            pass
+        self.pending = b""
+        self.usb.write(f'<?xml version="1.0" ?><data>{xml}</data>'.encode())
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            for doc in self._docs():
+                for el in doc:
+                    if el.tag == "log":
+                        self.logs.append(el.get("value", ""))
+                    elif el.tag == "response":
+                        if el.get("value") != "ACK":
+                            raise IOError(f"NAK for {xml[:60]}: {self.logs[-3:]}")
+                        return el.attrib
+        raise IOError(f"no response to {xml[:60]}")
+
+    def configure(self):
+        a = self.command(f'<configure MemoryName="ufs" Verbose="0" AlwaysValidate="0" '
+                         f'MaxDigestTableSizeInBytes="8192" MaxPayloadSizeToTargetInBytes="1048576" '
+                         f'ZlpAwareHost="1" SkipStorageInit="0" {self.extra}/>')
+        self.payload = int(a.get("MaxPayloadSizeToTargetInBytes", self.payload))
+
+    def storage(self):
+        self.logs = []
+        try:
+            self.command('<getstorageinfo physical_partition_number="0"/>')
+        except IOError:
+            pass  # some loaders NAK it after printing the information
+        info = {}
+        for line in self.logs:
+            m = re.search(r'(\{"storage_info".*\})', line)
+            if m:
+                info.update(json.loads(m.group(1))["storage_info"])
+            m = re.search(r"UFS Boot Partition Enabled: (0x[0-9a-f]+)", line, re.I)
+            if m:
+                info["boot_lun_enabled"] = int(m.group(1), 16)
+        return info
+
+    def read(self, lun, start, count, ss):
+        a = self.command(f'<read SECTOR_SIZE_IN_BYTES="{ss}" num_partition_sectors="{count}" '
+                         f'physical_partition_number="{lun}" start_sector="{start}"/>')
+        if a.get("rawmode") != "true":
+            raise IOError("read: no raw data offered")
+        want, data = count * ss, bytearray()
+        pkt = self.usb.maxpkt
+        while len(data) < want:
+            size = min(want - len(data), 1 << 20)
+            chunk = self.usb.read(-(-size // pkt) * pkt, 10000)
+            if not chunk:
+                raise IOError("read: data stopped")
+            data += chunk
+        self.pending = bytes(data[want:])
+        self._finish("read")
+        return bytes(data[:want])
+
+    def program(self, lun, start, data, ss):
+        count = len(data) // ss
+        a = self.command(f'<program SECTOR_SIZE_IN_BYTES="{ss}" num_partition_sectors="{count}" '
+                         f'physical_partition_number="{lun}" start_sector="{start}" filename=""/>')
+        if a.get("rawmode") != "true":
+            raise IOError("program: no raw mode")
+        for off in range(0, len(data), self.payload):
+            self.usb.write(data[off:off + self.payload])
+        self._finish("program")
+
+    def _finish(self, what):
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            for doc in self._docs():
+                for el in doc:
+                    if el.tag == "log":
+                        self.logs.append(el.get("value", ""))
+                    elif el.tag == "response":
+                        if el.get("value") != "ACK":
+                            raise IOError(f"{what} failed: {self.logs[-3:]}")
+                        return
+        raise IOError(f"{what}: no final response")
+
+    def reset(self):
+        self.command('<power value="reset"/>')
+
+
+def connect(loader):
+    usb = Usb()
+    first = usb.read(4096, 1500)
+    if not first:
+        # Either the loader runs and is idle, or the boot ROM sent its
+        # hello to an earlier program that left: ask the loader.
+        usb.write(b'<?xml version="1.0" ?><data><nop /></data>')
+        if not usb.read(1 << 16, 2000):
+            sys.exit("the phone is in EDL but answers neither Sahara nor the loader: hold "
+                     "power until it is off, enter EDL again, and run this again")
+    elif not first.lstrip().startswith(b"<?xml"):
+        print("loading the loader over Sahara")
+        sahara(usb, loader_images(loader), first)
+        time.sleep(0.5)
+    extra = ""
+    conf = os.path.join(loader, "firehose-configure")
+    if os.path.exists(conf):
+        extra = open(conf).read().strip()
+    fh = Firehose(usb, extra)
+    fh.drain()
+    fh.configure()
+    return fh
+
+
+class Edl:
+    """The phone's tables as phone-slot-switch sees them, keyed lunN."""
+
+    def __init__(self, fh):
+        self.fh = fh
+        self.info = fh.storage()
+        self.ss = int(self.info.get("block_size", 4096))
+        self.luns = int(self.info.get("num_physical", 6))
+
+    def read(self):
+        disks = []
+        for lun in range(self.luns):
+            head = 6 if self.ss == 4096 else 34
+            main = self.fh.read(lun, 0, head, self.ss)
+            if main[self.ss:self.ss + 8] != b"EFI PART":
+                continue
+            alt = struct.unpack_from("<Q", main, self.ss + 32)[0]
+            tail = head - 1
+            backup = self.fh.read(lun, alt + 1 - tail, tail, self.ss)
+            disks.append(g.parse_disk(f"lun{lun}", self.ss, main, backup))
+        return g.Tables(disks)
+
+    def write(self, regions):
+        for d, lba, data in regions:
+            self.fh.program(int(d.key[3:]), lba, data, d.sector)
+
+    def partition_hash(self, tables, name):
+        d, e = tables.by_name[name]
+        data = self.fh.read(int(d.key[3:]), e.first, e.last - e.first + 1, d.sector)
+        return hashlib.sha256(data).hexdigest()
+
+
+def confirm(args, question, answer):
+    if args.yes:
+        return
+    if not sys.stdin.isatty():
+        sys.exit("not a terminal: pass --yes to write")
+    if input(f"{question} type {answer}: ").strip() != answer:
+        sys.exit("nothing written")
+
+
+def show(tables):
+    by_attr = None
+    try:
+        by_attr = tables.slot_by_attributes()
+    except g.TableError as e:
+        print(f"slot attributes: {e}")
+    for s in "ab":
+        _, e = tables.by_name[f"boot_{s}"]
+        print(f"boot_{s}: {g.describe(g.slot_byte(e.attr))}")
+    if by_attr:
+        udir = g.unit_dir(tables)
+        lpath = os.path.join(udir, f"layout-{by_attr}.json")
+        layout = g.load_layout(lpath) if os.path.exists(lpath) else None
+        problems = tables.problems(by_attr, layout)
+        print(f"attributes say slot {by_attr}; "
+              + ("the table agrees with itself" if not problems else
+                 f"{len(problems)} disagreements, such as: " + "; ".join(problems[:4])))
+    return by_attr
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1])
+    ap.add_argument("--loader", required=True)
+    ap.add_argument("command", choices=["info", "tables", "slot", "restore", "reset"])
+    ap.add_argument("arg", nargs="?")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--reset", action="store_true")
+    args = ap.parse_args()
+
+    fh = connect(args.loader)
+    if args.command == "reset":
+        fh.reset()
+        print("reset sent")
+        return
+    edl = Edl(fh)
+    info = edl.info
+    lun = info.get("boot_lun_enabled")
+    print(f"storage {info.get('prod_name', '?')}, {edl.luns} LUNs of {edl.ss}-byte sectors; "
+          f"boot LUN {'A (1)' if lun == 1 else 'B (2)' if lun == 2 else lun}")
+    tables = edl.read()
+    by_attr = show(tables)
+    udir = g.unit_dir(tables)
+
+    if args.command == "info":
+        for s in "ab":
+            have = os.path.exists(os.path.join(udir, f"layout-{s}.json"))
+            print(f"slot {s} layout: {'saved' if have else 'none'} ({udir})")
+        return
+    if args.command == "tables":
+        out = args.arg or sys.exit("tables: give a folder")
+        g.save_tables(tables.disks, out)
+        print(f"saved {len(tables.disks)} tables in {out}")
+        return
+
+    if args.command == "restore":
+        path = args.arg or sys.exit("restore: give a saved tables folder")
+        regions = g.restore_regions(tables.disks, path)
+        if not regions:
+            print("the phone already has these tables")
+        else:
+            if args.dry_run:
+                print(f"dry run: {len(regions) // 2} table(s) would be written back")
+                return
+            confirm(args, f"write {len(regions) // 2} table(s) back from {path}?", "yes")
+            g.save_tables(tables.disks, os.path.join(udir, "before-edl-write"))
+            edl.write(regions)
+            left = g.restore_regions(edl.read().disks, path)
+            if left:
+                sys.exit("read back differs from the saved tables")
+            print(f"written and read back: {len(regions) // 2} table(s)")
+    else:
+        target = args.arg
+        if target not in ("a", "b"):
+            sys.exit("slot: give a or b")
+        lpath = os.path.join(udir, f"layout-{target}.json")
+        if not os.path.exists(lpath):
+            sys.exit(f"no saved layout of slot {target} for this phone ({lpath})")
+        layout = g.load_layout(lpath)
+        cross = [(a.name, b.name) for _, (da, a), (db, b) in tables.pairs() if da is not db]
+        differ = [f"{a}/{b}" for a, b in cross
+                  if edl.partition_hash(tables, a) != edl.partition_hash(tables, b)]
+        if differ:
+            sys.exit("the boot LUN's images differ between the slots: " + ", ".join(differ))
+        new, changes = tables.plan(target, layout)
+        if not new:
+            print(f"the tables already have slot {target} active as its layout says")
+        else:
+            swaps = sum(1 for c in changes if c[1] != c[2])
+            print(f"plan: slot {target} active; {len(changes)} entries change on "
+                  f"{len(new)} table(s), {swaps} of them swap type")
+            left = g.with_entries(tables, new).problems(target, layout)
+            if left:
+                sys.exit("the plan does not agree with itself: " + "; ".join(left[:5]))
+            if args.dry_run:
+                print("dry run: nothing written")
+                return
+            confirm(args, f"make slot {target} active?", target)
+            g.save_tables(tables.disks, os.path.join(udir, "before-edl-write"))
+            edl.write([(d, lba, data) for d in tables.disks if d.key in new
+                       for lba, data in g.writes_for(d, new[d.key])])
+            bad = g.verify(edl.read(), new, target, layout)
+            if bad:
+                sys.exit("READ BACK DIFFERS: " + "; ".join(bad[:5]) + f"; the tables before "
+                         f"are in {udir}/before-edl-write")
+            print(f"written and read back: slot {target} active in both copies of "
+                  f"{len(new)} table(s)")
+    if args.reset:
+        fh.reset()
+        print("reset sent")
+
+
+if __name__ == "__main__":
+    main()

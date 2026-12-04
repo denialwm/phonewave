@@ -3,6 +3,29 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
+- **Iris suspend crash on the RedMagic 11 Pro.** On 2026-11-30, devices-415,
+  about 20 s after the video wallpaper stopped decoding, the runtime-PM
+  worker's `iris_pm_suspend` → `iris_hfi_pm_suspend` →
+  `iris_vpu_prepare_pc` took a synchronous external abort (a register read
+  with the block's power or clock off), and the phone reset. The console log
+  is in the vault, `nx809j/crashes/ramoops-iris-20261130.txt`. Find which
+  register `iris_vpu_prepare_pc` reads on SM8850 and what must be on first.
+- **Shell animations stuck at 60 Hz after a Denial restart.** On
+  2026-12-01 16:16, the RedMagic's first Denial restart (`systemctl restart
+  denial.service`, Droidloom restarted with it) left every touch-driven shell
+  animation presenting 16.6 ms apart on the 144 Hz panel: the home lagged.
+  Periodic animations kept their usual pace. The next two restarts, one of
+  them with the same build, ran at 6.9 ms. Nothing in the log at the time;
+  `shell animation start ... presented=` in deniald's journal shows it.
+- **RedMagic backlight restore fails at boot.** On 2026-12-01,
+  devices-440: `systemd-backlight@backlight:9ac0000.dsi.0` fails at every
+  boot with EINVAL, while the screen still shows the bootloader's splash. The
+  rm692h5 panel's `update_status` sends the DCS brightness command while
+  msm's DSI host is not powered yet, and `dsi_host_transfer` returns EINVAL
+  (`!msm_host->power_on`); the same happens with the screen off. The system
+  is then degraded, and `slot-success` will not mark a slot after a switch
+  (each unmarked reboot spends a boot try). Keep the value while the panel
+  is not enabled and apply it at enable.
 - **USB charging current.** On the Motorola Edge 70 the ADSP starts a
   computer's USB port (SDP) at 100 mA, less than the phone draws. A udev rule
   used to raise it to the 500 mA USB 2.0 allows. Fix it in the kernel's
@@ -210,3 +233,11 @@ not part of any device's configuration.
   devices-321, on every boot checked: six seconds after the ADSP comes up
   the kernel logs `qcom-apm gprsvc:service:2:3: CMD timeout for [1001021]
   opcode`. The sound card appears all the same. Cause unknown.
+- **Display commit timeouts on the Pad 4.** Seen 2026-11-29 on devices-408
+  (up 3 days), none before that day: under a heavy game (Endfield in
+  Droidloom) the kernel logs `dpu_encoder_phys_vid_wait_for_commit_done`
+  `vblank timeout` and `wait for commit done returned -110`, twice 50 ms
+  apart (one per DSI encoder), every 8 to 14 s; 282 in the worst hour. One
+  burst came beside a GMU `delay in fenced register write`. None during video
+  playback or on the desktop. Each one stalls that commit; cause unknown,
+  likely the display's bandwidth vote while the GPU is busy.

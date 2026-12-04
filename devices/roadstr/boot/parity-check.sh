@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read-only parity check, run on the phone: parity-check.sh | ssh roadstr sh
+# Read-only parity check, run on the phone: ssh roadstr sh < parity-check.sh
 echo "== kernel"; uname -r; cat /proc/cmdline
 echo "== handoff"; [ -e /proc/device-tree/chosen/linux,fdt-handoff ] && echo linux,fdt-handoff || echo none
 tr '\0' ' ' </proc/device-tree/compatible; echo

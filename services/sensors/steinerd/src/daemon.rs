@@ -132,6 +132,8 @@ struct State {
     heading_at: Option<u64>,
     acceleration_at: Option<u64>,
     rotation_rate_at: Option<u64>,
+    /// True between logind PrepareForSleep(true) and PrepareForSleep(false).
+    suspended: bool,
 }
 
 /// How long one wait for the sensor core lasts before it is logged again.
@@ -156,7 +158,9 @@ impl Daemon {
                     continue;
                 }
                 Wake::Command(c) => {
-                    state.command(c);
+                    if let Some(ack) = state.command(c) {
+                        let _ = ack.try_send(());
+                    }
                     continue;
                 }
                 Wake::Stop => return Ok(()),
@@ -208,6 +212,7 @@ impl Daemon {
                 })
                 .await
             };
+            let mut sleep_ack = None;
             match future::or(core_wake, self.outside()).await {
                 Wake::Events(Ok(events)) => {
                     for e in &events {
@@ -216,29 +221,43 @@ impl Daemon {
                 }
                 Wake::Events(Err(e)) => return Err(e.to_string()),
                 Wake::Gone => return Err("it left the bus".into()),
-                Wake::Command(c) => state.command(c),
+                Wake::Command(c) => sleep_ack = state.command(c),
                 Wake::Stop => return Ok(()),
                 Wake::Core(_) => {}
             }
             state.sync(core).await;
+            if let Some(ack) = sleep_ack {
+                let _ = ack.try_send(());
+            }
             self.bus.publish(&state.props);
         }
     }
 }
 
 impl State {
-    fn command(&mut self, c: Command) {
+    fn command(&mut self, c: Command) -> Option<async_channel::Sender<()>> {
         match c {
             Command::Claim(kind, who) => {
                 self.claims.entry(kind).or_default().insert(who);
+                None
             }
             Command::Release(kind, who) => {
                 self.claims.entry(kind).or_default().remove(&who);
+                None
             }
             Command::Gone(who) => {
                 for holders in self.claims.values_mut() {
                     holders.remove(&who);
                 }
+                None
+            }
+            Command::Suspend(ack) => {
+                self.suspended = true;
+                Some(ack)
+            }
+            Command::Resume => {
+                self.suspended = false;
+                None
             }
         }
     }
@@ -252,7 +271,7 @@ impl State {
             });
             let sensor = self.sensors.entry(source).or_default();
             let Some(uid) = sensor.uid else { continue };
-            let want = claimed && sensor.attrs.is_some();
+            let want = !self.suspended && claimed && sensor.attrs.is_some();
             if want == sensor.on {
                 continue;
             }
@@ -459,5 +478,26 @@ mod tests {
         // Lying on a desk, steinerctl raw rotv.
         let h = heading(0.0088, -0.0078, -0.938, 0.3465);
         assert!((h - 139.5).abs() < 1.0, "{h}");
+    }
+
+    #[test]
+    fn suspend_and_resume_toggle_state_and_return_ack() {
+        use super::{Command, State};
+        use crate::bus::Kind;
+
+        let mut state = State::default();
+        assert!(!state.suspended);
+        assert!(
+            state
+                .command(Command::Claim(Kind::Orientation, ":1.1".into()))
+                .is_none()
+        );
+
+        let (tx, _rx) = async_channel::bounded(1);
+        assert!(state.command(Command::Suspend(tx)).is_some());
+        assert!(state.suspended);
+
+        assert!(state.command(Command::Resume).is_none());
+        assert!(!state.suspended);
     }
 }
