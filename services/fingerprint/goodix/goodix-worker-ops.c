@@ -36,6 +36,7 @@ int goodix_wire_valid(const uint32_t *p, size_t size)
         case 1: return size == 536;
         case 2: return size == 584;
         case 22: return size == 428;
+        case 24: return size == 32;
         default: return 0;
         }
     }
@@ -405,6 +406,10 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
             uint32_t save[10] = {0, 1000, 9};
             save[8] = GOODIX_NATIVE_GROUP; save[9] = id;
             ret = send_packet(w, save, sizeof(save));
+            /* Slide enrollment defers template stitching (regist post) to
+             * post-enroll 1001/24, which stitches and re-saves the template so
+             * later verifications do not re-stitch every finger on each touch. */
+            if (!ret && w->slide_enroll) ret = simple(w, 1001, 24);
             if (!ret) ret = goodix_worker_database(w);
             if (!ret && (w->count != old_count + 1 || !contains(w->ids, w->count, id))) ret = -EPROTO;
             for (uint32_t i = 0; !ret && i < old_count; i++) if (!contains(w->ids, w->count, old_ids[i])) ret = -EPROTO;
