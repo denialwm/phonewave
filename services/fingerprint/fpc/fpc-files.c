@@ -284,6 +284,9 @@ static void *fpc_files_thread(void *arg)
 
 	while (!*f->stop) {
 		struct pollfd p = {.fd = f->fd, .events = POLLIN};
+		struct fpc_qsee_listener_reply hdr = {
+			.id = FPC_FS_LISTENER_ID, .status = 0,
+		};
 		ssize_t n;
 		size_t len;
 
@@ -294,6 +297,9 @@ static void *fpc_files_thread(void *arg)
 			break;
 		len = fpc_files_handle(f, req + 8, (size_t)n - 8, reply + 8,
 				       sizeof(reply) - 8);
+		/* The header tells the kernel the listener was served; the
+		 * served call's own result travels in the buffer. */
+		memcpy(reply, &hdr, sizeof(hdr));
 		if (write(f->fd, reply, 8 + len) < 0)
 			break;
 	}
