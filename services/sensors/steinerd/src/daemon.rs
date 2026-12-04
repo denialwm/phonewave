@@ -289,6 +289,10 @@ impl State {
                     sensor.on = false;
                 }
             }
+            if source == Source::Proximity && !sensor.on {
+                // Nothing reads it any more: the next claim starts far.
+                self.props.near = false;
+            }
         }
     }
 
