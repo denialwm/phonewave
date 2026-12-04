@@ -2,7 +2,6 @@
 #ifndef _UAPI_LINUX_FPC_QSEE_H
 #define _UAPI_LINUX_FPC_QSEE_H
 
-/* Mirrors linux-perpetua include/uapi/linux/fpc_qsee.h; keep them in sync. */
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
@@ -18,6 +17,7 @@
  * root-only and exist only while the driver is bound.
  */
 #define FPC_QSEE_PAGE_SIZE 4096
+#define FPC_QSEE_LISTENER_SIZE 20480
 
 struct fpc_qsee_cmd {
 	__u32 size;
