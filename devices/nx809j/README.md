@@ -145,6 +145,23 @@ name does not load here. To refresh it, read it from the booted slot's
 
 ## Audio
 
+The ADSP's audio graphs are the topology `qcom/kaanapali/Nubia-NX809J-tplg.bin`,
+built from `audio/topology/Nubia-NX809J.m4` (Linaro's audioreach-topology
+templates at 592149f, in `audioreach/` and `util/`):
+
+```
+T=devices/nx809j/audio/topology
+m4 -I $T $T/Nubia-NX809J.m4 > Nubia-NX809J.conf
+alsatplg -c Nubia-NX809J.conf -o Nubia-NX809J-tplg.bin
+```
+
+Without its DisplayPort lines it reproduces the vault's file byte for byte
+(sha256 e38bd652...c2); they add the external display's graph,
+DISPLAY_PORT_RX_0 behind a "DISPLAY_PORT_RX_0 Audio Mixer", on IDs the shipped
+graphs do not use. The "undefined sink/source widget" messages name the back
+ends' own widgets (Primary MI2S, the codec DMA ports, DisplayPort), which the
+kernel adds.
+
 The speakers are two AW88461 amplifiers on PRIMARY_MI2S, set up from the
 stock tuning (`qcom/kaanapali/nubia/nx809j/aw88461_acf.bin`). The UCM
 profile is `kaanapali/Nubia-NX809J` in services/audio/ucm, and the image's
