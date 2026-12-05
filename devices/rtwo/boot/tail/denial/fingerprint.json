@@ -1,0 +1,14 @@
+{
+  "sensor": "goodix-sz-optical",
+  "output": "DSI-1",
+  "panel_name": "csot,nt37705-v1",
+  "panel_width": 1080,
+  "panel_height": 2400,
+  "x": 435,
+  "y": 2037,
+  "width": 210,
+  "height": 210,
+  "max_duration_ms": 30000,
+  "settle_ms": 100,
+  "illumination_backend": "panel_fd"
+}

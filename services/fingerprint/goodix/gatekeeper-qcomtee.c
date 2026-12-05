@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* The Gatekeeper worker's backend for the Qualcomm TEE: Gatekeeper inside
  * keymaster64, borrowed through qcomtee with the worker's real identity, and
- * the native shared-secret agreement before any operation. */
+ * the native shared-secret agreement before any operation. keymaster64
+ * speaks OneKeyMint (gatekeeper.c) or, on older phones such as the Edge 40
+ * Pro, Qualcomm's numbered dialect (keymaster-qti.c); the first reply tells. */
 #define _GNU_SOURCE
 #include "gatekeeper.h"
+#include "keymaster-qti.h"
 #include "qcomtee_object.h"
 #include "qcomtee_object_types.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -44,7 +48,7 @@ static int exchange(void *context, const void *request, size_t size, void *reply
     return ret;
 }
 
-struct transport { struct qcomtee_object *root, *env, *loader, *app; };
+struct transport { struct qcomtee_object *root, *env, *loader, *app; int qti; };
 
 static int connect_keymaster(struct transport *t)
 {
@@ -70,6 +74,12 @@ static int connect_keymaster(struct transport *t)
     ret = keymaster_shared_secret_agree_single_tee(exchange, t->app, &agreement);
     fprintf(stderr,"Gatekeeper readiness stage=%s result=%d exchange=%d keymint=%d\n",
         agreement.stage,ret,agreement.exchange_status,agreement.keymint_status);
+    /* A reply that is not OneKeyMint at all: try the numbered dialect. */
+    if (ret == -EPROTO && !agreement.exchange_status && !strcmp(agreement.stage, "check readiness")) {
+        ret = keymaster_qti_shared_secret(exchange, t->app);
+        fprintf(stderr,"Gatekeeper Qualcomm dialect agreement result=%d\n",ret);
+        if (!ret) t->qti = 1;
+    }
     return ret;
 }
 
@@ -101,12 +111,80 @@ void gatekeeper_backend_close(struct gatekeeper_backend *backend)
     free(backend);
 }
 
+static uint64_t handle_sid(const uint8_t *handle, size_t size)
+{
+    uint64_t sid = 0;
+    if (size >= 9) for (unsigned i = 0; i < 8; i++) sid |= (uint64_t)handle[1 + i] << (8 * i);
+    return sid;
+}
+
+static int qti_enroll(struct gatekeeper_backend *backend, uint32_t uid,
+    const struct gatekeeper_credential *current,
+    const uint8_t *password, size_t password_size,
+    const uint8_t *desired, size_t desired_size,
+    struct gatekeeper_credential *output, struct gatekeeper_result *result)
+{
+    if (output && output != current) gatekeeper_clear(output, sizeof(*output));
+    if (!result) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!output || output == current || uid != GATEKEEPER_NATIVE_UID || !desired || !desired_size ||
+        desired_size > GATEKEEPER_PASSWORD_MAX ||
+        (current ? (current->uid != uid || !current->secure_user_id || !current->handle_size ||
+                    current->handle_size > GATEKEEPER_HANDLE_MAX || !password || !password_size ||
+                    password_size > GATEKEEPER_PASSWORD_MAX) : password_size != 0))
+        return -EINVAL;
+    size_t size = sizeof(output->handle);
+    result->stage = "qualcomm enroll";
+    int ret = keymaster_qti_gatekeeper_enroll(exchange, backend->t.app, uid,
+        current ? current->handle : NULL, current ? current->handle_size : 0,
+        current ? password : NULL, current ? password_size : 0,
+        desired, desired_size, output->handle, &size, &result->service_status);
+    uint64_t sid = ret ? 0 : handle_sid(output->handle, size);
+    if (!ret) result->stage = "credential binding";
+    if (!ret && (!sid || (current && sid != current->secure_user_id))) ret = -EPROTO;
+    if (ret) { gatekeeper_clear(output, sizeof(*output)); return ret; }
+    output->uid = uid; output->secure_user_id = sid; output->handle_size = size;
+    return 0;
+}
+
+static int qti_verify(struct gatekeeper_backend *backend,
+    const struct gatekeeper_credential *credential, uint64_t challenge,
+    const uint8_t *password, size_t password_size,
+    uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result)
+{
+    if (token) gatekeeper_clear(token, GATEKEEPER_HAT_SIZE);
+    if (!result || !token) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!credential || credential->uid != GATEKEEPER_NATIVE_UID || !credential->secure_user_id ||
+        !credential->handle_size || credential->handle_size > GATEKEEPER_HANDLE_MAX ||
+        !password || !password_size || password_size > GATEKEEPER_PASSWORD_MAX)
+        return -EINVAL;
+    result->stage = "qualcomm verify";
+    int ret = keymaster_qti_gatekeeper_verify(exchange, backend->t.app, credential->uid,
+        credential->handle, credential->handle_size, challenge, password, password_size,
+        token, &result->service_status);
+    if (!ret) {
+        /* The same checks as the OneKeyMint codec: version, challenge, user,
+         * password authenticator, a MAC present. */
+        uint64_t ch = 0, user = 0; unsigned mac = 0;
+        for (unsigned i = 0; i < 8; i++) { ch |= (uint64_t)token[1 + i] << (8 * i); user |= (uint64_t)token[9 + i] << (8 * i); }
+        for (unsigned i = 37; i < GATEKEEPER_HAT_SIZE; i++) mac |= token[i];
+        result->stage = "token";
+        if (token[0] || ch != challenge || user != credential->secure_user_id ||
+            memcmp(token + 25, "\0\0\0\1", 4) || !mac) ret = -EPROTO;
+    }
+    if (ret) gatekeeper_clear(token, GATEKEEPER_HAT_SIZE);
+    return ret;
+}
+
 int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
     const struct gatekeeper_credential *current,
     const uint8_t *password, size_t password_size,
     const uint8_t *desired, size_t desired_size,
     struct gatekeeper_credential *output, struct gatekeeper_result *result)
 {
+    if (backend->t.qti)
+        return qti_enroll(backend, uid, current, password, password_size, desired, desired_size, output, result);
     return gatekeeper_enroll(exchange, backend->t.app, uid, current, password,
         password_size, desired, desired_size, output, result);
 }
@@ -116,6 +194,8 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
     const uint8_t *password, size_t password_size,
     uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result)
 {
+    if (backend->t.qti)
+        return qti_verify(backend, credential, challenge, password, password_size, token, result);
     return gatekeeper_verify(exchange, backend->t.app, credential, challenge,
         password, password_size, token, result);
 }
