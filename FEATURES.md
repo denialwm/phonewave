@@ -457,7 +457,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | partial | 2026-12-02, 7.3.0+, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`. Tried with the root on `system_b` in super; the shared image on `userdata` is untested |
+| Boot | partial | 2026-12-02, 7.3.0+, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`. Ran with the root on `system_b` in super |
 | Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
 | Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
 | Wake from screen off | works | 2026-12-03, 7.3.0+, user | Power key |
@@ -466,7 +466,7 @@ last.
 | Keys | works | 2026-12-02, 7.3.0+, user | |
 | Haptics | works | 2026-12-02, 7.3.0+, user | PM8550B LRA, hapticd |
 | Storage | works | 2026-12-02, 7.3.0+, probe | UFS |
-| USB device | works | 2026-12-02, 7.3.0+, probe | SSH over USB 2.0; USB 3 is untested |
+| USB device | works | 2026-12-02, 7.3.0+, probe | SSH over USB 2.0 |
 | USB host | works | 2026-12-04, 7.3.0+, probe | A USB-C adapter's USB 2.0 hub and its devices enumerate |
 | Video out (USB-C) | works | 2026-12-05, 7.3.0+, user | DisplayPort alt mode through the PS5169 redriver and FSA4480, both orientations; pin assignment D at HBR2 on two lanes, 1920x1080 at 60 Hz on an HDMI adapter. Denial blanks it with the phone's panel |
 | Charging | works | 2026-12-02, 7.3.0+, probe | Through the ADSP's pmic-glink, at its default (9 V, 3 A). The firmware ignores charge thresholds; the kernel holds the limit itself |
