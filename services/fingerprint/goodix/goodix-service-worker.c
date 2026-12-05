@@ -266,6 +266,10 @@ static int worker_passive(void)
 {
     if (identity()) return 1;
     int fd=open("/dev/tee_fp",O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    /* tee-fp has one opener at a time, and a warm worker keeps it open
+     * between attempts: the sensor is up, and the next verification's
+     * bridge adopts that worker. Any other holder still fails the check. */
+    if (fd<0) return errno==EBUSY && warm_present()?0:1;
     struct stat node;struct tee_fp_state state;
     int ret=fd<0;
     if (!ret) ret=fstat(fd,&node) || !S_ISCHR(node.st_mode) || node.st_uid ||
