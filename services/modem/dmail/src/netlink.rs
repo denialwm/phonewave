@@ -15,6 +15,7 @@ use async_io::Async;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
 const NLMSG_ERROR: u16 = 2;
@@ -237,12 +238,26 @@ impl Netlink {
         self.request(RTM_NEWLINK, 0, &body)
     }
 
+    /// Brings a link down.
+    pub fn set_down(&self, name: &str) -> io::Result<()> {
+        let body = ifinfo(index(name)?, 0, IFF_UP);
+        self.request(RTM_NEWLINK, 0, &body)
+    }
+
     pub fn add_address(&self, name: &str, address: Ipv4Addr, prefix: u8) -> io::Result<()> {
         let mut body = vec![libc::AF_INET as u8, prefix, 0, 0];
         body.extend_from_slice(&index(name)?.to_ne_bytes());
         attr(&mut body, IFA_LOCAL, &address.octets());
         attr(&mut body, IFA_ADDRESS, &address.octets());
         self.request(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE, &body)
+    }
+
+    pub fn del_address(&self, name: &str, address: Ipv4Addr, prefix: u8) -> io::Result<()> {
+        let mut body = vec![libc::AF_INET as u8, prefix, 0, 0];
+        body.extend_from_slice(&index(name)?.to_ne_bytes());
+        attr(&mut body, IFA_LOCAL, &address.octets());
+        attr(&mut body, IFA_ADDRESS, &address.octets());
+        self.request(RTM_DELADDR, 0, &body)
     }
 
     /// Keeps the kernel from giving the link IPv6 addresses of its own.

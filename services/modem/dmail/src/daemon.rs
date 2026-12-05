@@ -122,6 +122,9 @@ impl Daemon<'_> {
     /// Brings the modem up and follows it. A failure leaves State `failed`
     /// until the modem's services register anew, then dmail starts over.
     pub async fn run(mut self) -> Result<(), String> {
+        if self.device.at.is_some() {
+            return crate::at_daemon::run(self).await;
+        }
         let mut crashes = VecDeque::new();
         loop {
             let reason = match self.life().await {
