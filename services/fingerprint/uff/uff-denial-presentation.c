@@ -112,7 +112,11 @@ static const struct wl_registry_listener registry_listener = {global, global_rem
 
 static int make_image(void) {
     uint32_t stride = (width * 4 + 63) & ~63u;
-    size_t size = (size_t)stride * height;
+    /* Room past the last row: a GPU's layout of the image can round its
+     * height up (Freedreno, as on the Edge 40 Pro, refuses a 210 px circle
+     * in exactly stride * 210 bytes), so the buffer covers 16-row
+     * alignment, whole pages. */
+    size_t size = ((size_t)stride * ((height + 15) & ~15u) + 4095) & ~(size_t)4095;
     int heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
     if (heap < 0) return -1;
     struct dma_heap_allocation_data allocation = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
