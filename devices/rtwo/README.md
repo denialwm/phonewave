@@ -96,4 +96,5 @@ else.
 - Wi-Fi/BT: WCN7850 family on pcie0 and uart14; enables GPIO 80/81.
 - The modem partition is ext4 (not vfat) and carries the GPU zap shader,
   SQE and GMU firmware and the video firmware besides the DSPs'.
-- USB: USB 2.0 only so far; the PS5169 SuperSpeed redriver has no driver.
+- USB: SuperSpeed and DisplayPort go through a PS5169 redriver; USB 3 data is
+  untested.
