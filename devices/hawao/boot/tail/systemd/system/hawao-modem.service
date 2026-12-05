@@ -1,0 +1,14 @@
+[Unit]
+Description=Moto G42 modem, for Wi-Fi (dmail's modem-setup)
+# The WCN3990's WLAN firmware runs on the modem: Wi-Fi comes up once the
+# modem has booted, with rmtfs serving its file system read-only from the
+# phone's own partitions and tqftpserv its files. dmail runs modem-setup
+# itself where it drives the modem; it does not yet drive this one (its IPA
+# is v4.2, without QMAP v5), so this runs it on its own.
+ConditionPathExists=/usr/lib/dmail/modem-setup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/dmail/modem-setup
