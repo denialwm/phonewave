@@ -1,27 +1,28 @@
 # Mesa main for the phones: the first Mesa with the Adreno 722. Build: image/pack mesa-denial
 #
 # Upstream main at _commit with only the drivers the phones use: freedreno
-# and Turnip for the Adrenos, panfrost for the Malis. _patches lists the ones
-# from patches/ to apply; empty, it is main as it is. No llvmpipe, softpipe
-# or zink: Denial never renders in software.
+# and Turnip for the Adrenos, panfrost and PanVK for the Malis. _patches lists
+# the ones from patches/ to apply; empty, it is main as it is. No llvmpipe,
+# softpipe or zink: Denial never renders in software.
 #
 # panfrost compiles its OpenCL C library with mesa_clc and vtn_bindgen2,
 # which run on this workstation and need its LLVM, libclc and
 # spirv-llvm-translator; the phone's Mesa still links no LLVM.
 #
-# Its own names, providing and conflicting with Arch's mesa, vulkan-freedreno
-# and vulkan-mesa-implicit-layers: only a phone that asks for it gets it, and
-# no Arch Mesa, however new, replaces it. Retiring it, once Arch's Mesa XX.X
-# runs the phones: a last release of the three, each empty, depending only
-# on Arch's package of the same name at XX.X or later, with no provides or
-# conflicts. The update installs Arch's in its place.
+# Its own names, providing and conflicting with Arch's mesa, vulkan-freedreno,
+# vulkan-panfrost and vulkan-mesa-implicit-layers: only a phone that asks for
+# it gets it, and no Arch Mesa, however new, replaces it. Retiring it, once
+# Arch's Mesa XX.X runs the phones: a last release of the four, each empty,
+# depending only on Arch's package of the same name at XX.X or later, with no
+# provides or conflicts. The update installs Arch's in its place.
 pkgbase=mesa-denial
-pkgname=(mesa-denial vulkan-freedreno-denial vulkan-mesa-implicit-layers-denial)
+pkgname=(mesa-denial vulkan-freedreno-denial vulkan-panfrost-denial vulkan-mesa-implicit-layers-denial)
 _commit=98a55f454dff645be1c88284634126a2c17fd416
 _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
-          panfrost-add-the-Mali-G78.patch)
+          panfrost-add-the-Mali-G78.patch
+          panvk-add-Valhall-v9-JM-support.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-pkgrel=2
+pkgrel=3
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -131,7 +132,7 @@ build() {
     -D teflon=false
     -D valgrind=disabled
     -D video-codecs=
-    -D vulkan-drivers=freedreno
+    -D vulkan-drivers=freedreno,panfrost
     -D vulkan-layers=device-select
     -D vulkan-manifest-per-architecture=false
   )
@@ -160,6 +161,8 @@ package_mesa-denial() {
     cd "$pkgdir"
     _pick vkfdreno usr/lib/libvulkan_freedreno.so
     _pick vkfdreno usr/share/vulkan/icd.d/freedreno_icd.json
+    _pick vkpanfrost usr/lib/libvulkan_panfrost.so
+    _pick vkpanfrost usr/share/vulkan/icd.d/panfrost_icd.json
     _pick vklayers usr/lib/libVkLayer_MESA_device_select.so
     _pick vklayers usr/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json
   )
@@ -174,6 +177,17 @@ package_vulkan-freedreno-denial() {
   provides=("vulkan-freedreno=$pkgver" vulkan-driver)
   conflicts=(vulkan-freedreno)
   mv vkfdreno/* "$pkgdir"
+  install -Dm644 mesa-$_commit/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-panfrost-denial() {
+  pkgdesc="Open-source Vulkan driver for Mali GPUs"
+  depends=(expat glibc libdisplay-info libdrm libgcc libstdc++ libx11 libxcb
+           libxshmfence spirv-tools systemd-libs vulkan-icd-loader
+           vulkan-mesa-implicit-layers-denial wayland xcb-util-keysyms zlib zstd)
+  provides=("vulkan-panfrost=$pkgver" vulkan-driver)
+  conflicts=(vulkan-panfrost)
+  mv vkpanfrost/* "$pkgdir"
   install -Dm644 mesa-$_commit/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
 }
 
