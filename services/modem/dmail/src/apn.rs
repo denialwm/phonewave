@@ -11,6 +11,18 @@ pub const PROVIDERS: &str = "/usr/share/mobile-broadband-provider-info/servicepr
 /// The internet APN for a home network in the provider database: the
 /// provider named `spn` among those on the network, else the first.
 pub fn from_providers(xml: &str, mcc: u16, mnc: u16, spn: Option<&str>) -> Option<String> {
+    from_providers_except(xml, mcc, mnc, spn, None)
+}
+
+/// The same, passing over `except` (any case): the database marks some
+/// carriers' IMS APN as internet too, such as Verizon's `vzwims`.
+pub fn from_providers_except(
+    xml: &str,
+    mcc: u16,
+    mnc: u16,
+    spn: Option<&str>,
+    except: Option<&str>,
+) -> Option<String> {
     // The real file names its DTD, which roxmltree refuses by default.
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -24,6 +36,12 @@ pub fn from_providers(xml: &str, mcc: u16, mnc: u16, spn: Option<&str>) -> Optio
             .any(|id| number(id, "mcc") == Some(mcc) && number(id, "mnc") == Some(mnc))
     };
     let internet = |apn: &roxmltree::Node| {
+        if except.is_some_and(|x| {
+            apn.attribute("value")
+                .is_some_and(|v| v.eq_ignore_ascii_case(x))
+        }) {
+            return false;
+        }
         let mut usages = apn.children().filter(|n| n.has_tag_name("usage"));
         usages.clone().next().is_none() || usages.any(|u| u.attribute("type") == Some("internet"))
     };
@@ -73,6 +91,10 @@ fn same_brand(a: &str, b: &str) -> bool {
 
 pub fn lookup(mcc: u16, mnc: u16, spn: Option<&str>) -> Option<String> {
     from_providers(&fs::read_to_string(PROVIDERS).ok()?, mcc, mnc, spn)
+}
+
+pub fn lookup_except(mcc: u16, mnc: u16, except: Option<&str>) -> Option<String> {
+    from_providers_except(&fs::read_to_string(PROVIDERS).ok()?, mcc, mnc, None, except)
 }
 
 #[cfg(test)]
@@ -132,5 +154,22 @@ mod tests {
         assert_eq!(apn(Some("TELUS")).as_deref(), Some("isp.telus.com"));
         assert_eq!(apn(Some("Koodo")).as_deref(), Some("isp.telus.com"));
         assert_eq!(apn(None).as_deref(), Some("isp.telus.com"));
+    }
+
+    #[test]
+    fn passes_over_the_ims_apn() {
+        let xml = r#"<serviceproviders><country code="us"><provider><name>Verizon</name><gsm>
+            <network-id mcc="311" mnc="480"/>
+            <apn value="vzwims"><usage type="internet"/></apn>
+            <apn value="vzwinternet"><usage type="internet"/></apn>
+            </gsm></provider></country></serviceproviders>"#;
+        assert_eq!(
+            from_providers(xml, 311, 480, None).as_deref(),
+            Some("vzwims")
+        );
+        assert_eq!(
+            from_providers_except(xml, 311, 480, None, Some("VZWIMS")).as_deref(),
+            Some("vzwinternet")
+        );
     }
 }

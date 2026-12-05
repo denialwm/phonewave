@@ -1,5 +1,5 @@
-//! Mobile data on a SIT modem: the internet data call on cid 1, carried by
-//! the WWAN link `wwan0data1`. See DESIGN.md, SIT.
+//! Mobile data on a SIT modem: the internet data call on cid 2, carried by
+//! the WWAN link `wwan0data2`. See DESIGN.md, SIT.
 //!
 //! The CP holds the call; dmail asks for it, makes the link for its cid, and
 //! gives the link the addresses, routes and DNS servers the call came with.
@@ -15,11 +15,13 @@ use crate::daemon::log;
 use crate::netlink::{self, Netlink};
 use crate::resolved;
 
-/// The internet call's context id, which is also the attach APN's.
-pub const CID: u8 = 1;
+/// The internet call's context id. Not 1: that is the attach APN's context,
+/// and on Verizon the attach PDN is IMS's (asked for on cid 1, the CP hands
+/// back that IMS call).
+pub const CID: u8 = 2;
 /// The kernel's WWAN device for the modem, and dmail's link on it.
 const PARENT: &str = "wwan0";
-pub const LINK: &str = "wwan0data1";
+pub const LINK: &str = "wwan0data2";
 /// Above Wi-Fi's: Wi-Fi's default route wins while it is up.
 const ROUTE_METRIC: u32 = 10000;
 /// The largest packet the kernel's uplink takes.
@@ -290,16 +292,16 @@ pub fn shown_address(call: &DataCall) -> String {
     }
 }
 
-/// The internet APN for a registered PLMN such as `311480` or `31026#`
-/// (`#` pads a two-digit MNC), from the provider database.
-pub fn apn_for_plmn(plmn: &str) -> Option<String> {
+/// The internet APN for a registered PLMN such as `311480` or `31026`, from
+/// the provider database, passing over the carrier's IMS APN.
+pub fn apn_for_plmn(plmn: &str, ims_apn: Option<&str>) -> Option<String> {
     let digits: String = plmn.chars().take_while(char::is_ascii_digit).collect();
     if digits.len() < 5 {
         return None;
     }
     let mcc = digits[..3].parse().ok()?;
     let mnc = digits[3..].parse().ok()?;
-    crate::apn::lookup(mcc, mnc, None)
+    crate::apn::lookup_except(mcc, mnc, ims_apn)
 }
 
 #[cfg(test)]
