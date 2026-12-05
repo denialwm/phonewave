@@ -113,8 +113,9 @@ def main():
         "qcbor": [qcbor / "src" / p for p in
                   ["UsefulBuf.c", "ieee754.c", "qcbor_encode.c", "qcbor_decode.c", "qcbor_err_to_str.c"]],
     }
-    probe_sources = [SOURCE / "goodix-probe.c", SOURCE / "keymaster-shared-secret.c", SOURCE / "keymaster-wrapped-key.c"]
-    inputs = [Path(__file__).resolve(), *probe_sources, SOURCE / "keymaster-shared-secret.h", SOURCE / "keymaster-wrapped-key.h", tee_header, control_header]
+    probe_sources = [SOURCE / "goodix-probe.c", SOURCE / "keymaster-shared-secret.c", SOURCE / "keymaster-wrapped-key.c",
+                     SOURCE / "keymaster-qti.c"]
+    inputs = [Path(__file__).resolve(), *probe_sources, SOURCE / "keymaster-shared-secret.h", SOURCE / "keymaster-wrapped-key.h", SOURCE / "keymaster-qti.h", tee_header, control_header]
     for tree in [teec / "libqcomtee", qcbor / "inc"]:
         inputs.extend(tree.rglob("*.h"))
     archives = []
