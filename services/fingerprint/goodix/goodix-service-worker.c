@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* UFF1/UFW1 child interface; all actual TA packets use NX809J's Goodix ABI.
+/* UFF1/UFW1 child interface; the TA packets are the ops layer's: the NX809J's
+ * (goodix-worker-ops.c) or the optical SZ app's (goodix-sz-ops.c).
  * stdout carries records only. No images, HATs or key bytes are logged. */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -14,6 +15,12 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+
+/* The assembled trusted app this worker's packets are for: the NX809J's,
+ * or the Edge 40 Pro's optical SZ app (goodix-sz-worker). */
+#ifndef GOODIX_FIRMWARE_SIZE
+#define GOODIX_FIRMWARE_SIZE 14180440
+#endif
 
 /* A verification without a match leaves its worker warm for the next
  * attempt's bridge, which connects here; root-only directory. */
@@ -399,7 +406,7 @@ int main(int argc,char **argv)
     struct stat st;
     if (firmware<0) return 2;
     int invalid=fstat(firmware,&st) || !S_ISREG(st.st_mode) || st.st_uid ||
-        (st.st_mode&022) || st.st_size!=14180440;
+        (st.st_mode&022) || st.st_size!=GOODIX_FIRMWARE_SIZE;
     close(firmware);if (invalid) return 2;
     uint32_t identifier=0;
     if (deleting) {
