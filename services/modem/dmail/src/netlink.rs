@@ -34,6 +34,8 @@ const IFLA_LINK: u16 = 5;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
+const IFLA_PARENT_DEV_NAME: u16 = 56;
+const IFLA_WWAN_LINK_ID: u16 = 1;
 const IFLA_RMNET_MUX_ID: u16 = 1;
 const IFLA_RMNET_FLAGS: u16 = 2;
 const IFLA_AF_SPEC: u16 = 26;
@@ -51,6 +53,7 @@ const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 const IFF_UP: u32 = 1;
 const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_STATIC: u8 = 4;
+const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
 
@@ -225,6 +228,30 @@ impl Netlink {
         self.request(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
     }
 
+    /// Creates the WWAN link `link_id` of the WWAN device `parent`, such as
+    /// `wwan0`: a Shannon modem's link id is the data call's cid.
+    pub fn add_wwan(&self, parent: &str, name: &str, link_id: u32) -> io::Result<()> {
+        let mut data = Vec::new();
+        attr(&mut data, IFLA_WWAN_LINK_ID, &link_id.to_ne_bytes());
+        let mut info = Vec::new();
+        attr(&mut info, IFLA_INFO_KIND, b"wwan");
+        attr(&mut info, IFLA_INFO_DATA, &data);
+
+        let mut body = ifinfo(0, 0, 0);
+        attr(
+            &mut body,
+            IFLA_IFNAME,
+            CString::new(name)?.as_bytes_with_nul(),
+        );
+        attr(
+            &mut body,
+            IFLA_PARENT_DEV_NAME,
+            CString::new(parent)?.as_bytes_with_nul(),
+        );
+        attr(&mut body, IFLA_LINKINFO, &info);
+        self.request(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
+    }
+
     pub fn delete_link(&self, name: &str) -> io::Result<()> {
         self.request(RTM_DELLINK, 0, &ifinfo(index(name)?, 0, 0))
     }
@@ -277,7 +304,12 @@ impl Netlink {
 
     /// An IPv6 address usable at once: no duplicate address detection.
     pub fn add_address6(&self, name: &str, address: Ipv6Addr, prefix: u8) -> io::Result<()> {
-        let mut body = vec![libc::AF_INET6 as u8, prefix, IFA_F_NODAD, RT_SCOPE_LINK];
+        let scope = if address.is_unicast_link_local() {
+            RT_SCOPE_LINK
+        } else {
+            RT_SCOPE_UNIVERSE
+        };
+        let mut body = vec![libc::AF_INET6 as u8, prefix, IFA_F_NODAD, scope];
         body.extend_from_slice(&index(name)?.to_ne_bytes());
         attr(&mut body, IFA_LOCAL, &address.octets());
         attr(&mut body, IFA_ADDRESS, &address.octets());
@@ -287,8 +319,17 @@ impl Netlink {
     /// A default route straight out of the link: raw IP has no next hop to
     /// resolve.
     pub fn add_default_route(&self, name: &str, metric: u32) -> io::Result<()> {
+        self.default_route(libc::AF_INET, name, metric)
+    }
+
+    /// The same for IPv6.
+    pub fn add_default_route6(&self, name: &str, metric: u32) -> io::Result<()> {
+        self.default_route(libc::AF_INET6, name, metric)
+    }
+
+    fn default_route(&self, family: i32, name: &str, metric: u32) -> io::Result<()> {
         let mut body = vec![
-            libc::AF_INET as u8,
+            family as u8,
             0,
             0,
             0,

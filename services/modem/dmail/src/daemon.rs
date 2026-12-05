@@ -285,7 +285,7 @@ impl Daemon<'_> {
         });
     }
 
-    fn update_data(&self, change: impl FnOnce(&mut bus::DataProps)) {
+    pub(crate) fn update_data(&self, change: impl FnOnce(&mut bus::DataProps)) {
         let enabled = self.settings.data_enabled;
         self.bus.update_data(|p| {
             p.enabled = enabled;
@@ -1257,7 +1257,12 @@ impl Life {
                 self.dns = s.dns;
                 self.dns_default = None;
                 if let Ok(index) = netlink::index(LINK)
-                    && let Err(e) = resolved::set_link(d.bus.connection(), index, &self.dns).await
+                    && let Err(e) = resolved::set_link(
+                        d.bus.connection(),
+                        index,
+                        &self.dns.iter().map(|&a| a.into()).collect::<Vec<_>>(),
+                    )
+                    .await
                 {
                     log(format!("cellular DNS: {e}"));
                 }

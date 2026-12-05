@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -1401,7 +1401,8 @@ impl AtLife {
 
         if let Ok(idx) = netlink::index(&sess.iface) {
             self.dns_default = None;
-            if let Err(e) = resolved::set_link(d.bus.connection(), idx, &sess.dns).await {
+            let dns: Vec<IpAddr> = sess.dns.iter().copied().map(IpAddr::V4).collect();
+            if let Err(e) = resolved::set_link(d.bus.connection(), idx, &dns).await {
                 log(format!("resolved set_link: {e}"));
             }
         }
