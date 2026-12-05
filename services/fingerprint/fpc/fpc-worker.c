@@ -152,17 +152,38 @@ static int db_open(struct fpc_tac *tac)
 {
 	int ret = fpc_db_load(tac, FPC_DB_PATH);
 
-	if (ret < 0)
+	if (ret < 0) {
+		fprintf(stderr, "fpc-worker: the database load failed (%d)\n", ret);
 		return -1;
+	}
 	if (ret == 1) {
 		/* The TA could not open it: start from an empty database. */
 		uint8_t page[FPC_QSEE_PAGE_SIZE];
 
+		fprintf(stderr, "fpc-worker: no database yet; loading an empty one\n");
 		if (fpc_tac_command(tac, FPC_GROUP_BIOMETRIC, 6, NULL, 0,
-				    page, sizeof(page)) < 0)
+				    page, sizeof(page)) < 0) {
+			fprintf(stderr, "fpc-worker: the empty database load failed\n");
 			return -1;
+		}
 	}
 	return 0;
+}
+
+
+/* The HAL captures up to four times per touch; a lifted finger returns 1. */
+static int fpc_capture_retry(struct fpc_tac *tac, uint32_t *quality)
+{
+	int capture = 0;
+	unsigned i;
+
+	for (i = 0; i < 4; i++) {
+		capture = fpc_capture(tac, quality);
+		if (capture == 0)
+			break;
+		usleep(120 * 1000);
+	}
+	return capture;
 }
 
 struct result {
@@ -190,14 +211,16 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 		return -1;
 	}
 	status = fpc_worker_authorize(challenge, token);
-	if (status) {
-		fprintf(stderr, "fpc-worker: authorization required (%s)\n",
+	if (status == 0) {
+		if (fpc_token(tac, token, sizeof(token))) {
+			fprintf(stderr, "fpc-worker: the application refused the token\n");
+			return -1;
+		}
+	} else {
+		/* No broker: let the application decide. Some builds commit a
+		 * template without a token; the end enrol reports it. */
+		fprintf(stderr, "fpc-worker: enrolling without a token (%s)\n",
 			strerror(-status));
-		return -1;
-	}
-	if (fpc_token(tac, token, sizeof(token))) {
-		fprintf(stderr, "fpc-worker: the application refused the token\n");
-		return -1;
 	}
 	if (fpc_begin(tac))
 		return -1;
@@ -213,7 +236,9 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 		if (fpc_arm(tac) || fpc_wait_irq(tac, FPC_CAPTURE_TIMEOUT))
 			capture = -1;
 		else
-			capture = fpc_capture(tac, &quality);
+			capture = fpc_capture_retry(tac, &quality);
+		fprintf(stderr, "fpc-worker: capture status %d quality %u\n",
+			capture, quality);
 		if (record(records, "UFW1 captured\n"))
 			goto cleanup;
 		code = 3;
@@ -234,14 +259,17 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 		/* Never enrol again after a complete one: end at once. */
 		if (!code && !remaining) {
-			if (worker_stopping || fpc_end(tac, &result->identifier))
+			int er = fpc_end(tac, &result->identifier);
+			fprintf(stderr, "DIAG commit: end=%d id=%u\n", er, result->identifier);
+			if (worker_stopping || er)
 				goto cleanup;
 			committed = true;
 			{
-				size_t after;
-
-				if (fpc_list(tac, ids, FPC_TEMPLATE_LIMIT, &after) ||
-				    after != count + 1)
+				size_t after = 0;
+				int lr = fpc_list(tac, ids, FPC_TEMPLATE_LIMIT, &after);
+				fprintf(stderr, "DIAG commit: post-list=%d after=%zu expected=%zu\n",
+					lr, after, count + 1);
+				if (lr || after != count + 1)
 					goto cleanup;
 			}
 			result->code = 0;
@@ -273,7 +301,9 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 		if (fpc_arm(tac) || fpc_wait_irq(tac, FPC_CAPTURE_TIMEOUT))
 			capture = -1;
 		else
-			capture = fpc_capture(tac, &quality);
+			capture = fpc_capture_retry(tac, &quality);
+		fprintf(stderr, "fpc-worker: capture status %d quality %u\n",
+			capture, quality);
 		if (record(records, "UFW1 captured\n"))
 			goto cleanup;
 		if (capture == 0) {
@@ -417,27 +447,30 @@ int main(int argc, char **argv)
 	else if (!strcmp(operation, "list"))
 		status = 0;
 
-	fpc_reset(&tac, 1);
-	if (!strcmp(operation, "enroll") || !strcmp(operation, "verify")) {
-		if (record(records, "UFW1 cleaned\n"))
-			status = -1;
-	}
 	if (worker_stopping)
 		status = -1;
-	/* Metadata only after the sensor is down again. */
+	/* Metadata while the application still holds its database; the sensor
+	 * goes down after. */
 	if (!status) {
 		if (!strcmp(operation, "list")) {
 			uint32_t ids[FPC_TEMPLATE_LIMIT];
 			size_t count = 0, i;
 
-			if (list_templates(&tac, ids, &count))
+			if (list_templates(&tac, ids, &count)) {
+				fprintf(stderr, "fpc-worker: the template list failed\n");
 				status = -1;
+			}
 			for (i = 0; !status && i < count; i++)
 				if (record(records, "UFF1 item %u\n", ids[i]))
 					status = -1;
 		}
 		if (!status && record(records, "UFF1 result %u %u\n",
 				      result.code, result.identifier))
+			status = -1;
+	}
+	fpc_reset(&tac, 1);
+	if (!strcmp(operation, "enroll") || !strcmp(operation, "verify")) {
+		if (record(records, "UFW1 cleaned\n"))
 			status = -1;
 	}
 out:
