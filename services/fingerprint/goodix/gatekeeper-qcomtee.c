@@ -118,6 +118,20 @@ static uint64_t handle_sid(const uint8_t *handle, size_t size)
     return sid;
 }
 
+/* The Qualcomm dialect's outcome in the backend's terms, as the OneKeyMint
+ * codec gives them: a rejected password is service status -1, throttling
+ * -2 with the time left. */
+static int qti_outcome(int ret, struct gatekeeper_result *result)
+{
+    if (ret == -EAGAIN) {
+        result->retry_ms = (uint32_t)result->service_status;
+        result->service_status = -2;
+    } else if (ret == -EACCES) {
+        result->service_status = -1;
+    }
+    return ret;
+}
+
 static int qti_enroll(struct gatekeeper_backend *backend, uint32_t uid,
     const struct gatekeeper_credential *current,
     const uint8_t *password, size_t password_size,
@@ -139,6 +153,7 @@ static int qti_enroll(struct gatekeeper_backend *backend, uint32_t uid,
         current ? current->handle : NULL, current ? current->handle_size : 0,
         current ? password : NULL, current ? password_size : 0,
         desired, desired_size, output->handle, &size, &result->service_status);
+    ret = qti_outcome(ret, result);
     uint64_t sid = ret ? 0 : handle_sid(output->handle, size);
     if (!ret) result->stage = "credential binding";
     if (!ret && (!sid || (current && sid != current->secure_user_id))) ret = -EPROTO;
@@ -163,6 +178,7 @@ static int qti_verify(struct gatekeeper_backend *backend,
     int ret = keymaster_qti_gatekeeper_verify(exchange, backend->t.app, credential->uid,
         credential->handle, credential->handle_size, challenge, password, password_size,
         token, &result->service_status);
+    ret = qti_outcome(ret, result);
     if (!ret) {
         /* The same checks as the OneKeyMint codec: version, challenge, user,
          * password authenticator, a MAC present. */
