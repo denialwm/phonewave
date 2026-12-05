@@ -73,6 +73,10 @@ pub struct Config {
     /// `parse_effects` reads them.
     #[serde(default)]
     pub effects: BTreeMap<String, String>,
+    /// Minimum duration in ms for nonzero steps of udev-tagged devices, by
+    /// device ID (for ERM motors that need a spin-up floor).
+    #[serde(default)]
+    pub min_duration_ms: BTreeMap<String, u32>,
 }
 
 impl Config {
@@ -94,7 +98,7 @@ impl Config {
         for (key, value) in parse(admin)? {
             match (key.as_str(), config.get_mut(&key), value) {
                 (
-                    "effects",
+                    "effects" | "min_duration_ms",
                     Some(serde_json::Value::Object(base)),
                     serde_json::Value::Object(over),
                 ) => base.extend(over),
@@ -120,6 +124,9 @@ pub struct DeviceConfig {
     /// Stored effects, as `parse_effects` reads them; evdev devices only.
     #[serde(default)]
     pub effects: Option<String>,
+    /// Minimum duration in ms for nonzero steps.
+    #[serde(default)]
+    pub min_duration_ms: u32,
 }
 
 pub fn validate_pattern(steps: &[Step]) -> Result<(), String> {

@@ -25,6 +25,8 @@ pub struct Device {
     pub tagged: bool,
     /// The named effects it stores.
     pub effects: BTreeMap<String, Waveform>,
+    /// Minimum duration in ms for nonzero steps.
+    pub min_duration_ms: u32,
 }
 
 /// A force-feedback input tagged for hapticd, as udev describes it.
@@ -63,7 +65,11 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
         if paths.contains(&fs::canonicalize(&found.node)?) || devices.contains_key(&found.id) {
             continue;
         }
-        match open_tagged(&found, config.effects.get(&found.id)) {
+        match open_tagged(
+            &found,
+            config.effects.get(&found.id),
+            config.min_duration_ms.get(&found.id).copied().unwrap_or(0),
+        ) {
             Ok(device) => {
                 devices.insert(found.id, device);
             }
@@ -92,7 +98,11 @@ pub fn tagged(entry: &udev::Device) -> Option<Tagged> {
     })
 }
 
-pub fn open_tagged(found: &Tagged, effects: Option<&String>) -> io::Result<Device> {
+pub fn open_tagged(
+    found: &Tagged,
+    effects: Option<&String>,
+    min_duration_ms: u32,
+) -> io::Result<Device> {
     let mut device = open(&DeviceConfig {
         id: found.id.clone(),
         backend: "evdev".into(),
@@ -100,6 +110,7 @@ pub fn open_tagged(found: &Tagged, effects: Option<&String>) -> io::Result<Devic
         gain: None,
         gain_max: None,
         effects: effects.cloned(),
+        min_duration_ms,
     })?;
     device.tagged = true;
     Ok(device)
@@ -139,6 +150,7 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
         node: config.path.clone(),
         tagged: false,
         effects,
+        min_duration_ms: config.min_duration_ms,
     })
 }
 
