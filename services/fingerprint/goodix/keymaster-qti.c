@@ -135,10 +135,12 @@ int keymaster_qti_shared_secret(keymaster_exchange_fn exchange, void *context)
     return ret;
 }
 
-/* Gatekeeper statuses as the stock gatekeeper HAL reports them. */
+/* Gatekeeper's statuses, as rtwo's TEE gives them: -30 for a wrong
+ * password; from the fifth failure on, a positive status, the milliseconds
+ * left before it takes another attempt (30000 at first), for any password. */
 static int gatekeeper_status(int32_t status)
 {
-    return status == -30 ? -EACCES : -EREMOTEIO;
+    return status == -30 ? -EACCES : status > 0 ? -EAGAIN : -EREMOTEIO;
 }
 
 int keymaster_qti_gatekeeper_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,

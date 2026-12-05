@@ -23,8 +23,9 @@ int keymaster_qti_shared_secret(keymaster_exchange_fn exchange, void *context);
 
 /* First enrollment: current and password NULL. A change needs both. The
  * handle carries the secure user ID little-endian at bytes 1..8. Returns 0,
- * -EACCES for a rejected password, otherwise a negative errno; a nonzero
- * service status is reported in *service_status. */
+ * -EACCES for a rejected password (service status -30), -EAGAIN while the
+ * TEE throttles attempts (service status: the milliseconds left), otherwise
+ * a negative errno. */
 int keymaster_qti_gatekeeper_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,
     const uint8_t *current, size_t current_size, const uint8_t *password, size_t password_size,
     const uint8_t *desired, size_t desired_size,
