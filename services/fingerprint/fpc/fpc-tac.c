@@ -111,6 +111,8 @@ int fpc_arm(struct fpc_tac *t)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
 
+	/* Drop a latched interrupt first, so the wait is this touch's. */
+	fpc_wait_irq(t, 0);
 	if (fpc_tac_command(t, FPC_GROUP_SENSOR, 3, NULL, 0, page, sizeof(page)) < 0)
 		return -errno;
 	return fpc_tac_ta_status(page) ? -EIO : 0;
