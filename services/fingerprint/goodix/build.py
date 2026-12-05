@@ -113,8 +113,9 @@ def main():
         "qcbor": [qcbor / "src" / p for p in
                   ["UsefulBuf.c", "ieee754.c", "qcbor_encode.c", "qcbor_decode.c", "qcbor_err_to_str.c"]],
     }
-    probe_sources = [SOURCE / "goodix-probe.c", SOURCE / "keymaster-shared-secret.c", SOURCE / "keymaster-wrapped-key.c"]
-    inputs = [Path(__file__).resolve(), *probe_sources, SOURCE / "keymaster-shared-secret.h", SOURCE / "keymaster-wrapped-key.h", tee_header, control_header]
+    probe_sources = [SOURCE / "goodix-probe.c", SOURCE / "keymaster-shared-secret.c", SOURCE / "keymaster-wrapped-key.c",
+                     SOURCE / "keymaster-qti.c"]
+    inputs = [Path(__file__).resolve(), *probe_sources, SOURCE / "keymaster-shared-secret.h", SOURCE / "keymaster-wrapped-key.h", SOURCE / "keymaster-qti.h", tee_header, control_header]
     for tree in [teec / "libqcomtee", qcbor / "inc"]:
         inputs.extend(tree.rglob("*.h"))
     archives = []
@@ -148,14 +149,16 @@ def main():
     for path in storage_includes:
         worker_inputs.update(path.glob("*.h"))
     gatekeeper_sources = [SOURCE.parent / "gatekeeper/gatekeeper-worker.c", SOURCE / "gatekeeper-qcomtee.c",
-                          SOURCE / "gatekeeper.c", SOURCE / "keymaster-shared-secret.c"]
+                          SOURCE / "gatekeeper.c", SOURCE / "keymaster-shared-secret.c",
+                          SOURCE / "keymaster-qti.c"]
     gatekeeper_command = [args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-g",
                           "-static", "-pthread", '-DGATEKEEPER_STATE_DIRECTORY="/var/lib/goodix-gatekeeper"',
                           *include_flags, *map(str, gatekeeper_sources),
                           *archives, "-o", str(output / "goodix-gatekeeper-worker")]
     subprocess.run(gatekeeper_command, check=True)
     gatekeeper_inputs = set(inputs) | set(gatekeeper_sources) | {SOURCE / "gatekeeper.h",
-                                                                 SOURCE.parent / "gatekeeper/gatekeeper-backend.h"}
+                                                                 SOURCE.parent / "gatekeeper/gatekeeper-backend.h",
+                                                                 SOURCE / "keymaster-qti.h"}
     gatekeeper_manifest = {**manifest, "commands": [*commands[:-1], gatekeeper_command],
         "inputs": {str(p): sha(p) for p in sorted(gatekeeper_inputs)},
         "output_sha256": sha(output / "goodix-gatekeeper-worker")}

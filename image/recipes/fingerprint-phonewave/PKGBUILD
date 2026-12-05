@@ -126,12 +126,19 @@ build() {
     "$_src/uff/uff-service-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/uff-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
-    "$_src"/goodix/{goodix-service-worker,goodix-worker-ops,keymaster-shared-secret,keymaster-wrapped-key}.c \
+    "$_src"/goodix/{goodix-service-worker,goodix-worker-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-worker"
+  # The same worker for Goodix's optical SZ app (Edge 40 Pro): its packets,
+  # its 28-byte header and its firmware.
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
+    -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
+    -DGOODIX_HEADER_SIZE=28 -DGOODIX_FIRMWARE_SIZE=11280424 \
+    "$_src"/goodix/{goodix-service-worker,goodix-sz-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-sz-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/goodix-gatekeeper"' "$_src/gatekeeper/gatekeeper-worker.c" \
-    "$_src"/goodix/{gatekeeper-qcomtee,gatekeeper,keymaster-shared-secret}.c \
+    "$_src"/goodix/{gatekeeper-qcomtee,gatekeeper,keymaster-shared-secret,keymaster-qti}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trusty-gatekeeper"' \
@@ -199,7 +206,7 @@ package_fingerprint-phonewave() {
   local lib=$pkgdir/usr/lib/phonewave-fingerprint
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
-  install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/presentation uff/touch \
+  install -Dm755 uff/uff-worker uff/goodix-worker uff/goodix-sz-worker uff/jiiov-worker uff/g6-worker uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/trusty-gatekeeper-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.

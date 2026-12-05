@@ -15,6 +15,17 @@
 #include "gpfs_msg.h"
 
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
+/* Factory calibration the trusted apps read from persist's goodix/, served
+ * read-only from the calibration copy. One list for every Goodix family, as
+ * secure storage serves them all: the NX809J's ultrasonic app, then the
+ * optical "SZ" app of the Edge 40 Pro (rtwo), which also reads the base and
+ * matrix files through legacy GPFS. A phone's copy holds only its own. */
+#define GOODIX_CALIBRATION_NAMES \
+    "cali_data_0.so","cali_data_0.so.bak","cali_data_extra_0.so.bak", \
+    "cali_data.so","cali_data.so.bak","BMatrix.so","HLBMatrix.so","ExtraBMatrix.so", \
+    "caliParamsInfo.so","chartbase.so","midbase.so","midbase.so.bak", \
+    "highflesh.so","highflesh.so.bak","extra_cali_data.so","extra_cali_data.so.bak", \
+    "gf_extra_feature.so","gf_cali_uid.so"
 #define GOODIX_STORE_LIMIT (4*1024*1024)
 #define GOODIX_STORE_FILES 64
 
@@ -38,7 +49,7 @@ struct goodix_storage {
  * store, -1 denied. The basename is copied to name. */
 static int storage_name(const char *path,char name[80])
 {
-    static const char *calibration[]={"cali_data_0.so","cali_data_0.so.bak","cali_data_extra_0.so.bak"};
+    static const char *calibration[]={GOODIX_CALIBRATION_NAMES};
     static const char *persist[]={"/mnt/vendor/persist/goodix/","/persist/goodix/"};
     if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) {errno=EINVAL;return -1;}
     for (size_t j=0;j<sizeof(persist)/sizeof(*persist);j++) {
@@ -280,7 +291,10 @@ static int storage_gp(struct goodix_listener *l)
     storage_log(l->id,cmd,(char *)req+4);
     if (op==0 || op==1) {
         const tz_gpfile_read_req_t *r=(void *)req;
-        size_t cap=op?sizeof(((tz_gpfile_write_req_t *)0)->buf):sizeof(((tz_gpfile_read_rsp_t *)0)->buf);
+        /* The app sizes its chunks to the registered buffer, past the
+         * nominal 500 KiB arrays: what fits after the header is allowed. */
+        size_t header=op?offsetof(tz_gpfile_write_req_t,buf):offsetof(tz_gpfile_read_rsp_t,buf);
+        size_t cap=size>header?size-header:0;
         if (r->offset<0 || r->count>cap || (uint64_t)r->offset+r->count>GOODIX_STORE_LIMIT) {errno=EINVAL;goto done;}
         fd=storage_openat(s,r->pathname,op?O_RDWR|O_CREAT:O_RDONLY);
         if (fd<0) goto done;
@@ -318,7 +332,9 @@ static int storage_gp(struct goodix_listener *l)
     if (fd>=0) close(fd);
     int error=ret?(errno?errno:EIO):0;
     ((tz_gpfile_err_rsp_t *)mem)->err=error;
-    if (error) fprintf(stderr,"storage GPFS command=%u error=%d\n",cmd,error);
+    if (error && op<=1) fprintf(stderr,"storage GPFS command=%u error=%d offset=%d count=%u\n",cmd,error,
+        ((tz_gpfile_read_req_t *)req)->offset,((tz_gpfile_read_req_t *)req)->count);
+    else if (error) fprintf(stderr,"storage GPFS command=%u error=%d\n",cmd,error);
     explicit_bzero(req,size);free(req);return 0;
 }
 static qcomtee_result_t storage_dispatch(struct qcomtee_object *object,qcomtee_op_t op,

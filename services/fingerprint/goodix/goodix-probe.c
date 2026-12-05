@@ -19,6 +19,12 @@
 #include "qcomtee_object_types.h"
 #include "keymaster-shared-secret.h"
 #include "keymaster-wrapped-key.h"
+#include "keymaster-qti.h"
+
+/* The trusted app's packet header: the NX809J's 32 bytes by default. */
+#ifndef GOODIX_HEADER_SIZE
+#define GOODIX_HEADER_SIZE 32
+#endif
 
 static struct qcomtee_param in(void *p, size_t n)
 { return (struct qcomtee_param){.attr=QCOMTEE_UBUF_INPUT,.ubuf={p,n}}; }
@@ -227,17 +233,24 @@ static int authentication_setup(struct qcomtee_object *root,
     struct qcomtee_object *km = borrow_keymaster(loader);
     if (!km) return 1;
     uint8_t reply[KEYMASTER_WRAPPED_KEY_SIZE] = {0};
-    uint32_t packet[288 / 4] = {0, 1000, 10};
+    /* The key follows the app's packet header: 32 bytes, or 28 in the
+     * optical SZ app. */
+    uint32_t packet[(GOODIX_HEADER_SIZE + 256) / 4] = {0, 1000, 10};
     struct keymaster_agreement_result agreement;
     int status = keymaster_shared_secret_agree_single_tee(keymaster_exchange, km, &agreement);
     keymaster_result(status, &agreement);
+    /* Not OneKeyMint at all: Qualcomm's numbered dialect (keymaster-qti.h). */
+    if (status == -EPROTO && !agreement.exchange_status && !strcmp(agreement.stage, "check readiness")) {
+        status = keymaster_qti_shared_secret(keymaster_exchange, km);
+        printf("Keymaster Qualcomm dialect agreement: result=%d\n", status);
+    }
     if (status) goto done;
     struct keymaster_wrapped_key_result wrapped;
     status = keymaster_fingerprint_wrapped_key(keymaster_exchange, km, reply, &wrapped);
     printf("Fingerprint wrapped key: result=%d exchange=%d status=%d offset=%u length=%u\n",
            status, wrapped.exchange_status, wrapped.status, wrapped.offset, wrapped.length);
     if (status) goto done;
-    memcpy((uint8_t *)packet + 0x20, reply, sizeof(reply));
+    memcpy((uint8_t *)packet + GOODIX_HEADER_SIZE, reply, sizeof(reply));
     explicit_bzero(reply, sizeof(reply));
     status = command(root, goodix, packet, sizeof(packet));
     if (!status) puts("Goodix authentication-key setup accepted");

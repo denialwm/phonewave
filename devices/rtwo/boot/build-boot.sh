@@ -41,6 +41,12 @@ cp -a "$here/tail/." "$device/"
 (cd "$here/../audio/topology" && m4 -I . Motorola-Edge40Pro.m4) > "$work/Motorola-Edge40Pro.conf"
 mkdir -p "$device/firmware/qcom/sm8550"
 alsatplg -c "$work/Motorola-Edge40Pro.conf" -o "$device/firmware/qcom/sm8550/Motorola-Edge40Pro-tplg.bin" 2>/dev/null
+# The fingerprint sensor's trusted app, goodixfp64, signed and split in
+# modem_b's image/; assembled whole, as the Goodix worker loads it.
+python3 "$top/services/fingerprint/goodix/build.py" --assemble-only \
+  --firmware "$vault/firmware/modem_b/image" --output "$work/goodix" >/dev/null
+echo "d531a9e791eaf9fdbb8e5517237c035ec742763ed111f4a086de83a54b147451  $work/goodix/goodixfp64.elf" | sha256sum -c --quiet
+install -Dm644 "$work/goodix/goodixfp64.elf" "$device/firmware/goodix/goodixfp64.elf"
 "$top/image/boot-tail" "$release" "$device" "$work/tail.erofs"
 mkdir -p "$(dirname "$out")"
 "$kernel/devices/boot/android-gki" boot "$template" "$release/artifacts/Image" "$out" --tail "$work/tail.erofs"
