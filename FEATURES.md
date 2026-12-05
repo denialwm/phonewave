@@ -488,7 +488,7 @@ last.
 | Rotation | partial | 2026-12-02, 7.3.0+, probe | lsm6dso through the ADSP; the rotation direction is unchecked |
 | Light and proximity | partial | 2026-12-02, 7.3.0+, probe | tcs3720 through the ADSP; light reports, proximity untested |
 | Compass and gyroscope | works | 2026-12-02, 7.3.0+, probe | lsm6dso and qmc6308 through the ADSP |
-| Fingerprint | not started | | Goodix |
+| Fingerprint | partial | 2026-12-05, 7.3.0+ with test modules, user | Goodix G3s optical ("SZ" goodixfp64) through fprintd and fingerprint-phonewave like the other phones: Settings sets the PIN in the TEE's Gatekeeper and adds a finger, and it unlocks the phone in about 0.3 s from touch, lit by the panel through `/dev/fp_illumination`. The sensor's device-tree node and the panel's `/dev/fp_illumination` are not in linux-perpetua yet; tested with them as modules |
 | Suspend | not started | | |
 | Cooling | ? | | |
 | Denial | works | 2026-12-02, 7.3.0+, user | |
