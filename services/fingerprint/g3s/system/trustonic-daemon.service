@@ -1,0 +1,29 @@
+# Trustonic Kinibi 500a admin, FSD2/STH2 secure storage, and secure-driver
+# loader for MediaTek phones with Trustonic TEE (ivan).
+[Unit]
+Description=Trustonic Kinibi TEE daemon
+Wants=phonewave-fingerprint-calibration.service
+After=phonewave-fingerprint-calibration.service
+Before=fprintd.service
+ConditionPathExists=/dev/mobicore
+ConditionPathExists=/usr/lib/modules/%v/firmware/trustonic/05060000000000000000000000000000.tabin
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/trustonic-daemon /usr/lib/modules/%v/firmware/trustonic /var/lib/trustonic /var/lib/phonewave-fingerprint/calibration/Store_1.tf
+Restart=on-failure
+RestartSec=5
+StateDirectory=trustonic
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=-/var/lib/phonewave-fingerprint/calibration
+DevicePolicy=closed
+DeviceAllow=/dev/mobicore rw
+DeviceAllow=/dev/mobicore-user rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

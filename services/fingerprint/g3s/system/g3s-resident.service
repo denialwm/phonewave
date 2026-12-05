@@ -1,0 +1,29 @@
+# Resident Goodix G3s fingerprint session on Trustonic Kinibi 500a: keeps the
+# 10 MB TA loaded and sensor initialized, sleeping between requests so unlock
+# is immediate.
+[Unit]
+Description=Goodix G3s fingerprint session
+Requires=trustonic-daemon.service phonewave-fingerprint-calibration.service
+After=trustonic-daemon.service phonewave-fingerprint-calibration.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/usr/lib/modules/%v/firmware/trustonic/05060000000000000000000000000000.tabin
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/g3s-worker serve /usr/lib/modules/%v/firmware/trustonic/05060000000000000000000000000000.tabin
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/var/lib/phonewave-fingerprint/calibration
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/mobicore-user rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

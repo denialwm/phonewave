@@ -1,0 +1,24 @@
+[Unit]
+Description=One Trustonic Gatekeeper PIN request
+Requires=trustonic-daemon.service
+After=trustonic-daemon.service
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/lib/phonewave-fingerprint/trustonic-gatekeeper-worker
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=35
+RuntimeMaxSec=35
+LimitCORE=0
+LimitMEMLOCK=1M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=trustonic-gatekeeper
+StateDirectoryMode=0700
+DevicePolicy=closed
+DeviceAllow=/dev/mobicore-user rw
+CapabilityBoundingSet=
