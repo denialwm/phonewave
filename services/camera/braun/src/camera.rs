@@ -18,8 +18,18 @@ const BLACK: f32 = 64.0;
 const WHITE: f32 = 1000.0;
 /// Auto exposure uses at most this much analogue gain.
 const MAX_ANALOGUE: f32 = 16.0;
-/// The graphs braun can route: one CSIPHY to CSID 0 to VFE 0's raw dump.
+/// The graphs braun can route: Qualcomm CAMSS and MediaTek ISP 6s SENINF+CAMSV.
 const CAMSS: &str = "qcom-camss";
+const MTK_SENINF: &str = "mtk-seninf";
+
+/// How raw frames are routed and laid out in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pipeline {
+    /// Qualcomm CAMSS: packed MIPI RAW10 (5 bytes per 4 pixels).
+    QcomCamss,
+    /// MediaTek ISP 6s: unpacked 10-bit left-aligned in 16-bit LE (`S*14`, `>> 4`).
+    MtkSeninf { camsv: String, video: String },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Facing {
@@ -90,13 +100,25 @@ impl Bayer {
         }
     }
 
-    /// The packed 10-bit pixel format the video node writes.
+    /// The packed 10-bit pixel format Qualcomm CAMSS writes.
     pub fn fourcc(self) -> u32 {
         let code = match self {
             Bayer::Bggr => *b"pBAA",
             Bayer::Gbrg => *b"pGAA",
             Bayer::Grbg => *b"pgAA",
             Bayer::Rggb => *b"pRAA",
+        };
+        u32::from_le_bytes(code)
+    }
+
+    /// The unpacked 16-bit LE pixel format MediaTek CAMSV writes (10-bit
+    /// sample in bits 13..4, shifted right by 4).
+    pub fn fourcc_u16(self) -> u32 {
+        let code = match self {
+            Bayer::Bggr => *b"BG14",
+            Bayer::Gbrg => *b"GB14",
+            Bayer::Grbg => *b"GR14",
+            Bayer::Rggb => *b"RG14",
         };
         u32::from_le_bytes(code)
     }
@@ -202,8 +224,9 @@ pub struct Camera {
     /// The sensor's media entity and the graph it is in.
     pub entity: String,
     pub media: PathBuf,
-    /// The entity the sensor sends to: its CSIPHY.
+    /// The entity the sensor sends to: its CSIPHY or SENINF.
     pub phy: String,
+    pub pipeline: Pipeline,
     pub facing: Facing,
     pub role: Option<Role>,
     /// The zoom at which the main camera shows what this one does; 1 for
@@ -261,6 +284,23 @@ impl Camera {
         }
     }
 
+    /// The 10-bit sample at `x` of a raw frame row.
+    #[inline]
+    pub fn sample(&self, row: &[u8], x: usize) -> f32 {
+        match self.pipeline {
+            Pipeline::QcomCamss => {
+                let group = x / 4 * 5;
+                let low = (row[group + 4] >> (2 * (x % 4))) & 3;
+                ((row[group + x % 4] as u32) << 2 | low as u32) as f32
+            }
+            Pipeline::MtkSeninf { .. } => {
+                let lo = row[2 * x] as u16;
+                let hi = row[2 * x + 1] as u16;
+                (((hi << 8) | lo) >> 4) as f32
+            }
+        }
+    }
+
     /// The frame's size once turned upright.
     pub fn upright(&self) -> (u32, u32) {
         let (width, height) = turned(self.width as usize, self.height as usize, self.rotation);
@@ -292,7 +332,7 @@ pub fn discover() -> Discovery {
             .iter()
             .filter(|entity| entity.function == ENT_F_CAM_SENSOR)
         {
-            if graph.driver != CAMSS {
+            if graph.driver != CAMSS && graph.driver != MTK_SENINF {
                 skipped.push(format!(
                     "{}: braun cannot route {} graphs",
                     entity.name, graph.driver
@@ -427,11 +467,30 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
                 start: min + (max - min) / 2,
             })
         });
-    let phy = graph
+    let phy_entity = graph
         .sinks_of(entity)
-        .first()
-        .map(|phy| phy.name.clone())
+        .into_iter()
+        .next()
         .ok_or("not linked to a receiver")?;
+    let phy = phy_entity.name.clone();
+    let pipeline = if graph.driver == MTK_SENINF {
+        let camsv_entity = graph
+            .sinks_of(phy_entity)
+            .into_iter()
+            .next()
+            .ok_or("seninf not linked to a camsv")?;
+        let video_entity = graph
+            .sinks_of(camsv_entity)
+            .into_iter()
+            .next()
+            .ok_or("camsv not linked to a video node")?;
+        Pipeline::MtkSeninf {
+            camsv: camsv_entity.name.clone(),
+            video: video_entity.name.clone(),
+        }
+    } else {
+        Pipeline::QcomCamss
+    };
 
     Ok(Camera {
         id: model.clone(),
@@ -440,6 +499,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         entity: entity.name.clone(),
         media: media.to_path_buf(),
         phy,
+        pipeline,
         facing,
         role: None,
         zoom: None,

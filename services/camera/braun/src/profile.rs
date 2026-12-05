@@ -109,7 +109,12 @@ pub fn calibration(id: &str) -> Result<Option<Calibration>, String> {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         return Ok(None);
     };
-    load(&Path::new("/usr/lib/modules").join(release.trim()).join("braun").join(file))
+    load(
+        &Path::new("/usr/lib/modules")
+            .join(release.trim())
+            .join("braun")
+            .join(file),
+    )
 }
 
 impl Calibration {

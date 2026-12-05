@@ -307,6 +307,7 @@ pub const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, size_of::<i32>());
 
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const MEMORY_MMAP: u32 = 1;
+pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);

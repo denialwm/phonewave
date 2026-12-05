@@ -378,14 +378,7 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
-/// The 10-bit sample at `x` of a packed RAW10 row.
-fn sample(row: &[u8], x: usize) -> f32 {
-    let group = x / 4 * 5;
-    let low = (row[group + 4] >> (2 * (x % 4))) & 3;
-    ((row[group + x % 4] as u32) << 2 | low as u32) as f32
-}
-
-/// Renders frame `data` (RAW10, `stride` bytes a row) of `sensor` to an
+/// Renders frame `data` (`stride` bytes a row) of `camera` to an
 /// upright preview with `rendering` and `digital` gain, and gathers its
 /// statistics. `zoom` crops the middle of the frame: the preview and the
 /// statistics see only what the photo will.
@@ -407,7 +400,6 @@ pub fn preview(
     let width = seen_x / step;
     let height = seen_y / step;
     let (out_width, out_height) = turned(width, height, camera.rotation);
-    let mut bgra = vec![255u8; out_width * out_height * 4];
     let cell = camera.bayer.cell();
     let black = camera.black;
     let scale = 1.0 / (1023.0 - black);
@@ -415,75 +407,129 @@ pub fn preview(
     let knee = clip - CLIP_RAMP;
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
+    let has_shading = !camera.colour.shading.is_empty();
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, 8)
+        .min(out_height.max(1));
+    let band_rows = out_height.div_ceil(workers).max(1);
+    let mut bgra = vec![255u8; out_width * out_height * 4];
+    let partials: Vec<_> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (band, out_chunk) in bgra.chunks_mut(band_rows * out_width * 4).enumerate() {
+            let oy_start = band * band_rows;
+            let oy_end = (oy_start + band_rows).min(out_height);
+            let (x_range, y_range) = match camera.rotation {
+                90 => (oy_start..oy_end, 0..height),
+                180 => (0..width, (height - oy_end)..(height - oy_start)),
+                270 => ((width - oy_end)..(width - oy_start), 0..height),
+                _ => (0..width, oy_start..oy_end),
+            };
+            handles.push(scope.spawn(move || {
+                let mut zones = vec![[0f64; 3]; ZONES_X * ZONES_Y];
+                let mut counts = vec![0u32; ZONES_X * ZONES_Y];
+                let mut histogram = [0u32; 256];
+                let mut luminance = 0f64;
+                let mut shader = has_shading.then(|| Shader::new(cells_x));
+                for y in y_range {
+                    let cell_y = first_y + y * step;
+                    if let Some(shader) = &mut shader {
+                        shader.row(&rendering.shading, cell_y, cells_y);
+                    }
+                    let top = cell_y * 2;
+                    let rows = [
+                        &data[top * stride..][..stride],
+                        &data[(top + 1) * stride..][..stride],
+                    ];
+                    let zone_row = y * ZONES_Y / height * ZONES_X;
+                    let mut row_zones = [[0f32; 3]; ZONES_X];
+                    let mut row_counts = [0u32; ZONES_X];
+                    for x in x_range.clone() {
+                        let cell_x = first_x + x * step;
+                        let left = cell_x * 2;
+                        let sample = |(dx, dy): (usize, usize)| camera.sample(rows[dy], left + dx);
+                        let raw = [
+                            sample(cell[0]),
+                            sample(cell[1]),
+                            sample(cell[2]),
+                            sample(cell[3]),
+                        ];
+                        let brightest = raw.iter().fold(0f32, |a, &b| a.max(b));
+                        let [sr, sg, sb] = shader
+                            .as_ref()
+                            .map_or([1.0, 1.0, 1.0], |shader| shader.at(cell_x));
+                        let r = (raw[0] - black).max(0.0) * scale * sr;
+                        let g = ((raw[1] + raw[2]) * 0.5 - black).max(0.0) * scale * sg;
+                        let b = (raw[3] - black).max(0.0) * scale * sb;
+                        if brightest < clip {
+                            let zone = x * ZONES_X / width;
+                            row_zones[zone][0] += r;
+                            row_zones[zone][1] += g;
+                            row_zones[zone][2] += b;
+                            row_counts[zone] += 1;
+                        }
+                        let mut rgb = [r * wr, g * wg, b * wb].map(|value| lift(value, digital));
+                        luminance += (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
+                        let clipping = ((brightest - knee) / CLIP_RAMP).clamp(0.0, 1.0);
+                        if clipping > 0.0 {
+                            let clipped = [
+                                raw[0] >= knee,
+                                raw[1] >= knee || raw[2] >= knee,
+                                raw[3] >= knee,
+                            ];
+                            rgb = clipped_light(rgb, clipped, clipping);
+                        }
+                        let [r, g, b] = rgb;
+                        histogram
+                            [((brightest - black).max(0.0) * scale * 255.0).min(255.0) as usize] +=
+                            1;
+                        let (ox, oy) = place(x, y, width, height, camera.rotation, camera.mirror);
+                        let at = ((oy - oy_start) * out_width + ox) * 4;
+                        let [red, green, blue] = tone.display([
+                            m[0] * r + m[1] * g + m[2] * b,
+                            m[3] * r + m[4] * g + m[5] * b,
+                            m[6] * r + m[7] * g + m[8] * b,
+                        ]);
+                        out_chunk[at] = blue;
+                        out_chunk[at + 1] = green;
+                        out_chunk[at + 2] = red;
+                    }
+                    for zone in 0..ZONES_X {
+                        for channel in 0..3 {
+                            zones[zone_row + zone][channel] += row_zones[zone][channel] as f64;
+                        }
+                        counts[zone_row + zone] += row_counts[zone];
+                    }
+                }
+                (zones, counts, histogram, luminance)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("preview worker panicked"))
+            .collect()
+    });
+
     let mut zones = vec![[0f64; 3]; ZONES_X * ZONES_Y];
     let mut counts = vec![0u32; ZONES_X * ZONES_Y];
     let mut histogram = [0u32; 256];
     let mut luminance = 0f64;
-    let mut shader = Shader::new(cells_x);
-    for y in 0..height {
-        let cell_y = first_y + y * step;
-        shader.row(&rendering.shading, cell_y, cells_y);
-        let top = cell_y * 2;
-        let rows = [
-            &data[top * stride..][..stride],
-            &data[(top + 1) * stride..][..stride],
-        ];
-        let zone_row = y * ZONES_Y / height * ZONES_X;
-        let mut row_zones = [[0f32; 3]; ZONES_X];
-        let mut row_counts = [0u32; ZONES_X];
-        for x in 0..width {
-            let cell_x = first_x + x * step;
-            let left = cell_x * 2;
-            let sample = |(dx, dy): (usize, usize)| sample(rows[dy], left + dx);
-            let raw = [
-                sample(cell[0]),
-                sample(cell[1]),
-                sample(cell[2]),
-                sample(cell[3]),
-            ];
-            let brightest = raw.iter().fold(0f32, |a, &b| a.max(b));
-            let [sr, sg, sb] = shader.at(cell_x);
-            let r = (raw[0] - black).max(0.0) * scale * sr;
-            let g = ((raw[1] + raw[2]) * 0.5 - black).max(0.0) * scale * sg;
-            let b = (raw[3] - black).max(0.0) * scale * sb;
-            if brightest < clip {
-                let zone = x * ZONES_X / width;
-                row_zones[zone][0] += r;
-                row_zones[zone][1] += g;
-                row_zones[zone][2] += b;
-                row_counts[zone] += 1;
-            }
-            let mut rgb = [r * wr, g * wg, b * wb].map(|value| lift(value, digital));
-            luminance += (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
-            let clipping = ((brightest - knee) / CLIP_RAMP).clamp(0.0, 1.0);
-            if clipping > 0.0 {
-                let clipped = [
-                    raw[0] >= knee,
-                    raw[1] >= knee || raw[2] >= knee,
-                    raw[3] >= knee,
-                ];
-                rgb = clipped_light(rgb, clipped, clipping);
-            }
-            let [r, g, b] = rgb;
-            histogram[((brightest - black).max(0.0) * scale * 255.0).min(255.0) as usize] += 1;
-            let (ox, oy) = place(x, y, width, height, camera.rotation, camera.mirror);
-            let at = (oy * out_width + ox) * 4;
-            let [red, green, blue] = tone.display([
-                m[0] * r + m[1] * g + m[2] * b,
-                m[3] * r + m[4] * g + m[5] * b,
-                m[6] * r + m[7] * g + m[8] * b,
-            ]);
-            bgra[at] = blue;
-            bgra[at + 1] = green;
-            bgra[at + 2] = red;
-        }
-        for zone in 0..ZONES_X {
+    for (p_zones, p_counts, p_hist, p_luma) in partials {
+        for (dst, src) in zones.iter_mut().zip(p_zones) {
             for channel in 0..3 {
-                zones[zone_row + zone][channel] += row_zones[zone][channel] as f64;
+                dst[channel] += src[channel];
             }
-            counts[zone_row + zone] += row_counts[zone];
         }
+        for (dst, src) in counts.iter_mut().zip(p_counts) {
+            *dst += src;
+        }
+        for (dst, src) in histogram.iter_mut().zip(p_hist) {
+            *dst += src;
+        }
+        luminance += p_luma;
     }
+
     let cells = (width * height) as u32;
     let mut seen = 0;
     let mut high = 1.0;

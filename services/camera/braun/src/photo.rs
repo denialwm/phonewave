@@ -49,13 +49,6 @@ impl Plane {
 
 type Rgb = [Plane; 3];
 
-/// The 10-bit sample at `x` of a packed RAW10 row.
-fn sample(row: &[u8], x: usize) -> f32 {
-    let group = x / 4 * 5;
-    let low = (row[group + 4] >> (2 * (x % 4))) & 3;
-    ((row[group + x % 4] as u32) << 2 | low as u32) as f32
-}
-
 /// A frame's green per cell over black, which frames are aligned on, and
 /// the cells where any sample clipped.
 fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
@@ -69,7 +62,7 @@ fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
             &data[(2 * y + 1) * stride..][..stride],
         ];
         for x in 0..width {
-            let raw = cell.map(|(dx, dy)| sample(rows[dy], 2 * x + dx));
+            let raw = cell.map(|(dx, dy)| camera.sample(rows[dy], 2 * x + dx));
             let at = y * width + x;
             clipped[at] = raw.iter().any(|&value| value >= camera.clip);
             plane.data[at] = (raw[1] + raw[2]) * 0.5 - camera.black;
@@ -323,7 +316,8 @@ pub fn develop(
                 let row = &frame[sy * stride..][..stride];
                 let out = &mut sum.data[y * width..][..width];
                 for (x, value) in out.iter_mut().enumerate() {
-                    *value += sample(row, fold(x as isize + 2 * dx as isize, width)) - camera.black;
+                    *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
+                        - camera.black;
                 }
             }
             for y in 0..cells_y {

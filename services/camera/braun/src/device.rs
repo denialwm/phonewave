@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
-use crate::camera::Camera;
+use crate::camera::{Camera, Pipeline};
 use crate::media::Graph;
 use crate::v4l2::{self, Buffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl};
 
@@ -59,19 +59,10 @@ pub struct Device {
 unsafe impl Send for Device {}
 
 impl Device {
-    /// Routes `camera` to VFE 0's raw interface, sets every pad to its mode
+    /// Routes `camera` through its media pipeline, sets every pad to its mode
     /// and starts streaming.
     pub fn open(camera: Arc<Camera>) -> io::Result<Self> {
         let graph = Graph::open(&camera.media)?;
-        for index in 0..CSIPHYS {
-            graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
-        }
-        for index in 1..CSIDS {
-            graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
-        }
-        graph.link(&camera.phy, 1, CSID, 0, true)?;
-        graph.link(CSID, 1, RDI, 0, true)?;
-
         let format = |file: &File, pad: u32| {
             v4l2::set_subdev_format(
                 file,
@@ -82,29 +73,63 @@ impl Device {
             )
         };
         let sensor = graph.node(&camera.entity)?;
-        format(&sensor, 0)?;
-        let phy = graph.node(&camera.phy)?;
-        format(&phy, 0)?;
-        format(&phy, 1)?;
-        let csid = graph.node(CSID)?;
-        format(&csid, 0)?;
-        format(&csid, 1)?;
-        let rdi = graph.node(RDI)?;
-        format(&rdi, 0)?;
-        format(&rdi, 1)?;
+        let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
+            Pipeline::QcomCamss => {
+                for index in 0..CSIPHYS {
+                    graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
+                }
+                for index in 1..CSIDS {
+                    graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
+                }
+                graph.link(&camera.phy, 1, CSID, 0, true)?;
+                graph.link(CSID, 1, RDI, 0, true)?;
+
+                format(&sensor, 0)?;
+                let phy = graph.node(&camera.phy)?;
+                format(&phy, 0)?;
+                format(&phy, 1)?;
+                let csid = graph.node(CSID)?;
+                format(&csid, 0)?;
+                format(&csid, 1)?;
+                let rdi = graph.node(RDI)?;
+                format(&rdi, 0)?;
+                format(&rdi, 1)?;
+                (
+                    graph.node(VIDEO)?,
+                    camera.bayer.fourcc(),
+                    camera.width as usize * 5 / 4,
+                    0,
+                )
+            }
+            Pipeline::MtkSeninf { camsv, video } => {
+                graph.link(&camera.entity, 0, &camera.phy, 0, true)?;
+                graph.link(&camera.phy, 1, camsv, 0, true)?;
+
+                format(&sensor, 0)?;
+                let phy = graph.node(&camera.phy)?;
+                format(&phy, 0)?;
+                let camsv_sd = graph.node(camsv)?;
+                format(&camsv_sd, 0)?;
+                (
+                    graph.node(video)?,
+                    camera.bayer.fourcc_u16(),
+                    camera.width as usize * 2,
+                    v4l2::MEMORY_FLAG_NON_COHERENT,
+                )
+            }
+        };
         let lens = match &camera.lens {
             Some(lens) => Some(graph.node(&lens.entity)?),
             None => None,
         };
 
-        let video = graph.node(VIDEO)?;
         let mut format = Format {
             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             _pad: 0,
             pix: PixFormatMplane {
                 width: camera.width,
                 height: camera.height,
-                pixelformat: camera.bayer.fourcc(),
+                pixelformat,
                 field: v4l2::FIELD_NONE,
                 num_planes: 1,
                 ..Default::default()
@@ -115,7 +140,7 @@ impl Device {
         ioctl(&video, v4l2::VIDIOC_S_FMT, &mut format)?;
         let plane = format.pix.planes[0];
         let stride = plane.bytesperline as usize;
-        if stride < camera.width as usize * 5 / 4 {
+        if stride < min_stride {
             return Err(io::Error::other("video node refused the raw format"));
         }
 
@@ -123,9 +148,13 @@ impl Device {
             count: BUFFERS,
             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             memory: v4l2::MEMORY_MMAP,
+            flags: req_flags,
             ..Default::default()
         };
-        ioctl(&video, v4l2::VIDIOC_REQBUFS, &mut request)?;
+        if ioctl(&video, v4l2::VIDIOC_REQBUFS, &mut request).is_err() && req_flags != 0 {
+            request.flags = 0;
+            ioctl(&video, v4l2::VIDIOC_REQBUFS, &mut request)?;
+        }
         let mut device = Self {
             camera,
             sensor,
