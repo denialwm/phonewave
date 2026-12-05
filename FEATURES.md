@@ -467,14 +467,14 @@ last.
 | Haptics | works | 2026-12-02, 7.3.0+, user | PM8550B LRA, hapticd |
 | Storage | works | 2026-12-02, 7.3.0+, probe | UFS |
 | USB device | works | 2026-12-02, 7.3.0+, probe | SSH over USB; USB 2.0 only |
-| USB host | ? | | |
-| Video out (USB-C) | not started | | The PS5169 SuperSpeed redriver has no driver |
+| USB host | works | 2026-12-04, 7.3.0+, probe | A USB-C adapter's USB 2.0 hub and its devices enumerate |
+| Video out (USB-C) | works | 2026-12-05, 7.3.0+, user | DisplayPort alt mode through the PS5169 redriver and FSA4480, both orientations; pin assignment D at HBR2 on two lanes, 1920x1080 at 60 Hz on an HDMI adapter. Needs the kernel's PS5169 driver (perpetua follow-up). Denial blanks it with the phone's panel |
 | Charging | works | 2026-12-02, 7.3.0+, probe | Through the ADSP's pmic-glink, at its default (9 V, 3 A). The firmware ignores charge thresholds; the kernel holds the limit itself |
 | Battery | works | 2026-12-02, 7.3.0+, probe | battmgr |
 | Wi-Fi | works | 2026-12-02, 7.3.0+, probe | WCN7850 |
 | Bluetooth | works | 2026-12-02, 7.3.0+, probe | WCN7850 |
 | Speakers | works | 2026-12-02, 7.3.0+, user | Two WSA883x; no speaker protection, so the stream gain is capped at unity and the UCM profile keeps the amplifiers under the kernel's caps. Left is the top speaker |
-| Microphones | not started | | |
+| Microphones | works | 2026-12-03, 7.3.0+, probe | WCD9385: the handset mic (AMIC1) and the speakerphone mic (AMIC3) as UCM Mic1 and Mic2, mapped with a speaker tone; stock's gains. Needs the kernel's capture link (perpetua follow-up) |
 | Headphone jack | none | | |
 | Mobile data | works | 2026-12-02, 7.3.0+, probe | dmail on giffgaff, 5G; ping and HTTPS |
 | SMS | works | 2026-12-02, 7.3.0+, user | Sent and received |
@@ -484,7 +484,7 @@ last.
 | GNSS | ? | | |
 | NFC | ? | | |
 | Camera | not started | | |
-| Video decode | ? | | |
+| Video decode | works | 2026-12-03, 7.3.0+, probe | Iris with `vpu30_4v.mbn` from `modem_b`: H.264, HEVC and VP9 bit-exact against software at 1080p; AV1 drops its first frame |
 | Rotation | partial | 2026-12-02, 7.3.0+, probe | lsm6dso through the ADSP; the rotation direction is unchecked |
 | Light and proximity | partial | 2026-12-02, 7.3.0+, probe | tcs3720 through the ADSP; light reports, proximity untested |
 | Compass and gyroscope | works | 2026-12-02, 7.3.0+, probe | lsm6dso and qmc6308 through the ADSP |
