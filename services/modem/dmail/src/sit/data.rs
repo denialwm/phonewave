@@ -1,0 +1,321 @@
+//! Mobile data on a SIT modem: the internet data call on cid 1, carried by
+//! the WWAN link `wwan0data1`. See DESIGN.md, SIT.
+//!
+//! The CP holds the call; dmail asks for it, makes the link for its cid, and
+//! gives the link the addresses, routes and DNS servers the call came with.
+//! A call already up (dmail restarted) is adopted as it is.
+
+use std::io;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use super::msg::{self, DataCall, id};
+use super::port::{Error as SitError, Port};
+use crate::daemon::log;
+use crate::netlink::{self, Netlink};
+use crate::resolved;
+
+/// The internet call's context id, which is also the attach APN's.
+pub const CID: u8 = 1;
+/// The kernel's WWAN device for the modem, and dmail's link on it.
+const PARENT: &str = "wwan0";
+pub const LINK: &str = "wwan0data1";
+/// Above Wi-Fi's: Wi-Fi's default route wins while it is up.
+const ROUTE_METRIC: u32 = 10000;
+/// The largest packet the kernel's uplink takes.
+const MTU_MAX: u16 = 1972;
+const MTU_DEFAULT: u16 = 1500;
+/// The network may take a while to answer a call setup.
+const SETUP_WAIT: Duration = Duration::from_secs(40);
+const ASK: Duration = Duration::from_secs(10);
+const DEACT_WAIT: Duration = Duration::from_secs(20);
+pub const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LAST_RETRY: Duration = Duration::from_secs(60);
+
+/// Why a call could not be brought up.
+pub enum Failure {
+    /// The port failed; `SitError::Gone` ends the life.
+    Port(SitError),
+    /// The CP answered, without a call: its cause.
+    Refused(u16),
+    /// The link could not be made or configured.
+    Link(io::Error),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Port(e) => write!(f, "{e}"),
+            Failure::Refused(cause) => write!(f, "refused, cause {cause:#x}"),
+            Failure::Link(e) => write!(f, "{LINK}: {e}"),
+        }
+    }
+}
+
+impl From<SitError> for Failure {
+    fn from(e: SitError) -> Self {
+        Failure::Port(e)
+    }
+}
+
+pub struct Data {
+    netlink: Netlink,
+    /// The call up, with the link carrying it.
+    pub call: Option<DataCall>,
+    pub retry: Duration,
+    pub retry_at: Option<Instant>,
+    /// The call's DNS servers, and whether resolved sends every lookup to
+    /// them (None until it was told).
+    dns: Vec<IpAddr>,
+    dns_default: Option<bool>,
+}
+
+impl Data {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            netlink: Netlink::new()?,
+            call: None,
+            retry: FIRST_RETRY,
+            retry_at: None,
+            dns: Vec::new(),
+            dns_default: None,
+        })
+    }
+
+    /// The call on `CID` as the CP lists it, if it lists one.
+    pub async fn listed(port: &Port) -> Result<Option<DataCall>, SitError> {
+        let list = port.request(id::GET_DATA_CALL_LIST, &[], ASK).await?;
+        Ok(msg::find_data_call(&list, CID))
+    }
+
+    /// Brings the call up on `apn`, or adopts the one the CP has, then the
+    /// link. After the network dropped a call, the CP can refuse every new
+    /// setup on that cid (cause 0xffff) until the cid is deactivated: so a
+    /// refused setup deactivates it once and tries again.
+    pub async fn start(&mut self, port: &Port, apn: &str) -> Result<DataCall, Failure> {
+        let call = match Self::listed(port).await {
+            Ok(Some(call)) if call.active => {
+                log(format!("data: adopting the call on cid {CID}"));
+                call
+            }
+            Err(SitError::Gone) => return Err(Failure::Port(SitError::Gone)),
+            listed => {
+                if let Err(e) = listed {
+                    log(format!("data calls: {e}"));
+                }
+                log(format!("data: setting up a call on cid {CID}, APN {apn:?}"));
+                match Self::setup(port, apn).await? {
+                    call if call.active => call,
+                    refused => {
+                        log(format!(
+                            "data: setup refused (cause {:#x}); deactivating cid {CID} and trying again",
+                            refused.fail_cause
+                        ));
+                        Self::deactivate(port).await?;
+                        match Self::setup(port, apn).await? {
+                            call if call.active => call,
+                            call => return Err(Failure::Refused(call.fail_cause)),
+                        }
+                    }
+                }
+            }
+        };
+        let mtu = self.link_up(&call).map_err(Failure::Link)?;
+        self.call = Some(DataCall {
+            mtu,
+            ..call.clone()
+        });
+        self.dns = call
+            .dns4
+            .iter()
+            .map(|&a| a.into())
+            .chain(call.dns6.iter().map(|&a| a.into()))
+            .collect();
+        self.dns_default = None;
+        Ok(DataCall { mtu, ..call })
+    }
+
+    async fn setup(port: &Port, apn: &str) -> Result<DataCall, SitError> {
+        let payload = msg::setup_data_call(CID, apn, msg::PDP_IPV4V6);
+        match port
+            .request(id::SETUP_DATA_CALL, &payload, SETUP_WAIT)
+            .await
+        {
+            Ok(p) => msg::data_call(&p).ok_or(SitError::Malformed("data call")),
+            // A SIT error is a refusal with no cause of the network's.
+            Err(SitError::Sit(code)) => {
+                log(format!("data: setup: SIT error {code:#x}"));
+                Ok(DataCall::default())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deactivates the call on `CID`. One already down fails with a SIT
+    /// error, which is fine.
+    async fn deactivate(port: &Port) -> Result<(), SitError> {
+        match port
+            .request(id::DEACT_DATA_CALL, &msg::deact_data_call(CID), DEACT_WAIT)
+            .await
+        {
+            Ok(_) | Err(SitError::Sit(_)) => Ok(()),
+            Err(SitError::Gone) => Err(SitError::Gone),
+            Err(e) => {
+                log(format!("data: deactivating cid {CID}: {e}"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Makes the link and configures it from the call: IPv4 as a /32, IPv6
+    /// as a /64, a default route for each, no addresses of the kernel's own.
+    /// Returns the MTU set.
+    fn link_up(&self, call: &DataCall) -> io::Result<u16> {
+        let nl = &self.netlink;
+        // The link is dmail's alone: whatever is left of it is stale.
+        self.drop_link();
+        nl.add_wwan(PARENT, LINK, CID.into())?;
+        nl.no_ipv6_addresses(LINK)?;
+        let mtu = match call.mtu {
+            0 => MTU_DEFAULT,
+            mtu => mtu.min(MTU_MAX),
+        };
+        nl.set_up(LINK, Some(mtu.into()))?;
+        if let Some(a) = call.ipv4 {
+            nl.add_address(LINK, a, 32)?;
+            nl.add_default_route(LINK, ROUTE_METRIC)?;
+        }
+        if let Some(a) = call.ipv6 {
+            nl.add_address6(LINK, a, 64)?;
+            nl.add_default_route6(LINK, ROUTE_METRIC)?;
+        }
+        Ok(mtu)
+    }
+
+    pub fn drop_link(&self) {
+        if netlink::index(LINK).is_ok()
+            && let Err(e) = self.netlink.delete_link(LINK)
+        {
+            log(format!("removing {LINK}: {e}"));
+        }
+    }
+
+    /// The call went down by itself: the link goes too.
+    pub fn lost(&mut self) {
+        self.call = None;
+        self.dns.clear();
+        self.dns_default = None;
+        self.drop_link();
+    }
+
+    /// Ends the call, if there is one, and removes the link.
+    pub async fn stop(&mut self, port: &Port) -> Result<(), SitError> {
+        self.retry_at = None;
+        let had = self.call.is_some();
+        self.lost();
+        if had {
+            Self::deactivate(port).await?;
+        }
+        Ok(())
+    }
+
+    /// When to try again after a failure: twice as long each time, up to a
+    /// minute. Returns the delay.
+    pub fn schedule_retry(&mut self) -> Duration {
+        let wait = self.retry;
+        self.retry_at = Some(Instant::now() + wait);
+        self.retry = (self.retry * 2).min(LAST_RETRY);
+        wait
+    }
+
+    /// The call's servers to resolved, for the link.
+    pub async fn set_dns(&self, bus: &zbus::Connection) {
+        if let Ok(index) = netlink::index(LINK)
+            && let Err(e) = resolved::set_link(bus, index, &self.dns).await
+        {
+            log(format!("cellular DNS: {e}"));
+        }
+    }
+
+    /// Tells resolved whether every lookup goes to the carrier's DNS: only
+    /// while the link's default route is the best one, so lookups on Wi-Fi
+    /// never wake the modem.
+    pub async fn follow_routes(&mut self, bus: &zbus::Connection) {
+        if self.call.is_none() || self.dns.is_empty() {
+            return;
+        }
+        let Ok(index) = netlink::index(LINK) else {
+            return;
+        };
+        let routes = match self.netlink.default_routes() {
+            Ok(routes) => routes,
+            Err(e) => return log(format!("reading routes: {e}")),
+        };
+        let ours = routes.iter().find(|&&(oif, _)| oif == index);
+        // Without IPv4 there is no IPv4 route of ours: then no other may win.
+        let best = match ours {
+            Some(&(_, metric)) => routes
+                .iter()
+                .all(|&(oif, other)| oif == index || other > metric),
+            None => routes.is_empty(),
+        };
+        if self.dns_default == Some(best) {
+            return;
+        }
+        match resolved::set_default_route(bus, index, best).await {
+            Ok(()) => {
+                let lookups = if best { "every lookup" } else { "no lookups" };
+                log(format!("cellular DNS: {lookups}"));
+                self.dns_default = Some(best);
+            }
+            Err(e) => log(format!("cellular DNS: {e}")),
+        }
+    }
+}
+
+impl Drop for Data {
+    /// The modem gone or dmail stopping: the link goes, the call stays with
+    /// the CP (adopted on the next start, if the CP is still up).
+    fn drop(&mut self) {
+        self.drop_link();
+    }
+}
+
+/// The address to show for the call: IPv4, else IPv6.
+pub fn shown_address(call: &DataCall) -> String {
+    match (call.ipv4, call.ipv6) {
+        (Some(a), _) => format!("{a}/32"),
+        (None, Some(a)) => format!("{a}/64"),
+        (None, None) => String::new(),
+    }
+}
+
+/// The internet APN for a registered PLMN such as `311480` or `31026#`
+/// (`#` pads a two-digit MNC), from the provider database.
+pub fn apn_for_plmn(plmn: &str) -> Option<String> {
+    let digits: String = plmn.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() < 5 {
+        return None;
+    }
+    let mcc = digits[..3].parse().ok()?;
+    let mnc = digits[3..].parse().ok()?;
+    crate::apn::lookup(mcc, mnc, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn shows_one_address() {
+        let mut c = DataCall {
+            ipv6: Some(Ipv6Addr::LOCALHOST),
+            ..Default::default()
+        };
+        assert_eq!(shown_address(&c), "::1/64");
+        c.ipv4 = Some(Ipv4Addr::new(100, 64, 0, 9));
+        assert_eq!(shown_address(&c), "100.64.0.9/32");
+        assert_eq!(shown_address(&DataCall::default()), "");
+    }
+}

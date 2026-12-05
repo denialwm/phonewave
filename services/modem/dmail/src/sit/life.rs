@@ -15,11 +15,13 @@ use async_io::{Async, Timer};
 use futures_lite::{StreamExt, future};
 
 use super::carrier;
+use super::data::{self, Data, Failure};
 use super::msg::{self, CarrierStatus, Reg, id};
 use super::port::{Error as SitError, Port};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, SitConfig};
 use crate::daemon::{Daemon, End, fail_send, log, run_setup};
+use crate::netlink::RouteWatch;
 use crate::network::Reject;
 
 /// The card can read as absent for a while after the slot map, and its
@@ -46,6 +48,8 @@ const ATTACH_CID: u8 = 1;
 enum Event {
     Ind(u16, Vec<u8>),
     Gone,
+    /// The IPv4 routing table changed.
+    Routes,
     Command(Command),
     Stop,
     Timer,
@@ -90,7 +94,13 @@ struct Life {
     poke_at: Option<Instant>,
     /// The last refusal published, by domain and cause.
     reject: Option<(u8, u8)>,
+    /// Registered with packet service attached.
+    attached: bool,
+    /// The registered network's PLMN, for the APN.
+    plmn: Option<String>,
+    data: Data,
     _forward: Task<()>,
+    _routes: Option<Task<()>>,
 }
 
 impl Daemon<'_> {
@@ -108,7 +118,25 @@ impl Daemon<'_> {
         run_setup().await?;
         let path = Path::new("/dev").join(&cfg.port);
         let port = Rc::new(Port::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let data = Data::new().map_err(|e| format!("netlink: {e}"))?;
         let (tx, rx) = async_channel::unbounded();
+        let routes = match RouteWatch::new() {
+            Ok(routes) => {
+                let tx = tx.clone();
+                Some(self.ex.spawn(async move {
+                    while routes.changed().await.is_ok() {
+                        if tx.send(Event::Routes).await.is_err() {
+                            return;
+                        }
+                    }
+                    log("following routes: stopped");
+                }))
+            }
+            Err(e) => {
+                log(format!("following routes: {e}"));
+                None
+            }
+        };
         let forward = {
             let port = port.clone();
             self.ex.spawn(async move {
@@ -139,7 +167,11 @@ impl Daemon<'_> {
             check_at: None,
             poke_at: None,
             reject: None,
+            attached: false,
+            plmn: None,
+            data,
             _forward: forward,
+            _routes: routes,
         };
 
         let end = match life.start(self, &mut props).await {
@@ -167,6 +199,10 @@ impl Daemon<'_> {
                 );
                 let done = match event.await {
                     Event::Ind(id, payload) => life.on_ind(self, &mut props, id, &payload).await,
+                    Event::Routes => {
+                        life.data.follow_routes(self.bus.connection()).await;
+                        Ok(())
+                    }
                     Event::Timer => life.on_timer(self, &mut props).await,
                     Event::Command(Command::Restart(reply)) => {
                         let _ = reply.try_send(Ok(()));
@@ -208,10 +244,16 @@ impl Life {
     }
 
     fn next_timer(&self) -> Option<Instant> {
-        [self.deadline, self.ask_at, self.check_at, self.poke_at]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.deadline,
+            self.ask_at,
+            self.check_at,
+            self.poke_at,
+            self.data.retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     async fn start(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
@@ -543,6 +585,7 @@ impl Life {
             match self.ask(id::GET_OPERATOR, &[]).await {
                 Ok(p) => {
                     if let Some((plmn, short, long)) = msg::operator(&p) {
+                        self.plmn = plmn.clone();
                         props.operator = long.or(short).or(plmn).unwrap_or_default();
                     }
                 }
@@ -591,7 +634,126 @@ impl Life {
             };
         }
         d.publish_modem(props);
+        self.attached = props.attached;
+        self.check_data(d).await
+    }
+
+    /// Brings the data call up when it is wanted and possible, unless a
+    /// retry is pending.
+    async fn check_data(&mut self, d: &Daemon<'_>) -> Result<()> {
+        if !d.settings.data_enabled {
+            if self.data.call.is_some() {
+                self.data.stop(&self.port).await?;
+            }
+            d.publish_data("off");
+            return Ok(());
+        }
+        if self.data.call.is_some() || self.data.retry_at.is_some() {
+            return Ok(());
+        }
+        d.publish_data("connecting");
+        if self.phase != Phase::Up || self.sim != Sim::Ready || !self.attached {
+            return Ok(());
+        }
+        let apn = self.pick_apn();
+        match self.data.start(&self.port, &apn).await {
+            Ok(call) => {
+                self.data.retry = data::FIRST_RETRY;
+                log(format!(
+                    "data call up on {}: {} {}, mtu {}, dns {}",
+                    data::LINK,
+                    call.ipv4.map_or("-".into(), |a| a.to_string()),
+                    call.ipv6.map_or("-".into(), |a| a.to_string()),
+                    call.mtu,
+                    call.dns4
+                        .iter()
+                        .map(ToString::to_string)
+                        .chain(call.dns6.iter().map(ToString::to_string))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+                d.update_data(|p| {
+                    p.state = "connected".into();
+                    p.interface = data::LINK.into();
+                    p.apn = apn;
+                    p.address = data::shown_address(&call);
+                    p.dns = call
+                        .dns4
+                        .iter()
+                        .map(ToString::to_string)
+                        .chain(call.dns6.iter().map(ToString::to_string))
+                        .collect();
+                    p.mtu = call.mtu.into();
+                    p.since = now();
+                    p.retry_at = 0;
+                });
+                self.data.set_dns(d.bus.connection()).await;
+                self.data.follow_routes(d.bus.connection()).await;
+                Ok(())
+            }
+            Err(Failure::Port(SitError::Gone)) => Err(SitError::Gone),
+            Err(e) => {
+                log(format!("data call: {e}"));
+                self.data.lost();
+                d.update_data(|p| {
+                    p.apn = apn;
+                    p.last_failure = (format!("Could not start: {e}"), now());
+                });
+                self.retry_data(d);
+                Ok(())
+            }
+        }
+    }
+
+    fn retry_data(&mut self, d: &Daemon<'_>) {
+        let wait = self.data.schedule_retry();
+        let at = now() + wait.as_secs() as i64;
+        d.publish_data("connecting");
+        d.update_data(|p| p.retry_at = at);
+    }
+
+    /// The CP's data calls changed: the call may have gone down.
+    async fn on_data_calls(&mut self, d: &Daemon<'_>) -> Result<()> {
+        if self.data.call.is_none() {
+            return Ok(());
+        }
+        let call = match Data::listed(&self.port).await {
+            Ok(call) => call,
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("data calls: {e}"));
+                return Ok(());
+            }
+        };
+        if call.as_ref().is_some_and(|c| c.active) {
+            return Ok(());
+        }
+        let cause = call.map_or(0, |c| c.fail_cause);
+        log(format!(
+            "the network ended the data call (cause {cause:#x})"
+        ));
+        self.data.lost();
+        d.update_data(|p| {
+            p.drops += 1;
+            p.last_failure = (format!("The network ended it (cause {cause:#x})"), now());
+        });
+        self.retry_data(d);
         Ok(())
+    }
+
+    /// The APN for the internet call: the device's override, else the
+    /// provider database for the registered network, else the network's
+    /// choice (empty).
+    fn pick_apn(&self) -> String {
+        match config::apn_override(Path::new(config::APN_FILE)) {
+            Ok(Some(apn)) => return apn,
+            Ok(None) => {}
+            Err(e) => log(e),
+        }
+        self.plmn
+            .as_deref()
+            .and_then(data::apn_for_plmn)
+            .unwrap_or_default()
     }
 
     async fn on_ind(
@@ -637,6 +799,7 @@ impl Life {
                     d.publish_modem(props);
                 }
             }
+            id::IND_DATA_CALL_LIST_CHANGED => self.on_data_calls(d).await?,
             id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
                 log(format!("the modem reports a reset ({id:#06x})"))
             }
@@ -667,6 +830,10 @@ impl Life {
             self.check_at = None;
             self.refresh_network(d, props, false).await?;
         }
+        if due(self.data.retry_at) {
+            self.data.retry_at = None;
+            self.check_data(d).await?;
+        }
         if due(self.poke_at) {
             self.poke_at = None;
             if self.phase == Phase::Carrier {
@@ -695,10 +862,20 @@ impl Life {
                 d.settings.data_enabled = enabled;
                 d.save(config::DATA_ENABLED, enabled.into());
                 let _ = reply.try_send(Ok(()));
-                d.publish_data("off");
+                self.data.retry = data::FIRST_RETRY;
+                self.data.retry_at = None;
+                self.check_data(d).await?;
             }
             Command::Reconnect(reply) => {
-                let _ = reply.try_send(Err(not_yet("mobile data")));
+                if !d.settings.data_enabled {
+                    let _ = reply.try_send(Err(Error::NotReady("mobile data is off".into())));
+                    return Ok(());
+                }
+                let _ = reply.try_send(Ok(()));
+                log("reconnecting mobile data, as asked");
+                self.data.stop(&self.port).await?;
+                self.data.retry = data::FIRST_RETRY;
+                self.check_data(d).await?;
             }
             Command::RestartRadio(reply) => {
                 if self.phase != Phase::Up {

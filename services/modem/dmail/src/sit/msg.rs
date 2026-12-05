@@ -17,7 +17,11 @@ pub mod id {
     pub const IND_SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING: u16 = 0x0250;
     pub const GET_IMSI: u16 = 0x0400;
+    pub const SETUP_DATA_CALL: u16 = 0x0600;
+    pub const DEACT_DATA_CALL: u16 = 0x0601;
+    pub const GET_DATA_CALL_LIST: u16 = 0x0602;
     pub const SET_INITIAL_ATTACH_APN: u16 = 0x0603;
+    pub const IND_DATA_CALL_LIST_CHANGED: u16 = 0x0604;
     pub const SET_DATA_PROFILE: u16 = 0x0613;
     pub const GET_CS_REG_STATE: u16 = 0x0700;
     pub const GET_PS_REG_STATE: u16 = 0x0701;
@@ -39,6 +43,8 @@ pub mod id {
     pub const IND_CP_CARRIER_CONFIG_STATUS: u16 = 0x4601;
     pub const IND_CP_CARRIER_SIM_INFO: u16 = 0x4602;
 }
+
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn le32(p: &[u8], at: usize) -> Option<u32> {
     p.get(at..at + 4)
@@ -102,6 +108,109 @@ pub fn attach_apn(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
     p[at(0xda)] = pdp;
     p[at(0xf8)] = pdp;
     p
+}
+
+/// SETUP_DATA_CALL, the v2 frame (0x27e bytes, request version 1 at 0xf5):
+/// the APN record of `attach_apn` (without the second PDP type), then 0xfc
+/// and 0x101 no slice (all ones), 0x105 match-all rule allowed, 0x106
+/// traffic descriptor type 2 (DNN), 0x10a the DNN. The v1 frame, or the
+/// match-all rule not allowed, fails with 2253 (MATCH_ALL_RULE_NOT_ALLOWED)
+/// on carrier configs that enforce URSP rules, such as Verizon's.
+pub fn setup_data_call(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 0x27e - 12];
+    let at = |frame: usize| frame - 12;
+    p[at(0x0c)] = cid;
+    p[at(0x0d)] = 14;
+    p[at(0x0e)] = 1;
+    let apn = &apn.as_bytes()[..apn.len().min(100)];
+    p[at(0x10)..at(0x10) + apn.len()].copy_from_slice(apn);
+    p[at(0xda)] = pdp;
+    p[at(0xf5)] = 1;
+    p[at(0xfc)..at(0x100)].fill(0xff);
+    p[at(0x101)..at(0x105)].fill(0xff);
+    p[at(0x105)] = 1;
+    p[at(0x106)] = 2;
+    p[at(0x10a)..at(0x10a) + apn.len()].copy_from_slice(apn);
+    p
+}
+
+/// DEACT_DATA_CALL: u8 cid, u8 reason (0, normal).
+pub fn deact_data_call(cid: u8) -> [u8; 2] {
+    [cid, 0]
+}
+
+/// One data call, as SETUP_DATA_CALL answers and GET_DATA_CALL_LIST lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataCall {
+    /// The network's or the CP's cause when it failed; 0 when up.
+    pub fail_cause: u16,
+    pub cid: u8,
+    pub active: bool,
+    pub pdp: u8,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub dns4: Vec<Ipv4Addr>,
+    pub dns6: Vec<Ipv6Addr>,
+    /// 0 when the network gave none.
+    pub mtu: u16,
+}
+
+/// The shortest data call record: up to the MTU.
+const DATA_CALL_MIN: usize = 0x81;
+
+fn ipv4_at(p: &[u8], at: usize) -> Option<Ipv4Addr> {
+    let b: [u8; 4] = p.get(at..at + 4)?.try_into().ok()?;
+    (b != [0; 4]).then(|| Ipv4Addr::from(b))
+}
+
+fn ipv6_at(p: &[u8], at: usize) -> Option<Ipv6Addr> {
+    let b: [u8; 16] = p.get(at..at + 16)?.try_into().ok()?;
+    (b != [0; 16]).then(|| Ipv6Addr::from(b))
+}
+
+/// A data call record (ProtocolPsDataCallListAdapter): 0 u16 fail cause, 2
+/// cid, 3 active, 4 PDP type, 5 IPv4 [4], 9 IPv6 [16], DNS 0x1a v4, 0x1e
+/// v6, 0x2e v4, 0x32 v6, 0x7f u16 MTU. Addresses in network order.
+pub fn data_call(p: &[u8]) -> Option<DataCall> {
+    if p.len() < DATA_CALL_MIN {
+        return None;
+    }
+    Some(DataCall {
+        fail_cause: u16::from_le_bytes([p[0], p[1]]),
+        cid: p[2],
+        active: p[3] != 0,
+        pdp: p[4],
+        ipv4: ipv4_at(p, 0x05),
+        ipv6: ipv6_at(p, 0x09),
+        dns4: [0x1a, 0x2e]
+            .iter()
+            .filter_map(|&at| ipv4_at(p, at))
+            .collect(),
+        dns6: [0x1e, 0x32]
+            .iter()
+            .filter_map(|&at| ipv6_at(p, at))
+            .collect(),
+        mtu: u16::from_le_bytes([p[0x7f], p[0x80]]),
+    })
+}
+
+/// GET_DATA_CALL_LIST and IND_DATA_CALL_LIST_CHANGED: u8 count, then the
+/// records. Their size depends on the newest request version the CP has
+/// seen (0x118 after v1 setups only, 0x124 after a v2 one), so it comes
+/// from the length. The record of `cid`, if listed.
+pub fn find_data_call(p: &[u8], cid: u8) -> Option<DataCall> {
+    let count = usize::from(*p.first()?);
+    if count == 0 {
+        return None;
+    }
+    let stride = (p.len() - 1) / count;
+    if stride < DATA_CALL_MIN {
+        return None;
+    }
+    p[1..1 + count * stride]
+        .chunks_exact(stride)
+        .filter(|r| r[2] == cid)
+        .find_map(data_call)
 }
 
 /// SET_DATA_PROFILE (ProtocolPsBuilder::BuildSetDataProfile): a 0xf6-byte
@@ -334,6 +443,85 @@ mod tests {
         assert_eq!(&p[..10], &[6, 0, 0, 0, b'/', b'm', b'n', b't', b'/', b'x']);
         assert_eq!(&p[260..265], &[20, 0, 0, 0, 0xab]);
         assert_eq!(p[284], 0);
+    }
+
+    #[test]
+    fn setup_data_call_frame() {
+        let p = setup_data_call(1, "VZWINTERNET", PDP_IPV4V6);
+        assert_eq!(p.len(), 0x27e - 12);
+        let f = |at: usize| p[at - 12];
+        assert_eq!((f(0x0c), f(0x0d), f(0x0e), f(0x0f)), (1, 14, 1, 0));
+        assert_eq!(&p[0x10 - 12..0x10 - 12 + 11], b"VZWINTERNET");
+        assert_eq!((f(0xda), f(0xf5), f(0xf8)), (3, 1, 0));
+        assert_eq!(&p[0xfc - 12..0x100 - 12], &[0xff; 4]);
+        assert_eq!(f(0x100), 0);
+        assert_eq!(&p[0x101 - 12..0x105 - 12], &[0xff; 4]);
+        assert_eq!((f(0x105), f(0x106)), (1, 2));
+        assert_eq!(&p[0x10a - 12..0x10a - 12 + 11], b"VZWINTERNET");
+        assert_eq!(deact_data_call(1), [1, 0]);
+    }
+
+    fn record(len: usize, cid: u8, active: bool) -> Vec<u8> {
+        let mut r = vec![0u8; len];
+        r[2] = cid;
+        r[3] = active.into();
+        r[4] = PDP_IPV4V6;
+        r[5..9].copy_from_slice(&[100, 64, 1, 2]);
+        r[9] = 0x26;
+        r[10] = 0x07;
+        r[24] = 0x01;
+        r[0x1a..0x1e].copy_from_slice(&[198, 224, 166, 135]);
+        r[0x2e..0x32].copy_from_slice(&[198, 224, 167, 135]);
+        r[0x1e] = 0x20;
+        r[0x1f] = 0x01;
+        r[0x2d] = 0x53;
+        r[0x7f..0x81].copy_from_slice(&1428u16.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn data_call_records() {
+        let c = data_call(&record(0x124, 1, true)).unwrap();
+        assert_eq!(
+            (c.cid, c.active, c.pdp, c.mtu, c.fail_cause),
+            (1, true, 3, 1428, 0)
+        );
+        assert_eq!(c.ipv4, Some(Ipv4Addr::new(100, 64, 1, 2)));
+        assert_eq!(c.ipv6, Some("2607::1".parse().unwrap()));
+        assert_eq!(
+            c.dns4,
+            [
+                Ipv4Addr::new(198, 224, 166, 135),
+                Ipv4Addr::new(198, 224, 167, 135)
+            ]
+        );
+        assert_eq!(c.dns6, ["2001::53".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(data_call(&[0; 0x80]), None);
+
+        let mut failed = vec![0u8; 0x118];
+        failed[..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        failed[2] = 1;
+        let c = data_call(&failed).unwrap();
+        assert_eq!(
+            (c.active, c.fail_cause, c.ipv4, c.mtu),
+            (false, 0xffff, None, 0)
+        );
+    }
+
+    #[test]
+    fn data_call_lists() {
+        for len in [0x118, 0x124] {
+            let mut list = vec![2];
+            list.extend(record(len, 2, true));
+            list.extend(record(len, 1, false));
+            let c = find_data_call(&list, 1).unwrap();
+            assert_eq!((c.cid, c.active), (1, false));
+            assert!(find_data_call(&list, 2).unwrap().active);
+            assert_eq!(find_data_call(&list, 3), None);
+        }
+        assert_eq!(find_data_call(&[0], 1), None);
+        assert_eq!(find_data_call(&[], 1), None);
+        assert_eq!(find_data_call(&[1, 0, 0, 1], 1), None);
     }
 
     #[test]

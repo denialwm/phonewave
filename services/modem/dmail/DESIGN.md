@@ -432,11 +432,11 @@ WWAN ports; dmail talks the CP's own protocol, SIT, on the first SIT port.
 A `[sit]` section in the device file picks this path (Device config); the D-Bus
 API, the store and the settings are the same as on QMI.
 
-Done: SIM, carrier config, radio, registration, network type, signal and
-operator. Next, in this order: mobile data, once the kernel has a data path;
-IMS, then SMS over IMS and over the CS path together (they share layouts, and
-the test SIM is Verizon, which has no CS SMS); CS calls. Until then `Data1`
-stays `off`, Messages fails sends, and calls answer "not supported".
+Done: SIM, carrier config, radio, registration, network type, signal,
+operator and mobile data. Next, in this order: IMS, then SMS over IMS and
+over the CS path together (they share layouts, and the test SIM is Verizon,
+which has no CS SMS); CS calls. Until then Messages fails sends, and calls
+answer "not supported".
 `Location1` stays `unavailable`: the Pixel 6's GNSS receiver is a separate
 chip, not the modem.
 
@@ -451,6 +451,7 @@ modem (the pixel6-mainline-nura port, GPL; facts only, no code from it).
 | `sit::msg` | the messages dmail uses |
 | `sit::carrier` | the confpack's `cfg.db`: SIM to carrier to manifest |
 | `sit::life` | one life of the modem: boot order, registration, signal |
+| `sit::data` | the internet data call and its WWAN link |
 
 **The port.** `/dev/wwan0sit0` is the CP's FMT channel for logical SIM slot
 0. One read or write is one SIT frame, little endian: `u16` type (0 request,
@@ -498,6 +499,22 @@ a carrier config the CP already has answers "already loaded".
 6. Registration follows the network state, registration failed and radio
    state indications, 500 ms after a burst: CS and PS registration states
    and the operator. Signal follows its indication: 0–100 from LTE RSRP.
+
+7. Mobile data, with the switch on, the SIM ready and packet service
+   attached: the data call on cid 1 (the attach APN's context). A call the
+   CP lists as active already (dmail restarted) is adopted; else a setup
+   (the v2 frame: the v1 frame fails on Verizon's URSP rules), IPv4v6, on
+   the APN from `apn.toml`, else the provider database for the registered
+   PLMN, else the network's. A refused setup deactivates cid 1 once and
+   tries again: after the network drops a call the CP can refuse every new
+   one on that cid until it is. The call's link is the kernel's WWAN link
+   with the cid as its link id, made by dmail as `wwan0data1` on `wwan0`:
+   raw IP, no addresses of the kernel's own, the call's MTU (1500 if it
+   gives none), IPv4 as a /32 and IPv6 as a /64, a default route for each
+   with metric 10000, the call's DNS servers to resolved as on QMI. On the
+   data call list indication dmail asks the list again; the call gone, the
+   link goes and dmail tries again after 2 s, doubling up to a minute.
+   The link goes when the life ends; the call stays with the CP.
 
 `RestartRadio` turns the radio off for 2 s and runs step 5 again.
 `Restart` starts over from `modem-setup`. After `failed`, dmail waits for the
