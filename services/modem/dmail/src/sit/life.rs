@@ -750,9 +750,14 @@ impl Life {
             Ok(None) => {}
             Err(e) => log(e),
         }
+        let ims_apn = self
+            .carrier
+            .as_ref()
+            .and_then(|c| self.cfg.carrier.get(c))
+            .and_then(|e| e.ims_apn.as_deref());
         self.plmn
             .as_deref()
-            .and_then(data::apn_for_plmn)
+            .and_then(|plmn| data::apn_for_plmn(plmn, ims_apn))
             .unwrap_or_default()
     }
 

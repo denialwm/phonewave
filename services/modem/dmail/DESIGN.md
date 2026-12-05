@@ -501,14 +501,17 @@ a carrier config the CP already has answers "already loaded".
    and the operator. Signal follows its indication: 0–100 from LTE RSRP.
 
 7. Mobile data, with the switch on, the SIM ready and packet service
-   attached: the data call on cid 1 (the attach APN's context). A call the
+   attached: the data call on cid 2. Not cid 1: that is the attach APN's
+   context, and on Verizon the attach PDN is IMS's; asked for on cid 1, the
+   CP hands back that IMS call. A call the
    CP lists as active already (dmail restarted) is adopted; else a setup
    (the v2 frame: the v1 frame fails on Verizon's URSP rules), IPv4v6, on
    the APN from `apn.toml`, else the provider database for the registered
-   PLMN, else the network's. A refused setup deactivates cid 1 once and
+   PLMN, passing over the carrier's IMS APN (the database marks `vzwims`
+   as internet), else the network's. A refused setup deactivates cid 2 once and
    tries again: after the network drops a call the CP can refuse every new
    one on that cid until it is. The call's link is the kernel's WWAN link
-   with the cid as its link id, made by dmail as `wwan0data1` on `wwan0`:
+   with the cid as its link id, made by dmail as `wwan0data2` on `wwan0`:
    raw IP, no addresses of the kernel's own, the call's MTU (1500 if it
    gives none), IPv4 as a /32 and IPv6 as a /64, a default route for each
    with metric 10000, the call's DNS servers to resolved as on QMI. On the
