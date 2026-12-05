@@ -41,7 +41,6 @@ const BEARER_PROFILE: u8 = 2;
 const NO_PROFILE: u8 = 0xff;
 
 const SUBSCRIPTION_NONE: u32 = 0xff;
-const SUBSCRIPTION_PRIMARY: u32 = 1;
 const IPV4: u8 = 4;
 const IPV6: u8 = 6;
 const CALL_EMBEDDED: u8 = 1;
@@ -51,7 +50,6 @@ const TECHNOLOGY_LINK_LOCAL: u16 = 0x8888;
 const WDS_START_NETWORK: u16 = 0x20;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
 const WDS_SET_IP_FAMILY: u16 = 0x4d;
-const WDS_BIND_SUBSCRIPTION: u16 = 0xaf;
 const QOS: u32 = 0x04;
 const QOS_BIND_MUX: u16 = 0x2b;
 const QOS_BIND_SUBSCRIPTION: u16 = 0x2d;
@@ -263,8 +261,7 @@ async fn wds_on(
     let wds = client(service::WDS, "WDS").await?;
     let steps = async {
         data::bind_mux(&wds, endpoint, mux).await?;
-        let bind = Message::request(WDS_BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes());
-        wds.call(bind, TIMEOUT).await?;
+        data::bind_subscription(&wds, subscription).await?;
         let msg = Message::request(WDS_SET_IP_FAMILY).with(0x01, [family]);
         wds.call(msg, TIMEOUT).await?;
         Ok::<_, Error>(())
@@ -712,7 +709,13 @@ impl<'a> Ims<'a> {
         }
         let mut refused = Vec::new();
         for family in [IPV6, IPV4] {
-            let wds = wds_on(self.endpoint, BEARER_MUX, SUBSCRIPTION_PRIMARY, family).await?;
+            let wds = wds_on(
+                self.endpoint,
+                BEARER_MUX,
+                data::SUBSCRIPTION_PRIMARY,
+                family,
+            )
+            .await?;
             let msg = Message::request(WDS_START_NETWORK)
                 .with(0x19, [family])
                 .with(0x31, [BEARER_PROFILE])

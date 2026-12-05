@@ -14,6 +14,7 @@ pub const WDS_PACKET_SERVICE_STATUS: u16 = 0x22;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
 const WDS_SET_IP_FAMILY: u16 = 0x4d;
 const WDS_BIND_MUX_DATA_PORT: u16 = 0xa2;
+const WDS_BIND_SUBSCRIPTION: u16 = 0xaf;
 
 /// The QMI error for a request that changes nothing.
 const NO_EFFECT: u16 = 0x1a;
@@ -25,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const ENDPOINT_EMBEDDED: u32 = 4;
+/// The subscription the primary SIM session serves, whichever slot it is on.
+pub const SUBSCRIPTION_PRIMARY: u32 = 1;
 
 /// The hardware data endpoint between the modem and the SoC's IPA.
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +77,13 @@ pub async fn bind_mux(wds: &Client, endpoint: Endpoint, mux_id: u8) -> Result<()
     let msg = Message::request(WDS_BIND_MUX_DATA_PORT)
         .with(0x10, endpoint.bytes())
         .with(0x11, [mux_id]);
+    wds.call(msg, TIMEOUT).await.map(drop)
+}
+
+/// Ties this WDS client to `subscription`. A modem with two SIMs refuses
+/// to start a session for a client that names none.
+pub async fn bind_subscription(wds: &Client, subscription: u32) -> Result<(), Error> {
+    let msg = Message::request(WDS_BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes());
     wds.call(msg, TIMEOUT).await.map(drop)
 }
 
