@@ -53,9 +53,12 @@ cp -a $HERE/tail/. $T/device/
 # R-cs35l41-dsp1-spk-prot.bin (bottom), at the names upstream wm_adsp asks
 # for with the system name "oriole": cs35l41-dsp1-spk-prot-oriole.wmfw,
 # -oriole.bin and -oriole-r.bin (it lowercases the "R" prefix).
+# Under google/gs101-aoc/, the AoC's speech processing tunings for calls,
+# which the kernel sends it as a call starts: the stock vendor image's
+# etc/aoc/HANDSET.dat (the earpiece) and HANDSFREE.dat (the loudspeaker).
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir -p $T/device/firmware
-(cd $V/firmware/tail && find brcm trusty cirrus cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin aoc.bin -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+(cd $V/firmware/tail && find brcm trusty cirrus google cs40l25a_clab.wmfw cs40l25a_clab.bin cs40l20.bin aoc.bin -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
 # The stock vendor image's sensor registry scripts, which steinerd loads
 # into the AoC (tail/steinerd/usf/registry): the vault's sensors/.
 (cd $V/sensors && sha256sum -c --quiet SHA256SUMS)

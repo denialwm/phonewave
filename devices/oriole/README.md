@@ -24,12 +24,14 @@ Private inputs live in the vault,
 stock/ the factory boot image of the tested release (CP1A.260405.005), the
 template of the header and footer; firmware/tail/ the Wi-Fi firmware, laid
 out as the tail's firmware/ (the stock vendor image's fw_bcmdhd.bin,
-bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, under trusty/
-its g6.app, the fingerprint sensor's signed trusted app, and at the top
-its cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
+bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, under trusty/ its
+g6.app, the fingerprint sensor's signed trusted app, and at the top its
+cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
 haptics DSP's firmware, tuning and wavetable, and aoc.bin, the always-on
-compute's firmware); sensors/ the stock vendor image's sensor registry
-scripts (oriole_dvt.reg, append/motion_state.reg); boot/ the built images.
+compute's firmware, and under google/gs101-aoc/ the stock vendor image's
+etc/aoc/HANDSET.dat and HANDSFREE.dat, its call tunings); sensors/ the
+stock vendor image's sensor registry scripts (oriole_dvt.reg,
+append/motion_state.reg); boot/ the built images.
 aoc.bin alone is 14.5 MiB; `image/boot-tail` compresses the tail with LZ4,
 which it needs to fit in boot_b.
 
