@@ -11,6 +11,10 @@
 //! - AIMS_HANGUP: u8 call id, u8 call type 1, u8 reason (0 normal, 2 reject).
 //! - AIMS_SEND_DTMF: u8 call id, u8 0 (one tone of the default length), the
 //!   digit as a character.
+//! - AIMS_CALL_MANAGE: u8 action (1 hold, 2 resume, 6 merge), u8 call id.
+//!   The outcome comes later as IND_AIMS_CALL_MANAGE: u8 result (0 done),
+//!   u8 call id, u8 error, u8 action, then u16 media direction and u8 focus
+//!   when there is room; the call's status follows.
 //! - IND_AIMS_CALL_RING: u16 call type, u8 call id, u16 number length,
 //!   number, more.
 //! - IND_AIMS_CALL_STATUS: u16 call type, u8 call id, u8 state, u8
@@ -35,6 +39,8 @@ const NUMBER_MAX: usize = 513;
 const VOICE: u16 = 1;
 const HANGUP_NORMAL: u8 = 0;
 const HANGUP_REJECT: u8 = 2;
+const MANAGE_HOLD: u8 = 1;
+const MANAGE_RESUME: u8 = 2;
 
 pub const AUDIO_CLK_ON: [u8; 1] = [1];
 pub const AUDIO_CLK_OFF: [u8; 1] = [0];
@@ -82,6 +88,22 @@ pub fn hangup(cp: u8, reject: bool) -> [u8; 3] {
 
 pub fn dtmf(cp: u8, digit: u8) -> [u8; 3] {
     [cp, 0, digit]
+}
+
+/// Puts a call on hold (`hold`), or takes it off.
+pub fn manage_hold(cp: u8, hold: bool) -> [u8; 2] {
+    [if hold { MANAGE_HOLD } else { MANAGE_RESUME }, cp]
+}
+
+/// A hold or resume the CP turned down: the call's bus id, the action
+/// (`true` hold) and the CP's error; None when it was done.
+pub fn manage_failed(p: &[u8]) -> Option<(u8, bool, u8)> {
+    match *p {
+        [result, cp, error, action, ..] if result != 0 => {
+            Some((bus_id(cp), action == MANAGE_HOLD, error))
+        }
+        _ => None,
+    }
 }
 
 /// The number in a SIP or tel URI: `<sip:+1555@host;user=phone>` is
@@ -277,6 +299,11 @@ impl Calls {
         })
     }
 
+    /// The call's state, if it is known.
+    pub fn state(&self, id: u8) -> Option<State> {
+        self.list.iter().find(|c| c.id == id).map(|c| c.state)
+    }
+
     /// A call that rings, the way Hangup turns it down.
     pub fn ringing(&self, id: u8) -> bool {
         self.list
@@ -336,6 +363,10 @@ mod tests {
         assert_eq!(answer(), [1, 0, 1, 0, 0, 0]);
         assert_eq!(hangup(0, false), [0, 1, 0]);
         assert_eq!(hangup(1, true), [1, 1, 2]);
+        assert_eq!(manage_hold(0, true), [1, 0]);
+        assert_eq!(manage_hold(2, false), [2, 2]);
+        assert_eq!(manage_failed(&[0, 0, 0, 1, 1, 0, 1]), None);
+        assert_eq!(manage_failed(&[1, 0, 9, 2]), Some((1, false, 9)));
         assert_eq!(dtmf(0, b'5'), [0, 0, b'5']);
         assert_eq!((bus_id(0), cp_id(1), cp_id(0)), (1, Some(0), None));
     }

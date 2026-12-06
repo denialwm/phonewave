@@ -638,6 +638,7 @@ Changes go out as PropertiesChanged.
 | | `Answer(y id)` | |
 | | `Hangup(y id)` | ends a call or turns down an incoming one |
 | | `SendDtmf(y id, s digits)` | returns once the digits have sounded |
+| | `Hold(y id)`, `Resume(y id)` | an active call goes on hold, a held one comes back; `Calls` shows when the network has done it. Refused while a call waits (on QMI the same request would answer it) |
 | | signal `CallEnded(y id, s number, s direction, x connected)` | `connected` 0: never answered |
 | | `ListCallLog(t before, u limit)` | `a(tsssxxx)`, rows below; ids below `before` (0 for the newest), newest first |
 | | `DeleteLoggedCall(t id)` | `CallLogDeleted` follows |

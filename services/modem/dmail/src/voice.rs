@@ -1,4 +1,5 @@
-//! The modem's voice service: call notifications, dial, answer, end, DTMF.
+//! The modem's voice service: call notifications, dial, answer, end, DTMF,
+//! hold.
 
 use std::time::Duration;
 
@@ -11,6 +12,10 @@ const DIAL: u16 = 0x20;
 const END: u16 = 0x21;
 const ANSWER: u16 = 0x22;
 const START_DTMF: u16 = 0x29;
+const MANAGE_CALLS: u16 = 0x31;
+/// Supplementary service: hold the active call, take the waiting or held
+/// one (GSM's "2 SEND").
+const HOLD_ACTIVE_ACCEPT_WAITING_OR_HELD: u8 = 0x03;
 const STOP_DTMF: u16 = 0x2a;
 pub const ALL_CALL_STATUS_IND: u16 = 0x2e;
 const ALL_CALL_INFO: u16 = 0x2f;
@@ -152,6 +157,44 @@ pub async fn end(voice: &Client, id: u8) -> Result<(), Error> {
     voice.call(msg, TIMEOUT).await.map(drop)
 }
 
+/// Whether Hold (`hold`) or Resume of call `id` may go to the modem as
+/// "hold the active call, take the held one", given the calls' states: only
+/// where that request does nothing else, as answer a waiting call or swap
+/// two.
+pub fn can_switch_hold(calls: &[(u8, State)], id: u8, hold: bool) -> Result<(), crate::bus::Error> {
+    use crate::bus::Error;
+    let Some(&(_, state)) = calls.iter().find(|(c, _)| *c == id) else {
+        return Err(Error::InvalidArgs(format!("no call {id}")));
+    };
+    let (from, other) = if hold {
+        (State::Active, State::Held)
+    } else {
+        (State::Held, State::Active)
+    };
+    if state != from {
+        return Err(Error::Failed(format!("call {id} is {}", state.as_str())));
+    }
+    let others = calls.iter().filter(|(c, _)| *c != id);
+    for &(_, s) in others {
+        if matches!(s, State::Incoming | State::Waiting) {
+            return Err(Error::Failed("a call waits: answer or end it first".into()));
+        }
+        if hold && s == other {
+            return Err(Error::Failed(
+                "another call is on hold: resume it instead".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Holds the active call and takes back the held one: the one request a
+/// QMI modem has for both.
+pub async fn switch_hold(voice: &Client) -> Result<(), Error> {
+    let msg = Message::request(MANAGE_CALLS).with(0x01, [HOLD_ACTIVE_ACCEPT_WAITING_OR_HELD]);
+    voice.call(msg, TIMEOUT).await.map(drop)
+}
+
 /// Plays `digits` to the other side one after the other.
 pub async fn dtmf(voice: &Client, id: u8, digits: &str) -> Result<(), Error> {
     for digit in digits.bytes() {
@@ -202,6 +245,19 @@ mod tests {
         assert!(!calls[0].incoming);
         assert_eq!(calls[1].state, State::Waiting);
         assert_eq!(calls[1].number, "");
+    }
+
+    #[test]
+    fn hold_only_where_the_switch_does_nothing_else() {
+        use State::*;
+        assert!(can_switch_hold(&[(1, Active)], 1, true).is_ok());
+        assert!(can_switch_hold(&[(1, Held)], 1, false).is_ok());
+        // Resume swaps an active call to hold, as a phone's Resume does.
+        assert!(can_switch_hold(&[(1, Held), (2, Active)], 1, false).is_ok());
+        assert!(can_switch_hold(&[(1, Held)], 1, true).is_err());
+        assert!(can_switch_hold(&[(1, Active)], 2, true).is_err());
+        assert!(can_switch_hold(&[(1, Active), (2, Waiting)], 1, true).is_err());
+        assert!(can_switch_hold(&[(1, Active), (2, Held)], 1, true).is_err());
     }
 
     #[test]

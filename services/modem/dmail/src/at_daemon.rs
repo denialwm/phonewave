@@ -1804,6 +1804,11 @@ impl AtLife {
                 let _ = reply.try_send(r);
                 self.refresh_calls(d).await;
             }
+            Command::Hold(_, _, reply) => {
+                let _ = reply.try_send(Err(Error::NotSupported(
+                    "this modem's calls are not held yet".into(),
+                )));
+            }
             Command::SendDtmf(_id, digits, reply) => {
                 let mut res = Ok(());
                 for ch in digits.chars() {

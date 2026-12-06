@@ -239,6 +239,7 @@ impl Daemon<'_> {
                 Command::Answer(_, reply)
                 | Command::Hangup(_, reply)
                 | Command::SendDtmf(_, _, reply)
+                | Command::Hold(_, _, reply)
                 | Command::LocationStart(_, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
@@ -1566,6 +1567,18 @@ impl Life {
                 {
                     log(format!("location: {e:?}"));
                 }
+            }
+            Command::Hold(id, hold, reply) => {
+                let states: Vec<_> = self
+                    .calls
+                    .iter()
+                    .map(|t| (t.call.id, t.call.state))
+                    .collect();
+                let done = match voice::can_switch_hold(&states, id, hold) {
+                    Ok(()) => voice::switch_hold(&self.m.voice).await.map_err(call_error),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.try_send(done);
             }
             Command::SendDtmf(id, digits, reply) => {
                 let client = self.m.voice.clone();
