@@ -38,10 +38,19 @@ pub mod id {
     pub const IND_MODEM_RESTART: u16 = 0x0805;
     pub const GET_SIGNAL_STRENGTH: u16 = 0x0900;
     pub const IND_SIGNAL_STRENGTH: u16 = 0x0906;
+    pub const SET_VOICE_OPERATION: u16 = 0x091a;
     pub const SET_IND_FILTER: u16 = 0x0928;
     pub const SET_CP_CARRIER_CONFIG: u16 = 0x4600;
     pub const IND_CP_CARRIER_CONFIG_STATUS: u16 = 0x4601;
     pub const IND_CP_CARRIER_SIM_INFO: u16 = 0x4602;
+    // AIMS, the CP's IMS stack: the stock ShannonIms app's requests, which
+    // rild passes through as they are.
+    pub const AIMS_HIDDEN_MENU: u16 = 0x0d07;
+    pub const AIMS_ADD_PDN_INFO: u16 = 0x0d08;
+    pub const AIMS_DEL_PDN_INFO: u16 = 0x0d38;
+    pub const AIMS_STACK_START: u16 = 0x0d39;
+    pub const AIMS_STACK_STOP: u16 = 0x0d3a;
+    pub const IND_AIMS_REGISTRATION: u16 = 0x0d05;
 }
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -117,14 +126,30 @@ pub fn attach_apn(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
 /// match-all rule not allowed, fails with 2253 (MATCH_ALL_RULE_NOT_ALLOWED)
 /// on carrier configs that enforce URSP rules, such as Verizon's.
 pub fn setup_data_call(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
+    setup_call(cid, apn, pdp, 0, 0)
+}
+
+/// SIT's APN type for IMS, at frame offset 0x0f.
+const APN_TYPE_IMS: u8 = 1;
+
+/// SETUP_DATA_CALL for the IMS PDN: the v2 frame with APN type IMS and the
+/// P-CSCF addresses asked for (0xdb, the PDP type they come in), which the
+/// CP's IMS stack needs to register.
+pub fn setup_ims_call(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
+    setup_call(cid, apn, pdp, APN_TYPE_IMS, pdp)
+}
+
+fn setup_call(cid: u8, apn: &str, pdp: u8, apn_type: u8, pcscf: u8) -> Vec<u8> {
     let mut p = vec![0u8; 0x27e - 12];
     let at = |frame: usize| frame - 12;
     p[at(0x0c)] = cid;
     p[at(0x0d)] = 14;
     p[at(0x0e)] = 1;
+    p[at(0x0f)] = apn_type;
     let apn = &apn.as_bytes()[..apn.len().min(100)];
     p[at(0x10)..at(0x10) + apn.len()].copy_from_slice(apn);
     p[at(0xda)] = pdp;
+    p[at(0xdb)] = pcscf;
     p[at(0xf5)] = 1;
     p[at(0xfc)..at(0x100)].fill(0xff);
     p[at(0x101)..at(0x105)].fill(0xff);
@@ -151,6 +176,9 @@ pub struct DataCall {
     pub ipv6: Option<Ipv6Addr>,
     pub dns4: Vec<Ipv4Addr>,
     pub dns6: Vec<Ipv6Addr>,
+    /// The IMS servers (P-CSCFs): only an IMS PDN has them.
+    pub pcscf4: Vec<Ipv4Addr>,
+    pub pcscf6: Vec<Ipv6Addr>,
     /// 0 when the network gave none.
     pub mtu: u16,
 }
@@ -170,7 +198,8 @@ fn ipv6_at(p: &[u8], at: usize) -> Option<Ipv6Addr> {
 
 /// A data call record (ProtocolPsDataCallListAdapter): 0 u16 fail cause, 2
 /// cid, 3 active, 4 PDP type, 5 IPv4 [4], 9 IPv6 [16], DNS 0x1a v4, 0x1e
-/// v6, 0x2e v4, 0x32 v6, 0x7f u16 MTU. Addresses in network order.
+/// v6, 0x2e v4, 0x32 v6, P-CSCF v4 [3] at 0x43, v6 [3] at 0x4f, 0x7f u16
+/// MTU. Addresses in network order.
 pub fn data_call(p: &[u8]) -> Option<DataCall> {
     if p.len() < DATA_CALL_MIN {
         return None;
@@ -190,6 +219,8 @@ pub fn data_call(p: &[u8]) -> Option<DataCall> {
             .iter()
             .filter_map(|&at| ipv6_at(p, at))
             .collect(),
+        pcscf4: (0..3).filter_map(|i| ipv4_at(p, 0x43 + 4 * i)).collect(),
+        pcscf6: (0..3).filter_map(|i| ipv6_at(p, 0x4f + 16 * i)).collect(),
         mtu: u16::from_le_bytes([p[0x7f], p[0x80]]),
     })
 }
@@ -216,9 +247,11 @@ pub fn find_data_call(p: &[u8], cid: u8) -> Option<DataCall> {
 /// SET_DATA_PROFILE (ProtocolPsBuilder::BuildSetDataProfile): a 0xf6-byte
 /// frame. Frame offsets: 0x0c u32 profile id, 0x10 APN [101], 0x75 PDP,
 /// 0x76 roaming PDP, 0xe9 enabled, 0xea u32 APN types (Android's bitmap).
-/// dmail sends only the IMS profile: id 2, IPv4v6, types IMS (0x40) and
-/// initial attach (0x100).
-pub fn ims_data_profile(apn: &str) -> Vec<u8> {
+/// dmail sends only the IMS profile: id 2, IPv4v6, type IMS (0x40), and
+/// initial attach (0x100) where the carrier attaches on its IMS APN (the
+/// carriers on Verizon's network). Elsewhere the attach flag would move the
+/// attach onto the IMS APN.
+pub fn ims_data_profile(apn: &str, attach: bool) -> Vec<u8> {
     let mut p = vec![0u8; 0xf6 - 12];
     let at = |frame: usize| frame - 12;
     p[at(0x0c)..at(0x0c) + 4].copy_from_slice(&2u32.to_le_bytes());
@@ -227,7 +260,8 @@ pub fn ims_data_profile(apn: &str) -> Vec<u8> {
     p[at(0x75)] = PDP_IPV4V6;
     p[at(0x76)] = PDP_IPV4V6;
     p[at(0xe9)] = 1;
-    p[at(0xea)..at(0xea) + 4].copy_from_slice(&0x140u32.to_le_bytes());
+    let types: u32 = if attach { 0x140 } else { 0x40 };
+    p[at(0xea)..at(0xea) + 4].copy_from_slice(&types.to_le_bytes());
     p
 }
 
@@ -432,7 +466,11 @@ mod tests {
         assert_eq!(&p[4..15], b"vzwinternet");
         assert_eq!((p[0xda - 12], p[0xf8 - 12]), (3, 3));
 
-        let p = ims_data_profile("VZWIMS");
+        assert_eq!(
+            &ims_data_profile("ims", false)[0xea - 12..0xee - 12],
+            &[0x40, 0, 0, 0]
+        );
+        let p = ims_data_profile("VZWIMS", true);
         assert_eq!(p.len(), 0xf6 - 12);
         assert_eq!(&p[..4], &[2, 0, 0, 0]);
         assert_eq!(&p[4..10], b"VZWIMS");
@@ -458,7 +496,12 @@ mod tests {
         assert_eq!(&p[0x101 - 12..0x105 - 12], &[0xff; 4]);
         assert_eq!((f(0x105), f(0x106)), (1, 2));
         assert_eq!(&p[0x10a - 12..0x10a - 12 + 11], b"VZWINTERNET");
-        assert_eq!(deact_data_call(1), [1, 0]);
+        assert_eq!((f(0xdb), deact_data_call(1)), (0, [1, 0]));
+
+        let p = setup_ims_call(3, "ims", PDP_IPV4V6);
+        let f = |at: usize| p[at - 12];
+        assert_eq!((f(0x0c), f(0x0f), f(0xda), f(0xdb)), (3, 1, 3, 3));
+        assert_eq!(&p[0x10a - 12..0x10a - 12 + 3], b"ims");
     }
 
     fn record(len: usize, cid: u8, active: bool) -> Vec<u8> {
@@ -496,6 +539,14 @@ mod tests {
             ]
         );
         assert_eq!(c.dns6, ["2001::53".parse::<Ipv6Addr>().unwrap()]);
+        assert!(c.pcscf4.is_empty() && c.pcscf6.is_empty());
+        let mut ims = record(0x124, 3, true);
+        ims[0x47..0x4b].copy_from_slice(&[10, 0, 0, 5]);
+        ims[0x5f] = 0xfd;
+        ims[0x6e] = 0x06;
+        let c = data_call(&ims).unwrap();
+        assert_eq!(c.pcscf4, [Ipv4Addr::new(10, 0, 0, 5)]);
+        assert_eq!(c.pcscf6, ["fd00::6".parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(data_call(&[0; 0x80]), None);
 
         let mut failed = vec![0u8; 0x118];

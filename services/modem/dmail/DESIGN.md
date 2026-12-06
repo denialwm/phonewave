@@ -433,7 +433,7 @@ A `[sit]` section in the device file picks this path (Device config); the D-Bus
 API, the store and the settings are the same as on QMI.
 
 Done: SIM, carrier config, radio, registration, network type, signal,
-operator and mobile data. Next, in this order: IMS, then SMS over IMS and
+operator, mobile data and IMS registration. Next, in this order: SMS over IMS and
 over the CS path together (they share layouts, and the test SIM is Verizon,
 which has no CS SMS); CS calls. Until then Messages fails sends, and calls
 answer "not supported".
@@ -452,6 +452,9 @@ modem (the pixel6-mainline-nura port, GPL; facts only, no code from it).
 | `sit::carrier` | the confpack's `cfg.db`: SIM to carrier to manifest |
 | `sit::life` | one life of the modem: boot order, registration, signal |
 | `sit::data` | the internet data call and its WWAN link |
+| `sit::aims` | the messages for the CP's IMS stack |
+| `sit::ims` | IMS: its PDN, the stack's bring-up, registration |
+| `sit/carriers.toml` | what dmail knows about carriers beyond the defaults, built in |
 
 **The port.** `/dev/wwan0sit0` is the CP's FMT channel for logical SIM slot
 0. One read or write is one SIT frame, little endian: `u16` type (0 request,
@@ -492,8 +495,9 @@ a carrier config the CP already has answers "already loaded".
    then it never registers. Without a SIM, or when anything here fails, the
    CP keeps its default config.
 5. Radio: off, all indications on, NR mode and preferred network type from
-   the device file, the IMS profile where the carrier's extras name one (the
-   Verizon config does not attach without it), the attach APN (the network's
+   the device file, the IMS profile with a SIM (profile 2: the carrier's IMS
+   APN, type IMS, and initial attach where the carrier attaches on it: the
+   carriers on Verizon's network do not attach without it), the attach APN (the network's
    unless `apn.toml` names one), allow data (retried while the CP is busy
    after a carrier config), radio on. Only radio on is fatal.
 6. Registration follows the network state, registration failed and radio
@@ -518,6 +522,38 @@ a carrier config the CP already has answers "already loaded".
    data call list indication dmail asks the list again; the call gone, the
    link goes and dmail tries again after 2 s, doubling up to a minute.
    The link goes when the life ends; the call stays with the CP.
+8. IMS, with `[ims]` in the device file, the SIM ready and packet service
+   attached. The CP runs the IMS stack (AIMS) itself: SIP, media, codecs.
+   dmail gives it a PDN and settings, as the stock ShannonIms app does:
+   - The IMS PDN on cid 3: adopted when the CP lists it up, else a setup
+     (v2 frame, APN type IMS, P-CSCFs asked for) on the carrier's IMS APN.
+     The CP lists only the calls this side set up: the attach PDN never
+     shows by itself. On carriers that attach on the IMS APN, the setup
+     gets that attach PDN back; elsewhere it opens a new one. A PDN without
+     P-CSCFs cannot register. A refused setup deactivates cid 3 once and
+     tries again; dmail never deactivates the PDN otherwise, as on Verizon's
+     network that would be the attach PDN.
+   - Reset (DEL_PDN_INFO, STACK_STOP) before a start from off: the stack
+     keeps its registration across a dmail restart and a radio cycle, and
+     then sends no indication (Pixel 6: after a radio cycle it stayed
+     silent until reset, then registered in 1.2 s).
+   - STACK_START, SET_VOICE_OPERATION 1, HIDDEN_MENU twice (the phone's
+     identity and SIP user agent; voice-only media), ADD_PDN_INFO (the
+     PDN's addresses, P-CSCFs, DNS). Registered about a second later
+     (Pixel 6, Verizon).
+   - Registration indication: `Modem1.Ims`. No indication in 60 s, a
+     refusal, a lost registration or the PDN gone: reset and try again
+     after 30 s, doubling to 10 minutes. The data call list indication is
+     checked by asking the list again: the one it carries can be older
+     than the setup. New addresses or P-CSCFs go to the stack again.
+   - No link on this side: the CP carries SIP and media itself, and posts
+     nothing for the IMS PDN to the AP (the kernel's no-link count stays 0).
+   - Carriers: the IMS APN is `ims` (459 of 518 carriers with an IMS APN in
+     stock's CarrierSettings) and the user agent `#MANUFACTURE# #MODEL#
+     #BUILD#`, unless `sit/carriers.toml` says otherwise (the Verizon
+     network's attach-on-IMS carriers, a few other IMS APNs, the Verizon and
+     T-Mobile user agents, from stock's CarrierSettings and ShannonIms). A
+     device file's `[sit.carrier.<entry>]` adds to it.
 
 `RestartRadio` turns the radio off for 2 s and runs step 5 again.
 `Restart` starts over from `modem-setup`. After `failed`, dmail waits for the
@@ -644,8 +680,9 @@ dl_datagram_size = 8192
 mtu_max = 1492
 ```
 
-With VoLTE, `[ims]` names the phone as its stock Android does, from the
-stock build's properties:
+With VoLTE or, on a Shannon modem, IMS, `[ims]` names the phone as its
+stock Android does, from the stock build's properties (`device`, the code
+name, only for SIT):
 
 ```toml
 [ims]
@@ -667,9 +704,10 @@ cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
 nr_mode = 1                 # 5G NSA only
 preferred_network_type = 9  # LTE, WCDMA, GSM
 
-# per-carrier extras, by confpack entry name
-[sit.carrier.us_vzw]
-ims_apn = "VZWIMS"
+# per-carrier extras, by confpack entry name, over the built-in
+# sit/carriers.toml (ims_apn, ims_attach, ims_user_agent)
+[sit.carrier.us_example]
+ims_apn = "ims.example.net"
 ```
 
 `modem-setup` and the rmtfs and tqftpserv units live in the same device tree.

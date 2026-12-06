@@ -763,6 +763,7 @@ mod tests {
             build: "B1".into(),
             release: "16".into(),
             sdk: "36".into(),
+            device: "NX809J".into(),
         }
     }
 

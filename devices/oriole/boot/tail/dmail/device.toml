@@ -9,5 +9,13 @@ cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
 nr_mode = 1
 preferred_network_type = 9
 
-[sit.carrier.us_vzw]
-ims_apn = "VZWIMS"
+# IMS: what the modem's IMS stack is told about the phone, as the stock
+# build the firmware comes from (CP1A.260405.005) names it. Per-carrier IMS
+# facts are built into dmail (src/sit/carriers.toml).
+[ims]
+manufacturer = "Google"
+model = "Pixel 6"
+build = "CP1A.260405.005"
+device = "oriole"
+release = "16"
+sdk = "36"
