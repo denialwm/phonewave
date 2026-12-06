@@ -7,6 +7,9 @@ use crate::native::{self, Card};
 /// The UCM verb a card plays calls with.
 pub const VERB: &str = "Voice Call";
 
+/// The UCM device of the loudspeaker, by the UCM's naming rules.
+const SPEAKER: &str = "Speaker";
+
 /// The verb's profile: named for it, or for it and a combination of its
 /// devices, "Voice Call (Earpiece, Mic)", when some conflict.
 fn is_voice_profile(name: &str) -> bool {
@@ -18,6 +21,8 @@ pub struct CallAudio {
     card: Card,
     /// The profile to go back to; set while call audio runs.
     previous: Option<String>,
+    /// The call plays on the loudspeaker.
+    speaker: bool,
 }
 
 impl CallAudio {
@@ -25,6 +30,7 @@ impl CallAudio {
         CallAudio {
             card,
             previous: None,
+            speaker: false,
         }
     }
 
@@ -50,6 +56,8 @@ impl CallAudio {
                 }
             },
             (false, Some(previous)) => {
+                // The next call starts on the earpiece.
+                self.speaker = false;
                 // The next recording starts with the microphone on.
                 if !self.card.mute.is_empty()
                     && let Err(e) = native::set(self.card.index, &self.card.mute, 1)
@@ -135,6 +143,45 @@ impl CallAudio {
         self.control(&self.card.mute)?;
         native::set(self.card.index, &self.card.mute, i64::from(!muted))
             .map_err(|e| fdo::Error::IOError(e.to_string()))
+    }
+
+    /// The call plays on the loudspeaker, else the earpiece (the verb's
+    /// best-ranked profile). Each call starts on the earpiece.
+    #[zbus(property)]
+    fn speaker(&self) -> bool {
+        self.active() && self.speaker
+    }
+
+    #[zbus(property)]
+    fn set_speaker(&mut self, speaker: bool) -> fdo::Result<()> {
+        if !self.active() {
+            return Err(fdo::Error::Failed("no call".into()));
+        }
+        if speaker == self.speaker {
+            return Ok(());
+        }
+        let result = if speaker {
+            native::set_profile_with(self.card.index, VERB, SPEAKER)
+        } else {
+            native::set_profile(self.card.index, VERB)
+        };
+        match result {
+            Ok(_) => {
+                eprintln!(
+                    "call audio on the {}",
+                    if speaker { "loudspeaker" } else { "earpiece" }
+                );
+                self.speaker = speaker;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(fdo::Error::NotSupported(format!(
+                    "card {} has no \"{VERB}\" profile with a \"{SPEAKER}\"",
+                    self.card.index
+                )))
+            }
+            Err(e) => Err(fdo::Error::IOError(e.to_string())),
+        }
     }
 }
 

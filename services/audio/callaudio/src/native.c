@@ -235,6 +235,8 @@ struct pw_profile {
 	unsigned int count;
 	char card[16];
 	const char *want;
+	/* While set, only a profile of the verb with this device among its own */
+	const char *device;
 	int want_index, current_index;
 	/* The best-ranked profile named for the verb, while none has its exact name */
 	bool want_exact;
@@ -252,6 +254,25 @@ static void device_info(void *data, const struct pw_device_info *info)
 		device->chosen = true;
 }
 
+/* "(Mic, Speaker)" names `device` */
+static bool names_device(const char *list, const char *device)
+{
+	size_t len = strlen(device);
+	const char *p = list + 1;
+
+	if (*list != '(')
+		return false;
+	while (*p) {
+		if (!strncmp(p, device, len) && (p[len] == ',' || p[len] == ')'))
+			return true;
+		p = strchr(p, ',');
+		if (!p)
+			return false;
+		p += strspn(p, ", ");
+	}
+	return false;
+}
+
 static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
 			 const struct spa_pod *param)
 {
@@ -267,16 +288,18 @@ static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint3
 				 SPA_PARAM_PROFILE_name, SPA_POD_String(&name),
 				 SPA_PARAM_PROFILE_priority, SPA_POD_OPT_Int(&priority)) < 0)
 		return;
-	if (id == SPA_PARAM_EnumProfile && !strcmp(name, state->want)) {
+	if (id == SPA_PARAM_EnumProfile && !state->device && !strcmp(name, state->want)) {
 		state->want_index = profile;
 		state->want_exact = true;
 	}
 	/*
 	 * A verb whose devices conflict makes one profile per combination,
-	 * named "Verb (Device, Device)": take the one ranked highest.
+	 * named "Verb (Device, Device)": take the one ranked highest, of those
+	 * with the device asked for if one is.
 	 */
 	if (id == SPA_PARAM_EnumProfile && !state->want_exact &&
 	    !strncmp(name, state->want, want_len) && !strncmp(name + want_len, " (", 2) &&
+	    (!state->device || names_device(name + want_len + 1, state->device)) &&
 	    (state->want_index < 0 || priority > state->want_priority)) {
 		state->want_index = profile;
 		state->want_priority = priority;
@@ -351,12 +374,16 @@ static int roundtrip(struct pw_profile *state)
 
 /*
  * Sets the profile named `want` on the PipeWire device of ALSA card `card`,
- * without WirePlumber storing it as the card's choice. `previous` gets the
+ * without WirePlumber storing it as the card's choice; with `device`, the
+ * best of `want`'s profiles that has that UCM device. `previous` gets the
  * profile the card had.
  */
-int callaudio_pw_profile(int card, const char *want, char *previous, size_t previous_len)
+int callaudio_pw_profile(int card, const char *want, const char *device, char *previous,
+			 size_t previous_len)
 {
-	struct pw_profile state = { .want = want, .want_index = -1, .current_index = -1 };
+	struct pw_profile state = {
+		.want = want, .device = device, .want_index = -1, .current_index = -1,
+	};
 	struct pw_context *context;
 	struct pw_card *chosen = NULL;
 	int ret;
