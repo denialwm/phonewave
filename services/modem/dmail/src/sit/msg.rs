@@ -68,7 +68,9 @@ pub mod id {
     pub const AIMS_ANSWER: u16 = 0x0d02;
     pub const AIMS_HANGUP: u16 = 0x0d03;
     pub const IND_AIMS_CALL_STATUS: u16 = 0x0d04;
+    pub const AIMS_CALL_MANAGE: u16 = 0x0d09;
     pub const AIMS_SEND_DTMF: u16 = 0x0d0a;
+    pub const IND_AIMS_CALL_MANAGE: u16 = 0x0d31;
     pub const AIMS_SEND_SMS: u16 = 0x0d1b;
     pub const AIMS_SEND_SMS_EXPECT_MORE: u16 = 0x0d1c;
     pub const AIMS_SEND_SMS_ACK: u16 = 0x0d1d;

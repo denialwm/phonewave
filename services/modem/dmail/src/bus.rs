@@ -51,6 +51,8 @@ pub enum Command {
     Answer(u8, Reply),
     Hangup(u8, Reply),
     SendDtmf(u8, String, Reply),
+    /// The call goes on hold (true) or comes back (false).
+    Hold(u8, bool, Reply),
     /// This bus name wants location, until it stops or leaves the bus.
     LocationStart(String, Reply),
     LocationStop(String, Reply),
@@ -601,6 +603,17 @@ impl Voice {
             return Err(Error::InvalidArgs("DTMF digits are 0 to 9, * and #".into()));
         }
         ask(&self.commands, |reply| Command::SendDtmf(id, digits, reply)).await
+    }
+
+    /// Puts an active call on hold. Returns once the modem has taken the
+    /// request; the call shows held when the network has done it.
+    async fn hold(&self, id: u8) -> Result<(), Error> {
+        ask(&self.commands, |reply| Command::Hold(id, true, reply)).await
+    }
+
+    /// Takes a held call off hold, as Hold.
+    async fn resume(&self, id: u8) -> Result<(), Error> {
+        ask(&self.commands, |reply| Command::Hold(id, false, reply)).await
     }
 
     /// Up to `limit` calls of the log with ids below `before` (0 for the

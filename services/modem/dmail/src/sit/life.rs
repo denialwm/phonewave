@@ -923,6 +923,14 @@ impl Life {
                 }
                 None => log(format!("call status: {}", hex(p))),
             },
+            id::IND_AIMS_CALL_MANAGE => {
+                if let Some((id, hold, error)) = calls::manage_failed(p) {
+                    let what = if hold { "hold" } else { "resume" };
+                    log(format!(
+                        "call {id}: the network refused {what} (error {error})"
+                    ));
+                }
+            }
             id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
                 log(format!("the modem reports a reset ({id:#06x})"))
             }
@@ -1191,6 +1199,21 @@ impl Life {
                 {
                     t.declined = false;
                 }
+                let _ = reply.try_send(done);
+            }
+            Command::Hold(id, hold, reply) => {
+                use crate::voice::State;
+                let from = if hold { State::Active } else { State::Held };
+                let done = match (calls::cp_id(id), self.calls.state(id)) {
+                    (Some(cp), Some(state)) if state == from => {
+                        self.call_request(id::AIMS_CALL_MANAGE, &calls::manage_hold(cp, hold))
+                            .await?
+                    }
+                    (_, Some(state)) => {
+                        Err(Error::Failed(format!("call {id} is {}", state.as_str())))
+                    }
+                    _ => Err(Error::InvalidArgs(format!("no call {id}"))),
+                };
                 let _ = reply.try_send(done);
             }
             Command::SendDtmf(id, digits, reply) => {
