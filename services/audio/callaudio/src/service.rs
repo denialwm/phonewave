@@ -7,6 +7,13 @@ use crate::native::{self, Card};
 /// The UCM verb a card plays calls with.
 pub const VERB: &str = "Voice Call";
 
+/// The verb's profile: named for it, or for it and a combination of its
+/// devices, "Voice Call (Earpiece, Mic)", when some conflict.
+fn is_voice_profile(name: &str) -> bool {
+    name.strip_prefix(VERB)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+}
+
 pub struct CallAudio {
     card: Card,
     /// The profile to go back to; set while call audio runs.
@@ -49,7 +56,7 @@ impl CallAudio {
                 {
                     eprintln!("cannot unmute: {e}");
                 }
-                if previous == VERB {
+                if is_voice_profile(&previous) {
                     // Left over from an earlier run: WirePlumber's choice stays.
                     eprintln!("call audio off, card was already on \"{VERB}\"");
                 } else if let Err(e) = native::set_profile(self.card.index, &previous) {
@@ -128,5 +135,18 @@ impl CallAudio {
         self.control(&self.card.mute)?;
         native::set(self.card.index, &self.card.mute, i64::from(!muted))
             .map_err(|e| fdo::Error::IOError(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_voice_profiles() {
+        assert!(is_voice_profile("Voice Call"));
+        assert!(is_voice_profile("Voice Call (Earpiece, Mic)"));
+        assert!(!is_voice_profile("Voice Calls"));
+        assert!(!is_voice_profile("HiFi (Mic, Speaker)"));
     }
 }
