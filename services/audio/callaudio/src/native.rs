@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn callaudio_pw_profile(
         card: c_int,
         want: *const c_char,
+        device: *const c_char,
         previous: *mut c_char,
         previous_len: usize,
     ) -> c_int;
@@ -116,12 +117,24 @@ pub fn set(card: i32, id: &str, value: i64) -> io::Result<()> {
 /// Puts the card's PipeWire device on `profile` for now, without making it
 /// the stored choice. Returns the profile it had.
 pub fn set_profile(card: i32, profile: &str) -> io::Result<String> {
+    pw_profile(card, profile, None)
+}
+
+/// As [`set_profile`], on the best of `verb`'s profiles that has the UCM
+/// device `device`.
+pub fn set_profile_with(card: i32, verb: &str, device: &str) -> io::Result<String> {
+    pw_profile(card, verb, Some(device))
+}
+
+fn pw_profile(card: i32, profile: &str, device: Option<&str>) -> io::Result<String> {
     let profile = c(profile)?;
+    let device = device.map(c).transpose()?;
     let mut previous = [0u8; 256];
     check(unsafe {
         callaudio_pw_profile(
             card,
             profile.as_ptr(),
+            device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             previous.as_mut_ptr().cast(),
             previous.len(),
         )

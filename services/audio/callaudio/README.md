@@ -48,6 +48,7 @@ Session bus, name `org.callaudio`, object `/org/callaudio`, interface
 | `Volume` | `u`, read-write | 0 to `VolumeMax`, highest is loudest; kept between calls |
 | `VolumeMax` | `u` | |
 | `Muted` | `b`, read-write | the other side hears nothing; only during a call, and each call starts unmuted |
+| `Speaker` | `b`, read-write | the call plays on the loudspeaker: the best `Voice Call` profile with the UCM device `Speaker`, else the verb's best (the earpiece); only during a call, and each call starts on the earpiece; `NotSupported` on a card with no such profile |
 
 ```sh
 busctl --user set-property org.callaudio /org/callaudio org.callaudio.CallAudio1 Muted b true
