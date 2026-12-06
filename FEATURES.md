@@ -495,3 +495,45 @@ last.
 | Denial | works | 2026-12-02, 7.3.0+, user | |
 | Native apps | ? | | |
 | Android apps | ? | | |
+
+## ivan: OnePlus Nord CE 2 5G (MT6877)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-06, devices-62, user | Non-A/B single `boot` (32 MiB, header v2, stock DTB table kept for LK, FDT handoff, erofs tail). Stock firmware `IV2201_11_A.13` mounted read-only from `super` (`vendor`, `odm`) and `nvdata` |
+| Display | works | 2026-12-06, devices-62, user | Samsung AMS643AG01 OLED, 1080x2400 at 60/90 Hz, hardware TE sync, always-on display ambient mode |
+| Brightness | works | 2026-12-06, devices-62, user | |
+| Wake from screen off | works | 2026-12-06, devices-62, user | Power key and FT3518 double-tap-to-wake |
+| GPU | works | 2026-12-06, devices-62, user | Mali-G68 MC4 (Valhall v9 JM) on Panfrost and PanVK (`mesa-denial` + `vulkan-panfrost-denial`) |
+| Touch | works | 2026-12-06, devices-62, user | FocalTech FT3518 (`edt-ft5x06`) with DT2W and screen-off FOD contacts |
+| Keys | works | 2026-12-06, devices-62, user | Power and volume keys |
+| Haptics | works | 2026-12-06, devices-62, user | MT6359 VIBR LDO ERM (`regulator-haptic`) via `hapticd` with 35 ms floor |
+| Storage | works | 2026-12-06, devices-62, probe | 128 GB UFS (`ufshcd-mtk`) and microSD slot (`mmc0` / `msdc1`) |
+| USB device | works | 2026-12-06, devices-62, probe | MTU3 + T-PHY v2: USB 2.0 ECM SSH, ACM serial, FunctionFS fastboot |
+| USB host | not started | | Peripheral/sink-only (`otg-en` low) |
+| Video out (USB-C) | none | | USB 2.0 only |
+| Charging | works | 2026-12-06, devices-62, user | MT6360 TCPC USB-C PD (9 V / 2 A = 18 W negotiated) + BC1.2 + MPS MP2650 2S buck-boost charger (~15 W into 2S pack) |
+| Battery | works | 2026-12-06, devices-62, user | TI BQ28Z610 2S fuel gauge |
+| Wi-Fi | works | 2026-12-06, devices-62, user | MT6635 consys Wi-Fi 6 (`mt7921-soc`, 2.4/5 GHz WPA2) with per-unit `nvdata` RF calibration |
+| Bluetooth | works | 2026-12-06, devices-62, probe | MT6635 consys BTIF (`btmtksoc`) with `radio-addr` persistent MAC |
+| Speakers | works | 2026-12-06, devices-62, user | TFA9873 bottom speaker + MT6359 earpiece (`oneplus-ivan` UCM2) |
+| Microphones | works | 2026-12-06, devices-62, probe | MT6359 internal mics |
+| Headphone jack | untested | | 3.5 mm jack (`mt6359-accdet` + UCM2 wired) |
+| Mobile data | works | 2026-12-05, devices-57, probe | MD1 5G/4G modem (`mtk_ccci` + DPMAIF `ccmni0..7` + `mtk-ccci-fsd` + `dmail` `[at]`) |
+| SMS | works | 2026-12-05, devices-57, probe | Sent and received via `dmail` PDU |
+| Calls | untested | | |
+| Call audio | not started | | |
+| VoLTE | untested | | |
+| GNSS | not started | | |
+| NFC | partial | 2026-12-05, devices-52, probe | `nfc0` probes; tag read untested |
+| Camera | works | 2026-12-06, devices-62, user | All 4 sensors (64 MP OV64B + LC898217 AF, 8 MP IMX355, 2 MP GC02M1, 16 MP IMX471) on MT6877 ISP 6s SENINF/CAMSV + `braun` Vulkan compute preview ISP + MT6360 flash LED |
+| Video decode | not started | | |
+| Rotation | works | 2026-12-06, devices-62, user | ICM42607P IMU on SPI2 via `steinerd` IIO backend |
+| Light and proximity | works | 2026-12-06, devices-62, probe | AMS TCS3701 on I2C1 via `steinerd` |
+| Compass and gyroscope | works | 2026-12-06, devices-62, probe | AK8975/MMC magnetometer and ICM42607P gyro via `steinerd` |
+| Fingerprint | works | 2026-12-06, devices-62, user | Goodix G3s under-display optical sensor via Trustonic Kinibi 500a TEE (`trustonic-daemon`, `g3s-resident`, `trustonic-gatekeeper`, `/dev/fp_illumination` HBM) |
+| Suspend | untested | | `s2idle` default + PSCI cpuidle + consys/TEE/MTU3 suspend hooks in kernel |
+| Cooling | works | 2026-12-06, devices-62, probe | MT6877 LVTS thermal sensors + CPU/GPU cooling |
+| Denial | works | 2026-12-06, devices-62, user | |
+| Native apps | works | 2026-12-06, devices-62, user | All GPUI apps (`calls`, `camera`, `messages`, `sensors`, `settings`, `polkit`) accelerated on PanVK Vulkan |
+| Android apps | works | 2026-12-06, devices-62, user | Droidloom |

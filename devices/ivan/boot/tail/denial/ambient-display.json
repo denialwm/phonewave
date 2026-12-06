@@ -1,0 +1,5 @@
+{
+  "output": "DSI-1",
+  "switch": "/sys/module/panel_samsung_ams643ag01/parameters/ambient",
+  "brightness": 24
+}
