@@ -39,6 +39,14 @@ pub mod id {
     pub const GET_SIGNAL_STRENGTH: u16 = 0x0900;
     pub const IND_SIGNAL_STRENGTH: u16 = 0x0906;
     pub const SET_VOICE_OPERATION: u16 = 0x091a;
+    // SMS: see sms.rs.
+    pub const SEND_SMS: u16 = 0x0100;
+    pub const SEND_SMS_EXPECT_MORE: u16 = 0x0101;
+    pub const SEND_SMS_ACK: u16 = 0x0102;
+    pub const GET_SMSC_ADDR: u16 = 0x0108;
+    pub const SEND_SMS_MEM_STATUS: u16 = 0x010a;
+    pub const IND_NEW_SMS: u16 = 0x010c;
+    pub const IND_NEW_SMS_STATUS_REPORT: u16 = 0x010d;
     pub const SET_IND_FILTER: u16 = 0x0928;
     pub const SET_CP_CARRIER_CONFIG: u16 = 0x4600;
     pub const IND_CP_CARRIER_CONFIG_STATUS: u16 = 0x4601;
@@ -51,6 +59,11 @@ pub mod id {
     pub const AIMS_STACK_START: u16 = 0x0d39;
     pub const AIMS_STACK_STOP: u16 = 0x0d3a;
     pub const IND_AIMS_REGISTRATION: u16 = 0x0d05;
+    pub const AIMS_SEND_SMS: u16 = 0x0d1b;
+    pub const AIMS_SEND_SMS_EXPECT_MORE: u16 = 0x0d1c;
+    pub const AIMS_SEND_SMS_ACK: u16 = 0x0d1d;
+    pub const IND_AIMS_NEW_SMS: u16 = 0x0d1e;
+    pub const IND_AIMS_NEW_SMS_STATUS_REPORT: u16 = 0x0d20;
 }
 
 use std::net::{Ipv4Addr, Ipv6Addr};
