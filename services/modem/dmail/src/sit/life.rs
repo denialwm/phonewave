@@ -15,6 +15,7 @@ use async_executor::Task;
 use async_io::{Async, Timer};
 use futures_lite::{StreamExt, future};
 
+use super::calls::{self, Calls};
 use super::carrier;
 use super::data::{self, Data, Failure};
 use super::ims::{Ims, State};
@@ -23,7 +24,7 @@ use super::port::{Error as SitError, Port};
 use super::sms::{self, Sender};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, SitConfig};
-use crate::daemon::{Daemon, End, fail_send, log, receive, run_setup};
+use crate::daemon::{Daemon, End, Tracked, fail_send, log, receive, run_setup, update_calls};
 use crate::netlink::RouteWatch;
 use crate::network::Reject;
 
@@ -47,6 +48,12 @@ const RADIO_OFF: Duration = Duration::from_secs(2);
 const ASK: Duration = Duration::from_secs(10);
 /// The attach APN's context id.
 const ATTACH_CID: u8 = 1;
+/// A Dial waits this long for its call to show.
+const DIAL_WAIT: Duration = Duration::from_secs(15);
+/// The CP places a call before it answers the dial.
+const DIAL_ASK: Duration = Duration::from_secs(30);
+/// Between DTMF digits: each is one tone of the CP's default length.
+const DTMF_GAP: Duration = Duration::from_millis(250);
 
 enum Event {
     Ind(u16, Vec<u8>),
@@ -108,6 +115,16 @@ struct Life {
     /// Messages to send: (id, with status reports).
     sms: async_channel::Sender<(u64, bool)>,
     _sender: Task<()>,
+    /// The calls as the CP reports them, and as dmail tracks them.
+    calls: Calls,
+    tracked: Vec<Tracked>,
+    /// The CP's half of call audio is on.
+    audio_on: bool,
+    /// A Dial waiting for its call to show, until then.
+    dial: Option<(
+        async_channel::Sender<std::result::Result<u8, Error>>,
+        Instant,
+    )>,
     _forward: Task<()>,
     _routes: Option<Task<()>>,
 }
@@ -192,6 +209,10 @@ impl Daemon<'_> {
             ims_up,
             sms,
             _sender: sender,
+            calls: Calls::default(),
+            tracked: Vec::new(),
+            audio_on: false,
+            dial: None,
             _forward: forward,
             _routes: routes,
         };
@@ -273,6 +294,7 @@ impl Life {
             self.poke_at,
             self.data.retry_at,
             self.ims.at,
+            self.dial.as_ref().map(|(_, at)| *at),
         ]
         .into_iter()
         .flatten()
@@ -341,6 +363,8 @@ impl Life {
                 self.carrier = None;
                 self.ims.stopped();
                 self.publish_ims(d, props);
+                self.calls.end_all();
+                self.publish_calls(d).await?;
                 // Without a SIM the CP keeps its default config; the radio
                 // still comes on, for emergency calls once those exist.
                 if self.phase != Phase::Up {
@@ -472,6 +496,8 @@ impl Life {
         self.deadline = None;
         self.ims.stopped();
         self.publish_ims(d, props);
+        self.calls.end_all();
+        self.publish_calls(d).await?;
         let cfg = &self.cfg;
         // The CP takes this config only with the radio off; a fresh CP may
         // call its radio on already.
@@ -870,12 +896,118 @@ impl Life {
             | id::IND_NEW_SMS_STATUS_REPORT
             | id::IND_AIMS_NEW_SMS
             | id::IND_AIMS_NEW_SMS_STATUS_REPORT => self.on_sms(d, id, p).await?,
+            id::IND_AIMS_CALL_RING => match calls::ring(p) {
+                Some((cp, number)) => {
+                    log(format!(
+                        "call {}: ringing, from {}",
+                        calls::bus_id(cp),
+                        shown(&number)
+                    ));
+                    self.calls.on_ring(cp, number);
+                    self.publish_calls(d).await?;
+                }
+                None => log(format!("call ring: {}", hex(p))),
+            },
+            id::IND_AIMS_CALL_STATUS => match calls::status(p) {
+                Some(s) => {
+                    let (id, state, cause) = (calls::bus_id(s.cp), s.state, s.end_cause);
+                    if self.calls.on_status(s)
+                        && let Some((reply, _)) = self.dial.take()
+                    {
+                        let _ = reply.try_send(Ok(id));
+                    }
+                    if state == crate::voice::State::Ended {
+                        log(format!("call {id}: end cause {cause}"));
+                    }
+                    self.publish_calls(d).await?;
+                }
+                None => log(format!("call status: {}", hex(p))),
+            },
             id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
                 log(format!("the modem reports a reset ({id:#06x})"))
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Publishes the calls, logs the ended ones, and switches the CP's half
+    /// of call audio as calls need it.
+    async fn publish_calls(&mut self, d: &Daemon<'_>) -> Result<()> {
+        update_calls(d, &mut self.tracked, self.calls.take());
+        let need = self.calls.need_audio();
+        if need && !self.audio_on {
+            self.audio_on = true;
+            log("call audio on the modem's side");
+            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_ON, ASK)
+                .await?;
+            self.step(
+                "audio path",
+                id::SET_AUDIOPATH,
+                &calls::AUDIO_PATH_HANDSET,
+                ASK,
+            )
+            .await?;
+            self.step("unmute", id::SET_MUTE, &calls::UNMUTE, ASK)
+                .await?;
+        } else if self.audio_on && self.calls.list.is_empty() {
+            self.audio_on = false;
+            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_OFF, ASK)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Places a call over IMS. The reply waits for the call to show in a
+    /// status, which gives its id.
+    async fn dial(
+        &mut self,
+        number: String,
+        reply: async_channel::Sender<std::result::Result<u8, Error>>,
+    ) -> Result<()> {
+        let refused = if !self.ims_up.get() {
+            Some(Error::NotSupported(
+                "calls without IMS: not on this modem yet".into(),
+            ))
+        } else if self.dial.is_some() {
+            Some(Error::NotReady("another call is being placed".into()))
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            let _ = reply.try_send(Err(e));
+            return Ok(());
+        }
+        let Some(payload) = calls::dial(&number) else {
+            let _ = reply.try_send(Err(Error::InvalidArgs(format!("not a number: {number}"))));
+            return Ok(());
+        };
+        log(format!("dialing {}", shown(&number)));
+        match self.port.request(id::AIMS_DIAL, &payload, DIAL_ASK).await {
+            Ok(_) => self.dial = Some((reply, Instant::now() + DIAL_WAIT)),
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("dial: {e}"));
+                let _ = reply.try_send(Err(Error::Failed(format!("the modem refused: {e}"))));
+            }
+        }
+        Ok(())
+    }
+
+    /// A call request whose refusal goes back to the caller.
+    async fn call_request(
+        &self,
+        req: u16,
+        payload: &[u8],
+    ) -> Result<std::result::Result<(), Error>> {
+        match self.port.request(req, payload, ASK).await {
+            Ok(_) => Ok(Ok(())),
+            Err(SitError::Gone) => Err(SitError::Gone),
+            Err(e) => {
+                log(format!("call request {req:#06x}: {e}"));
+                Ok(Err(Error::Failed(format!("the modem refused: {e}"))))
+            }
+        }
     }
 
     /// Stores a message or status report, then acks it on its path: if
@@ -934,6 +1066,12 @@ impl Life {
         if due(self.ims.at) {
             self.ims.on_timer(&self.port).await?;
             self.check_ims(d, props).await?;
+        }
+        if self.dial.as_ref().is_some_and(|(_, at)| *at <= now)
+            && let Some((reply, _)) = self.dial.take()
+        {
+            log("dial: no call showed up");
+            let _ = reply.try_send(Err(Error::Failed("the call did not start".into())));
         }
         if due(self.poke_at) {
             self.poke_at = None;
@@ -1026,13 +1164,56 @@ impl Life {
                     fail_send(&d.bus, &d.store, id).await;
                 }
             }
-            Command::Dial(_, reply) => {
-                let _ = reply.try_send(Err(not_yet("calls")));
+            Command::Dial(number, reply) => self.dial(number, reply).await?,
+            Command::Answer(id, reply) => {
+                let done = match calls::cp_id(id).filter(|_| self.calls.has(id)) {
+                    Some(_) => self.call_request(id::AIMS_ANSWER, &calls::answer()).await?,
+                    None => Err(Error::InvalidArgs(format!("no call {id}"))),
+                };
+                let _ = reply.try_send(done);
             }
-            Command::Answer(_, reply)
-            | Command::Hangup(_, reply)
-            | Command::SendDtmf(_, _, reply) => {
-                let _ = reply.try_send(Err(not_yet("calls")));
+            Command::Hangup(id, reply) => {
+                let Some(cp) = calls::cp_id(id).filter(|_| self.calls.has(id)) else {
+                    let _ = reply.try_send(Err(Error::InvalidArgs(format!("no call {id}"))));
+                    return Ok(());
+                };
+                // Marked first: the call's end can come in before the reply.
+                let reject = self.calls.ringing(id);
+                if reject && let Some(t) = self.tracked.iter_mut().find(|t| t.call.id == id) {
+                    t.declined = true;
+                }
+                let done = self
+                    .call_request(id::AIMS_HANGUP, &calls::hangup(cp, reject))
+                    .await?;
+                if reject
+                    && done.is_err()
+                    && let Some(t) = self.tracked.iter_mut().find(|t| t.call.id == id)
+                {
+                    t.declined = false;
+                }
+                let _ = reply.try_send(done);
+            }
+            Command::SendDtmf(id, digits, reply) => {
+                let Some(cp) = calls::cp_id(id).filter(|_| self.calls.has(id)) else {
+                    let _ = reply.try_send(Err(Error::InvalidArgs(format!("no call {id}"))));
+                    return Ok(());
+                };
+                let port = self.port.clone();
+                d.ex.spawn(async move {
+                    let mut done = Ok(());
+                    for digit in digits.bytes() {
+                        if let Err(e) = port
+                            .request(id::AIMS_SEND_DTMF, &calls::dtmf(cp, digit), ASK)
+                            .await
+                        {
+                            done = Err(Error::Failed(format!("the modem refused: {e}")));
+                            break;
+                        }
+                        Timer::after(DTMF_GAP).await;
+                    }
+                    let _ = reply.try_send(done);
+                })
+                .detach();
             }
             Command::LocationStart(_, reply) => {
                 let _ = reply.try_send(Err(Error::NotSupported(
@@ -1073,6 +1254,17 @@ fn decode_iccid(b: &[u8]) -> String {
         .take_while(|&n| n < 10)
         .map(|n| char::from(b'0' + n))
         .collect()
+}
+
+/// A phone number for the log: only its last digits, as the log may be
+/// shared.
+fn shown(number: &str) -> String {
+    let chars: Vec<char> = number.chars().collect();
+    match chars.len() {
+        0 => "a withheld number".into(),
+        n if n <= 4 => number.into(),
+        n => format!("…{}", chars[n - 4..].iter().collect::<String>()),
+    }
 }
 
 fn hex(b: &[u8]) -> String {

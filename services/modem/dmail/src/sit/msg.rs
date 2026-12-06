@@ -39,6 +39,10 @@ pub mod id {
     pub const GET_SIGNAL_STRENGTH: u16 = 0x0900;
     pub const IND_SIGNAL_STRENGTH: u16 = 0x0906;
     pub const SET_VOICE_OPERATION: u16 = 0x091a;
+    // Call audio, the CP's half: see calls.rs.
+    pub const SET_MUTE: u16 = 0x0a00;
+    pub const SET_AUDIOPATH: u16 = 0x0a05;
+    pub const SET_AUDIO_CLK: u16 = 0x0a0a;
     // SMS: see sms.rs.
     pub const SEND_SMS: u16 = 0x0100;
     pub const SEND_SMS_EXPECT_MORE: u16 = 0x0101;
@@ -59,6 +63,12 @@ pub mod id {
     pub const AIMS_STACK_START: u16 = 0x0d39;
     pub const AIMS_STACK_STOP: u16 = 0x0d3a;
     pub const IND_AIMS_REGISTRATION: u16 = 0x0d05;
+    pub const AIMS_DIAL: u16 = 0x0d00;
+    pub const IND_AIMS_CALL_RING: u16 = 0x0d01;
+    pub const AIMS_ANSWER: u16 = 0x0d02;
+    pub const AIMS_HANGUP: u16 = 0x0d03;
+    pub const IND_AIMS_CALL_STATUS: u16 = 0x0d04;
+    pub const AIMS_SEND_DTMF: u16 = 0x0d0a;
     pub const AIMS_SEND_SMS: u16 = 0x0d1b;
     pub const AIMS_SEND_SMS_EXPECT_MORE: u16 = 0x0d1c;
     pub const AIMS_SEND_SMS_ACK: u16 = 0x0d1d;
