@@ -241,7 +241,7 @@ inside() {
   local list=()
   mapfile -t list < <(grep -hv '^\s*\(#\|$\)' "$here/packages/base" "$here/packages/phonewave")
   [ -n "$droidloom" ] && list+=(droidloom-runtime droidloom-image)
-  [ -n "$droidloom" ] && compgen -G "$out/repo/droidloom-gapps-*" > /dev/null &&
+  [ -n "$droidloom" ] && { [ -n "$published" ] || compgen -G "$out/repo/droidloom-gapps-*" > /dev/null; } &&
     list+=(droidloom-gapps)
   pacman -r "$root" --config "$out/pacman.conf" --gpgdir "$gnupg" --cachedir "$shared/pkg" \
     --hookdir "$root/etc/pacman.d/hooks" --logfile "$out/pacman.log" \
