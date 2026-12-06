@@ -19,7 +19,7 @@ const MIN_DIGITS: usize = 7;
 
 /// The schema, one step per version. `PRAGMA user_version` counts the steps a
 /// store has taken. New steps go at the end; shipped ones never change.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     // 1: messages and received PDUs. Stores from before versions were counted
     // have these tables already.
     "CREATE TABLE IF NOT EXISTS messages (
@@ -80,6 +80,10 @@ const MIGRATIONS: [&str; 3] = [
          connected INTEGER NOT NULL,
          ended INTEGER NOT NULL
      );",
+    // 4: application data stored as text, before dmail told it apart. A NUL
+    // in a string breaks the bus connection of whoever sends it.
+    "DELETE FROM messages WHERE instr(CAST(text AS BLOB), x'00') > 0;
+     DELETE FROM received WHERE instr(CAST(text AS BLOB), x'00') > 0;",
 ];
 
 pub struct Store {
@@ -765,6 +769,24 @@ mod tests {
         // Opening it again takes no step twice.
         let s = Store::init(s.db).unwrap();
         assert_eq!(version(&s), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn drops_application_data_stored_as_text() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute(
+            "INSERT INTO messages (peer, outgoing, text, time, state, read)
+             VALUES ('1234', 0, 'hello', 1, 'received', 0),
+                    ('5678', 0, ?1, 2, 'received', 0)",
+            ["\u{1}\u{6}\0\0data"],
+        )
+        .unwrap();
+        let s = Store::init(db).unwrap();
+        let conversations = s.conversations(false).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].0, "1234");
     }
 
     #[test]
