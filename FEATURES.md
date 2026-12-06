@@ -166,7 +166,7 @@ last.
 | Haptics | none | | |
 | Storage | works | | |
 | USB device | works | probe; 2026-12-02, devices-465, user | SSH over USB. SuperSpeed (linux-perpetua PR 76): 5 Gbps on a long cable, about 1.1–1.6 Gbit/s through SSH, both plug orientations, after an s2idle round trip, and after a monitor without a reboot |
-| USB host | ? | | |
+| USB host | works | 2026-12-05, devices-525, user, probe | A mouse, then a monitor, then the mouse again without a reboot; after a monitor, a computer on the cable gets SuperSpeed again (the USB controller is fully reset at the first attachment after a host session). A USB-C hub with a mouse and Ethernet that also powers the tablet works, and again after reconnecting it (reported by another Pad 4 owner). Not tried yet: a monitor through a dock |
 | Video out (USB-C) | works | 2026-10-15, user; 2026-12-02, devices-465, user | DisplayPort; 2560×1440 at 280 Hz with USB at SuperSpeed |
 | Charging | works | 2026-11-11, devices-337, user; 2026-11-03, devices-225, probe | SuperVOOC at 51–55 W on both SC8547D pumps (OnePlus 80 W adapter, 35 to 38 % in 2 min, battery connector 48 °C); 14.7 W from a 5 V wall charger; USB-PD chargers raised to 9 V at what the charger offers there, at most 3 A (2026-11-26, devices-408: 45 W charger, 8.84 V × 2.4 A, about 21 W in, battery +4.0 A at 55 %, battery connector under 33 °C; the old 1.5 A gave 13.2 W) |
 | Battery | works | 2026-11-11, devices-337, user | |
