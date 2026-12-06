@@ -354,7 +354,7 @@ last.
 | SMS | not started | | |
 | Calls | not started | | |
 | Call audio | not started | | |
-| VoLTE | not started | | |
+| VoLTE | partial | 2026-12-05, linux-perpetua#92, probe | The modem's IMS stack registers on Verizon about a second after its PDN; APN "ims" for any SIM unless dmail's carriers.toml says otherwise. Calls not yet |
 | GNSS | not started | | |
 | NFC | not started | | |
 | Camera | not started | | |

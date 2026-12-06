@@ -16,6 +16,7 @@ use futures_lite::{StreamExt, future};
 
 use super::carrier;
 use super::data::{self, Data, Failure};
+use super::ims::Ims;
 use super::msg::{self, CarrierStatus, Reg, id};
 use super::port::{Error as SitError, Port};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
@@ -99,6 +100,7 @@ struct Life {
     /// The registered network's PLMN, for the APN.
     plmn: Option<String>,
     data: Data,
+    ims: Ims,
     _forward: Task<()>,
     _routes: Option<Task<()>>,
 }
@@ -170,6 +172,7 @@ impl Daemon<'_> {
             attached: false,
             plmn: None,
             data,
+            ims: Ims::new(self.device.ims.clone()),
             _forward: forward,
             _routes: routes,
         };
@@ -250,6 +253,7 @@ impl Life {
             self.check_at,
             self.poke_at,
             self.data.retry_at,
+            self.ims.at,
         ]
         .into_iter()
         .flatten()
@@ -316,6 +320,8 @@ impl Life {
                 .into();
                 d.publish_modem(props);
                 self.carrier = None;
+                self.ims.stopped();
+                self.publish_ims(d, props);
                 // Without a SIM the CP keeps its default config; the radio
                 // still comes on, for emergency calls once those exist.
                 if self.phase != Phase::Up {
@@ -445,6 +451,8 @@ impl Life {
     /// Configures the radio and turns it on. Only radio on is fatal.
     async fn radio_up(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
         self.deadline = None;
+        self.ims.stopped();
+        self.publish_ims(d, props);
         let cfg = &self.cfg;
         // The CP takes this config only with the radio off; a fresh CP may
         // call its radio on already.
@@ -472,9 +480,12 @@ impl Life {
             ASK,
         )
         .await?;
-        let extras = self.carrier.as_ref().and_then(|c| cfg.carrier.get(c));
-        if let Some(apn) = extras.and_then(|e| e.ims_apn.as_deref()) {
-            let profile = msg::ims_data_profile(apn);
+        // The IMS profile, for every SIM: the carriers on Verizon's network
+        // do not attach without it (with the attach flag), and the CP's IMS
+        // stack uses its APN.
+        if self.sim == Sim::Ready {
+            let extras = cfg.extras(self.carrier.as_deref());
+            let profile = msg::ims_data_profile(extras.ims_apn(), extras.ims_attach());
             self.step("IMS data profile", id::SET_DATA_PROFILE, &profile, ASK)
                 .await?;
         }
@@ -635,7 +646,25 @@ impl Life {
         }
         d.publish_modem(props);
         self.attached = props.attached;
-        self.check_data(d).await
+        self.check_data(d).await?;
+        self.check_ims(d, props).await
+    }
+
+    /// Starts IMS once packet service is attached with a SIM.
+    async fn check_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        let ready = self.phase == Phase::Up && self.sim == Sim::Ready && self.attached;
+        let extras = self.cfg.extras(self.carrier.as_deref());
+        self.ims.check(&self.port, ready, &extras).await?;
+        self.publish_ims(d, props);
+        Ok(())
+    }
+
+    fn publish_ims(&self, d: &Daemon<'_>, props: &mut ModemProps) {
+        let shown = self.ims.state.shown();
+        if props.ims != shown {
+            props.ims = shown.into();
+            d.publish_modem(props);
+        }
     }
 
     /// Brings the data call up when it is wanted and possible, unless a
@@ -750,14 +779,10 @@ impl Life {
             Ok(None) => {}
             Err(e) => log(e),
         }
-        let ims_apn = self
-            .carrier
-            .as_ref()
-            .and_then(|c| self.cfg.carrier.get(c))
-            .and_then(|e| e.ims_apn.as_deref());
+        let extras = self.cfg.extras(self.carrier.as_deref());
         self.plmn
             .as_deref()
-            .and_then(|plmn| data::apn_for_plmn(plmn, ims_apn))
+            .and_then(|plmn| data::apn_for_plmn(plmn, Some(extras.ims_apn())))
             .unwrap_or_default()
     }
 
@@ -804,7 +829,15 @@ impl Life {
                     d.publish_modem(props);
                 }
             }
-            id::IND_DATA_CALL_LIST_CHANGED => self.on_data_calls(d).await?,
+            id::IND_DATA_CALL_LIST_CHANGED => {
+                self.on_data_calls(d).await?;
+                self.ims.on_calls(&self.port).await?;
+                self.publish_ims(d, props);
+            }
+            id::IND_AIMS_REGISTRATION => {
+                self.ims.on_registration(&self.port, p).await?;
+                self.publish_ims(d, props);
+            }
             id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
                 log(format!("the modem reports a reset ({id:#06x})"))
             }
@@ -838,6 +871,10 @@ impl Life {
         if due(self.data.retry_at) {
             self.data.retry_at = None;
             self.check_data(d).await?;
+        }
+        if due(self.ims.at) {
+            self.ims.on_timer(&self.port).await?;
+            self.check_ims(d, props).await?;
         }
         if due(self.poke_at) {
             self.poke_at = None;

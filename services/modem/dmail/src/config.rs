@@ -50,6 +50,10 @@ pub struct ImsConfig {
     pub build: String,
     pub release: String,
     pub sdk: String,
+    /// The device's code name, such as `oriole`: SIT modems tell their IMS
+    /// stack.
+    #[serde(default)]
+    pub device: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -83,12 +87,58 @@ pub struct SitConfig {
     pub carrier: BTreeMap<String, CarrierExtras>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// What a carrier needs beyond the defaults: sit/carriers.toml, which is
+/// built in, explains each key.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierExtras {
-    /// An IMS profile in the modem's APN table, which some carrier configs
-    /// need before they attach.
     pub ims_apn: Option<String>,
+    pub ims_attach: Option<bool>,
+    pub ims_user_agent: Option<String>,
+}
+
+/// The IMS APN that 459 of 518 carriers in stock's CarrierSettings use.
+pub const IMS_APN: &str = "ims";
+
+impl CarrierExtras {
+    pub fn ims_apn(&self) -> &str {
+        self.ims_apn.as_deref().unwrap_or(IMS_APN)
+    }
+
+    pub fn ims_attach(&self) -> bool {
+        self.ims_attach.unwrap_or(false)
+    }
+
+    /// `over`'s keys where it has them, else these.
+    fn merged(&self, over: &CarrierExtras) -> CarrierExtras {
+        CarrierExtras {
+            ims_apn: over.ims_apn.clone().or_else(|| self.ims_apn.clone()),
+            ims_attach: over.ims_attach.or(self.ims_attach),
+            ims_user_agent: over
+                .ims_user_agent
+                .clone()
+                .or_else(|| self.ims_user_agent.clone()),
+        }
+    }
+}
+
+const BUILT_IN_CARRIERS: &str = include_str!("sit/carriers.toml");
+
+impl SitConfig {
+    /// The extras for a confpack entry: the built-in table's, with the
+    /// device file's on top. The defaults for an entry neither names.
+    pub fn extras(&self, entry: Option<&str>) -> CarrierExtras {
+        let Some(entry) = entry else {
+            return CarrierExtras::default();
+        };
+        let built_in: BTreeMap<String, CarrierExtras> =
+            toml::from_str(BUILT_IN_CARRIERS).expect("sit/carriers.toml");
+        let base = built_in.get(entry).cloned().unwrap_or_default();
+        match self.carrier.get(entry) {
+            Some(over) => base.merged(over),
+            None => base,
+        }
+    }
 }
 
 /// The hardware data port, as `qmicli --dpm-open-port` names its parts.
@@ -263,9 +313,34 @@ ims_apn = "VZWIMS"
         let sit = device.sit.unwrap();
         assert_eq!(sit.preferred_network_type, 9);
         assert_eq!(sit.carrier["us_vzw"].ims_apn.as_deref(), Some("VZWIMS"));
+        assert!(sit.extras(Some("us_vzw")).ims_attach());
         fs::write(&path, format!("{text}\n[data]\nipa_netdev = \"x\"\n")).unwrap();
         assert!(Device::load(&path).is_err());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn carrier_extras() {
+        let mut sit = SitConfig::default();
+        let vzw = sit.extras(Some("us_vzw"));
+        assert_eq!((vzw.ims_apn(), vzw.ims_attach()), ("VZWIMS", true));
+        assert_eq!(
+            vzw.ims_user_agent.as_deref(),
+            Some("#MANUFACTURE#---#MODEL#---#BUILD#")
+        );
+        let tmo = sit.extras(Some("us_tmo"));
+        assert_eq!((tmo.ims_apn(), tmo.ims_attach()), ("ims", false));
+        assert_eq!(sit.extras(Some("us_att")), CarrierExtras::default());
+        assert_eq!(sit.extras(None).ims_apn(), "ims");
+        sit.carrier.insert(
+            "us_vzw".into(),
+            CarrierExtras {
+                ims_apn: Some("IMS".into()),
+                ..Default::default()
+            },
+        );
+        let vzw = sit.extras(Some("us_vzw"));
+        assert_eq!((vzw.ims_apn(), vzw.ims_attach()), ("IMS", true));
     }
 
     #[test]

@@ -1,0 +1,77 @@
+# What dmail needs to know about carriers on a Shannon modem, by the
+# confpack entry the SIM matches in cfg.db (see sit::carrier). Built into
+# dmail; a device file's [sit.carrier.<entry>] adds to or overrides it.
+#
+#   ims_apn         the IMS APN, when it is not "ims"
+#   ims_attach      the carrier attaches on its IMS APN: the IMS data profile
+#                   carries the initial-attach flag. Without it these
+#                   carriers never attach.
+#   ims_user_agent  the SIP User-Agent template (#MANUFACTURE#, #MODEL#,
+#                   #BUILD#, #AV#)
+#
+# Facts from the Pixel 6's stock build CP1A.260405.005: the IMS and attach
+# APN types in Android's CarrierSettings, the user agents in ShannonIms's
+# per-carrier settings. Elsewhere the defaults hold: APN "ims" (459 of the
+# 518 carriers with an IMS APN), no attach flag, a neutral user agent.
+
+# Verizon's network: the attach PDN is the IMS PDN. Verizon's own APN is
+# IMS in stock; VZWIMS, which its network also takes, is what dmail was
+# first proven with (Pixel 6, 2026-12-05).
+[us_vzw]
+ims_apn = "VZWIMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_vzwprivate]
+ims_apn = "IMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_visible]
+ims_apn = "VSBLIMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_xfinity]
+ims_apn = "IMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_spectrum]
+ims_apn = "IMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_cox]
+ims_apn = "IMS"
+ims_attach = true
+ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_cellcom_core]
+ims_apn = "IMS"
+ims_attach = true
+
+[us_bluegrass]
+ims_apn = "IMS"
+ims_attach = true
+
+# T-Mobile's network.
+[us_tmo]
+ims_user_agent = "T-Mobile EPSFB-ePDG-IR94-RTT-ussd #MANUFACTURE#/#MODEL# #BUILD#"
+
+[us_tmo_fi]
+ims_user_agent = "T-Mobile EPSFB-ePDG-IR94-RTT-ussd #MANUFACTURE#/#MODEL# #BUILD#"
+
+[us_tmo_mvno_ultra]
+ims_user_agent = "T-Mobile EPSFB-ePDG-IR94-RTT-ussd #MANUFACTURE#/#MODEL# #BUILD#"
+
+# IMS APNs that are not "ims".
+[us_cspire]
+ims_apn = "ims.cs4glte.com"
+ims_user_agent = "CSpire #MANUFACTURE#---#MODEL#---#BUILD#"
+
+[us_cellularone]
+ims_apn = "ims.cellularoneaz.net"
+
+[kr_kt]
+ims_apn = "ims.ktfwing.com"
