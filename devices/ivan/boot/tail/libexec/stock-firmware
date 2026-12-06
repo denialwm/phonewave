@@ -61,8 +61,16 @@ if [ -n "$super" ]; then
 	v_sec=$(lp_sector "$meta" vendor)
 	o_sec=$(lp_sector "$meta" odm)
 	rm -f "$meta"
-	[ -n "$v_sec" ] && mount -t erofs -o "ro,fsoffset=$((v_sec * 512))" "$super" "$mnt/vendor"
-	[ -n "$o_sec" ] && mount -t erofs -o "ro,fsoffset=$((o_sec * 512))" "$super" "$mnt/odm"
+	[ -n "$v_sec" ] && {
+		lo=$(losetup -f)
+		[ -n "$lo" ] && losetup -r -o "$((v_sec * 512))" "$lo" "$super" &&
+			mount -t erofs -o ro "$lo" "$mnt/vendor"
+	}
+	[ -n "$o_sec" ] && {
+		lo=$(losetup -f)
+		[ -n "$lo" ] && losetup -r -o "$((o_sec * 512))" "$lo" "$super" &&
+			mount -t erofs -o ro "$lo" "$mnt/odm"
+	}
 fi
 
 nvdata=$(part_dev nvdata)
