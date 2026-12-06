@@ -236,6 +236,9 @@ struct pw_profile {
 	char card[16];
 	const char *want;
 	int want_index, current_index;
+	/* The best-ranked profile named for the verb, while none has its exact name */
+	bool want_exact;
+	int want_priority;
 	char current[256];
 	int sync, error;
 };
@@ -255,15 +258,29 @@ static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint3
 	struct pw_card *device = data;
 	struct pw_profile *state = device->state;
 	const char *name = NULL;
-	int32_t profile = -1;
+	int32_t profile = -1, priority = 0;
+	size_t want_len = strlen(state->want);
 
 	if (!device->chosen ||
 	    spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamProfile, NULL,
 				 SPA_PARAM_PROFILE_index, SPA_POD_Int(&profile),
-				 SPA_PARAM_PROFILE_name, SPA_POD_String(&name)) < 0)
+				 SPA_PARAM_PROFILE_name, SPA_POD_String(&name),
+				 SPA_PARAM_PROFILE_priority, SPA_POD_OPT_Int(&priority)) < 0)
 		return;
-	if (id == SPA_PARAM_EnumProfile && !strcmp(name, state->want))
+	if (id == SPA_PARAM_EnumProfile && !strcmp(name, state->want)) {
 		state->want_index = profile;
+		state->want_exact = true;
+	}
+	/*
+	 * A verb whose devices conflict makes one profile per combination,
+	 * named "Verb (Device, Device)": take the one ranked highest.
+	 */
+	if (id == SPA_PARAM_EnumProfile && !state->want_exact &&
+	    !strncmp(name, state->want, want_len) && !strncmp(name + want_len, " (", 2) &&
+	    (state->want_index < 0 || priority > state->want_priority)) {
+		state->want_index = profile;
+		state->want_priority = priority;
+	}
 	if (id == SPA_PARAM_Profile) {
 		state->current_index = profile;
 		copy(state->current, sizeof(state->current), name);
