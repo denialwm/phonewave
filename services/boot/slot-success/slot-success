@@ -143,9 +143,18 @@ linux_slot() {
     [ -n "$slot" ] || fail "Cannot tell which slot is running."
 }
 
+# A non-A/B phone has a single boot partition and no boot_a / boot_b or devinfo.
+is_non_ab() {
+    ! devinfo && [ -e "$partlabels/boot" ] && [ ! -e "$partlabels/boot_a" ] && [ ! -e "$partlabels/boot_b" ]
+}
+
 # Exit 0 only when another boot of the slot costs no retry.
 status() {
     read_conf
+    if is_non_ab; then
+        echo "Non-A/B device: no boot slot."
+        return 0
+    fi
     linux_slot
     read_bits "$slot"
     if has_bit 55; then
@@ -194,6 +203,10 @@ wait_settled() {
 
 mark() {
     read_conf
+    if is_non_ab; then
+        echo "Non-A/B device: no boot slot to mark."
+        return 0
+    fi
     linux_slot
     read_bits "$slot"
     if has_bit 54; then

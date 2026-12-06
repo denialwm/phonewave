@@ -202,7 +202,8 @@ static void find_slot(void)
 }
 
 /* The partition a name writes: denial and userdata as they are, boot and
- * init_boot on this slot, with or without its suffix. */
+ * init_boot on this slot, with or without its suffix (or unsuffixed on a
+ * non-A/B phone whose bootloader sets no slot_suffix). */
 static int resolve(const char *name, char *part, size_t len)
 {
 	char suffixed[64];
@@ -210,10 +211,14 @@ static int resolve(const char *name, char *part, size_t len)
 	for (unsigned i = 0; i < sizeof partitions / sizeof *partitions; i++)
 		if (!strcmp(name, partitions[i]))
 			return snprintf(part, len, "%s", name), 0;
-	for (unsigned i = 0; slot[0] && i < sizeof slotted / sizeof *slotted; i++) {
-		snprintf(suffixed, sizeof suffixed, "%s%s", slotted[i], slot);
-		if (!strcmp(name, slotted[i]) || !strcmp(name, suffixed))
-			return snprintf(part, len, "%s", suffixed), 0;
+	for (unsigned i = 0; i < sizeof slotted / sizeof *slotted; i++) {
+		if (slot[0]) {
+			snprintf(suffixed, sizeof suffixed, "%s%s", slotted[i], slot);
+			if (!strcmp(name, slotted[i]) || !strcmp(name, suffixed))
+				return snprintf(part, len, "%s", suffixed), 0;
+		} else if (!strcmp(name, slotted[i])) {
+			return snprintf(part, len, "%s", slotted[i]), 0;
+		}
 	}
 	return -1;
 }

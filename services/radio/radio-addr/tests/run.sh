@@ -54,4 +54,11 @@ else
     check "empty serial fails" fails fails
 fi
 
+# Fallback to androidboot.serialno= when the sysfs serial file is missing.
+printf 'console=tty0 androidboot.serialno=6LKF89NFKBTKNNPB gpt=1\n' >"$work/cmdline"
+RADIO_ADDR_SERIAL_FILE="$work/missing" RADIO_ADDR_CMDLINE_FILE="$work/cmdline" \
+    check "cmdline serialno fallback" \
+    "$(RADIO_ADDR_SERIAL_FILE="$work/missing" RADIO_ADDR_CMDLINE_FILE="$work/cmdline" address bluetooth)" \
+    "$(digest "radio-addr bluetooth" "6LKF89NFKBTKNNPB")"
+
 [ "$failures" -eq 0 ]
