@@ -69,6 +69,10 @@ pub enum Error {
     Coding(u8),
     BadNumber,
     TooLong,
+    /// Data for an application, not text for a person: a message addressed
+    /// to an application port (WAP push, a carrier's settings or voicemail
+    /// notice), carrying the port, or 8-bit data.
+    NotText(Option<u16>),
 }
 
 impl fmt::Display for Error {
@@ -79,6 +83,8 @@ impl fmt::Display for Error {
             Error::Coding(dcs) => write!(f, "unsupported data coding {dcs:#04x}"),
             Error::BadNumber => f.write_str("not a phone number"),
             Error::TooLong => f.write_str("text needs more than 255 parts"),
+            Error::NotText(Some(port)) => write!(f, "data for application port {port}"),
+            Error::NotText(None) => f.write_str("8-bit data, not text"),
         }
     }
 }
@@ -206,6 +212,21 @@ fn decode_part(header: &[u8]) -> Option<Part> {
     None
 }
 
+/// The application port a user data header addresses (23.040 9.2.3.24.3
+/// and .4), if any.
+fn app_port(header: &[u8]) -> Option<u16> {
+    let mut rest = header;
+    while let [id, len, tail @ ..] = rest {
+        let (value, next) = tail.split_at_checked(*len as usize)?;
+        match (*id, value) {
+            (0x04, &[port, _]) => return Some(u16::from(port)),
+            (0x05, &[p0, p1, _, _]) => return Some(u16::from_be_bytes([p0, p1])),
+            _ => rest = next,
+        }
+    }
+    None
+}
+
 /// Decodes a TPDU from the network, with no SMSC address in front.
 pub fn decode(tpdu: &[u8]) -> Result<Tpdu, Error> {
     let first = *tpdu.first().ok_or(Error::Truncated)?;
@@ -235,26 +256,31 @@ fn decode_deliver(tpdu: &[u8]) -> Result<Deliver, Error> {
         0 => &[][..],
         n => ud.get(1..n).ok_or(Error::Truncated)?,
     };
-    let text = match coding(dcs)? {
+    let coding = coding(dcs)?;
+    if let Some(port) = app_port(header) {
+        return Err(Error::NotText(Some(port)));
+    }
+    if coding == Coding::Octets {
+        return Err(Error::NotText(None));
+    }
+    let mut text = match coding {
         Coding::Gsm7 => {
             let skip = gsm7::header_septets(header_len);
             gsm7::decode(&gsm7::unpack(ud, udl, skip))
         }
-        coding => {
+        Coding::Ucs2 | Coding::Octets => {
             let body = ud
                 .get(header_len..udl.min(ud.len()))
                 .ok_or(Error::Truncated)?;
-            if coding == Coding::Ucs2 {
-                let units: Vec<u16> = body
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
-                String::from_utf16_lossy(&units)
-            } else {
-                body.iter().map(|&b| char::from(b)).collect()
-            }
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
         }
     };
+    // No string on the bus may hold a NUL
+    text.retain(|c| c != '\0');
     Ok(Deliver {
         sender,
         time,
@@ -458,6 +484,41 @@ mod tests {
         assert_eq!(d.text, "hellohello");
         assert_eq!(d.time, Some(STAMP_UNIX));
         assert_eq!(d.part, None);
+    }
+
+    /// An SMS-DELIVER from +1234 with a user data header, coding `dcs`
+    /// and user data `ud` (length in octets).
+    fn deliver_with_header(dcs: u8, ud: &[u8]) -> Vec<u8> {
+        let mut t = vec![0x40, 0x04, 0x91, 0x21, 0x43, 0x00, dcs];
+        t.extend_from_slice(&[0x52, 0x10, 0x60, 0x12, 0x00, 0x00, 0x00]);
+        t.push(ud.len() as u8);
+        t.extend_from_slice(ud);
+        t
+    }
+
+    #[test]
+    fn leaves_application_data_alone() {
+        // WAP push to port 2948, 16-bit ports
+        let push = deliver_with_header(0x04, &[0x06, 0x05, 0x04, 0x0b, 0x84, 0x23, 0xf0, 0x00]);
+        assert_eq!(decode(&push), Err(Error::NotText(Some(2948))));
+        // 8-bit ports, even in a text coding
+        let port = deliver_with_header(0x08, &[0x04, 0x04, 0x02, 0x10, 0x00, 0x00, 0x41]);
+        assert_eq!(decode(&port), Err(Error::NotText(Some(16))));
+        // 8-bit data with no port
+        let mut data = deliver_with_header(0x04, &[0x00, 0x01, 0x00]);
+        data[0] = 0x00;
+        assert_eq!(decode(&data), Err(Error::NotText(None)));
+    }
+
+    #[test]
+    fn drops_nul_from_text() {
+        // UCS-2 "A", U+0000, "B"
+        let mut t = deliver_with_header(0x08, &[0x00, 0x41, 0x00, 0x00, 0x00, 0x42]);
+        t[0] = 0x00;
+        let Ok(Tpdu::Deliver(m)) = decode(&t) else {
+            panic!("not a deliver");
+        };
+        assert_eq!(m.text, "AB");
     }
 
     #[test]
