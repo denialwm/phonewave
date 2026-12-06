@@ -157,7 +157,9 @@ tail_offset() {
 		echo $(( 4096 + ($1 + 4095) / 4096 * 4096 + ($2 + 4095) / 4096 * 4096 ))
 	else
 		p=$8
-		echo $(( p + ($1 + p - 1) / p * p + ($3 + p - 1) / p * p + ($5 + p - 1) / p * p + (${10} + p - 1) / p * p + (${11} + p - 1) / p * p ))
+		off=$(( p + ($1 + p - 1) / p * p + ($3 + p - 1) / p * p + ($5 + p - 1) / p * p + (${10} + p - 1) / p * p + (${11} + p - 1) / p * p ))
+		# EROFS fsoffset requires 4 KiB alignment even on 2 KiB v2 headers.
+		echo $(( (off + 4095) / 4096 * 4096 ))
 	fi
 }
 modules() {

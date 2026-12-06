@@ -32,7 +32,7 @@ Environment=LIBSEAT_BACKEND=logind
 Environment=DENIAL_SHELL_PROFILE=mobile
 # The mobile shell's defaults, until the denial package has them itself.
 Environment=DENIAL_CPU_PLACEMENT=1
-Environment=DENIAL_UI_CPU_MIN=512
+Environment=DENIAL_UI_CPU_MIN=1024
 Environment=DENIAL_RENDER_AHEAD=1
 # Denial's launcher finds the screen's GPU and the output configuration.
 ExecStart=/usr/bin/denial-session

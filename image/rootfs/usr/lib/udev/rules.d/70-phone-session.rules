@@ -6,6 +6,8 @@ SUBSYSTEM=="input", GROUP="input", MODE="0660"
 SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
 # Denial raises the GPU's minimum frequency while the user touches the screen.
 SUBSYSTEM=="devfreq", DRIVERS=="adreno", RUN+="/usr/bin/chgrp video /sys%p/min_freq", RUN+="/usr/bin/chmod g+w /sys%p/min_freq"
+SUBSYSTEM=="devfreq", DRIVERS=="panfrost", RUN+="/usr/bin/chgrp video /sys%p/min_freq", RUN+="/usr/bin/chmod g+w /sys%p/min_freq"
+SUBSYSTEM=="devfreq", DRIVERS=="panthor", RUN+="/usr/bin/chgrp video /sys%p/min_freq", RUN+="/usr/bin/chmod g+w /sys%p/min_freq"
 # Always-on display: Denial sets a panel driver's `ambient` switch while its
 # lock screen shows the always-on picture, on a phone whose boot image tail
 # names that switch (/etc/denial/ambient-display.json). A panel driver built
