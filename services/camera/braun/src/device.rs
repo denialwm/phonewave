@@ -6,12 +6,14 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use crate::camera::{Camera, Pipeline};
 use crate::media::Graph;
-use crate::v4l2::{self, Buffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl};
+use crate::v4l2::{
+    self, Buffer, ExportBuffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl,
+};
 
 const CSID: &str = "msm_csid0";
 const RDI: &str = "msm_vfe0_rdi0";
@@ -23,10 +25,11 @@ const CSIDS: u32 = 5;
 /// Buffers queued to the video node.
 const BUFFERS: u32 = 4;
 
-/// One mmap'd capture buffer.
+/// One mmap'd capture buffer (plus its exported DMA-BUF fd when supported).
 struct Mapping {
     data: *mut u8,
     length: usize,
+    dmabuf: Option<OwnedFd>,
 }
 
 impl Drop for Mapping {
@@ -38,6 +41,7 @@ impl Drop for Mapping {
 
 /// A frame the driver handed over; it goes back with the next `frame`.
 pub struct Frame<'a> {
+    pub index: usize,
     pub data: &'a [u8],
     pub stride: usize,
 }
@@ -60,8 +64,10 @@ unsafe impl Send for Device {}
 
 impl Device {
     /// Routes `camera` through its media pipeline, sets every pad to its mode
-    /// and starts streaming.
-    pub fn open(camera: Arc<Camera>) -> io::Result<Self> {
+    /// and starts streaming. When `gpu_dmabuf` is true, MediaTek buffers are
+    /// requested coherent (zero CPU cache invalidation per preview frame since
+    /// the GPU reads the DMA-BUF directly from DRAM).
+    pub fn open(camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
         let graph = Graph::open(&camera.media)?;
         let format = |file: &File, pad: u32| {
             v4l2::set_subdev_format(
@@ -114,7 +120,11 @@ impl Device {
                     graph.node(video)?,
                     camera.bayer.fourcc_u16(),
                     camera.width as usize * 2,
-                    v4l2::MEMORY_FLAG_NON_COHERENT,
+                    if gpu_dmabuf {
+                        0
+                    } else {
+                        v4l2::MEMORY_FLAG_NON_COHERENT
+                    },
                 )
             }
         };
@@ -183,9 +193,24 @@ impl Device {
             if data == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
+            let mut exp = ExportBuffer {
+                kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                index,
+                plane: 0,
+                flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u32,
+                ..Default::default()
+            };
+            let dmabuf =
+                if ioctl(&device.video, v4l2::VIDIOC_EXPBUF, &mut exp).is_ok() && exp.fd >= 0 {
+                    // SAFETY: kernel just created this fd for us via VIDIOC_EXPBUF.
+                    Some(unsafe { OwnedFd::from_raw_fd(exp.fd) })
+                } else {
+                    None
+                };
             device.buffers.push(Mapping {
                 data: data.cast(),
                 length,
+                dmabuf,
             });
             device.queue(index)?;
         }
@@ -223,6 +248,16 @@ impl Device {
 
     /// Waits up to a second for the next frame.
     pub fn frame(&mut self) -> io::Result<Frame<'_>> {
+        self.dequeue(false)
+    }
+
+    /// Waits up to a second for a frame, then drains any newer frames already
+    /// queued by the driver so live preview stays on the freshest frame.
+    pub fn latest_frame(&mut self) -> io::Result<Frame<'_>> {
+        self.dequeue(true)
+    }
+
+    fn dequeue(&mut self, drain: bool) -> io::Result<Frame<'_>> {
         if let Some(index) = self.held.take() {
             self.queue(index)?;
         }
@@ -245,7 +280,20 @@ impl Device {
         let mut planes = [Plane::default(); 1];
         let mut buffer = self.buffer(0, &mut planes);
         ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
-        let index = buffer.index;
+        let mut index = buffer.index;
+        if drain {
+            for _ in 0..self.buffers.len() {
+                poll.revents = 0;
+                // SAFETY: non-blocking poll to check for a fresher frame.
+                if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
+                    break;
+                }
+                self.queue(index)?;
+                let mut next = self.buffer(0, &mut planes);
+                ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
+                index = next.index;
+            }
+        }
         self.held = Some(index);
         let mapping = &self.buffers[index as usize];
         let size = self.stride * self.camera.height as usize;
@@ -253,6 +301,7 @@ impl Device {
         // queued again until the frame is dropped by the next `frame`.
         let data = unsafe { std::slice::from_raw_parts(mapping.data, size.min(mapping.length)) };
         Ok(Frame {
+            index: index as usize,
             data,
             stride: self.stride,
         })
@@ -261,6 +310,19 @@ impl Device {
     /// Bytes per row of a frame.
     pub fn stride(&self) -> usize {
         self.stride
+    }
+
+    /// Exported DMA-BUF fds and byte lengths for each capture buffer.
+    pub fn dmabufs(&self) -> Vec<Option<(RawFd, usize)>> {
+        self.buffers
+            .iter()
+            .map(|buf| buf.dmabuf.as_ref().map(|fd| (fd.as_raw_fd(), buf.length)))
+            .collect()
+    }
+
+    /// Byte length of the largest capture buffer.
+    pub fn max_frame_bytes(&self) -> usize {
+        self.buffers.iter().map(|buf| buf.length).max().unwrap_or(0)
     }
 
     /// Sets the exposure in lines and the analogue gain, when its codes are
