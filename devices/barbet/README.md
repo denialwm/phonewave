@@ -145,6 +145,30 @@ commands time out and the controller dumps, taking the shared Wi-Fi with it.
 The rebind that would bring Bluetooth up after Wi-Fi is part of issue #10,
 so no device script ships here.
 
+## Fingerprint
+
+The rear reader is an FPC1020-family sensor whose SPI bus TrustZone owns.
+Linux never touches the bus: the kernel driver (linux-perpetua's
+`fpc-qsee`, PR #87) resets the module (GPIO 16), waits for its interrupt
+(GPIO 112), loads the phone's own `fpctzappfingerprint.mbn` through
+QSEECOM, and relays command frames between one worker and the trusted
+application. The worker behind fprintd (`fingerprint-phonewave`'s
+`fpc/fpc-worker`) serves the application's file-service callbacks on the
+kernel's second node and drives the biometric API.
+
+The boot image tail carries what the stock system used for the sensor:
+the signed `fpctzappfingerprint` split image, `fingerprint/sensor.conf`
+naming `fpc` for the helper, and Denial's `denial/fingerprint.json`. The
+fprintd drop-in allows the worker's two device nodes.
+
+To test: boot with the tail and the `fingerprint-phonewave` package, then
+`fprintd-list <user>` (discovery), `fprintd-enroll <user>` (capture
+stages; `dmesg | grep fpc` shows the application start and its build
+info), and `fprintd-verify <user>`. Enrollment currently captures but
+cannot commit: the trusted application wants the authorization token the
+stock system passes it, which we have not reproduced (see PR #27's
+description for where that stands).
+
 ## Notes
 
 - The battery gauge is voltage-derived: the percentage is an estimate, not a
