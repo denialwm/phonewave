@@ -19,5 +19,6 @@ its own.
 | `sm8750/OnePlus-Pad3` | OnePlus Pad 3 |
 | `mt6877_mt6359/oneplus-ivan` | OnePlus Nord CE 2 5G |
 
-WirePlumber sets the phones' cards to software volume
+WirePlumber sets the phones' cards to software volume, except the Pixel 6's
+(its call volume is the AoC's)
 (`image/rootfs/usr/share/wireplumber/wireplumber.conf.d/51-phone-audio.conf`).
