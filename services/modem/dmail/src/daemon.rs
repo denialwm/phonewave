@@ -551,13 +551,13 @@ fn sim_state(usim: &sim::App) -> Option<Sim> {
 
 /// A call the modem lists, as dmail follows it.
 #[derive(Clone)]
-struct Tracked {
-    call: voice::Call,
+pub(crate) struct Tracked {
+    pub(crate) call: voice::Call,
     /// Unix times it first showed and connected (0 until then).
-    started: i64,
-    connected: i64,
+    pub(crate) started: i64,
+    pub(crate) connected: i64,
     /// Turned down here, with Hangup while it rang.
-    declined: bool,
+    pub(crate) declined: bool,
 }
 
 fn bus_call(t: &Tracked) -> bus::Call {
@@ -592,6 +592,50 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
     match logged {
         Ok(id) => d.bus.call_logged(id),
         Err(e) => log(format!("logging call {}: {e}", t.call.id)),
+    }
+}
+
+/// Takes the modem's list of calls: publishes Voice1.Calls, and logs each
+/// call that ended or left the list, with CallEnded.
+pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec<voice::Call>) {
+    let mut kept = Vec::new();
+    let mut ended = Vec::new();
+    for mut call in listed {
+        let was = calls.iter().find(|t| t.call.id == call.id);
+        if call.number.is_empty() {
+            call.number = was.map(|t| t.call.number.clone()).unwrap_or_default();
+        }
+        let mut connected = was.map_or(0, |t| t.connected);
+        if connected == 0 && call.state == voice::State::Active {
+            connected = now();
+        }
+        if was.map(|t| t.call.state) != Some(call.state) {
+            log(format!("call {}: {}", call.id, call.state.as_str()));
+        }
+        let tracked = Tracked {
+            started: was.map_or_else(now, |t| t.started),
+            connected,
+            declined: was.is_some_and(|t| t.declined),
+            call,
+        };
+        match tracked.call.state {
+            voice::State::Ended if was.is_some() => ended.push(tracked),
+            voice::State::Ended => {}
+            _ => kept.push(tracked),
+        }
+    }
+    for t in calls.iter() {
+        let gone = |list: &[Tracked]| list.iter().all(|k| k.call.id != t.call.id);
+        if gone(&kept) && gone(&ended) {
+            log(format!("call {}: ended", t.call.id));
+            ended.push(t.clone());
+        }
+    }
+    *calls = kept;
+    d.bus.publish_calls(calls.iter().map(bus_call).collect());
+    for t in &ended {
+        d.bus.call_ended(&bus_call(t));
+        log_call(d, t);
     }
 }
 
@@ -1144,49 +1188,8 @@ impl Life {
         }
     }
 
-    /// Takes the modem's list of calls: publishes Voice1.Calls, and logs
-    /// each call that ended or left the list, with CallEnded.
     async fn update_calls(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
-        let mut kept = Vec::new();
-        let mut ended = Vec::new();
-        for mut call in listed {
-            let was = self.calls.iter().find(|t| t.call.id == call.id);
-            if call.number.is_empty() {
-                call.number = was.map(|t| t.call.number.clone()).unwrap_or_default();
-            }
-            let mut connected = was.map_or(0, |t| t.connected);
-            if connected == 0 && call.state == voice::State::Active {
-                connected = now();
-            }
-            if was.map(|t| t.call.state) != Some(call.state) {
-                log(format!("call {}: {}", call.id, call.state.as_str()));
-            }
-            let tracked = Tracked {
-                started: was.map_or_else(now, |t| t.started),
-                connected,
-                declined: was.is_some_and(|t| t.declined),
-                call,
-            };
-            match tracked.call.state {
-                voice::State::Ended if was.is_some() => ended.push(tracked),
-                voice::State::Ended => {}
-                _ => kept.push(tracked),
-            }
-        }
-        for t in &self.calls {
-            let gone = |list: &[Tracked]| list.iter().all(|k| k.call.id != t.call.id);
-            if gone(&kept) && gone(&ended) {
-                log(format!("call {}: ended", t.call.id));
-                ended.push(t.clone());
-            }
-        }
-        self.calls = kept;
-        let calls = self.calls.iter().map(bus_call).collect();
-        d.bus.publish_calls(calls);
-        for t in &ended {
-            d.bus.call_ended(&bus_call(t));
-            log_call(d, t);
-        }
+        update_calls(d, &mut self.calls, listed);
     }
 
     async fn on_wds(&mut self, d: &Daemon<'_>, msg: Message) {
