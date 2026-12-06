@@ -7,3 +7,4 @@ pub mod ims;
 pub mod life;
 pub mod msg;
 pub mod port;
+pub mod sms;

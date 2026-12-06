@@ -5,6 +5,7 @@
 //! the carrier config picked from it and loaded, then the radio configured
 //! and turned on. Everything after that follows indications.
 
+use std::cell::Cell;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 use std::rc::Rc;
@@ -16,12 +17,13 @@ use futures_lite::{StreamExt, future};
 
 use super::carrier;
 use super::data::{self, Data, Failure};
-use super::ims::Ims;
+use super::ims::{Ims, State};
 use super::msg::{self, CarrierStatus, Reg, id};
 use super::port::{Error as SitError, Port};
+use super::sms::{self, Sender};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, SitConfig};
-use crate::daemon::{Daemon, End, fail_send, log, run_setup};
+use crate::daemon::{Daemon, End, fail_send, log, receive, run_setup};
 use crate::netlink::RouteWatch;
 use crate::network::Reject;
 
@@ -101,6 +103,11 @@ struct Life {
     plmn: Option<String>,
     data: Data,
     ims: Ims,
+    /// IMS registered, for the SMS sender.
+    ims_up: Rc<Cell<bool>>,
+    /// Messages to send: (id, with status reports).
+    sms: async_channel::Sender<(u64, bool)>,
+    _sender: Task<()>,
     _forward: Task<()>,
     _routes: Option<Task<()>>,
 }
@@ -157,6 +164,15 @@ impl Daemon<'_> {
                 }
             })
         };
+        let ims_up = Rc::new(Cell::new(false));
+        let (sms, queue) = async_channel::unbounded();
+        let sender = Sender::new(
+            port.clone(),
+            self.bus.clone(),
+            self.store.clone(),
+            ims_up.clone(),
+        );
+        let sender = self.ex.spawn(sender.run(queue));
         let mut life = Life {
             port,
             cfg,
@@ -173,6 +189,9 @@ impl Daemon<'_> {
             plmn: None,
             data,
             ims: Ims::new(self.device.ims.clone()),
+            ims_up,
+            sms,
+            _sender: sender,
             _forward: forward,
             _routes: routes,
         };
@@ -533,6 +552,14 @@ impl Life {
             "radio on, carrier config {}",
             self.carrier.as_deref().unwrap_or("default")
         ));
+        // Room for messages: the CP hands over what it held.
+        self.step(
+            "SMS memory status",
+            id::SEND_SMS_MEM_STATUS,
+            &sms::MEMORY_AVAILABLE,
+            ASK,
+        )
+        .await?;
         self.phase = Phase::Up;
         self.refresh_network(d, props, true).await
     }
@@ -660,6 +687,7 @@ impl Life {
     }
 
     fn publish_ims(&self, d: &Daemon<'_>, props: &mut ModemProps) {
+        self.ims_up.set(self.ims.state == State::Registered);
         let shown = self.ims.state.shown();
         if props.ims != shown {
             props.ims = shown.into();
@@ -838,11 +866,42 @@ impl Life {
                 self.ims.on_registration(&self.port, p).await?;
                 self.publish_ims(d, props);
             }
+            id::IND_NEW_SMS
+            | id::IND_NEW_SMS_STATUS_REPORT
+            | id::IND_AIMS_NEW_SMS
+            | id::IND_AIMS_NEW_SMS_STATUS_REPORT => self.on_sms(d, id, p).await?,
             id::IND_PHONE_RESET | id::IND_MODEM_RESTART => {
                 log(format!("the modem reports a reset ({id:#06x})"))
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Stores a message or status report, then acks it on its path: if
+    /// dmail dies in between, the network sends it again and the store
+    /// ignores the copy.
+    async fn on_sms(&mut self, d: &Daemon<'_>, ind: u16, p: &[u8]) -> Result<()> {
+        let m = match sms::incoming(ind, p) {
+            Some(Ok(m)) => m,
+            Some(Err(why)) => {
+                log(format!("SMS indication {ind:#06x}: {why}, {}", hex(p)));
+                return Ok(());
+            }
+            None => return Ok(()),
+        };
+        let taken = match sms::tpdu(m.pdu) {
+            Some(tpdu) => {
+                receive(d, tpdu, true).await;
+                true
+            }
+            None => {
+                log(format!("undecodable SMS: {}", hex(m.pdu)));
+                false
+            }
+        };
+        let (req, ack) = sms::ack(&m, taken);
+        self.step("SMS ack", req, &ack, ASK).await?;
         Ok(())
     }
 
@@ -958,7 +1017,15 @@ impl Life {
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
             }
-            Command::Send(id) => fail_send(&d.bus, &d.store, id).await,
+            Command::Send(id) => {
+                if self
+                    .sms
+                    .try_send((id, d.settings.delivery_reports))
+                    .is_err()
+                {
+                    fail_send(&d.bus, &d.store, id).await;
+                }
+            }
             Command::Dial(_, reply) => {
                 let _ = reply.try_send(Err(not_yet("calls")));
             }

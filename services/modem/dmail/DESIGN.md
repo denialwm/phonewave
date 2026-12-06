@@ -433,10 +433,9 @@ A `[sit]` section in the device file picks this path (Device config); the D-Bus
 API, the store and the settings are the same as on QMI.
 
 Done: SIM, carrier config, radio, registration, network type, signal,
-operator, mobile data and IMS registration. Next, in this order: SMS over IMS and
-over the CS path together (they share layouts, and the test SIM is Verizon,
-which has no CS SMS); CS calls. Until then Messages fails sends, and calls
-answer "not supported".
+operator, mobile data, IMS registration and SMS (over IMS checked on the
+Pixel 6, Verizon; the CS path untested: Verizon has no CS SMS). Next: calls,
+which until then answer "not supported".
 `Location1` stays `unavailable`: the Pixel 6's GNSS receiver is a separate
 chip, not the modem.
 
@@ -454,6 +453,7 @@ modem (the pixel6-mainline-nura port, GPL; facts only, no code from it).
 | `sit::data` | the internet data call and its WWAN link |
 | `sit::aims` | the messages for the CP's IMS stack |
 | `sit::ims` | IMS: its PDN, the stack's bring-up, registration |
+| `sit::sms` | SMS: the layouts of both paths, and the sender |
 | `sit/carriers.toml` | what dmail knows about carriers beyond the defaults, built in |
 
 **The port.** `/dev/wwan0sit0` is the CP's FMT channel for logical SIM slot
@@ -554,6 +554,15 @@ a carrier config the CP already has answers "already loaded".
      network's attach-on-IMS carriers, a few other IMS APNs, the Verizon and
      T-Mobile user agents, from stock's CarrierSettings and ShannonIms). A
      device file's `[sit.carrier.<entry>]` adds to it.
+9. SMS. After radio on, SEND_SMS_MEM_STATUS says there is room, for the CP
+   to hand over what it held (the Pixel 6's CP has answered 0x10000 right
+   after radio on; messages came anyway). New messages and status reports
+   come in on two paths, SIT's own and the IMS stack's; each is stored as
+   on QMI, then acked on the path it came by. One sender task sends the
+   messages in turn, so the parts of two never interleave: over IMS
+   (AIMS_SEND_SMS) while IMS is registered, else SEND_SMS, on the SIM's
+   SMSC (GET_SMSC_ADDR, read at the first send). A message keeps the path
+   its first part took. Layouts: `sit/sms.rs`.
 
 `RestartRadio` turns the radio off for 2 s and runs step 5 again.
 `Restart` starts over from `modem-setup`. After `failed`, dmail waits for the

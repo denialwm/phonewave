@@ -1715,7 +1715,7 @@ impl Life {
 
 /// Decodes and stores one received TPDU: a message, announcing finished
 /// ones, or a status report.
-async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
+pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
