@@ -2035,7 +2035,7 @@ impl Life {
 }
 
 /// A position report as Location1 publishes it, if it is a fix.
-fn bus_fix(r: &location::Report) -> Option<bus::Fix> {
+pub(crate) fn bus_fix(r: &location::Report) -> Option<bus::Fix> {
     if !r.is_fix() {
         return None;
     }

@@ -355,7 +355,7 @@ last.
 | Calls | works | 2026-12-06, linux-perpetua#92, user | Outgoing and incoming over VoLTE on Verizon, DTMF, hold and resume; their audio is the Call audio row |
 | Call audio | works | 2026-12-06, linux-perpetua#91 and its speaker feedback series, user | The AoC carries the call with stock's speech processing and tunings: earpiece and loudspeaker, no echo on either (the amplifiers' feedback reaches its echo canceller), the volume keys step its 7 levels. Bluetooth and wired headsets not done |
 | VoLTE | works | 2026-12-06, linux-perpetua#92, user | The modem's IMS stack registers on Verizon about a second after its PDN, and carries the calls; APN "ims" for any SIM unless dmail's carriers.toml says otherwise |
-| GNSS | not started | | |
+| GNSS | works | 2026-12-07, linux-perpetua#95 (BCM47765 driver), user | The Broadcom BCM47765 through dmail `Location1`, not the modem: dmail boots it (2.4 s) and runs its on-chip engine. By a window, cold start: first fix in 142 s at ±36 m, ±13 m a few seconds later, 5 satellites used of 9 heard (GPS L1 and L5, GLONASS), a fix every second. Every start is a cold start (no assistance, no saved state). GeoClue, Android apps and outdoors not tried |
 | NFC | not started | | |
 | Camera | not started | | |
 | Video decode | not started | | |

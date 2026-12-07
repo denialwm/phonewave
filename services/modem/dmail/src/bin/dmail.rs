@@ -54,6 +54,11 @@ fn run() -> Result<(), String> {
             .await
             .map_err(|e| format!("D-Bus: {e}"))?;
         eprintln!("dmail: on the system bus");
+        // A GNSS receiver of its own takes the location commands.
+        let commands = match dmail::bcm::find() {
+            Some(path) => dmail::bcm::serve(&ex, path, &bus, &nmea, commands),
+            None => commands,
+        };
         Daemon {
             ex: &ex,
             bus,

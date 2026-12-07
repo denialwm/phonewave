@@ -2,7 +2,7 @@
 //! anything that needs the modem goes to the core as a `Command`. Messages
 //! are read from the store directly.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -811,7 +811,8 @@ fn sender(header: &Header<'_>) -> Result<String, Error> {
 #[interface(name = "org.dmail.Location1")]
 impl Location {
     /// off: nobody asks; searching: no fix yet; fixed: Position is current;
-    /// unavailable: the modem has no GNSS engine, or failed.
+    /// unavailable: the modem has no GNSS engine or failed, or the GNSS
+    /// receiver's firmware is missing.
     #[zbus(property)]
     fn state(&self) -> String {
         self.props.state.clone()
@@ -946,6 +947,8 @@ pub struct Bus {
     modem: Rc<RefCell<ModemProps>>,
     data: Rc<RefCell<DataProps>>,
     location: Rc<RefCell<LocationProps>>,
+    /// A GNSS receiver of its own publishes Location1, not the modem.
+    chip_location: Rc<Cell<bool>>,
 }
 
 impl Bus {
@@ -1017,6 +1020,7 @@ impl Bus {
             modem: Rc::new(RefCell::new(modem)),
             data: Rc::new(RefCell::new(data)),
             location: Rc::new(RefCell::new(location)),
+            chip_location: Rc::default(),
         })
     }
 
@@ -1079,8 +1083,25 @@ impl Bus {
         self.send(Out::CallLogged(id));
     }
 
-    /// Changes the Location1 properties, announcing the ones that changed.
+    /// Changes the Location1 properties, announcing the ones that changed;
+    /// nothing once a GNSS receiver of its own took them over.
     pub fn update_location(&self, change: impl FnOnce(&mut LocationProps)) {
+        if !self.chip_location.get() {
+            self.set_location(change);
+        }
+    }
+
+    /// From now on Location1 is the GNSS receiver's (`bcm`), which changes
+    /// it with `update_chip_location`.
+    pub fn take_location(&self) {
+        self.chip_location.set(true);
+    }
+
+    pub fn update_chip_location(&self, change: impl FnOnce(&mut LocationProps)) {
+        self.set_location(change);
+    }
+
+    fn set_location(&self, change: impl FnOnce(&mut LocationProps)) {
         let mut location = self.location.borrow_mut();
         let old = location.clone();
         change(&mut location);

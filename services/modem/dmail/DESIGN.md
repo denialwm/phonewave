@@ -354,7 +354,9 @@ later.
 ## Location
 
 The GNSS engine is in the modem: QMI LOC, service 16, beside the services
-above. dmail uses it when the modem lists it and works without it.
+above. dmail uses it when the modem lists it and works without it. A phone
+with a GNSS receiver of its own, the Pixel 6, has its location from that
+instead (Broadcom receiver, below).
 
 - The engine stays locked (lock `all`) while nobody wants location, as stock
   Android keeps it with location off. `Location1.Start` from the first client
@@ -424,6 +426,52 @@ coarse steps, so it reports 1 m where Location1 says about 10 m. GeoClue
 serves no app until an agent of the app's user approves it: Denial's is in
 denial-portal.
 
+### Broadcom receiver (Pixel 6)
+
+The Pixel 6's GNSS receiver is a Broadcom BCM47765 on SPI, beside the
+modem. linux-perpetua's driver gives it as a GNSS device of type `BRCM`
+(`/dev/gnssN`), powered while the device is open and in standby once it
+closes; dmail's `bcm` module drives it. Where such a device exists, it
+takes all location commands, `Location1` and the NMEA socket are its alone,
+and the modem's lives leave them be.
+
+- Firmware: Broadcom's `SensorHub.patch` and the ESW patch
+  `gll-patch-4776_A0.bin`, under `brcm/bcm4776/` in the running release's
+  firmware (the Pixel 6's boot image tail) or in `/usr/lib/firmware`. Both
+  come from the phone's own stock vendor image; dmail ships neither.
+  Without them `Location1` is `unavailable`.
+- The receiver's own engine computes the fixes ("micro-nav"); there is no
+  host engine and no assistance data. dmail boots it on every start: the
+  SensorHub patch as memory writes, then the ESW patch through the
+  receiver's ROM loader (skipped when its byte sums show the receiver kept
+  it), then the session, given the time when the clock is synchronized.
+  A flush every second returns one position report (MeIf 0x8101).
+- The session runs while anyone wants location and 10 s after the last
+  client leaves, so a client that comes back at once skips the cold start.
+  A start that fails is tried again after 2 s, doubling up to a minute; a
+  receiver silent for 15 s is started anew.
+- Accuracy is the receiver's own horizontal error estimate, which states
+  no confidence; Location1 gives it as the 68% radius. There are no
+  vertical, speed or heading accuracies, and no ephemeris or almanac flags.
+- Satellites: one entry per signal, the receiver's first band (GPS and
+  QZSS L1 C/A, Galileo E1, BeiDou B1I, GLONASS G1, SBAS L1, NavIC L5) or
+  its second (L5, E5a, B2a). GLONASS entries have no carrier frequency: the
+  report does not give their channel.
+- The layers, outside in: SSI frames (`b0 00 … b0 01`, escaped, CRC-8 0x4d
+  nibble-swapped), with a counter on reliable ones that the receiver acks;
+  TLVs in their payload; and MeIf messages (`c0 c1 … c0 c4`) in the stream
+  TLVs 0x1e and 0x1f carry. The receiver drops what comes during a state
+  change and then resets the link, so dmail waits for each state report
+  and leaves 5 ms between session messages, as stock `gpsd` does.
+- Writes to `/dev/gnssN` are synchronous: the driver holds the write until
+  the receiver's ring has room, up to a second without progress, and dmail
+  runs on one thread. A stalled receiver can therefore hold calls and SMS
+  for up to a second per write before the write fails. That is accepted
+  for now; moving the writes off dmail's thread would end it.
+- The facts come from the pixel6-mainline-nura port's `bcm4776-gnssd` and
+  its README (GPL; facts only, no code from it), which found them in
+  captures and in stock `lhd` and `gpsd`.
+
 ## SIT (Samsung Shannon)
 
 The Pixel 6 (`oriole`) has a Samsung Shannon 5123 modem on PCIe. Its kernel
@@ -436,8 +484,8 @@ Done: SIM, carrier config, radio, registration, network type, signal,
 operator, mobile data, IMS registration and SMS (over IMS checked on the
 Pixel 6, Verizon; the CS path untested: Verizon has no CS SMS). Next: calls,
 which until then answer "not supported".
-`Location1` stays `unavailable`: the Pixel 6's GNSS receiver is a separate
-chip, not the modem.
+Location comes from the Pixel 6's own GNSS receiver, not the modem
+(Location, Broadcom receiver).
 
 Message layouts are written by hand in `sit/msg.rs`. The ids and offsets are
 facts from the stock RIL's SIT library, each named after its builder or
@@ -647,7 +695,7 @@ Changes go out as PropertiesChanged.
 | | `DeleteLoggedCall(t id)` | `CallLogDeleted` follows |
 | | signal `CallLogged(t id)` | a call that ended went into the log |
 | | signal `CallLogDeleted(t id)` | |
-| `org.dmail.Location1` | `State` | `s`: off (nobody asks), searching, fixed, unavailable (no GNSS engine, or the modem failed) |
+| `org.dmail.Location1` | `State` | `s`: off (nobody asks), searching, fixed, unavailable (no GNSS engine, the modem failed, or the receiver's firmware is missing) |
 | | `Position` | `(ddddddx)`: latitude, longitude (degrees), accuracy (m, radius of 68%), altitude above the WGS 84 ellipsoid (m), speed (m/s), heading (degrees from true north), fix time (Unix ms). NaN for what the fix lacks; all NaN and 0 before the first fix of a session |
 | | `Accuracies` | `(ddd)`: vertical (m), speed (m/s) and heading (degrees) accuracy of `Position`, one standard deviation; NaN for what the fix lacks. Announced just before `Position` changes |
 | | `Satellites` | `a(sqsddddbbbb)`: every signal the engine lists, one entry per satellite and band: constellation (`gps`, `glonass`, `galileo`, `beidou`, `qzss`, `sbas`, `navic`), number within it, band (`L1 C/A`, `L5`, `G1`, `E1`, `E5a`, `B1I`, `B1C`, `B2a` …, empty if unknown), carrier frequency (Hz), C/N0 (dB-Hz, NaN while not heard), elevation, azimuth (degrees), tracked, used in the last fix, has ephemeris, has almanac |
