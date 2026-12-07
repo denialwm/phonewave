@@ -37,7 +37,7 @@ if [ -n "$missing" ]; then
 	say "$partition$slot lacks$missing. Flash stock firmware $release for this phone."
 	exit 1
 fi
-if (cd "$where" && sha256sum -c -s "$dir/stock-firmware.sha256"); then
+if (cd "$where" && sha256sum -c "$dir/stock-firmware.sha256" >/dev/null 2>&1); then
 	say "$partition$slot holds stock firmware $release."
 else
 	say "$partition$slot holds stock firmware other than $release, the one tested; continuing."
