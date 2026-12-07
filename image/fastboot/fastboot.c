@@ -40,9 +40,13 @@ static const unsigned char font[256 * 64] = {
 #include "font.inc"
 };
 
-/* A package arrives whole: the client splits only what is larger. */
+/* A package arrives whole: the client splits only what is larger.
+ * Disk writes use 1 MiB chunks; USB FunctionFS reads stay at 32 KiB so
+ * controllers with 16-bit or 20-bit GPD length fields (such as MediaTek mtu3)
+ * never mask the transfer length to zero. */
 #define MAX_DOWNLOAD (1u << 30)
 #define CHUNK (1u << 20)
+#define USB_CHUNK (32u << 10)
 
 static const char *const partitions[] = { "denial", "userdata" };
 static const char *const slotted[] = { "boot", "init_boot" };
@@ -202,7 +206,8 @@ static void find_slot(void)
 }
 
 /* The partition a name writes: denial and userdata as they are, boot and
- * init_boot on this slot, with or without its suffix. */
+ * init_boot on this slot, with or without its suffix (or unsuffixed on a
+ * non-A/B phone whose bootloader sets no slot_suffix). */
 static int resolve(const char *name, char *part, size_t len)
 {
 	char suffixed[64];
@@ -210,10 +215,14 @@ static int resolve(const char *name, char *part, size_t len)
 	for (unsigned i = 0; i < sizeof partitions / sizeof *partitions; i++)
 		if (!strcmp(name, partitions[i]))
 			return snprintf(part, len, "%s", name), 0;
-	for (unsigned i = 0; slot[0] && i < sizeof slotted / sizeof *slotted; i++) {
-		snprintf(suffixed, sizeof suffixed, "%s%s", slotted[i], slot);
-		if (!strcmp(name, slotted[i]) || !strcmp(name, suffixed))
-			return snprintf(part, len, "%s", suffixed), 0;
+	for (unsigned i = 0; i < sizeof slotted / sizeof *slotted; i++) {
+		if (slot[0]) {
+			snprintf(suffixed, sizeof suffixed, "%s%s", slotted[i], slot);
+			if (!strcmp(name, slotted[i]) || !strcmp(name, suffixed))
+				return snprintf(part, len, "%s", suffixed), 0;
+		} else if (!strcmp(name, slotted[i])) {
+			return snprintf(part, len, "%s", slotted[i]), 0;
+		}
 	}
 	return -1;
 }
@@ -604,7 +613,7 @@ static void serve(void)
 			status("Receiving %lu MiB", want >> 20);
 			have = 0;
 			while (have < want) {
-				ssize_t r = read(out, buf + have, want - have > CHUNK ? CHUNK : want - have);
+				ssize_t r = read(out, buf + have, want - have > USB_CHUNK ? USB_CHUNK : want - have);
 				if (r <= 0)
 					break;
 				have += r;

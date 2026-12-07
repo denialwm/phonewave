@@ -13,7 +13,8 @@ pub const CARD_STATUS_IND: u16 = 0x32;
 const EVENT_CARD_STATUS: u32 = 1 << 0;
 const CHANGE_PROVISIONING_SESSION: u16 = 0x38;
 /// The GSM/UMTS provisioning sessions: the primary one is subscription 1,
-/// the one NAS, WMS and WDS clients use unless bound to another.
+/// the one NAS and WMS clients use unless bound to another. WDS clients
+/// must name it on a modem with two SIMs (`data::bind_subscription`).
 pub const SESSION_PRIMARY_GW: u8 = 0;
 pub const SESSION_SECONDARY_GW: u8 = 2;
 const PIN1: u8 = 1;

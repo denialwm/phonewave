@@ -30,15 +30,21 @@ trap 'rm -rf $T' EXIT
 mkdir $T/device
 cp -a $HERE/tail/. $T/device/
 # The GPU microcode, the board's zap shader and speaker tuning (Android's
-# vendor holds them, where no early mount reaches), the audio topology,
-# Bluetooth patch and NVM, Wi-Fi firmware and board data, and the fingerprint
-# sensor's signed app, laid out as the tail's firmware/. The ADSP, CDSP, modem
-# and IPA firmware come from the phone's own modem partition
-# (tail/stock-firmware.conf).
+# vendor holds them, where no early mount reaches), Bluetooth patch and NVM,
+# Wi-Fi firmware and board data, and the fingerprint sensor's signed app, laid
+# out as the tail's firmware/. The ADSP, CDSP, modem and IPA firmware come
+# from the phone's own modem partition (tail/stock-firmware.conf).
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir $T/device/firmware
-(cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/Nubia-NX809J-tplg.bin qcom/kaanapali/nubia/nx809j-vendor \
+(cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/nubia/nx809j-vendor \
 	ath12k qca goodix -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+# The audio topology, built from ../audio/topology/Nubia-NX809J.m4 (the vault's
+# copy is the shipped one, without the external display). alsatplg reports the
+# DAI widgets the kernel adds as undefined.
+TP=$HERE/../audio/topology
+m4 -I $TP $TP/Nubia-NX809J.m4 > $T/Nubia-NX809J.conf
+mkdir -p $T/device/firmware/qcom/kaanapali
+alsatplg -c $T/Nubia-NX809J.conf -o $T/device/firmware/qcom/kaanapali/Nubia-NX809J-tplg.bin 2>/dev/null
 # The voice call profile, made from the stock ACDB as audio/voice.toml says;
 # the card reads it when it probes, beside the topology.
 python3 ${HERE:h:h:h}/services/audio/voicegen/voiceprofile.py $HERE/../audio/voice.toml \

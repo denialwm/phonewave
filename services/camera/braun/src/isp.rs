@@ -7,7 +7,9 @@
 //! temperature the matrix is chosen by. Lens shading is undone first, by
 //! the stock tuning's gain maps.
 
-use crate::camera::{Camera, Colour, SHADING_COLUMNS, SHADING_NODES, SHADING_ROWS, place, turned};
+use crate::camera::{
+    Camera, Colour, Pipeline, SHADING_COLUMNS, SHADING_NODES, SHADING_ROWS, place, turned,
+};
 
 /// Linear luminance auto exposure aims the mean at.
 const TARGET_MEAN: f32 = 0.18;
@@ -19,8 +21,8 @@ const HIGHLIGHT: f32 = 0.9;
 const AE_STEP: f32 = 1.6;
 const AE_DEAD_BAND: f32 = 1.08;
 /// White balance zones.
-const ZONES_X: usize = 16;
-const ZONES_Y: usize = 12;
+pub const ZONES_X: usize = 16;
+pub const ZONES_Y: usize = 12;
 /// A zone is grey when its colour is this close to the locus.
 const LOCUS_BAND: f32 = 0.06;
 /// A zone this dark (0 to 1, after black) says nothing about colour.
@@ -33,7 +35,7 @@ const KEEP_WARM: f32 = 0.4;
 /// White balance follows its estimate this much each frame, in log space.
 const AWB_SPEED: f32 = 0.25;
 /// Raw codes below clipping over which a cell goes to white.
-const CLIP_RAMP: f32 = 120.0;
+pub const CLIP_RAMP: f32 = 120.0;
 /// A clipping cell is a light source, and goes to white, as its colour
 /// nears grey: its weakest channel over its strongest, from the first to
 /// the second. A saturated colour that clips (a lit blue wall) keeps it.
@@ -46,7 +48,7 @@ const NEUTRAL_TO: f32 = 0.4;
 /// the stock tuning dims it in low light to 0.6 and then 0.2.
 const SHADING_DIM: f32 = 0.4;
 /// The preview is at most about this wide, in source cells.
-const PREVIEW_CELLS: usize = 1024;
+pub const PREVIEW_CELLS: usize = 1024;
 /// The most digital gain auto exposure adds once time and analogue gain
 /// are spent: a dark scene is brightened as the RedMagic brightens it.
 const MAX_DIGITAL: f32 = 8.0;
@@ -232,7 +234,8 @@ pub struct Preview {
 /// sensor's clipping (from a photo's short exposures, or a light source)
 /// reaches white. Then sRGB encoding.
 pub struct Tone {
-    /// sRGB code by the square root of scene light over `TONE_RANGE`.
+    /// sRGB code by IEEE-754 float bits above `TONE_BIT_BASE` (128 steps per
+    /// octave from 2^-13 to `TONE_RANGE`, 0 below 2^-13).
     lut: Vec<u8>,
 }
 
@@ -257,7 +260,10 @@ const TONE_POINTS: [(f32, f32); 14] = [
 ];
 /// Scene light shown as white.
 pub const TONE_RANGE: f32 = 4.0;
-const TONE_STEPS: usize = 4096;
+/// 2^-13 in IEEE-754 f32 bits: below this, `srgb(tone_curve(v)) * 255 < 0.02`.
+const TONE_BIT_BASE: u32 = 0x3900_0000;
+const TONE_BIT_SHIFT: u32 = 16;
+const TONE_LUT_LEN: usize = ((0x4080_0000u32 - TONE_BIT_BASE) >> TONE_BIT_SHIFT) as usize + 1;
 
 impl Default for Tone {
     fn default() -> Self {
@@ -267,21 +273,34 @@ impl Default for Tone {
 
 impl Tone {
     pub fn new() -> Self {
-        let last = (TONE_STEPS - 1) as f32;
-        let lut = (0..TONE_STEPS)
-            .map(|step| {
-                (srgb(tone_curve((step as f32 / last).powi(2) * TONE_RANGE)) * 255.0 + 0.5) as u8
-            })
-            .collect();
+        let mut lut = Vec::with_capacity(TONE_LUT_LEN);
+        lut.push(0);
+        for index in 1..TONE_LUT_LEN {
+            let bits = TONE_BIT_BASE + ((index as u32) << TONE_BIT_SHIFT);
+            let light = f32::from_bits(bits).min(TONE_RANGE);
+            lut.push((srgb(tone_curve(light)) * 255.0 + 0.5) as u8);
+        }
         Self { lut }
     }
 
     /// The display colour of scene-linear `rgb`, sRGB encoded.
+    #[inline]
     pub fn display(&self, rgb: [f32; 3]) -> [u8; 3] {
-        let last = (TONE_STEPS - 1) as f32;
+        let last = self.lut.len() - 1;
         rgb.map(|value| {
-            self.lut[((value / TONE_RANGE).clamp(0.0, 1.0).sqrt() * last + 0.5) as usize]
+            if value.is_nan() || value <= 0.0 {
+                return 0;
+            }
+            let clamped = value.min(TONE_RANGE);
+            let bits = clamped.to_bits();
+            let index = (bits.saturating_sub(TONE_BIT_BASE) >> TONE_BIT_SHIFT) as usize;
+            self.lut[index.min(last)]
         })
+    }
+
+    /// Raw sRGB tone LUT entries for GPU upload.
+    pub fn lut(&self) -> &[u8] {
+        &self.lut
     }
 }
 
@@ -378,14 +397,7 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
-/// The 10-bit sample at `x` of a packed RAW10 row.
-fn sample(row: &[u8], x: usize) -> f32 {
-    let group = x / 4 * 5;
-    let low = (row[group + 4] >> (2 * (x % 4))) & 3;
-    ((row[group + x % 4] as u32) << 2 | low as u32) as f32
-}
-
-/// Renders frame `data` (RAW10, `stride` bytes a row) of `sensor` to an
+/// Renders frame `data` (`stride` bytes a row) of `camera` to an
 /// upright preview with `rendering` and `digital` gain, and gathers its
 /// statistics. `zoom` crops the middle of the frame: the preview and the
 /// statistics see only what the photo will.
@@ -407,84 +419,300 @@ pub fn preview(
     let width = seen_x / step;
     let height = seen_y / step;
     let (out_width, out_height) = turned(width, height, camera.rotation);
-    let mut bgra = vec![255u8; out_width * out_height * 4];
     let cell = camera.bayer.cell();
     let black = camera.black;
     let scale = 1.0 / (1023.0 - black);
+    let hist_scale = scale * 255.0;
     let clip = camera.clip;
     let knee = clip - CLIP_RAMP;
+    let inv_clip_ramp = 1.0 / CLIP_RAMP;
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
+    let has_shading = !camera.colour.shading.is_empty();
+    let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+    let zone_of_x: Vec<usize> = (0..width).map(|x| x * ZONES_X / width).collect();
+
+    // When lens shading is flat (untuned), precompute black subtraction,
+    // scaling, white balance, and digital-gain lift for every 10-bit code so
+    // the inner pixel loop does zero float divisions.
+    let mut lut_r = [0f32; 1024];
+    let mut lut_g = [0f32; 2047];
+    let mut lut_b = [0f32; 1024];
+    let mut hist_bin = [0u8; 1024];
+    for code in 0..1024usize {
+        let norm = ((code as f32 - black).max(0.0)) * scale;
+        lut_r[code] = lift(norm * wr, digital);
+        lut_b[code] = lift(norm * wb, digital);
+        hist_bin[code] = ((code as f32 - black).max(0.0) * hist_scale).min(255.0) as u8;
+    }
+    for (sum, slot) in lut_g.iter_mut().enumerate() {
+        let norm = ((sum as f32 * 0.5 - black).max(0.0)) * scale;
+        *slot = lift(norm * wg, digital);
+    }
+
+    // Dynamic work-stealing over output-row strips so big.LITTLE CPUs never
+    // stall waiting on a slow core holding a large static slice.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, 4)
+        .min(out_height.max(1));
+    let strip_rows = (out_height / 12).clamp(32, 96);
+    let mut bgra = vec![255u8; out_width * out_height * 4];
+    let queue = std::sync::Mutex::new(bgra.chunks_mut(strip_rows * out_width * 4).enumerate());
+    let black_u16 = black.round().clamp(0.0, 1023.0) as u16;
+    let partials: Vec<_> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let queue = &queue;
+            let zone_of_x = &zone_of_x;
+            let lut_r = &lut_r;
+            let lut_g = &lut_g;
+            let lut_b = &lut_b;
+            let hist_bin = &hist_bin;
+            handles.push(scope.spawn(move || {
+                const TILE: usize = 8;
+                let mut zones = vec![[0f64; 3]; ZONES_X * ZONES_Y];
+                let mut counts = vec![0u32; ZONES_X * ZONES_Y];
+                let mut histogram = [0u32; 256];
+                let mut luminance = 0f64;
+                let mut shader = has_shading.then(|| Shader::new(cells_x));
+                let rotated_90_270 = camera.rotation % 180 == 90;
+                let mut tile: Vec<[u8; 4]> = Vec::new();
+                let clip_u16 = clip as u16;
+                let knee_u16 = knee as u16;
+
+                loop {
+                    let Some((strip, out_chunk)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let oy_start = strip * strip_rows;
+                    let oy_end = (oy_start + strip_rows).min(out_height);
+                    let (x_start, x_end, y_start, y_end) = match camera.rotation {
+                        90 => (oy_start, oy_end, 0, height),
+                        180 => (0, width, height - oy_end, height - oy_start),
+                        270 => (width - oy_end, width - oy_start, 0, height),
+                        _ => (0, width, oy_start, oy_end),
+                    };
+                    let band_w = x_end - x_start;
+                    if rotated_90_270 {
+                        tile.resize(TILE * band_w, [0; 4]);
+                    }
+                    let mut y0 = y_start;
+                    while y0 < y_end {
+                        let y1 = (y0 + TILE).min(y_end);
+                        let tile_h = y1 - y0;
+                        for y in y0..y1 {
+                            let cell_y = first_y + y * step;
+                            if let Some(shader) = &mut shader {
+                                shader.row(&rendering.shading, cell_y, cells_y);
+                            }
+                            let top = cell_y * 2;
+                            let rows = [
+                                &data[top * stride..][..stride],
+                                &data[(top + 1) * stride..][..stride],
+                            ];
+                            let zone_row = y * ZONES_Y / height * ZONES_X;
+                            let mut row_zones = [[0f32; 3]; ZONES_X];
+                            let mut row_zones_u32 = [[0u32; 3]; ZONES_X];
+                            let mut row_counts = [0u32; ZONES_X];
+                            let tile_row = if rotated_90_270 {
+                                &mut tile[(y - y0) * band_w..][..band_w]
+                            } else {
+                                &mut [][..]
+                            };
+                            for x in x_start..x_end {
+                                let cell_x = first_x + x * step;
+                                let left = cell_x * 2;
+                                let raw: [u16; 4] = if is_mtk {
+                                    let s = |(dx, dy): (usize, usize)| {
+                                        let off = (left + dx) * 2;
+                                        let row = rows[dy];
+                                        (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
+                                            .min(1023)
+                                    };
+                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
+                                } else {
+                                    let s = |(dx, dy): (usize, usize)| {
+                                        let px = left + dx;
+                                        let row = rows[dy];
+                                        let group = (px >> 2) * 5;
+                                        let sub = px & 3;
+                                        let low = (row[group + 4] >> (sub * 2)) & 3;
+                                        ((row[group + sub] as u16) << 2) | low as u16
+                                    };
+                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
+                                };
+                                let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
+                                let mut rgb = if let Some(shader) = &shader {
+                                    let [sr, sg, sb] = shader.at(cell_x);
+                                    let r = (raw[0] as f32 - black).max(0.0) * scale * sr;
+                                    let g = (((raw[1] + raw[2]) as f32) * 0.5 - black).max(0.0)
+                                        * scale
+                                        * sg;
+                                    let b = (raw[3] as f32 - black).max(0.0) * scale * sb;
+                                    if brightest < clip_u16 {
+                                        let zone = zone_of_x[x];
+                                        row_zones[zone][0] += r;
+                                        row_zones[zone][1] += g;
+                                        row_zones[zone][2] += b;
+                                        row_counts[zone] += 1;
+                                    }
+                                    [
+                                        lift(r * wr, digital),
+                                        lift(g * wg, digital),
+                                        lift(b * wb, digital),
+                                    ]
+                                } else {
+                                    let g_sum = raw[1] + raw[2];
+                                    if brightest < clip_u16 {
+                                        let zone = zone_of_x[x];
+                                        row_zones_u32[zone][0] +=
+                                            raw[0].saturating_sub(black_u16) as u32;
+                                        row_zones_u32[zone][1] +=
+                                            g_sum.saturating_sub(black_u16 * 2) as u32;
+                                        row_zones_u32[zone][2] +=
+                                            raw[3].saturating_sub(black_u16) as u32;
+                                        row_counts[zone] += 1;
+                                    }
+                                    [
+                                        lut_r[raw[0] as usize],
+                                        lut_g[g_sum as usize],
+                                        lut_b[raw[3] as usize],
+                                    ]
+                                };
+                                luminance +=
+                                    (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
+                                if brightest > knee_u16 {
+                                    let clipping =
+                                        ((brightest as f32 - knee) * inv_clip_ramp).min(1.0);
+                                    let clipped = [
+                                        raw[0] >= knee_u16,
+                                        raw[1] >= knee_u16 || raw[2] >= knee_u16,
+                                        raw[3] >= knee_u16,
+                                    ];
+                                    rgb = clipped_light(rgb, clipped, clipping);
+                                }
+                                let [r, g, b] = rgb;
+                                histogram[hist_bin[brightest as usize] as usize] += 1;
+                                let [red, green, blue] = tone.display([
+                                    m[0] * r + m[1] * g + m[2] * b,
+                                    m[3] * r + m[4] * g + m[5] * b,
+                                    m[6] * r + m[7] * g + m[8] * b,
+                                ]);
+                                if rotated_90_270 {
+                                    tile_row[x - x_start] = [blue, green, red, 255];
+                                } else {
+                                    let (ox, oy) =
+                                        place(x, y, width, height, camera.rotation, camera.mirror);
+                                    let at = ((oy - oy_start) * out_width + ox) * 4;
+                                    out_chunk[at] = blue;
+                                    out_chunk[at + 1] = green;
+                                    out_chunk[at + 2] = red;
+                                }
+                            }
+                            if has_shading {
+                                for zone in 0..ZONES_X {
+                                    for channel in 0..3 {
+                                        zones[zone_row + zone][channel] +=
+                                            row_zones[zone][channel] as f64;
+                                    }
+                                    counts[zone_row + zone] += row_counts[zone];
+                                }
+                            } else {
+                                let s = scale as f64;
+                                for zone in 0..ZONES_X {
+                                    if row_counts[zone] != 0 {
+                                        zones[zone_row + zone][0] +=
+                                            row_zones_u32[zone][0] as f64 * s;
+                                        zones[zone_row + zone][1] +=
+                                            row_zones_u32[zone][1] as f64 * (0.5 * s);
+                                        zones[zone_row + zone][2] +=
+                                            row_zones_u32[zone][2] as f64 * s;
+                                        counts[zone_row + zone] += row_counts[zone];
+                                    }
+                                }
+                            }
+                        }
+                        if rotated_90_270 {
+                            let reverse_ox = (camera.rotation == 90) ^ camera.mirror;
+                            for lx in 0..band_w {
+                                let x = x_start + lx;
+                                let oy = if camera.rotation == 90 {
+                                    x
+                                } else {
+                                    width - 1 - x
+                                };
+                                let row_base = (oy - oy_start) * out_width * 4;
+                                if reverse_ox {
+                                    let ox_start = height - y1;
+                                    let dst_base = row_base + ox_start * 4;
+                                    for ty in 0..tile_h {
+                                        let px = tile[(tile_h - 1 - ty) * band_w + lx];
+                                        out_chunk[dst_base + ty * 4..dst_base + ty * 4 + 4]
+                                            .copy_from_slice(&px);
+                                    }
+                                } else {
+                                    let dst_base = row_base + y0 * 4;
+                                    for ty in 0..tile_h {
+                                        let px = tile[ty * band_w + lx];
+                                        out_chunk[dst_base + ty * 4..dst_base + ty * 4 + 4]
+                                            .copy_from_slice(&px);
+                                    }
+                                }
+                            }
+                        }
+                        y0 = y1;
+                    }
+                }
+                (zones, counts, histogram, luminance)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("preview worker panicked"))
+            .collect()
+    });
+
     let mut zones = vec![[0f64; 3]; ZONES_X * ZONES_Y];
     let mut counts = vec![0u32; ZONES_X * ZONES_Y];
     let mut histogram = [0u32; 256];
     let mut luminance = 0f64;
-    let mut shader = Shader::new(cells_x);
-    for y in 0..height {
-        let cell_y = first_y + y * step;
-        shader.row(&rendering.shading, cell_y, cells_y);
-        let top = cell_y * 2;
-        let rows = [
-            &data[top * stride..][..stride],
-            &data[(top + 1) * stride..][..stride],
-        ];
-        let zone_row = y * ZONES_Y / height * ZONES_X;
-        let mut row_zones = [[0f32; 3]; ZONES_X];
-        let mut row_counts = [0u32; ZONES_X];
-        for x in 0..width {
-            let cell_x = first_x + x * step;
-            let left = cell_x * 2;
-            let sample = |(dx, dy): (usize, usize)| sample(rows[dy], left + dx);
-            let raw = [
-                sample(cell[0]),
-                sample(cell[1]),
-                sample(cell[2]),
-                sample(cell[3]),
-            ];
-            let brightest = raw.iter().fold(0f32, |a, &b| a.max(b));
-            let [sr, sg, sb] = shader.at(cell_x);
-            let r = (raw[0] - black).max(0.0) * scale * sr;
-            let g = ((raw[1] + raw[2]) * 0.5 - black).max(0.0) * scale * sg;
-            let b = (raw[3] - black).max(0.0) * scale * sb;
-            if brightest < clip {
-                let zone = x * ZONES_X / width;
-                row_zones[zone][0] += r;
-                row_zones[zone][1] += g;
-                row_zones[zone][2] += b;
-                row_counts[zone] += 1;
-            }
-            let mut rgb = [r * wr, g * wg, b * wb].map(|value| lift(value, digital));
-            luminance += (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
-            let clipping = ((brightest - knee) / CLIP_RAMP).clamp(0.0, 1.0);
-            if clipping > 0.0 {
-                let clipped = [
-                    raw[0] >= knee,
-                    raw[1] >= knee || raw[2] >= knee,
-                    raw[3] >= knee,
-                ];
-                rgb = clipped_light(rgb, clipped, clipping);
-            }
-            let [r, g, b] = rgb;
-            histogram[((brightest - black).max(0.0) * scale * 255.0).min(255.0) as usize] += 1;
-            let (ox, oy) = place(x, y, width, height, camera.rotation, camera.mirror);
-            let at = (oy * out_width + ox) * 4;
-            let [red, green, blue] = tone.display([
-                m[0] * r + m[1] * g + m[2] * b,
-                m[3] * r + m[4] * g + m[5] * b,
-                m[6] * r + m[7] * g + m[8] * b,
-            ]);
-            bgra[at] = blue;
-            bgra[at + 1] = green;
-            bgra[at + 2] = red;
-        }
-        for zone in 0..ZONES_X {
+    for (p_zones, p_counts, p_hist, p_luma) in partials {
+        for (dst, src) in zones.iter_mut().zip(p_zones) {
             for channel in 0..3 {
-                zones[zone_row + zone][channel] += row_zones[zone][channel] as f64;
+                dst[channel] += src[channel];
             }
-            counts[zone_row + zone] += row_counts[zone];
         }
+        for (dst, src) in counts.iter_mut().zip(p_counts) {
+            *dst += src;
+        }
+        for (dst, src) in histogram.iter_mut().zip(p_hist) {
+            *dst += src;
+        }
+        luminance += p_luma;
     }
+
     let cells = (width * height) as u32;
+    let stats = stats_from_raw(&histogram, zones, counts, luminance, cells);
+    (
+        Preview {
+            width: out_width,
+            height: out_height,
+            bgra,
+        },
+        stats,
+    )
+}
+
+/// Builds `Stats` from gathered highlight histogram, zone colour sums/counts,
+/// and total linear luminance over `cells` sampled Bayer cells.
+pub fn stats_from_raw(
+    histogram: &[u32; 256],
+    zones: Vec<[f64; 3]>,
+    counts: Vec<u32>,
+    luminance: f64,
+    cells: u32,
+) -> Stats {
     let mut seen = 0;
     let mut high = 1.0;
     for (bin, count) in histogram.iter().enumerate() {
@@ -494,20 +722,12 @@ pub fn preview(
             break;
         }
     }
-    let stats = Stats {
-        mean: (luminance / cells as f64) as f32,
+    Stats {
+        mean: (luminance / cells.max(1) as f64) as f32,
         high,
         zones,
         counts,
-    };
-    (
-        Preview {
-            width: out_width,
-            height: out_height,
-            bgra,
-        },
-        stats,
-    )
+    }
 }
 
 /// The most bytes a preview of `camera` takes, at any zoom: it is at most
@@ -598,11 +818,14 @@ pub fn balance(stats: &Stats, rendering: &mut Rendering, colour: &Colour, digita
         }
     }
     let (mut rg, mut bg) = ((sum[0] / sum[1]) as f32, (sum[2] / sum[1]) as f32);
+    if !rg.is_finite() || !bg.is_finite() {
+        return;
+    }
     if colour.locus.is_empty() {
         // No tuning: grey world, shown as measured.
-        let target = [1.0 / rg.max(0.05), 1.0, 1.0 / bg.max(0.05)];
+        let target = [1.0 / rg.clamp(0.05, 20.0), 1.0, 1.0 / bg.clamp(0.05, 20.0)];
         for channel in [0, 2] {
-            let now = rendering.wb[channel].ln();
+            let now = rendering.wb[channel].clamp(0.05, 20.0).ln();
             rendering.wb[channel] = (now + (target[channel].ln() - now) * AWB_SPEED).exp();
         }
         return;
@@ -679,12 +902,16 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
 /// How sharp `preview` is around (`x`, `y`), 0 to 1 across it: the green's
 /// gradient over its mean, so exposure changes do not move it.
 pub fn sharpness(preview: &Preview, x: f32, y: f32) -> f32 {
-    let half = preview.width.min(preview.height) / 8;
-    let cx = (x * preview.width as f32) as usize;
-    let cy = (y * preview.height as f32) as usize;
-    let left = cx.saturating_sub(half).min(preview.width - 2 * half - 1);
-    let top = cy.saturating_sub(half).min(preview.height - 2 * half - 1);
-    let green = |x: usize, y: usize| preview.bgra[(y * preview.width + x) * 4 + 1] as f32;
+    sharpness_slice(&preview.bgra, preview.width, preview.height, x, y)
+}
+
+pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32) -> f32 {
+    let half = width.min(height) / 8;
+    let cx = (x * width as f32) as usize;
+    let cy = (y * height as f32) as usize;
+    let left = cx.saturating_sub(half).min(width - 2 * half - 1);
+    let top = cy.saturating_sub(half).min(height - 2 * half - 1);
+    let green = |x: usize, y: usize| bgra[(y * width + x) * 4 + 1] as f32;
     let (mut gradient, mut sum) = (0f32, 0f32);
     for y in top..top + 2 * half {
         for x in left..left + 2 * half {
@@ -722,6 +949,8 @@ mod tests {
     fn black_stays_and_light_past_clipping_is_near_white() {
         let tone = Tone::new();
         assert_eq!(tone.display([0.0; 3]), [0; 3]);
+        assert_eq!(tone.display([-0.0, f32::NAN, f32::NEG_INFINITY]), [0; 3]);
+        assert_eq!(tone.display([f32::INFINITY; 3]), [255; 3]);
         assert!(
             tone.display([TONE_RANGE; 3])
                 .iter()

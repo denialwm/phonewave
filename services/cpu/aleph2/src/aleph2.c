@@ -133,7 +133,7 @@ static void thread_comm(__u32 pid, char *comm, size_t len)
 	}
 }
 
-static void crit_update(struct aleph2 *skel, u64 now)
+static bool crit_update(struct aleph2 *skel, u64 now)
 {
 	static __u32 keys[4096];
 	static double rate[4096];
@@ -211,6 +211,7 @@ static void crit_update(struct aleph2 *skel, u64 now)
 		else
 			j++;
 	}
+	return n > 0 || crit_tab_n > 0;
 }
 
 static const char help_fmt[] =
@@ -664,6 +665,7 @@ static void monitor(struct aleph2 *skel, bool with_qos)
 	u64 last[A2_NR_STATS] = {}, next_stats = mono_ns() + (u64)stats_secs * 1000000000;
 	u64 next_dbg = mono_ns() + (u64)dbg_secs * 1000000000;
 	u64 next_crit = mono_ns();
+	bool crit_active = true;
 	int qos = -1;
 	s32 budget = A2_WAKE_BUDGET_US;
 
@@ -673,7 +675,7 @@ static void monitor(struct aleph2 *skel, bool with_qos)
 		u64 now = mono_ns();
 		u64 vote = __atomic_load_n(&skel->bss->last_latency_vote, __ATOMIC_RELAXED);
 		s64 remaining = vote ? (s64)(vote + A2_WAKE_HOLD_NS - now) : 0;
-		int timeout = 1000;
+		int timeout = 5000;
 
 		if (with_qos && remaining > 0) {
 			timeout = (remaining + 999999) / 1000000;
@@ -703,11 +705,15 @@ static void monitor(struct aleph2 *skel, bool with_qos)
 			next_stats = now + (u64)stats_secs * 1000000000;
 		}
 		if (crit_n && now >= next_crit) {
-			crit_update(skel, now);
-			next_crit = now + 500000000;
+			crit_active = crit_update(skel, now);
+			next_crit = now + (crit_active ? 500000000ULL : 5000000000ULL);
 		}
-		if (crit_n && timeout > 500)
+		if (crit_n && crit_active && timeout > 500)
 			timeout = 500;
+		if (stats_secs && timeout > 1000)
+			timeout = 1000;
+		if (dbg_secs && timeout > 1000)
+			timeout = 1000;
 		if (dbg_secs && now >= next_dbg) {
 			dump_dbg(skel);
 			next_dbg = now + (u64)dbg_secs * 1000000000;

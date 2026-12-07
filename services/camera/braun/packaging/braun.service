@@ -8,7 +8,9 @@ BusName=org.braun
 ExecStart=/usr/bin/braun
 User=braun
 Group=braun
-SupplementaryGroups=video
+SupplementaryGroups=video render
+CacheDirectory=braun
+Environment=XDG_CACHE_HOME=/var/cache/braun
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5

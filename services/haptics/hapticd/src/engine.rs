@@ -91,6 +91,8 @@ pub struct Engine {
     next_id: u64,
     /// `Config::effects`, for devices that appear later.
     stored: BTreeMap<String, String>,
+    /// `Config::min_duration_ms`, for devices that appear later.
+    min_durations: BTreeMap<String, u32>,
 }
 
 impl Engine {
@@ -101,13 +103,14 @@ impl Engine {
             effects: BTreeMap::new(),
             next_id: 1,
             stored: BTreeMap::new(),
+            min_durations: BTreeMap::new(),
         }
     }
     fn play(
         &mut self,
         owner: String,
         device: String,
-        steps: Vec<Step>,
+        mut steps: Vec<Step>,
         now: Instant,
     ) -> Result<u64, String> {
         validate_pattern(&steps)?;
@@ -116,6 +119,13 @@ impl Engine {
             .devices
             .get_mut(&selected)
             .ok_or("haptic device is unavailable")?;
+        if device.min_duration_ms > 0 {
+            for step in &mut steps {
+                if step.1 > 0.0 && step.0 < device.min_duration_ms {
+                    step.0 = device.min_duration_ms;
+                }
+            }
+        }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or("effect IDs exhausted")?;
         // A new effect replaces the previous effect on this actuator. Never
@@ -238,7 +248,11 @@ impl Engine {
         {
             return;
         }
-        match backend::open_tagged(&found, self.stored.get(&found.id)) {
+        match backend::open_tagged(
+            &found,
+            self.stored.get(&found.id),
+            self.min_durations.get(&found.id).copied().unwrap_or(0),
+        ) {
             Ok(device) => {
                 eprintln!("hapticd: {} added", found.id);
                 self.devices.insert(found.id, device);
@@ -341,6 +355,7 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
     eprintln!("hapticd: {} actuator(s) available", devices.len());
     let mut engine = Engine::new(devices, config.default_device.clone());
     engine.stored = config.effects.clone();
+    engine.min_durations = config.min_duration_ms.clone();
     let worker = thread::Builder::new()
         .name("haptic-output".into())
         .spawn(move || {
@@ -496,6 +511,7 @@ mod tests {
             node: "/dev/input/event9".into(),
             tagged: true,
             effects: crate::parse_effects("click=2@0.5 tick=9").unwrap(),
+            min_duration_ms: 0,
         };
         (
             Engine::new(BTreeMap::from([("builtin".into(), device)]), String::new()),

@@ -297,16 +297,29 @@ pub struct Buffer {
     pub request_fd: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct ExportBuffer {
+    pub kind: u32,
+    pub index: u32,
+    pub plane: u32,
+    pub flags: u32,
+    pub fd: i32,
+    pub reserved: [u32; 11],
+}
+
 pub const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<Format>());
 pub const VIDIOC_REQBUFS: libc::c_ulong = iowr(b'V', 8, size_of::<RequestBuffers>());
 pub const VIDIOC_QUERYBUF: libc::c_ulong = iowr(b'V', 9, size_of::<Buffer>());
 pub const VIDIOC_QBUF: libc::c_ulong = iowr(b'V', 15, size_of::<Buffer>());
+pub const VIDIOC_EXPBUF: libc::c_ulong = iowr(b'V', 16, size_of::<ExportBuffer>());
 pub const VIDIOC_DQBUF: libc::c_ulong = iowr(b'V', 17, size_of::<Buffer>());
 pub const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, size_of::<i32>());
 pub const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, size_of::<i32>());
 
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const MEMORY_MMAP: u32 = 1;
+pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
@@ -315,3 +328,4 @@ const _: () = assert!(size_of::<ExtControls>() == 32);
 const _: () = assert!(size_of::<Format>() == 208);
 const _: () = assert!(size_of::<Buffer>() == 88);
 const _: () = assert!(size_of::<Plane>() == 64);
+const _: () = assert!(size_of::<ExportBuffer>() == 64);

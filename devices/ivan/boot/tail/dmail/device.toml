@@ -1,0 +1,4 @@
+[at]
+port = "/dev/ttyC0"
+interface = "ccmni0"
+modem_sysfs = "/sys/bus/platform/devices/10209000.modem"

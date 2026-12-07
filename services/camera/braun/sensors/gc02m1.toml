@@ -1,0 +1,5 @@
+# GalaxyCore GC02M1. Gain is code / 1024 from 1024 (1x) to 16384 (16x).
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1024 }
+max_gain = 16

@@ -10,11 +10,12 @@ use std::io::Write;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::camera::{self, Camera, Lens};
 use crate::device::Device;
-use crate::isp::{self, Exposure, Preview, Rendering, Tone};
+use crate::gpu::Gpu;
+use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
 
@@ -42,6 +43,26 @@ static WANTED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// The cameras last found.
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
+/// Shared Vulkan compute context, initialized once on first camera open.
+static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
+
+fn gpu() -> Option<Arc<Gpu>> {
+    GPU.get_or_init(|| match Gpu::new() {
+        Ok(gpu) => {
+            eprintln!(
+                "braun: Vulkan compute ready on {} (dmabuf={})",
+                gpu.device_name(),
+                gpu.supports_dmabuf()
+            );
+            Some(gpu)
+        }
+        Err(reason) => {
+            eprintln!("braun: Vulkan compute unavailable ({reason}); using CPU preview");
+            None
+        }
+    })
+    .clone()
+}
 
 /// The cameras there are. They are found once, and again when asked to
 /// `refresh` or when none were: the camera drivers may load after braun.
@@ -215,7 +236,26 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let camera = find(id).ok_or_else(|| format!("no camera {id}"))?;
         let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
-        let mut device = Device::open(camera.clone()).map_err(failed)?;
+        let gpu = gpu();
+        let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
+        let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
+        let mut gpu_session = gpu.as_ref().and_then(|gpu| {
+            match gpu.open_session(
+                &camera,
+                device.stride(),
+                &device.dmabufs(),
+                device.max_frame_bytes(),
+            ) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    eprintln!(
+                        "braun: {}: GPU session failed ({error}); using CPU",
+                        camera.id
+                    );
+                    None
+                }
+            }
+        });
         let mut exposure = Exposure::of(20_000.0, &camera);
         device
             .expose(exposure.lines, exposure.gain)
@@ -286,16 +326,52 @@ impl Session {
                 }
             }
 
-            let frame = device.frame().map_err(failed)?;
-            let (preview, stats) = isp::preview(
-                frame.data,
-                frame.stride,
-                &camera,
-                &rendering,
-                exposure.digital,
-                self.zoom,
-                &tone,
-            );
+            let frame = device.latest_frame().map_err(failed)?;
+            let mut cpu_preview = None;
+            let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
+                match gs.preview(
+                    frame.index,
+                    frame.data,
+                    &camera,
+                    &rendering,
+                    exposure.digital,
+                    self.zoom,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!(
+                            "braun: {}: GPU preview failed ({error}); falling back to CPU",
+                            camera.id
+                        );
+                        gpu_session = None;
+                        let (preview, stats) = isp::preview(
+                            frame.data,
+                            frame.stride,
+                            &camera,
+                            &rendering,
+                            exposure.digital,
+                            self.zoom,
+                            &tone,
+                        );
+                        let (w, h) = (preview.width, preview.height);
+                        let preview = cpu_preview.insert(preview);
+                        (preview.bgra.as_slice(), w, h, stats)
+                    }
+                }
+            } else {
+                let (preview, stats) = isp::preview(
+                    frame.data,
+                    frame.stride,
+                    &camera,
+                    &rendering,
+                    exposure.digital,
+                    self.zoom,
+                    &tone,
+                );
+                let (w, h) = (preview.width, preview.height);
+                let preview = cpu_preview.insert(preview);
+                (preview.bgra.as_slice(), w, h, stats)
+            };
             since_exposure += 1;
             if since_exposure >= AE_EVERY
                 && let Some(next) = isp::meter(&stats, exposure, &camera)
@@ -308,20 +384,20 @@ impl Session {
             }
             isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
             if let Some(active) = &mut sweep
-                && step_sweep(active, &preview, &device, &mut focus).map_err(failed)?
+                && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
             {
                 sweep = None;
             }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
-                && shared.write(slot * slot_bytes, &preview.bgra)
+                && shared.write(slot * slot_bytes, bgra)
             {
                 held[slot] = true;
                 sequence += 1;
                 let frame = Reply::Frame {
                     slot: slot as u32,
-                    width: preview.width as u32,
-                    height: preview.height as u32,
+                    width: pw as u32,
+                    height: ph as u32,
                     sequence,
                 };
                 if proto::send(self.socket.as_fd(), &frame.encode(), &[]).is_err() {
@@ -386,7 +462,9 @@ impl Session {
 /// lens is at the sharpest position found.
 fn step_sweep(
     sweep: &mut Sweep,
-    preview: &Preview,
+    bgra: &[u8],
+    width: usize,
+    height: usize,
     device: &Device,
     focus: &mut u32,
 ) -> std::io::Result<bool> {
@@ -396,9 +474,10 @@ fn step_sweep(
     }
     if sweep.next > 0 {
         let at = sweep.positions[sweep.next - 1];
-        sweep
-            .scores
-            .push((at, isp::sharpness(preview, sweep.x, sweep.y)));
+        sweep.scores.push((
+            at,
+            isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y),
+        ));
     }
     if sweep.next == sweep.positions.len() {
         let best = sweep

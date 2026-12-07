@@ -20,6 +20,7 @@
 #define GOODIX_WARM_DIRECTORY "/run/phonewave-fingerprint"
 #define GOODIX_WARM_SOCKET GOODIX_WARM_DIRECTORY "/verify.sock"
 #define GOODIX_WARM_MS 5000
+#define GOODIX_PRIMARY_SIZE 4096u
 
 static volatile sig_atomic_t worker_stopping;
 static int worker_control_fd=STDIN_FILENO;
@@ -51,14 +52,14 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     struct worker_device *d=opaque;
     int64_t started=milliseconds();
     worker_heartbeat();
-    if (!goodix_wire_valid(packet,size) || size>2u*1024*1024) return -EPROTO;
+    if (!goodix_wire_valid(packet,size) || size>GOODIX_PRIMARY_SIZE) return -EPROTO;
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
     uint32_t offsets[4]={0},is64=1;
     void *mapping=qcomtee_memory_object_addr(d->primary);
-    memset(mapping,0,2u*1024*1024);memcpy(mapping,packet,size);
+    memset(mapping,0,GOODIX_PRIMARY_SIZE);memcpy(mapping,packet,size);
     request[2]=size;request[3]=++d->sequence;
     time_t now=time(NULL);struct tm date;
-    if (!localtime_r(&now,&date)) {explicit_bzero(mapping,2u*1024*1024);return -EIO;}
+    if (!localtime_r(&now,&date)) {explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;}
     uint64_t ms=(uint64_t)(now+date.tm_gmtoff/3600*3600)*1000;
     memcpy(request+4,&ms,8);
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
@@ -72,7 +73,7 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     int64_t finished=milliseconds();
     fprintf(stderr,"Goodix worker target=%u command=%u status=%d duration_ms=%lld\n",packet[1],packet[2],ret,
         (long long)(started>=0 && finished>=started ? finished-started : -1));
-    explicit_bzero(mapping,2u*1024*1024);
+    explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);
     explicit_bzero(request_out,sizeof(request_out));
     return ret;
 }
@@ -171,7 +172,7 @@ static int worker_cleanup(struct worker_device *d)
     /* Unload the app before unregistering the file services it owns. */
     storage_stop(&d->storage);
     if (d->primary) {
-        explicit_bzero(qcomtee_memory_object_addr(d->primary),2u*1024*1024);
+        explicit_bzero(qcomtee_memory_object_addr(d->primary),GOODIX_PRIMARY_SIZE);
         qcomtee_memory_object_release(d->primary);d->primary=NULL;
     }
     if (d->loader) {qcomtee_object_refs_dec(d->loader);d->loader=NULL;}
@@ -219,7 +220,8 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (!store) store="/var/lib/phonewave-fingerprint/templates";
     if (storage_start(&d->storage,d->root,d->env,calibration,store)) return -EIO;
     storage_ready=milliseconds();
-    if (qcomtee_memory_object_alloc(2u*1024*1024,d->root,&d->primary)) return -ENOMEM;
+    if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_SIZE,d->root,&d->primary)) return -ENOMEM;
+    memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
     d->app=load(d->root,d->loader,firmware);
     if (!d->app || authentication_setup(d->root,d->loader,d->app)) return -EIO;
     app_ready=milliseconds();
@@ -266,6 +268,10 @@ static int worker_passive(void)
 {
     if (identity()) return 1;
     int fd=open("/dev/tee_fp",O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    /* tee-fp has one opener at a time, and a warm worker keeps it open
+     * between attempts: the sensor is up, and the next verification's
+     * bridge adopts that worker. Any other holder still fails the check. */
+    if (fd<0) return errno==EBUSY && warm_present()?0:1;
     struct stat node;struct tee_fp_state state;
     int ret=fd<0;
     if (!ret) ret=fstat(fd,&node) || !S_ISCHR(node.st_mode) || node.st_uid ||

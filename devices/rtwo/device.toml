@@ -1,0 +1,20 @@
+# Motorola Edge 40 Pro (XT2301-4). Sold in China as the Moto X40.
+codename = "rtwo"
+model = "Motorola Edge 40 Pro"
+chassis = "handset"
+soc = "sm8550"
+dtb = "qcom/sm8550-motorola-rtwo.dtb"
+
+[display]
+# CSOT AMOLED on a Novatek NT37705, DSC 1.1, command mode;
+# panel-novatek-nt37705. 120 Hz is the preferred mode.
+panel = "csot,nt37705-v1"
+resolution = [1080, 2400]
+refresh_hz = [48, 60, 90, 120, 165]
+
+[touch]
+controller = "goodix,gt9916"
+
+[haptics]
+actuator = "PM8550B LRA"
+input_name = "qcom-spmi-haptics"

@@ -1,0 +1,1 @@
+KERNEL=="ccci_fs", TAG+="systemd", ENV{SYSTEMD_WANTS}="mtk-ccci-fsd.service"

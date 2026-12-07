@@ -1,0 +1,23 @@
+# OnePlus Nord CE 2 5G.
+codename = "ivan"
+model = "OnePlus Nord CE 2 5G"
+chassis = "handset"
+soc = "mt6877"
+dtb = "mediatek/mt6877-oneplus-ivan.dtb"
+
+[display]
+panel = "samsung,ams643ag01"
+resolution = [1080, 2400]
+refresh_hz = [60, 90]
+
+[touch]
+# FocalTech FT3518 on I2C0.
+controller = "focaltech,ft3518"
+
+[gpu]
+# Mali-G68 MC4 (Valhall v9 JM), on panfrost and PanVK.
+compatible = "mediatek,mt6877-mali"
+
+[haptics]
+actuator = "MT6359 VIBR LDO ERM"
+input_name = "regulator-haptic"

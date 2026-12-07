@@ -17,9 +17,24 @@ pub const STATE_DIR: &str = "/var/lib/dmail";
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
+    #[serde(default)]
     pub data: DataConfig,
+    /// MediaTek / AT modem backend. When set, dmail uses AT over a char device
+    /// and a pre-created raw-IP netdev (e.g. ccmni0) instead of QMI over QRTR.
+    pub at: Option<AtConfig>,
     /// VoLTE: what the modem is told about the phone. None: no VoLTE.
     pub ims: Option<ImsConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtConfig {
+    /// Character device for AT commands, e.g. `/dev/ttyC0`.
+    pub port: String,
+    /// Raw-IP cellular network interface, e.g. `ccmni0`.
+    pub interface: String,
+    /// Optional sysfs directory whose `state` file reports `ready`.
+    pub modem_sysfs: Option<String>,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -73,6 +88,15 @@ impl Device {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let device: Device =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(at) = &device.at {
+            if at.port.is_empty() || at.interface.is_empty() {
+                return Err(format!(
+                    "{}: [at] requires non-empty port and interface",
+                    path.display()
+                ));
+            }
+            return Ok(device);
+        }
         device.endpoint()?;
         if device.data.qmap != "v5" {
             return Err(format!(

@@ -207,4 +207,14 @@ run mark
 check "devinfo: another magic is Qualcomm's devinfo, left alone" "$status $(called) $(devinfo_flags)" "0 -m 1 2 3 0 0 3 4 0 0 107 101 101 112"
 rm "$work/by-partlabel/devinfo"
 
+# A non-A/B device has only a single boot partition: status and mark exit 0.
+rm "$work/by-partlabel/boot_a" "$work/by-partlabel/boot_b"
+ln -s "$work/sde14" "$work/by-partlabel/boot"
+: >"$work/bootconfig"
+echo 'console=tty0' >"$work/cmdline"
+run status
+check "non-A/B: status exits 0" "$status $out" "0 Non-A/B device: no boot slot."
+run mark
+check "non-A/B: mark exits 0 without calling qbootctl" "$status $(called)" "0 none"
+
 [ "$failures" -eq 0 ]

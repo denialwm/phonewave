@@ -2,14 +2,16 @@
 //! and turns their readings into the bus properties.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
+use async_io::Timer;
 use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{Bus, Command, Kind, Props};
 use crate::frame::Frame;
+use crate::iio;
 use crate::orientation::Classifier;
 use crate::pb::{self, Value};
 use crate::qmi;
@@ -145,6 +147,11 @@ impl Daemon {
             frame: Frame::load(),
             ..State::default()
         };
+        let iio_sensors = iio::Sensors::discover();
+        if !iio_sensors.is_empty() {
+            eprintln!("steinerd: using Linux IIO backend");
+            return self.follow_iio(&iio_sensors, &mut state).await;
+        }
         loop {
             let wake = future::or(
                 async { Wake::Core(Core::connect(CORE_WAIT).await) },
@@ -195,6 +202,133 @@ impl Daemon {
             },
         )
         .await
+    }
+
+    /// Runs against direct Linux IIO sensors. Polls only while at least one
+    /// sensor is claimed and the system is awake; blocks with zero wakeups
+    /// while idle.
+    async fn follow_iio(
+        &mut self,
+        sensors: &iio::Sensors,
+        state: &mut State,
+    ) -> Result<(), String> {
+        state.props.has_orientation = sensors.has_accel();
+        state.props.has_accel = sensors.has_accel();
+        state.props.has_gyro = sensors.has_gyro();
+        state.props.has_compass = sensors.has_compass();
+        state.props.has_light = sensors.has_light();
+        state.props.has_proximity = sensors.has_proximity();
+        self.bus.publish(&state.props);
+
+        let started = Instant::now();
+        let mut was_light = false;
+        let mut was_proximity = false;
+        let mut was_compass = false;
+
+        loop {
+            let claimed = |kind: Kind| {
+                !state.suspended && state.claims.get(&kind).is_some_and(|c| !c.is_empty())
+            };
+            let want_orient = claimed(Kind::Orientation) && sensors.has_accel();
+            let want_accel = claimed(Kind::Accel) && sensors.has_accel();
+            let want_gyro = claimed(Kind::Gyro) && sensors.has_gyro();
+            let want_compass = claimed(Kind::Compass) && sensors.has_compass();
+            let want_light = claimed(Kind::Light) && sensors.has_light();
+            let want_prox = claimed(Kind::Proximity) && sensors.has_proximity();
+
+            if was_light && !want_light {
+                state.props.light = -1.0;
+            }
+            if was_proximity && !want_prox {
+                state.props.near = false;
+            }
+            if was_compass && !want_compass {
+                state.props.heading = -1.0;
+                state.props.heading_accuracy = 0;
+            }
+            was_light = want_light;
+            was_proximity = want_prox;
+            was_compass = want_compass;
+
+            let interval = if want_accel || want_gyro {
+                Some(Duration::from_millis(33))
+            } else if want_compass {
+                Some(Duration::from_millis(50))
+            } else if want_orient || want_light || want_prox {
+                Some(Duration::from_millis(200))
+            } else {
+                None
+            };
+
+            if interval.is_some() {
+                let now_ns = started.elapsed().as_nanos() as u64;
+                let accel = if want_orient || want_accel || want_compass {
+                    sensors.read_accel().map(|(x, y, z)| {
+                        let (fx, fy, fz) = state.frame.vector(x as f32, y as f32, z as f32);
+                        (f64::from(fx), f64::from(fy), f64::from(fz))
+                    })
+                } else {
+                    None
+                };
+
+                if let Some((x, y, z)) = accel {
+                    if want_orient
+                        && let Some(o) = state.classifier.feed(x as f32, y as f32, z as f32, now_ns)
+                    {
+                        state.props.orientation = o;
+                    }
+                    if want_accel {
+                        state.props.acceleration = (x, y, z);
+                    }
+                }
+                if want_gyro && let Some((x, y, z)) = sensors.read_gyro() {
+                    let (fx, fy, fz) = state.frame.vector(x as f32, y as f32, z as f32);
+                    state.props.rotation_rate = (f64::from(fx), f64::from(fy), f64::from(fz));
+                }
+                if want_compass
+                    && let (Some(a), Some((mx, my, mz))) = (accel, sensors.read_mag())
+                {
+                    let (fx, fy, fz) = state.frame.vector(mx as f32, my as f32, mz as f32);
+                    let m = (f64::from(fx), f64::from(fy), f64::from(fz));
+                    if let Some(h) = iio::tilt_heading(a, m) {
+                        state.props.heading = (h * 10.0).round() / 10.0 % 360.0;
+                        state.props.heading_accuracy = 1;
+                    }
+                }
+                if want_light && let Some(lux) = sensors.read_light() {
+                    state.props.light = lux;
+                }
+                if want_prox && let Some(near) = sensors.read_near() {
+                    state.props.near = near;
+                }
+            }
+
+            self.bus.publish(&state.props);
+
+            let wake = match interval {
+                Some(dt) => {
+                    future::or(
+                        async {
+                            Timer::after(dt).await;
+                            Wake::Gone
+                        },
+                        self.outside(),
+                    )
+                    .await
+                }
+                None => self.outside().await,
+            };
+
+            match wake {
+                Wake::Command(c) => {
+                    if let Some(ack) = state.command(c) {
+                        let _ = ack.try_send(());
+                    }
+                }
+                Wake::Stop => return Ok(()),
+                _ => {}
+            }
+        }
     }
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
@@ -288,6 +422,13 @@ impl State {
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
                 }
+            }
+            // Nothing reads a stopped sensor: the next claim starts without
+            // the last one's reading.
+            match source {
+                Source::Proximity if !sensor.on => self.props.near = false,
+                Source::Light if !sensor.on => self.props.light = -1.0,
+                _ => {}
             }
         }
     }

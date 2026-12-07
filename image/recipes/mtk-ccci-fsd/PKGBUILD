@@ -1,0 +1,22 @@
+# Phonewave's MediaTek CCCI NVRAM proxy daemon (services/modem/mtk-ccci-fsd).
+# Build: image/pack mtk-ccci-fsd
+pkgname=mtk-ccci-fsd
+pkgdesc='MediaTek CCCI modem NVRAM filesystem proxy'
+license=(MIT)
+_src=$startdir/../../../services/modem/mtk-ccci-fsd
+. "$startdir/../recipe.sh"
+depends=(glibc)
+
+# Built in a copy, so no ARM binary lands in the checkout.
+build() {
+  rm -rf "$srcdir/mtk-ccci-fsd"
+  cp -r "$_src" "$srcdir/mtk-ccci-fsd"
+  rm -f "$srcdir/mtk-ccci-fsd/mtk-ccci-fsd"
+  make -B -C "$srcdir/mtk-ccci-fsd" CC=aarch64-linux-gnu-gcc \
+    CFLAGS="-O2 -g -Wall -Wextra -Werror --sysroot=$sysroot" \
+    LDFLAGS="-B$sysroot/usr/lib -Wl,-rpath-link,$sysroot/usr/lib"
+}
+
+package() {
+  make -C "$srcdir/mtk-ccci-fsd" install DESTDIR="$pkgdir"
+}

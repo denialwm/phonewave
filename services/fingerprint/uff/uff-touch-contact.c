@@ -71,7 +71,11 @@ static int control_command(const char *command)
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    signal(SIGINT, signal_stop); signal(SIGTERM, signal_stop); signal(SIGHUP, signal_stop);
+    struct sigaction sa = {.sa_handler = signal_stop};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) return 2;
     int touch = uff_contact_open(&contact, &area);
@@ -85,7 +89,7 @@ int main(void)
             {.fd = suspended ? -1 : touch, .events = POLLIN},
             {.fd = STDIN_FILENO, .events = POLLIN},
         };
-        int count = poll(fds, 2, 100);
+        int count = poll(fds, 2, -1);
         if (count < 0 && errno != EINTR) break;
         if (count <= 0) continue;
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;

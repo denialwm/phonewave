@@ -2,6 +2,7 @@
 //! QRTR. See DESIGN.md.
 
 pub mod apn;
+pub mod at_daemon;
 pub mod bus;
 pub mod config;
 pub mod daemon;

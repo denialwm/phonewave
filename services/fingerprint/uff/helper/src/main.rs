@@ -15,7 +15,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -30,8 +30,15 @@ const PROFILE: &str = "/etc/denial/fingerprint.json";
 const WARM_SOCKET: &str = "/run/phonewave-fingerprint/verify.sock";
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static STOP_WAKE_RD: AtomicI32 = AtomicI32::new(-1);
+static STOP_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+    let fd = STOP_WAKE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b: u8 = 1;
+        unsafe { libc::write(fd, (&b as *const u8).cast(), 1) };
+    }
 }
 type Result<T> = std::result::Result<T, String>;
 fn fail<T>(message: &str) -> Result<T> {
@@ -782,8 +789,13 @@ impl Bridge {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: STOP_WAKE_RD.load(Ordering::Relaxed),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let ms = timeout.min(Duration::from_millis(200)).as_millis() as i32;
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
         if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return fail("poll failed");
@@ -1053,6 +1065,11 @@ impl Bridge {
 }
 fn main_inner() -> Result<()> {
     unsafe {
+        let mut wake = [-1; 2];
+        if libc::pipe2(wake.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) == 0 {
+            STOP_WAKE_RD.store(wake[0], Ordering::Relaxed);
+            STOP_WAKE_WR.store(wake[1], Ordering::Relaxed);
+        }
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, stop as *const () as libc::sighandler_t);

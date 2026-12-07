@@ -7,7 +7,7 @@
 struct fake {
     uint32_t ids[10],count;
     const char *controls[8];unsigned control_index;
-    unsigned capture,add,save,cancel,post,hat,start,group,sleeps,wakes,postmatch;
+    unsigned capture,add,save,post_enroll,cancel,post,hat,start,group,sleeps,wakes,postmatch;
     FILE *records;bool postmatch_after_sample;
     unsigned fail_target,fail_command;int failure;
     bool foreign,duplicate,bad_count,missing_hat,reject_hat,unknown_match,capture_retry,continuation;
@@ -75,6 +75,7 @@ static int exchange(void *opaque,uint32_t *p,size_t size)
         memset((char *)p+0x40,0xbb,69); /* synthetic returned token-shaped bytes */
     }
     if (p[1]==1000 && p[2]==9) {f->save++;assert(p[8]==GOODIX_NATIVE_GROUP && p[9]==77);f->ids[f->count++]=77;}
+    if (p[1]==1001 && p[2]==24) {f->post_enroll++;assert(f->save>0 && !f->cancel);}
     if (p[1]==1000 && p[2]==8) f->cancel++;
     if (p[1]==1000 && p[2]==4) f->post++;
     if (p[1]==1000 && p[2]==12) {
@@ -138,7 +139,7 @@ int main(void)
     f=(struct fake){0};w=worker(&f,records);
     assert(!goodix_worker_operate(&w,"check-enroll",0) && f.start==1 && !f.capture && !f.save && f.cancel==1 && f.post==1);
     f=(struct fake){.controls={"capture","finish"}};w=worker(&f,records);
-    assert(!goodix_worker_operate(&w,"enroll",0) && f.save==1 && w.identifier==77 && f.cancel==1 && f.post==1);
+    assert(!goodix_worker_operate(&w,"enroll",0) && f.save==1 && f.post_enroll==1 && w.identifier==77 && f.cancel==1 && f.post==1);
     f=(struct fake){.capture_retry=true,.controls={"capture","finish","capture","finish"}};w=worker(&f,records);
     assert(!goodix_worker_operate(&w,"enroll",0) && f.capture==2 && f.add==1 && f.save==1);
     const unsigned retries[] = {1013, 1014, 1047, 1180};

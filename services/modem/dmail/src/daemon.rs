@@ -122,6 +122,9 @@ impl Daemon<'_> {
     /// Brings the modem up and follows it. A failure leaves State `failed`
     /// until the modem's services register anew, then dmail starts over.
     pub async fn run(mut self) -> Result<(), String> {
+        if self.device.at.is_some() {
+            return crate::at_daemon::run(self).await;
+        }
         let mut crashes = VecDeque::new();
         loop {
             let reason = match self.life().await {
@@ -873,10 +876,12 @@ impl Life {
         let status = sim::card_status(&self.m.uim)
             .await
             .map_err(qmi_error("SIM status"))?;
-        if status.primary.is_some_and(|s| s != slot) {
-            sim::deactivate(&self.m.uim, sim::SESSION_PRIMARY_GW)
-                .await
-                .map_err(qmi_error("ending the SIM session"))?;
+        // Best effort: some modems answer Internal, and the activation
+        // below names the slot again whatever this did.
+        if status.primary.is_some_and(|s| s != slot)
+            && let Err(e) = sim::deactivate(&self.m.uim, sim::SESSION_PRIMARY_GW).await
+        {
+            log(format!("ending the SIM session: {e}"));
         }
         let Some(mut usim) = slot_usim(&status.cards, slot) else {
             self.sim = Sim::Missing;
@@ -1281,6 +1286,9 @@ impl Life {
         data::bind_mux(&self.m.wds, self.endpoint, MUX_ID)
             .await
             .map_err(qmi_error("binding the mux"))?;
+        data::bind_subscription(&self.m.wds, data::SUBSCRIPTION_PRIMARY)
+            .await
+            .map_err(qmi_error("binding the subscription"))?;
         data::prefer_ipv4(&self.m.wds)
             .await
             .map_err(qmi_error("IP family"))?;
@@ -1578,6 +1586,10 @@ impl Life {
     async fn switch_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
         log(format!("moving to the SIM in slot {}", d.settings.sim_slot));
         self.end_session().await;
+        // A refusal was the old SIM's; packet service stays attached through
+        // the switch, so nothing else would clear it.
+        self.refused = false;
+        self.retry = FIRST_RETRY;
         self.apn = None;
         self.sim = Sim::Missing;
         props.number.clear();

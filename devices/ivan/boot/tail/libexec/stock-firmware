@@ -1,0 +1,121 @@
+#!/bin/sh
+# Use the stock firmware the OnePlus Nord CE 2 5G keeps in its own partitions,
+# read-only: Wi-Fi and Bluetooth firmware from super/vendor, Trustonic TEE
+# drivers and Goodix G3s TA from super/odm and super/vendor, and per-unit
+# Wi-Fi RF calibration from nvdata.
+#
+# Run by early userspace before systemd:
+#   stock-firmware RELEASE_DIR [SLOT]
+release=IV2201_11_A.13
+dir=${1:?usage: stock-firmware RELEASE_DIR [SLOT]}
+say() { echo "stock-firmware: $*"; }
+
+part_dev() {
+	for b in /sys/class/block/*; do
+		grep -qx "PARTNAME=$1" "$b/uevent" 2>/dev/null && { echo "/dev/${b##*/}"; return 0; }
+	done
+	return 1
+}
+
+u32() { dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu4 | tr -d ' \n'; }
+u64() {
+	lo=$(u32 "$1" "$2")
+	hi=$(u32 "$1" "$(($2 + 4))")
+	echo $((hi * 4294967296 + lo))
+}
+
+# Parse Android LP metadata slot 0 (at byte offset 12288 in super) for the
+# first extent's physical start sector of logical partition $2.
+lp_sector() {
+	meta=$1 want=$2
+	[ "$(u32 "$meta" 0)" = 1095520304 ] || return 1
+	hsz=$(u32 "$meta" 8)
+	p_off=$(u32 "$meta" 80)
+	p_num=$(u32 "$meta" 84)
+	p_esz=$(u32 "$meta" 88)
+	e_off=$(u32 "$meta" 92)
+	e_esz=$(u32 "$meta" 100)
+	base=$hsz
+	i=0
+	while [ "$i" -lt "$p_num" ]; do
+		po=$((base + p_off + i * p_esz))
+		name=$(dd if="$meta" bs=1 skip="$po" count=36 2>/dev/null | tr -d '\0')
+		if [ "$name" = "$want" ]; then
+			first=$(u32 "$meta" $((po + 40)))
+			eo=$((base + e_off + first * e_esz))
+			u64 "$meta" $((eo + 12))
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+mnt=/run/stock-firmware
+mkdir -p "$mnt/vendor" "$mnt/odm" "$mnt/nvdata" "$mnt/nvram-wifi"
+
+super=$(part_dev super)
+if [ -n "$super" ]; then
+	meta=$mnt/lp.meta
+	dd if="$super" of="$meta" bs=4096 skip=3 count=16 2>/dev/null
+	v_sec=$(lp_sector "$meta" vendor)
+	o_sec=$(lp_sector "$meta" odm)
+	rm -f "$meta"
+	[ -n "$v_sec" ] && {
+		lo=$(losetup -f)
+		[ -n "$lo" ] && losetup -r -o "$((v_sec * 512))" "$lo" "$super" &&
+			mount -t erofs -o ro "$lo" "$mnt/vendor"
+	}
+	[ -n "$o_sec" ] && {
+		lo=$(losetup -f)
+		[ -n "$lo" ] && losetup -r -o "$((o_sec * 512))" "$lo" "$super" &&
+			mount -t erofs -o ro "$lo" "$mnt/odm"
+	}
+fi
+
+nvdata=$(part_dev nvdata)
+if [ -n "$nvdata" ] && mount -t ext4 -o ro "$nvdata" "$mnt/nvdata" 2>/dev/null; then
+	if [ -r "$mnt/nvdata/APCFG/APRDEB/WIFI" ]; then
+		cp "$mnt/nvdata/APCFG/APRDEB/WIFI" "$mnt/nvram-wifi/ivan-wifi-nvram.bin"
+		chmod 644 "$mnt/nvram-wifi/ivan-wifi-nvram.bin"
+	fi
+	umount "$mnt/nvdata"
+fi
+rmdir "$mnt/nvdata" 2>/dev/null || true
+
+if [ -d "$mnt/vendor/firmware" ]; then
+	mount -t overlay overlay -o "ro,lowerdir=$mnt/nvram-wifi:$mnt/vendor/firmware" "$dir/firmware/mediatek"
+fi
+if [ -d "$mnt/odm/vendor/app/mcRegistry" ] && [ -d "$mnt/vendor/app/mcRegistry" ]; then
+	mount -t overlay overlay -o "ro,lowerdir=$mnt/odm/vendor/app/mcRegistry:$mnt/vendor/app/mcRegistry" "$dir/firmware/trustonic"
+fi
+
+required="
+mediatek/WIFI_RAM_CODE_soc5_0_1c_1.bin
+mediatek/soc5_0_ram_wmmcu_1c_1_hdr.bin
+mediatek/soc5_0_ram_bt_1c_1_hdr.bin
+mediatek/soc5_0_ram_mcu_1c_1_hdr.bin
+trustonic/05060000000000000000000000000000.tabin
+trustonic/020f0000000000000000000000000000.drbin
+trustonic/030c0000000000000000000000000000.drbin
+trustonic/05070000000000000000000000000000.drbin
+trustonic/05120000000000000000000000000000.drbin
+trustonic/05120000000000000000000000000001.drbin
+trustonic/07060000000000000000000000007169.drbin
+trustonic/07061000000000000000000000000000.tlbin
+"
+
+missing=
+for f in $required; do
+	[ -e "$dir/firmware/$f" ] || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+	say "super lacks$missing. Flash stock firmware $release for this phone."
+	exit 1
+fi
+if (cd "$dir/firmware" && sha256sum -c -s "$dir/stock-firmware.sha256"); then
+	say "super holds stock firmware $release."
+else
+	say "super holds stock firmware other than $release, the one tested; continuing."
+fi
+exit 0

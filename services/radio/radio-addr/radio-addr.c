@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #define SERIAL_FILE "/sys/devices/soc0/serial_number"
+#define CMDLINE_FILE "/proc/cmdline"
 
 /* SHA-256, FIPS 180-4. */
 static const uint32_t sha256_k[64] = {
@@ -93,13 +94,48 @@ static void sha256(const uint8_t *data, size_t length, uint8_t digest[32])
 		digest[i] = h[i / 4] >> (24 - i % 4 * 8);
 }
 
+/*
+ * Read androidboot.serialno= from the kernel command line, for platforms whose
+ * SoC driver does not expose /sys/devices/soc0/serial_number (such as MediaTek).
+ */
+static int read_cmdline_serial(char *serial, size_t size)
+{
+	const char *path = getenv("RADIO_ADDR_CMDLINE_FILE") ?: CMDLINE_FILE;
+	char line[4096];
+	FILE *file = fopen(path, "r");
+	char *p;
+	size_t len;
+
+	if (!file)
+		return -1;
+	p = fgets(line, sizeof(line), file);
+	fclose(file);
+	if (!p)
+		return -1;
+	p = strstr(line, "androidboot.serialno=");
+	if (!p)
+		return -1;
+	p += strlen("androidboot.serialno=");
+	len = strcspn(p, " \t\r\n");
+	if (!len || len >= size)
+		return -1;
+	memcpy(serial, p, len);
+	serial[len] = 0;
+	return 0;
+}
+
 /* The serial, without the newline sysfs ends it with. */
 static int read_serial(char *serial, size_t size)
 {
-	const char *path = getenv("RADIO_ADDR_SERIAL_FILE") ?: SERIAL_FILE;
+	const char *override = getenv("RADIO_ADDR_SERIAL_FILE");
+	const char *path = override ?: SERIAL_FILE;
 	FILE *file = fopen(path, "r");
 	size_t length;
 
+	if (!file && errno == ENOENT &&
+	    (!override || getenv("RADIO_ADDR_CMDLINE_FILE")) &&
+	    !read_cmdline_serial(serial, size))
+		return 0;
 	if (!file || !fgets(serial, size, file)) {
 		fprintf(stderr, "radio-addr: %s: %s\n", path,
 			file ? "empty" : strerror(errno));
