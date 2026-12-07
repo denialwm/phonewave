@@ -1099,7 +1099,8 @@ impl Life {
                     self.calls.on_ring(cp, number);
                     self.publish_calls(d).await?;
                 }
-                None => log(format!("call ring: {}", hex(p))),
+                // The payload holds the caller's number: its length only.
+                None => log(format!("call ring: undecodable, {} octets", p.len())),
             },
             id::IND_AIMS_CALL_STATUS => match calls::status(p) {
                 Some(s) => {
@@ -1114,7 +1115,8 @@ impl Life {
                     }
                     self.publish_calls(d).await?;
                 }
-                None => log(format!("call status: {}", hex(p))),
+                // The payload holds both numbers of the call: its length only.
+                None => log(format!("call status: undecodable, {} octets", p.len())),
             },
             id::IND_AIMS_CALL_MANAGE => {
                 if let Some((id, hold, error)) = calls::manage_failed(p) {
@@ -1218,7 +1220,11 @@ impl Life {
         let m = match sms::incoming(ind, p) {
             Some(Ok(m)) => m,
             Some(Err(why)) => {
-                log(format!("SMS indication {ind:#06x}: {why}, {}", hex(p)));
+                // The payload holds the sender's number: its length only.
+                log(format!(
+                    "SMS indication {ind:#06x}: {why}, {} octets",
+                    p.len()
+                ));
                 return Ok(());
             }
             None => return Ok(()),
@@ -1231,7 +1237,11 @@ impl Life {
                 true
             }
             None => {
-                log(format!("undecodable SMS: {}", hex(m.pdu)));
+                log(format!(
+                    "undecodable SMS: {} octets, first {:#04x}",
+                    m.pdu.len(),
+                    m.pdu.first().copied().unwrap_or(0)
+                ));
                 false
             }
         };
