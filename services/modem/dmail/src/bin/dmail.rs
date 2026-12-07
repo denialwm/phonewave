@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
     let state_dir = PathBuf::from(config::STATE_DIR);
     let store =
         Store::open(&state_dir.join("messages.db")).map_err(|e| format!("message store: {e}"))?;
+    dmail::mms::sweep(&store, &dmail::mms::dir());
     let unsent = store
         .fail_unsent()
         .map_err(|e| format!("message store: {e}"))?;

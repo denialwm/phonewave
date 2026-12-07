@@ -620,7 +620,10 @@ Changes go out as PropertiesChanged.
 | | `ListMessages(s peer, x before, u limit)` | `a(tbsxs)`: id, outgoing, text, time, state |
 | | `Send(s peer, s text)` | `t`: id |
 | | `MarkRead(s peer)` | then `ConversationRead` |
-| | `Delete(t id)` | |
+| | `Delete(t id)` | its MMS files go too |
+| | `ListParts(t id)` | `a(sst)`: an MMS's attachments, in order: content type, file name, size; empty for SMS |
+| | `ListConversationParts(s peer)` | `a(tusst)`: every attachment in the conversation: message id, index, content type, file name, size |
+| | `OpenPart(t id, u index)` | `h`: the attachment, read-only (the files are root's alone) |
 | | `DeleteConversation(s peer)` | then `ConversationDeleted` |
 | | `SetArchived(s peer, b archived)` | then `ConversationArchived` |
 | | `Search(s text, u limit)` | `a(stbsxs)`: peer, id, outgoing, text, time, state; newest first |

@@ -424,10 +424,57 @@ impl Messages {
     }
 
     fn delete(&self, id: u64) -> Result<(), Error> {
-        match self.store.lock().unwrap().delete(id).map_err(store_error)? {
-            true => Ok(()),
+        let store = self.store.lock().unwrap();
+        match store.delete(id).map_err(store_error)? {
+            true => {
+                crate::mms::sweep(&store, &crate::mms::dir());
+                Ok(())
+            }
             false => Err(Error::InvalidArgs(format!("no message {id}"))),
         }
+    }
+
+    /// A message's attachments (an MMS's pictures and the like), in order:
+    /// content type, file name as the sender gave it, size.
+    fn list_parts(&self, id: u64) -> Result<Vec<(String, String, u64)>, Error> {
+        let parts = self.store.lock().unwrap().parts(id).map_err(store_error)?;
+        Ok(parts
+            .into_iter()
+            .map(|(t, name, _, size)| (t, name, size))
+            .collect())
+    }
+
+    /// Every attachment in a conversation, for showing it whole: message id,
+    /// index (as ListParts counts), content type, file name, size.
+    fn list_conversation_parts(
+        &self,
+        peer: String,
+    ) -> Result<Vec<crate::sms::store::PartRow>, Error> {
+        self.store
+            .lock()
+            .unwrap()
+            .conversation_parts(&peer)
+            .map_err(store_error)
+    }
+
+    /// The attachment at `index` in ListParts, opened read-only.
+    fn open_part(&self, id: u64, index: u32) -> Result<zbus::zvariant::OwnedFd, Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parts = self.store.lock().unwrap().parts(id).map_err(store_error)?;
+        let (_, _, path, _) = parts
+            .into_iter()
+            .nth(index as usize)
+            .ok_or_else(|| Error::InvalidArgs(format!("no part {index} of message {id}")))?;
+        let path = std::path::PathBuf::from(path);
+        if !path.starts_with(crate::mms::dir()) {
+            return Err(Error::Failed("part outside the MMS directory".into()));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| Error::Failed(format!("part {index} of message {id}: {e}")))?;
+        Ok(std::os::fd::OwnedFd::from(file).into())
     }
 
     /// Deletes every message with `peer`; ConversationDeleted follows.
@@ -436,12 +483,12 @@ impl Messages {
         peer: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), Error> {
-        let deleted = self
-            .store
-            .lock()
-            .unwrap()
-            .delete_conversation(&peer)
-            .map_err(store_error)?;
+        let deleted = {
+            let mut store = self.store.lock().unwrap();
+            let deleted = store.delete_conversation(&peer).map_err(store_error)?;
+            crate::mms::sweep(&store, &crate::mms::dir());
+            deleted
+        };
         let peer = deleted.ok_or_else(|| Error::InvalidArgs(format!("no conversation {peer}")))?;
         Self::conversation_deleted(&emitter, &peer).await?;
         Ok(())
