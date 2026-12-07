@@ -184,7 +184,7 @@ pub async fn inject_time(loc: &Client) -> Result<bool, Error> {
 
 /// The time in Unix milliseconds and its uncertainty in milliseconds, if the
 /// kernel says the clock is synchronized.
-fn synced_time() -> Option<(u64, u32)> {
+pub(crate) fn synced_time() -> Option<(u64, u32)> {
     // SAFETY: an all-zero timex with modes 0 only reads.
     let mut tx: libc::timex = unsafe { std::mem::zeroed() };
     // SAFETY: tx is a valid, writable timex.
