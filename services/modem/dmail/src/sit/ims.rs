@@ -56,6 +56,8 @@ pub struct Ims {
     /// until reset, then registered in 1.2 s). A failed try resets it itself.
     reset: bool,
     pdn: Option<DataCall>,
+    /// The phone's own number, from the registration's tel: URI.
+    pub number: Option<String>,
 }
 
 /// Why a try failed: the port gone ends the life; anything else is logged
@@ -83,6 +85,7 @@ impl Ims {
             pause: FIRST_PAUSE,
             reset: false,
             pdn: None,
+            number: None,
         }
     }
 
@@ -240,11 +243,11 @@ impl Ims {
                     } else {
                         ""
                     };
-                    log(format!(
-                        "IMS: registered{limited}, feature {}{}",
-                        r.feature,
-                        r.uris.map(|u| format!(": {u}")).unwrap_or_default()
-                    ));
+                    // The URIs hold the phone's number: not logged.
+                    log(format!("IMS: registered{limited}, feature {}", r.feature));
+                }
+                if let Some(n) = r.uris.as_deref().and_then(tel_number) {
+                    self.number = Some(n);
                 }
                 self.state = State::Registered;
                 self.at = None;
@@ -356,6 +359,16 @@ fn identity(config: &ImsConfig, extras: &CarrierExtras) -> Identity {
     id
 }
 
+/// The number in a registration's URI list's tel: URI, such as
+/// `<sip:...>,<tel:+15550001111>`.
+fn tel_number(uris: &str) -> Option<String> {
+    uris.split(',')
+        .map(|u| u.trim().trim_start_matches('<').trim_end_matches('>'))
+        .find_map(|u| u.strip_prefix("tel:"))
+        .map(|n| n.split(';').next().unwrap_or(n).to_owned())
+        .filter(|n| n.chars().any(|c| c.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +404,14 @@ mod tests {
         assert_eq!(State::Pause.shown(), "registering");
         assert_eq!(State::Registered.shown(), "registered");
         assert_eq!(Ims::new(None).state.shown(), "off");
+    }
+
+    #[test]
+    fn finds_the_own_number() {
+        assert_eq!(
+            tel_number("<sip:+15550001111@ims.example>,<tel:+15550001111;x=y>").as_deref(),
+            Some("+15550001111")
+        );
+        assert_eq!(tel_number("<sip:a@b>"), None);
     }
 }

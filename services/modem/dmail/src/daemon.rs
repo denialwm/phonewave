@@ -1735,6 +1735,7 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
+        Ok(pdu::Tpdu::PortData(p)) => return port_data(d, &p),
         Err(e) => {
             log(format!("undecodable SMS: {e}"));
             return;
@@ -1756,6 +1757,62 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
         }
         Ok(_) => {}
         Err(e) => log(format!("storing an SMS: {e}")),
+    }
+}
+
+/// How long a notice with no expiry of its own waits: a week, as MMSCs
+/// commonly keep messages.
+const MMS_EXPIRY: i64 = 7 * 24 * 60 * 60;
+
+/// 8-bit data to an application port. A WAP push of an MMS notice is kept
+/// until the message is fetched (on a SIT modem; see sit::life). Every
+/// backend sends its port data here.
+pub(crate) fn port_data(d: &Daemon<'_>, p: &pdu::PortData) {
+    use crate::mms::{self, pdu::Expiry};
+    if p.port != mms::WAP_PUSH_PORT {
+        return log(format!(
+            "SMS data for port {}, {} octets: not read",
+            p.port,
+            p.data.len()
+        ));
+    }
+    if p.part.is_some() {
+        return log("WAP push in several parts: not joined yet");
+    }
+    let push = match mms::wsp::push(&p.data) {
+        Ok(push) => push,
+        Err(e) => return log(format!("WAP push: {e}")),
+    };
+    if push.content_type.media != "application/vnd.wap.mms-message" {
+        return log(format!("WAP push of {}: not read", push.content_type.media));
+    }
+    let n = match mms::pdu::notification(push.body) {
+        Ok(Some(n)) => n,
+        Ok(None) => return log("MMS push other than a notice: not read"),
+        Err(e) => return log(format!("MMS notice: {e}")),
+    };
+    let now = now();
+    let expires = match n.expiry {
+        Some(Expiry::At(t)) => t,
+        Some(Expiry::After(s)) => now.saturating_add(s.min(i64::MAX as u64) as i64),
+        None => now + MMS_EXPIRY,
+    };
+    let sender = n.from.as_deref().unwrap_or(&p.sender);
+    let kept = d.store.lock().unwrap().mms_notice(
+        &n.transaction_id,
+        &n.location,
+        sender,
+        n.size,
+        now,
+        expires,
+    );
+    match kept {
+        Ok(true) => log(format!(
+            "MMS notice: {} octets to fetch",
+            n.size.unwrap_or(0)
+        )),
+        Ok(false) => log("MMS notice again: known"),
+        Err(e) => log(format!("storing an MMS notice: {e}")),
     }
 }
 

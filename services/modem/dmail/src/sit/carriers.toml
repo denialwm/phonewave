@@ -8,6 +8,19 @@
 #                   carriers never attach.
 #   ims_user_agent  the SIP User-Agent template (#MANUFACTURE#, #MODEL#,
 #                   #BUILD#, #AV#)
+#   mms_apn, mmsc, mms_proxy
+#                   the APN MMS goes over, the MMSC's URL and an HTTP proxy
+#                   (host:port), when mobile-broadband-provider-info has
+#                   them wrong or not at all
+#   mms_append_transaction_id
+#                   a notice's location ends in "=" and takes the
+#                   transaction id (CarrierSettings enabledTransID)
+#   mms_notify_location
+#                   the answer to a notice goes to its location, not the
+#                   MMSC (enabledNotifyWapMMSC)
+#   mms_headers     extra HTTP headers, "Name: value"; ##LINE1## is the
+#                   phone's number, ##LINE1NOCOUNTRYCODE## without its
+#                   country code (httpParams)
 #
 # Facts from the Pixel 6's stock build CP1A.260405.005: the IMS and attach
 # APN types in Android's CarrierSettings, the user agents in ShannonIms's
@@ -21,6 +34,16 @@
 ims_apn = "VZWIMS"
 ims_attach = true
 ims_user_agent = "#MANUFACTURE#---#MODEL#---#BUILD#"
+# MMS goes over VZWAPP (types cbs, mms), not VZWINTERNET, whose MMSC the
+# provider database names; the MMSC does not answer there.
+mms_apn = "VZWAPP"
+mmsc = "http://mms.vtext.com/servlets/mms"
+mms_append_transaction_id = true
+mms_notify_location = true
+mms_headers = [
+    "x-up-calling-line-id: 1##LINE1NOCOUNTRYCODE##",
+    "X-VzW-MDN: 1##LINE1NOCOUNTRYCODE##",
+]
 
 [us_vzwprivate]
 ims_apn = "IMS"

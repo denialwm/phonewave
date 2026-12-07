@@ -25,8 +25,10 @@ use super::sms::{self, Sender};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, SitConfig};
 use crate::daemon::{Daemon, End, Tracked, fail_send, log, receive, run_setup, update_calls};
+use crate::mms::fetch;
 use crate::netlink::RouteWatch;
 use crate::network::Reject;
+use crate::sms::store::MmsNotice;
 
 /// The card can read as absent for a while after the slot map, and its
 /// applications take up to about 30 s after a CP boot.
@@ -63,6 +65,11 @@ enum Event {
     Command(Command),
     Stop,
     Timer,
+    /// An MMS fetch ended, on its thread.
+    Mms(
+        MmsNotice,
+        std::result::Result<fetch::Fetched, fetch::Failure>,
+    ),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +92,12 @@ enum Phase {
     /// The radio is configured and on.
     Up,
 }
+
+/// MMS fetches: how long notices wait while the radio is not up, and the
+/// retry delays after a failure.
+const MMS_WAIT: Duration = Duration::from_secs(30);
+const MMS_FIRST_RETRY: Duration = Duration::from_secs(30);
+const MMS_LAST_RETRY: Duration = Duration::from_secs(60 * 60);
 
 /// A request's failure: the port gone ends the life, anything else is the
 /// step's own business.
@@ -109,6 +122,13 @@ struct Life {
     /// The registered network's PLMN, for the APN.
     plmn: Option<String>,
     data: Data,
+    /// The MMS call, up while a message is fetched.
+    mms: Data,
+    /// When to look for MMS notices to fetch; and whether a fetch runs.
+    mms_at: Option<Instant>,
+    mms_busy: bool,
+    /// The life's events, for a fetch's thread to answer on.
+    events: async_channel::Sender<Event>,
     ims: Ims,
     /// IMS registered, for the SMS sender.
     ims_up: Rc<Cell<bool>>,
@@ -145,7 +165,9 @@ impl Daemon<'_> {
         let path = Path::new("/dev").join(&cfg.port);
         let port = Rc::new(Port::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         let data = Data::new().map_err(|e| format!("netlink: {e}"))?;
+        let mms = Data::mms().map_err(|e| format!("netlink: {e}"))?;
         let (tx, rx) = async_channel::unbounded();
+        let events = tx.clone();
         let routes = match RouteWatch::new() {
             Ok(routes) => {
                 let tx = tx.clone();
@@ -205,6 +227,11 @@ impl Daemon<'_> {
             attached: false,
             plmn: None,
             data,
+            mms,
+            // Notices left from before this life: look once the radio is up.
+            mms_at: Some(Instant::now() + MMS_WAIT),
+            mms_busy: false,
+            events,
             ims: Ims::new(self.device.ims.clone()),
             ims_up,
             sms,
@@ -247,6 +274,7 @@ impl Daemon<'_> {
                         Ok(())
                     }
                     Event::Timer => life.on_timer(self, &mut props).await,
+                    Event::Mms(notice, result) => life.on_mms(self, notice, result).await,
                     Event::Command(Command::Restart(reply)) => {
                         let _ = reply.try_send(Ok(()));
                         break Ok(End::Restart);
@@ -293,6 +321,7 @@ impl Life {
             self.check_at,
             self.poke_at,
             self.data.retry_at,
+            self.mms_at,
             self.ims.at,
             self.dial.as_ref().map(|(_, at)| *at),
         ]
@@ -800,7 +829,7 @@ impl Life {
         if self.data.call.is_none() {
             return Ok(());
         }
-        let call = match Data::listed(&self.port).await {
+        let call = match self.data.listed(&self.port).await {
             Ok(call) => call,
             Err(SitError::Gone) => return Err(SitError::Gone),
             Err(e) => {
@@ -827,6 +856,170 @@ impl Life {
     /// The APN for the internet call: the device's override, else the
     /// provider database for the registered network, else the network's
     /// choice (empty).
+    /// Fetches the oldest MMS notice due, if any, unless a fetch runs: the
+    /// MMS call comes up, the fetch runs on a thread and answers with
+    /// Event::Mms. Otherwise looks again when the next notice falls due.
+    async fn next_mms(&mut self, d: &Daemon<'_>) -> Result<()> {
+        if self.mms_busy {
+            return Ok(());
+        }
+        let now_s = now();
+        let due = d.store.lock().unwrap().mms_due(now_s);
+        let notice = match due {
+            Ok(due) => match due.into_iter().next() {
+                Some(n) => n,
+                None => {
+                    let next = d.store.lock().unwrap().mms_next().ok().flatten();
+                    self.mms_at = next.map(|t| {
+                        Instant::now() + Duration::from_secs(t.saturating_sub(now_s).max(1) as u64)
+                    });
+                    return Ok(());
+                }
+            },
+            Err(e) => {
+                log(format!("MMS notices: {e}"));
+                return Ok(());
+            }
+        };
+        if self.phase != Phase::Up || self.sim != Sim::Ready || !self.attached {
+            self.mms_at = Some(Instant::now() + MMS_WAIT);
+            return Ok(());
+        }
+        let Some((apn, mmsc, proxy)) = self.mms_settings() else {
+            log("MMS: no MMS APN for this carrier; notices wait");
+            self.mms_retry(d, &notice);
+            return Ok(());
+        };
+        log(format!("MMS: fetching over APN {apn:?}"));
+        match self.mms.start(&self.port, &apn).await {
+            Ok(_) => {}
+            Err(Failure::Port(SitError::Gone)) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("MMS call: {e}"));
+                self.mms.lost();
+                self.mms_retry(d, &notice);
+                return Ok(());
+            }
+        }
+        let extras = self.cfg.extras(self.carrier.as_deref());
+        let fetch_url = fetch::message_url(
+            &notice.location,
+            &notice.transaction_id,
+            extras.mms_append_transaction_id.unwrap_or(false),
+        );
+        let notify_url = if extras.mms_notify_location.unwrap_or(false) {
+            Some(fetch_url)
+        } else {
+            Some(mmsc)
+        };
+        let templates = extras.mms_headers.clone().unwrap_or_default();
+        let headers = fetch::headers(&templates, self.ims.number.as_deref());
+        if headers.len() < templates.len() {
+            log("MMS: the phone's number is unknown; its headers are left out");
+        }
+        let job = fetch::Job {
+            transaction_id: notice.transaction_id.clone(),
+            location: notice.location.clone(),
+            notify_url,
+            append_transaction_id: extras.mms_append_transaction_id.unwrap_or(false),
+            proxy,
+            headers,
+            link: data::MMS_LINK,
+            dns: self.mms.dns().to_vec(),
+            dir: fetch::dir_for(
+                &Path::new(config::STATE_DIR).join("mms"),
+                &notice.transaction_id,
+            ),
+        };
+        let events = self.events.clone();
+        self.mms_busy = true;
+        std::thread::spawn(move || {
+            let result = fetch::run(&job);
+            let _ = events.send_blocking(Event::Mms(notice, result));
+        });
+        Ok(())
+    }
+
+    /// The carrier's MMS APN, MMSC and proxy: its extras', else the
+    /// provider database's for the registered network.
+    fn mms_settings(&self) -> Option<(String, String, Option<String>)> {
+        let extras = self.cfg.extras(self.carrier.as_deref());
+        if let (Some(apn), Some(mmsc)) = (&extras.mms_apn, &extras.mmsc) {
+            return Some((apn.clone(), mmsc.clone(), extras.mms_proxy.clone()));
+        }
+        let plmn = self.plmn.as_deref()?;
+        let (mcc, mnc) = (plmn.get(..3)?.parse().ok()?, plmn.get(3..)?.parse().ok()?);
+        let xml = std::fs::read_to_string(crate::apn::PROVIDERS).ok()?;
+        crate::apn::mms_from_providers(&xml, mcc, mnc)
+    }
+
+    /// Tries the notice again later: 30 s, doubling, up to an hour.
+    fn mms_retry(&mut self, d: &Daemon<'_>, notice: &MmsNotice) {
+        let wait = MMS_FIRST_RETRY
+            .saturating_mul(1 << notice.attempts.min(8))
+            .min(MMS_LAST_RETRY);
+        if let Err(e) = d
+            .store
+            .lock()
+            .unwrap()
+            .mms_retry(&notice.transaction_id, now() + wait.as_secs() as i64)
+        {
+            log(format!("MMS notices: {e}"));
+        }
+        self.mms_at = Some(Instant::now() + MMS_WAIT.min(wait));
+    }
+
+    /// A fetch ended: the MMS call goes down, the message is stored and
+    /// announced, or the notice waits for another try.
+    async fn on_mms(
+        &mut self,
+        d: &Daemon<'_>,
+        notice: MmsNotice,
+        result: std::result::Result<fetch::Fetched, fetch::Failure>,
+    ) -> Result<()> {
+        self.mms_busy = false;
+        self.mms.stop(&self.port).await?;
+        match result {
+            Ok(f) => {
+                let size: u64 = f.parts.iter().map(|p| p.3).sum();
+                log(format!(
+                    "MMS fetched: {} part(s), {size} octets, {} characters of text",
+                    f.parts.len(),
+                    f.text.chars().count()
+                ));
+                let sender = f.sender.as_deref().unwrap_or(&notice.sender);
+                let time = f.date.unwrap_or_else(now);
+                let stored = d.store.lock().unwrap().mms_fetched(
+                    &notice.transaction_id,
+                    sender,
+                    &f.text,
+                    time,
+                    &f.parts,
+                );
+                match stored {
+                    Ok((id, Some(peer))) => d.bus.message_received(id, &peer),
+                    Ok((_, None)) => {}
+                    Err(e) => log(format!("storing an MMS: {e}")),
+                }
+            }
+            Err(e) => {
+                log(format!("MMS fetch: {e}"));
+                let notice = match e {
+                    // Refused or unreadable: not again before the longest
+                    // wait, an hour, until the notice expires.
+                    fetch::Failure::Never(_) => MmsNotice {
+                        attempts: 16,
+                        ..notice
+                    },
+                    fetch::Failure::Again(_) => notice,
+                };
+                self.mms_retry(d, &notice);
+            }
+        }
+        self.mms_at = Some(Instant::now());
+        Ok(())
+    }
+
     fn pick_apn(&self) -> String {
         match config::apn_override(Path::new(config::APN_FILE)) {
             Ok(Some(apn)) => return apn,
@@ -1033,6 +1226,8 @@ impl Life {
         let taken = match sms::tpdu(m.pdu) {
             Some(tpdu) => {
                 receive(d, tpdu, true).await;
+                // It may have been an MMS notice.
+                self.mms_at = Some(Instant::now());
                 true
             }
             None => {
@@ -1070,6 +1265,10 @@ impl Life {
         if due(self.data.retry_at) {
             self.data.retry_at = None;
             self.check_data(d).await?;
+        }
+        if due(self.mms_at) {
+            self.mms_at = None;
+            self.next_mms(d).await?;
         }
         if due(self.ims.at) {
             self.ims.on_timer(&self.port).await?;

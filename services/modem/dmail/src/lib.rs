@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod data;
 pub mod ims;
 pub mod location;
+pub mod mms;
 pub mod modem;
 pub mod netlink;
 pub mod network;

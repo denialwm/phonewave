@@ -44,11 +44,23 @@ impl StatusReport {
     }
 }
 
+/// 8-bit data to an application port, such as a WAP push (port 2948): an
+/// MMS notice, or a carrier's settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortData {
+    pub sender: String,
+    pub time: Option<i64>,
+    pub port: u16,
+    pub part: Option<Part>,
+    pub data: Vec<u8>,
+}
+
 /// A TPDU the network sends to the phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tpdu {
     Deliver(Deliver),
     StatusReport(StatusReport),
+    PortData(PortData),
 }
 
 /// Where a part sits in a long message.
@@ -231,13 +243,13 @@ fn app_port(header: &[u8]) -> Option<u16> {
 pub fn decode(tpdu: &[u8]) -> Result<Tpdu, Error> {
     let first = *tpdu.first().ok_or(Error::Truncated)?;
     match first & 0x03 {
-        0 => decode_deliver(tpdu).map(Tpdu::Deliver),
+        0 => decode_deliver(tpdu),
         2 => decode_status_report(tpdu).map(Tpdu::StatusReport),
         _ => Err(Error::UnknownType(first)),
     }
 }
 
-fn decode_deliver(tpdu: &[u8]) -> Result<Deliver, Error> {
+fn decode_deliver(tpdu: &[u8]) -> Result<Tpdu, Error> {
     let mut r = Reader(tpdu);
     let first = r.u8()?;
     let sender = decode_address(&mut r)?;
@@ -258,7 +270,19 @@ fn decode_deliver(tpdu: &[u8]) -> Result<Deliver, Error> {
     };
     let coding = coding(dcs)?;
     if let Some(port) = app_port(header) {
-        return Err(Error::NotText(Some(port)));
+        if coding != Coding::Octets {
+            return Err(Error::NotText(Some(port)));
+        }
+        let data = ud
+            .get(header_len..udl.min(ud.len()))
+            .ok_or(Error::Truncated)?;
+        return Ok(Tpdu::PortData(PortData {
+            sender,
+            time,
+            port,
+            part: decode_part(header),
+            data: data.to_vec(),
+        }));
     }
     if coding == Coding::Octets {
         return Err(Error::NotText(None));
@@ -281,12 +305,12 @@ fn decode_deliver(tpdu: &[u8]) -> Result<Deliver, Error> {
     };
     // No string on the bus may hold a NUL
     text.retain(|c| c != '\0');
-    Ok(Deliver {
+    Ok(Tpdu::Deliver(Deliver {
         sender,
         time,
         text,
         part: decode_part(header),
-    })
+    }))
 }
 
 fn decode_status_report(tpdu: &[u8]) -> Result<StatusReport, Error> {
@@ -497,11 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn leaves_application_data_alone() {
+    fn hands_over_port_data_and_leaves_the_rest() {
         // WAP push to port 2948, 16-bit ports
         let push = deliver_with_header(0x04, &[0x06, 0x05, 0x04, 0x0b, 0x84, 0x23, 0xf0, 0x00]);
-        assert_eq!(decode(&push), Err(Error::NotText(Some(2948))));
-        // 8-bit ports, even in a text coding
+        let Ok(Tpdu::PortData(d)) = decode(&push) else {
+            panic!("not port data");
+        };
+        assert_eq!((d.port, d.part, &d.data[..]), (2948, None, &[0x00][..]));
+        // A port in a text coding: not dmail's to read
+        let text = deliver_with_header(0x00, &[0x06, 0x05, 0x04, 0x0b, 0x84, 0x23, 0xf0, 0x00]);
+        assert_eq!(decode(&text), Err(Error::NotText(Some(2948))));
+        // 8-bit ports in a text coding
         let port = deliver_with_header(0x08, &[0x04, 0x04, 0x02, 0x10, 0x00, 0x00, 0x41]);
         assert_eq!(decode(&port), Err(Error::NotText(Some(16))));
         // 8-bit data with no port

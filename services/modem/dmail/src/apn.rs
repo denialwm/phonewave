@@ -97,6 +97,45 @@ pub fn lookup_except(mcc: u16, mnc: u16, except: Option<&str>) -> Option<String>
     from_providers_except(&fs::read_to_string(PROVIDERS).ok()?, mcc, mnc, None, except)
 }
 
+/// A carrier's MMS settings in the provider database: the APN, its MMSC
+/// and proxy (host:port), from the first APN on the network that names an
+/// MMSC.
+pub fn mms_from_providers(
+    xml: &str,
+    mcc: u16,
+    mnc: u16,
+) -> Option<(String, String, Option<String>)> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
+    let number = |n: roxmltree::Node, attr| n.attribute(attr).and_then(|v| v.parse::<u16>().ok());
+    let child_text = |n: roxmltree::Node, tag| {
+        n.children()
+            .find(|c| c.has_tag_name(tag))
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_owned())
+    };
+    doc.descendants()
+        .filter(|n| n.has_tag_name("gsm"))
+        .filter(|gsm| {
+            gsm.children()
+                .filter(|n| n.has_tag_name("network-id"))
+                .any(|id| number(id, "mcc") == Some(mcc) && number(id, "mnc") == Some(mnc))
+        })
+        .flat_map(|gsm| gsm.children().filter(|n| n.has_tag_name("apn")))
+        .find_map(|apn| {
+            let mmsc = child_text(apn, "mmsc")?;
+            let proxy = child_text(apn, "mmsproxy").map(|host| match child_text(apn, "mmsport") {
+                Some(port) => format!("{host}:{port}"),
+                None if host.contains(':') => host,
+                None => format!("{host}:80"),
+            });
+            Some((apn.attribute("value")?.to_owned(), mmsc, proxy))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,7 +148,7 @@ mod tests {
       <name>Iliad</name>
       <gsm>
         <network-id mcc="222" mnc="50"/>
-        <apn value="mms.iliad.it"><usage type="mms"/></apn>
+        <apn value="mms.iliad.it"><usage type="mms"/><mmsc>http://mms.iliad.it</mmsc><mmsproxy>192.0.2.5</mmsproxy><mmsport>8080</mmsport></apn>
         <apn value="iliad"><usage type="internet"/></apn>
       </gsm>
     </provider>
@@ -171,5 +210,18 @@ mod tests {
             from_providers_except(xml, 311, 480, None, Some("VZWIMS")).as_deref(),
             Some("vzwinternet")
         );
+    }
+
+    #[test]
+    fn finds_mms_settings() {
+        assert_eq!(
+            mms_from_providers(XML, 222, 50),
+            Some((
+                "mms.iliad.it".into(),
+                "http://mms.iliad.it".into(),
+                Some("192.0.2.5:8080".into())
+            ))
+        );
+        assert_eq!(mms_from_providers(XML, 222, 1), None);
     }
 }
