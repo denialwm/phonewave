@@ -102,9 +102,8 @@ impl AtClient {
             let n = self
                 .tx_fd
                 .write_with(|fd| {
-                    let ret = unsafe {
-                        libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len())
-                    };
+                    let ret =
+                        unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
                     if ret < 0 {
                         Err(io::Error::last_os_error())
                     } else {
@@ -136,13 +135,10 @@ impl AtClient {
             .await
             .map_err(|e| format!("write {cmd}: {e}"))?;
 
-        let res = future::or(
-            async { Some(reply_rx.recv().await) },
-            async {
-                Timer::after(timeout).await;
-                None
-            },
-        )
+        let res = future::or(async { Some(reply_rx.recv().await) }, async {
+            Timer::after(timeout).await;
+            None
+        })
         .await;
 
         match res {
@@ -174,13 +170,10 @@ impl AtClient {
             .await
             .map_err(|e| format!("write CMGS: {e}"))?;
 
-        let got = future::or(
-            async { Some(prompt_rx.recv().await) },
-            async {
-                Timer::after(AT_TIMEOUT).await;
-                None
-            },
-        )
+        let got = future::or(async { Some(prompt_rx.recv().await) }, async {
+            Timer::after(AT_TIMEOUT).await;
+            None
+        })
         .await;
 
         match got {
@@ -207,13 +200,10 @@ impl AtClient {
             .await
             .map_err(|e| format!("write CMGS body: {e}"))?;
 
-        let res = future::or(
-            async { Some(done_rx.recv().await) },
-            async {
-                Timer::after(AT_ACTIVATE_TIMEOUT).await;
-                None
-            },
-        )
+        let res = future::or(async { Some(done_rx.recv().await) }, async {
+            Timer::after(AT_ACTIVATE_TIMEOUT).await;
+            None
+        })
         .await;
 
         match res {
@@ -282,11 +272,7 @@ fn is_always_urc(line: &str) -> bool {
         || line == "RING"
 }
 
-async fn reader_task(
-    rx_fd: Async<OwnedFd>,
-    cmd_rx: Receiver<PendingCmd>,
-    urc_tx: Sender<Urc>,
-) {
+async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx: Sender<Urc>) {
     let mut pending: Option<PendingCmd> = None;
     let mut expect_pdu = ExpectPdu::None;
     let mut raw_buf = Vec::<u8>::with_capacity(4096);
@@ -551,7 +537,9 @@ fn parse_eif_ifup(line: &str) -> Option<(u32, u32, Option<Ipv4Addr>)> {
     let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
     if parts.len() >= 2 && parts[1] == "ifup" {
         let eif_id = parts[0].parse::<u32>().ok()?;
-        let ip = parts.get(3).and_then(|s| parse_quoted(s).parse::<Ipv4Addr>().ok());
+        let ip = parts
+            .get(3)
+            .and_then(|s| parse_quoted(s).parse::<Ipv4Addr>().ok());
         return Some((eif_id, eif_id % 100, ip));
     }
     None
@@ -644,7 +632,10 @@ fn parse_cnum(lines: &[String]) -> Option<String> {
             let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
             if let Some(num_field) = parts.get(1) {
                 let mut num = parse_quoted(num_field);
-                let num_type = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(129);
+                let num_type = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(129);
                 if !num.is_empty() {
                     if num_type == 145 && !num.starts_with('+') {
                         num.insert(0, '+');
@@ -763,7 +754,10 @@ fn parse_clcc(lines: &[String]) -> Vec<(u8, bool, String, String)> {
                 )
             {
                 let mut number = parts.get(5).map(|s| parse_quoted(s)).unwrap_or_default();
-                let ntype = parts.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(129);
+                let ntype = parts
+                    .get(6)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(129);
                 if ntype == 145 && !number.is_empty() && !number.starts_with('+') {
                     number.insert(0, '+');
                 }
@@ -909,7 +903,10 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     let nl = Netlink::new().map_err(|e| format!("netlink: {e}"))?;
     let mut routes = RouteWatch::new().ok();
 
-    log(format!("opened AT port {}, interface {}", cfg.port, cfg.interface));
+    log(format!(
+        "opened AT port {}, interface {}",
+        cfg.port, cfg.interface
+    ));
 
     // Basic AT initialization
     for init in [
@@ -1048,7 +1045,10 @@ impl AtLife {
         let sim_present = match self.at.cmd("AT+ESIMS?").await {
             Ok(lines) => lines
                 .iter()
-                .find_map(|l| l.strip_prefix("+ESIMS:").and_then(|r| r.trim().parse::<u32>().ok()))
+                .find_map(|l| {
+                    l.strip_prefix("+ESIMS:")
+                        .and_then(|r| r.trim().parse::<u32>().ok())
+                })
                 .is_some_and(|v| v == 1),
             Err(_) => true,
         };
@@ -1169,7 +1169,12 @@ impl AtLife {
             (false, false, None)
         };
 
-        self.props.state = if registered { "registered" } else { "searching" }.into();
+        self.props.state = if registered {
+            "registered"
+        } else {
+            "searching"
+        }
+        .into();
         self.props.roaming = roaming;
         self.props.attached = is_reg(reg_5g) || is_reg(reg_4g) || is_reg(reg_cs);
 
@@ -1335,13 +1340,10 @@ impl AtLife {
             if rem.is_zero() {
                 break;
             }
-            let next = future::or(
-                async { Some(self.at.urc_rx.recv().await) },
-                async {
-                    Timer::after(rem).await;
-                    None
-                },
-            )
+            let next = future::or(async { Some(self.at.urc_rx.recv().await) }, async {
+                Timer::after(rem).await;
+                None
+            })
             .await;
             match next {
                 Some(Ok(Urc::Line(line))) => {
@@ -1387,7 +1389,11 @@ impl AtLife {
         })
     }
 
-    async fn configure_interface(&mut self, d: &Daemon<'_>, sess: &DataSession) -> Result<(), String> {
+    async fn configure_interface(
+        &mut self,
+        d: &Daemon<'_>,
+        sess: &DataSession,
+    ) -> Result<(), String> {
         let _ = self.nl.no_ipv6_addresses(&sess.iface);
         self.nl
             .set_up(&sess.iface, Some(sess.mtu))
@@ -1560,11 +1566,11 @@ impl AtLife {
             }
             Ok(pdu::Tpdu::StatusReport(r)) => {
                 if let Some(outcome) = r.outcome() {
-                    let settled = d
-                        .store
-                        .lock()
-                        .unwrap()
-                        .report(&r.recipient, r.reference, outcome);
+                    let settled =
+                        d.store
+                            .lock()
+                            .unwrap()
+                            .report(&r.recipient, r.reference, outcome);
                     if let Ok(Some((id, state))) = settled {
                         d.bus.message_changed(id, &state);
                     }
@@ -1584,8 +1590,10 @@ impl AtLife {
         let report = d.settings.delivery_reports;
         let msg = d.store.lock().unwrap().outgoing(id);
         let parts = match msg {
-            Ok(Some((peer, text))) => pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
-                .map_err(|e| e.to_string()),
+            Ok(Some((peer, text))) => {
+                pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
+                    .map_err(|e| e.to_string())
+            }
             Ok(None) => return,
             Err(e) => Err(e.to_string()),
         };
@@ -1675,11 +1683,11 @@ impl AtLife {
                 (false, false, _) => "unanswered",
             };
             let times = (t.started, t.connected, now());
-            if let Ok(log_id) =
-                d.store
-                    .lock()
-                    .unwrap()
-                    .log_call(&t.number, t.incoming, outcome, times)
+            if let Ok(log_id) = d
+                .store
+                .lock()
+                .unwrap()
+                .log_call(&t.number, t.incoming, outcome, times)
             {
                 d.bus.call_logged(log_id);
             }
@@ -1771,18 +1779,16 @@ impl AtLife {
             Command::Send(id) => {
                 self.send_sms(d, id).await;
             }
-            Command::Dial(number, reply) => {
-                match self.at.cmd(&format!("ATD{number};")).await {
-                    Ok(_) => {
-                        self.refresh_calls(d).await;
-                        let id = self.calls.last().map_or(1, |c| c.id);
-                        let _ = reply.try_send(Ok(id));
-                    }
-                    Err(e) => {
-                        let _ = reply.try_send(Err(Error::Failed(e)));
-                    }
+            Command::Dial(number, reply) => match self.at.cmd(&format!("ATD{number};")).await {
+                Ok(_) => {
+                    self.refresh_calls(d).await;
+                    let id = self.calls.last().map_or(1, |c| c.id);
+                    let _ = reply.try_send(Ok(id));
                 }
-            }
+                Err(e) => {
+                    let _ = reply.try_send(Err(Error::Failed(e)));
+                }
+            },
             Command::Answer(_id, reply) => {
                 let r = self.at.cmd("ATA").await.map(|_| ()).map_err(Error::Failed);
                 let _ = reply.try_send(r);
@@ -1821,9 +1827,7 @@ impl AtLife {
                 let _ = reply.try_send(res);
             }
             Command::LocationStart(_, reply) => {
-                let _ = reply.try_send(Err(Error::NotSupported(
-                    "modem has no GNSS engine".into(),
-                )));
+                let _ = reply.try_send(Err(Error::NotSupported("modem has no GNSS engine".into())));
             }
             Command::LocationStop(_, reply) => {
                 let _ = reply.try_send(Ok(()));
