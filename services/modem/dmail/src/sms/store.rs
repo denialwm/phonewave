@@ -137,6 +137,9 @@ pub struct MmsNotice {
 /// A part of a fetched MMS, its file written: content type, name, path,
 /// size in octets.
 pub type MmsPart = (String, String, String, u64);
+/// One row of `ListConversationParts`: message id, index, content type,
+/// name, size.
+pub type PartRow = (u64, u32, String, String, u64);
 
 /// One row of `ListCallLog`: id, number (empty when withheld), direction (`in`
 /// or `out`), outcome, and the Unix times it started, connected (0 if it
@@ -333,6 +336,56 @@ impl Store {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64))
         })?
         .collect()
+    }
+
+    /// The attachments of a conversation's messages: message id, index in
+    /// its parts, content type, name, size; by message, then index.
+    pub fn conversation_parts(&self, peer: &str) -> rusqlite::Result<Vec<PartRow>> {
+        let peer = conversation_peer(&self.db, peer)?;
+        let rows: Vec<(u64, String, String, u64)> = self
+            .db
+            .prepare(
+                "SELECT p.message, p.content_type, p.name, p.size
+                 FROM message_parts p JOIN messages m ON m.id = p.message
+                 WHERE m.peer = ?1 AND m.blocked = 0
+                 ORDER BY p.message, p.sequence",
+            )?
+            .query_map([peer], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut index = 0;
+        for (i, (id, kind, name, size)) in rows.into_iter().enumerate() {
+            index = if i > 0 && out.last().is_some_and(|r: &PartRow| r.0 == id) {
+                index + 1
+            } else {
+                0
+            };
+            out.push((id, index, kind, name, size));
+        }
+        Ok(out)
+    }
+
+    /// Every part's file, and the transaction ids of notices still to fetch:
+    /// what the MMS directory must keep.
+    pub fn mms_kept(&self) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+        let paths = self
+            .db
+            .prepare("SELECT path FROM message_parts")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let pending = self
+            .db
+            .prepare("SELECT transaction_id FROM mms_notices WHERE message IS NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((paths, pending))
     }
 
     /// Ids of messages that have parts, for clearing away files whose
