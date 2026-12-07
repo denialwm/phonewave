@@ -28,9 +28,10 @@ bcmdhd_clm.blob and bcmdhd.cal under brcmfmac's names, under trusty/ its
 g6.app, the fingerprint sensor's signed trusted app, and at the top its
 cs40l25a_clab.wmfw, cs40l25a_clab.bin and cs40l20.bin, the CS40L25A
 haptics DSP's firmware, tuning and wavetable, and aoc.bin, the always-on
-compute's firmware, and under google/gs101-aoc/ the stock vendor image's
-etc/aoc/HANDSET.dat and HANDSFREE.dat, its call tunings); sensors/ the
-stock vendor image's sensor registry scripts (oriole_dvt.reg,
+compute's firmware, under google/gs101-aoc/ the stock vendor image's
+etc/aoc/HANDSET.dat and HANDSFREE.dat, its call tunings, and under
+brcm/bcm4776/ the GNSS receiver's, GNSS below); sensors/ the stock vendor
+image's sensor registry scripts (oriole_dvt.reg,
 append/motion_state.reg); boot/ the built images.
 aoc.bin alone is 14.5 MiB; `image/boot-tail` compresses the tail with LZ4,
 which it needs to fit in boot_b.
@@ -191,6 +192,18 @@ from `/var/lib/rfsd`, and reads its carrier configurations from the modem
 partition. udev starts `rfsd@wwan0rfs0` when the port appears; the tail's
 `rfsd@.service.d/oriole.conf` says where the partitions are. Android keeps
 the partitions as it left them.
+
+## GNSS
+
+A Broadcom BCM47765 on SPI, beside the modem: linux-perpetua's
+`gnss-bcm47765` driver gives it as `/dev/gnss0`, of type `BRCM`, and powers
+it while the device is open. dmail drives it and publishes its fixes on
+`Location1` and its NMEA socket (dmail's DESIGN.md, Broadcom receiver).
+It needs two Broadcom files, which the vault's `firmware/tail/brcm/bcm4776/`
+holds and the tail carries: `SensorHub.patch`, the stock vendor image's
+`firmware/SensorHub.patch` as is, and `gll-patch-4776_A0.bin`, the ESW
+patch cut out of its `bin/hw/gpsd` (pixel6-mainline-nura's
+`bcm4776-fwcut VENDOR_DIR OUTDIR` cuts it). Every start is a cold start.
 
 ## Denial
 
