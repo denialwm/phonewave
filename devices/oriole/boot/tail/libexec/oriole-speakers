@@ -78,3 +78,10 @@ done
 mkdir -p ${ready%/*}
 touch $ready
 echo "speaker protection on, calibration CAL_R top ${v[0]}, bottom ${v[6]}"
+
+# The card comes about when the session does: a WirePlumber that read the
+# UCM profile before the speakers were ready offers no speakers, and does not
+# read it again by itself.
+for u in $(loginctl list-users --no-legend | awk '{print $2}'); do
+	systemctl --user -M "$u@" try-restart wireplumber.service || true
+done

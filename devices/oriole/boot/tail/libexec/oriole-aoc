@@ -1,0 +1,34 @@
+#!/bin/sh
+# Start or stop the always-on compute (AoC), which holds the sensors and the
+# audio. Its remoteproc driver leaves it off; start it with aoc.bin from the
+# tail's firmware/ once the driver is up. The AoC then announces its
+# services, and steinerd's udev rule hands USF to steinerd.
+#   oriole-aoc start|stop
+set -eu
+states=/sys/devices/platform/soc@0/19000000.remoteproc/remoteproc/remoteproc*/state
+
+case ${1:-} in
+start)
+	# The driver comes up in its own time after udev's trigger.
+	for i in $(seq 60); do
+		for s in $states; do
+			[ -e "$s" ] || continue
+			[ "$(cat "$s")" = running ] || echo start >"$s"
+			exit 0
+		done
+		sleep 0.5
+	done
+	echo "no AoC remoteproc" >&2
+	exit 1
+	;;
+stop)
+	for s in $states; do
+		[ -e "$s" ] || continue
+		[ "$(cat "$s")" != running ] || echo stop >"$s"
+	done
+	;;
+*)
+	echo "usage: oriole-aoc start|stop" >&2
+	exit 2
+	;;
+esac
