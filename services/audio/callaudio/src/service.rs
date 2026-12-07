@@ -10,6 +10,9 @@ pub const VERB: &str = "Voice Call";
 /// The UCM device of the loudspeaker, by the UCM's naming rules.
 const SPEAKER: &str = "Speaker";
 
+/// A device's capture PCM that must run, unread, while the call is on it.
+const HOLD: &str = "HoldCapturePCM";
+
 /// The verb's profile: named for it, or for it and a combination of its
 /// devices, "Voice Call (Earpiece, Mic)", when some conflict.
 fn is_voice_profile(name: &str) -> bool {
@@ -23,6 +26,8 @@ pub struct CallAudio {
     previous: Option<String>,
     /// The call plays on the loudspeaker.
     speaker: bool,
+    /// The loudspeaker's `HoldCapturePCM`, while the call is on it.
+    hold: Option<native::Hold>,
 }
 
 impl CallAudio {
@@ -31,6 +36,7 @@ impl CallAudio {
             card,
             previous: None,
             speaker: false,
+            hold: None,
         }
     }
 
@@ -58,6 +64,7 @@ impl CallAudio {
             (false, Some(previous)) => {
                 // The next call starts on the earpiece.
                 self.speaker = false;
+                self.hold = None;
                 // The next recording starts with the microphone on.
                 if !self.card.mute.is_empty()
                     && let Err(e) = native::set(self.card.index, &self.card.mute, 1)
@@ -77,6 +84,29 @@ impl CallAudio {
             (_, previous) => {
                 self.previous = previous;
                 false
+            }
+        }
+    }
+
+    /// Starts the loudspeaker's `HoldCapturePCM`, if it names one. The call
+    /// plays without it, but the echo canceller may lack its reference.
+    fn hold_speaker(&self) -> Option<native::Hold> {
+        let pcm = match native::device_value(self.card.index, VERB, SPEAKER, HOLD) {
+            Ok(pcm) if !pcm.is_empty() => pcm,
+            Ok(_) => return None,
+            Err(e) => {
+                eprintln!("cannot read {SPEAKER}'s {HOLD}: {e}");
+                return None;
+            }
+        };
+        match native::Hold::new(&pcm) {
+            Ok(hold) => {
+                eprintln!("holding {pcm} on the loudspeaker");
+                Some(hold)
+            }
+            Err(e) => {
+                eprintln!("cannot hold {pcm}: {e}");
+                None
             }
         }
     }
@@ -172,6 +202,7 @@ impl CallAudio {
                     if speaker { "loudspeaker" } else { "earpiece" }
                 );
                 self.speaker = speaker;
+                self.hold = if speaker { self.hold_speaker() } else { None };
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
