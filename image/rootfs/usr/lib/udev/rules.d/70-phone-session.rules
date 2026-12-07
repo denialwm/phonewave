@@ -24,3 +24,6 @@ SUBSYSTEM=="leds", TEST=="multi_intensity", RUN+="/usr/bin/chgrp video /sys%p/br
 # Denial switches bypass charging, on a battery whose driver offers it: the
 # phone runs from the charger and the battery neither charges nor drains.
 SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_behaviour", RUN+="/usr/bin/chgrp video /sys%p/charge_behaviour", RUN+="/usr/bin/chmod g+w /sys%p/charge_behaviour"
+# FocalTech FT3518 boots at 131 Hz (0x0d); raise it to 180 Hz (0x12, matching
+# stock high-refresh mode and 2x the 90 Hz display) so touch samples land evenly.
+ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", TEST=="report_rate", ATTR{report_rate}="18"
