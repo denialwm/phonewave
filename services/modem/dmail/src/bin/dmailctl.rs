@@ -664,7 +664,11 @@ async fn location(signals: &mut Signals, raw: bool) -> Result {
 async fn follow_location(signals: &mut Signals, ctl: &qmi::Client, raw: bool) -> Result {
     const SESSION: u8 = 1;
     let session = client(service::LOC).await?;
-    loc::register(&session).await?;
+    let client = loc::register(&session).await?;
+    println!("registered as the {client} client");
+    if let Err(e) = loc::set_standalone(&session).await {
+        eprintln!("standalone mode: {e}");
+    }
     match loc::inject_time(ctl).await {
         Ok(true) => println!("time injected"),
         Ok(false) => println!("system clock not synchronized: no time injected"),

@@ -31,6 +31,7 @@ const GET_XTRA_VALIDITY: u16 = 0x37;
 const INJECT_UTC_TIME: u16 = 0x38;
 const SET_ENGINE_LOCK: u16 = 0x3a;
 const GET_ENGINE_LOCK: u16 = 0x3b;
+const SET_OPERATION_MODE: u16 = 0x4a;
 const GET_OPERATION_MODE: u16 = 0x4b;
 
 const EVENT_POSITION: u64 = 1 << 0;
@@ -40,19 +41,35 @@ const EVENT_XTRA_WANTED: u64 = 1 << 5;
 const EVENT_ENGINE_STATE: u64 = 1 << 7;
 const EVENT_FIX_SESSION: u64 = 1 << 8;
 /// Without a client type the modem turns REGISTER_EVENTS down with
-/// InvalidArgument. 3: a privileged client. The 12R (SM8550) takes 1, the
-/// platform's own framework, too; the RedMagic 11 Pro (SM8850) turns 1 down
-/// with InvalidArgument and takes only 3 (tested 2026-11-18). Barbet
-/// (SM7250) turns 3 down and takes 1, so registration falls back to the
-/// framework client type.
-const CLIENT_TYPE: u32 = 3;
-const CLIENT_TYPE_FALLBACK: u32 = 1;
+/// InvalidArgument. Stock Android's HAL registers as 1, the platform's own
+/// framework, with its string id: the OnePlus 15 (SM8850) wants that, and
+/// registers 3, a privileged client, but refuses its sessions with
+/// GeneralError (tested 2026-12-07). The RedMagic 11 Pro (SM8850) turned 1
+/// without the string id down with InvalidArgument and takes 3 (tested
+/// 2026-11-18); barbet (SM7250) turns 3 down and takes 1 without it. The 12R
+/// (SM8550) takes all of them. dmail tries them in that order.
+const CLIENT_TYPES: [(&str, u32, Option<&[u8]>); 3] = [
+    ("framework", CLIENT_FRAMEWORK, Some(FRAMEWORK_ID)),
+    ("privileged", CLIENT_PRIVILEGED, None),
+    ("framework without id", CLIENT_FRAMEWORK, None),
+];
+const CLIENT_FRAMEWORK: u32 = 1;
+const CLIENT_PRIVILEGED: u32 = 3;
+/// The string id of stock Android's location HAL.
+const FRAMEWORK_ID: &[u8] = b"MHAL";
+
+/// Engine lock subscriptions: all of them, as stock Android sets the lock.
+const SUBSCRIPTION_ALL: u32 = 3;
 
 /// Engine locks: who may start a session.
 pub const LOCK_NONE: u32 = 1;
 pub const LOCK_MOBILE: u32 = 2;
 pub const LOCK_NETWORK: u32 = 3;
 pub const LOCK_ALL: u32 = 4;
+
+/// Positions from the satellites alone, as stock Android asks before a
+/// session.
+const MODE_STANDALONE: u32 = 4;
 
 const PERIODIC: u32 = 1;
 /// The accuracy a fix must reach to be final. High held every report "in
@@ -147,8 +164,12 @@ fn parse_engine_lock(ind: &Message) -> Option<u32> {
     }
 }
 
+/// Sets the lock on every subscription, for no client in particular.
 pub async fn set_engine_lock(loc: &Client, lock: u32) -> Result<(), Error> {
-    let msg = Message::request(SET_ENGINE_LOCK).with(0x01, lock.to_le_bytes());
+    let msg = Message::request(SET_ENGINE_LOCK)
+        .with(0x01, lock.to_le_bytes())
+        .with(0x10, SUBSCRIPTION_ALL.to_le_bytes())
+        .with(0x12, 0u64.to_le_bytes());
     ask(loc, msg).await.map(drop)
 }
 
@@ -159,33 +180,48 @@ pub async fn operation_mode(loc: &Client) -> Result<u32, Error> {
         .ok_or(Error::Malformed("operation mode"))
 }
 
-/// Asks for position and satellite reports, and for the engine's requests.
-pub async fn register(loc: &Client) -> Result<(), Error> {
-    match register_as(loc, CLIENT_TYPE).await {
-        Err(e) => match fallback_client_type(&e) {
-            Some(client_type) => register_as(loc, client_type).await,
-            None => Err(e),
-        },
-        ok => ok,
+/// Asks for positions from the satellites alone.
+pub async fn set_standalone(loc: &Client) -> Result<(), Error> {
+    let msg = Message::request(SET_OPERATION_MODE).with(0x01, MODE_STANDALONE.to_le_bytes());
+    ask(loc, msg).await.map(drop)
+}
+
+/// Asks for position and satellite reports, and for the engine's requests,
+/// as the first client type in `CLIENT_TYPES` the modem takes: the next is
+/// tried only where the modem turns one down with InvalidArgument. Returns
+/// the client type taken.
+pub async fn register(loc: &Client) -> Result<&'static str, Error> {
+    let mut last = Error::Qmi(INVALID_ARGUMENT);
+    for (name, client_type, id) in CLIENT_TYPES {
+        match register_as(loc, client_type, id).await {
+            Ok(()) => return Ok(name),
+            Err(e) if tries_next_client_type(&e) => last = e,
+            Err(e) => return Err(e),
+        }
     }
+    Err(last)
 }
 
-/// The client type to retry with when the modem turns the first one down.
-fn fallback_client_type(error: &Error) -> Option<u32> {
-    matches!(error, Error::Qmi(INVALID_ARGUMENT)).then_some(CLIENT_TYPE_FALLBACK)
+/// Whether the modem turned a client type down, so that the next is worth
+/// a try.
+fn tries_next_client_type(error: &Error) -> bool {
+    matches!(error, Error::Qmi(INVALID_ARGUMENT))
 }
 
-async fn register_as(loc: &Client, client_type: u32) -> Result<(), Error> {
+async fn register_as(loc: &Client, client_type: u32, id: Option<&[u8]>) -> Result<(), Error> {
     let mask = EVENT_POSITION
         | EVENT_SATELLITES
         | EVENT_INJECT_TIME
         | EVENT_XTRA_WANTED
         | EVENT_ENGINE_STATE
         | EVENT_FIX_SESSION;
-    let msg = Message::request(REGISTER_EVENTS)
-        .with(0x01, mask.to_le_bytes())
-        .with(0x11, client_type.to_le_bytes());
-    loc.call(msg, TIMEOUT).await.map(drop)
+    let mut msg = Message::request(REGISTER_EVENTS).with(0x01, mask.to_le_bytes());
+    if let Some(id) = id {
+        msg = msg.with(0x10, id).with(0x12, [0u8]);
+    }
+    loc.call(msg.with(0x11, client_type.to_le_bytes()), TIMEOUT)
+        .await
+        .map(drop)
 }
 
 /// Starts a session that reports every second until `stop`.
@@ -772,9 +808,21 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_framework_client_type() {
-        let rejected = Error::Qmi(crate::qmi::INVALID_ARGUMENT);
-        assert_eq!(fallback_client_type(&rejected), Some(CLIENT_TYPE_FALLBACK));
-        assert_eq!(fallback_client_type(&Error::Timeout), None);
+    fn tries_the_next_client_type_only_when_turned_down() {
+        assert!(tries_next_client_type(&Error::Qmi(INVALID_ARGUMENT)));
+        assert!(!tries_next_client_type(&Error::Timeout));
+    }
+
+    #[test]
+    fn registers_as_stock_android_first() {
+        assert_eq!(
+            CLIENT_TYPES[0],
+            ("framework", CLIENT_FRAMEWORK, Some(FRAMEWORK_ID))
+        );
+        assert_eq!(CLIENT_TYPES[1].1, CLIENT_PRIVILEGED);
+        assert_eq!(
+            CLIENT_TYPES[2],
+            ("framework without id", CLIENT_FRAMEWORK, None)
+        );
     }
 }
