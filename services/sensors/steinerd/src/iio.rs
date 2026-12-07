@@ -146,7 +146,8 @@ impl ProximitySensor {
         if !raw.is_file() {
             return None;
         }
-        let near_level = read_i64(&dir.join("in_proximity_nearlevel")).unwrap_or(DEFAULT_NEAR_LEVEL);
+        let near_level =
+            read_i64(&dir.join("in_proximity_nearlevel")).unwrap_or(DEFAULT_NEAR_LEVEL);
         Some(Self { raw, near_level })
     }
 

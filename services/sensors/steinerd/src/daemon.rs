@@ -474,9 +474,7 @@ impl Daemon {
                     let (fx, fy, fz) = state.frame.vector(x as f32, y as f32, z as f32);
                     state.props.rotation_rate = (f64::from(fx), f64::from(fy), f64::from(fz));
                 }
-                if want_compass
-                    && let (Some(a), Some((mx, my, mz))) = (accel, sensors.read_mag())
-                {
+                if want_compass && let (Some(a), Some((mx, my, mz))) = (accel, sensors.read_mag()) {
                     let (fx, fy, fz) = state.frame.vector(mx as f32, my as f32, mz as f32);
                     let m = (f64::from(fx), f64::from(fy), f64::from(fz));
                     if let Some(h) = iio::tilt_heading(a, m) {
