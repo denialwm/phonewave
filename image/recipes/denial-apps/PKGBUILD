@@ -10,7 +10,7 @@ _src=$startdir/../../../../denial-apps
 # The version follows denial-apps commits only. The apps also build against
 # gpui-touch main: raise this when a gpui-touch change should reach them, and
 # set it back to 1 with the next denial-apps commit.
-pkgrel=1
+pkgrel=2
 depends=(glibc gcc-libs libxkbcommon wayland vulkan-icd-loader fontconfig)
 
 build() {
