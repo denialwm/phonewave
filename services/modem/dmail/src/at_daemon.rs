@@ -1570,6 +1570,7 @@ impl AtLife {
                     }
                 }
             }
+            Ok(pdu::Tpdu::PortData(p)) => crate::daemon::port_data(d, &p),
             Err(e) => log(format!("undecodable SMS PDU: {e}")),
         }
         // Phase 2+ (+CSMS: 1) requires RP-ACK after +CMT / +CDS so the network

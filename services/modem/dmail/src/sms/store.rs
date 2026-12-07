@@ -19,7 +19,7 @@ const MIN_DIGITS: usize = 7;
 
 /// The schema, one step per version. `PRAGMA user_version` counts the steps a
 /// store has taken. New steps go at the end; shipped ones never change.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     // 1: messages and received PDUs. Stores from before versions were counted
     // have these tables already.
     "CREATE TABLE IF NOT EXISTS messages (
@@ -84,6 +84,32 @@ const MIGRATIONS: [&str; 4] = [
     // in a string breaks the bus connection of whoever sends it.
     "DELETE FROM messages WHERE instr(CAST(text AS BLOB), x'00') > 0;
      DELETE FROM received WHERE instr(CAST(text AS BLOB), x'00') > 0;",
+    // 5: MMS. A notice waits in mms_notices until its message is fetched,
+    // and stays, fetched, so a resent notice is known; the fetched message
+    // is a row of messages (its text parts joined) with its parts' files.
+    "CREATE TABLE mms_notices (
+         transaction_id TEXT PRIMARY KEY,
+         location TEXT NOT NULL,
+         sender TEXT NOT NULL,
+         size INTEGER,
+         arrived INTEGER NOT NULL,
+         expires INTEGER NOT NULL,
+         attempts INTEGER NOT NULL DEFAULT 0,
+         next_try INTEGER NOT NULL,
+         message INTEGER
+     );
+     CREATE TABLE message_parts (
+         message INTEGER NOT NULL,
+         sequence INTEGER NOT NULL,
+         content_type TEXT NOT NULL,
+         name TEXT NOT NULL,
+         path TEXT NOT NULL,
+         size INTEGER NOT NULL,
+         PRIMARY KEY (message, sequence)
+     );
+     CREATE TRIGGER message_parts_deleted AFTER DELETE ON messages BEGIN
+         DELETE FROM message_parts WHERE message = old.id;
+     END;",
 ];
 
 pub struct Store {
@@ -99,6 +125,19 @@ pub type Entry = (u64, bool, String, i64, String);
 pub type Found = (String, u64, bool, String, i64, String);
 /// One row of `ListBlockedMessages`: id, sender, text, time.
 pub type Blocked = (u64, String, String, i64);
+/// An MMS notice whose message is still to fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MmsNotice {
+    pub transaction_id: String,
+    pub location: String,
+    pub sender: String,
+    pub attempts: u32,
+}
+
+/// A part of a fetched MMS, its file written: content type, name, path,
+/// size in octets.
+pub type MmsPart = (String, String, String, u64);
+
 /// One row of `ListCallLog`: id, number (empty when withheld), direction (`in`
 /// or `out`), outcome, and the Unix times it started, connected (0 if it
 /// never did) and ended.
@@ -182,6 +221,128 @@ impl Store {
         };
         tx.commit()?;
         Ok(done)
+    }
+
+    /// Keeps an MMS notice until its message is fetched. False when the
+    /// notice was here already (the network resends what it thinks lost).
+    pub fn mms_notice(
+        &self,
+        transaction_id: &str,
+        location: &str,
+        sender: &str,
+        size: Option<u64>,
+        now: i64,
+        expires: i64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.db.execute(
+            "INSERT OR IGNORE INTO mms_notices
+                 (transaction_id, location, sender, size, arrived, expires, next_try)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5)",
+            params![
+                transaction_id,
+                location,
+                sender,
+                size.map(|s| s as i64),
+                now,
+                expires
+            ],
+        )? > 0)
+    }
+
+    /// The notices to fetch at `now`, oldest first; expired ones are dropped.
+    pub fn mms_due(&self, now: i64) -> rusqlite::Result<Vec<MmsNotice>> {
+        self.db.execute(
+            "DELETE FROM mms_notices WHERE message IS NULL AND expires <= ?1",
+            [now],
+        )?;
+        let mut q = self.db.prepare(
+            "SELECT transaction_id, location, sender, attempts FROM mms_notices
+             WHERE message IS NULL AND next_try <= ?1 ORDER BY arrived",
+        )?;
+        q.query_map([now], |r| {
+            Ok(MmsNotice {
+                transaction_id: r.get(0)?,
+                location: r.get(1)?,
+                sender: r.get(2)?,
+                attempts: r.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// When the next notice falls due, if any is waiting.
+    pub fn mms_next(&self) -> rusqlite::Result<Option<i64>> {
+        self.db.query_row(
+            "SELECT MIN(next_try) FROM mms_notices WHERE message IS NULL",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// A fetch failed: try again at `next_try`.
+    pub fn mms_retry(&self, transaction_id: &str, next_try: i64) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE mms_notices SET attempts = attempts + 1, next_try = ?2
+             WHERE transaction_id = ?1",
+            params![transaction_id, next_try],
+        )?;
+        Ok(())
+    }
+
+    /// Stores a fetched MMS as a message with its parts, the files written
+    /// already. Returns its id and conversation peer, as `receive`.
+    pub fn mms_fetched(
+        &mut self,
+        transaction_id: &str,
+        sender: &str,
+        text: &str,
+        time: i64,
+        parts: &[MmsPart],
+    ) -> rusqlite::Result<(u64, Option<String>)> {
+        let tx = self.db.transaction()?;
+        let (id, peer) = insert_incoming(&tx, sender, text, time)?;
+        for (sequence, (content_type, name, path, size)) in parts.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO message_parts (message, sequence, content_type, name, path, size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id as i64,
+                    sequence as i64,
+                    content_type,
+                    name,
+                    path,
+                    *size as i64
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE mms_notices SET message = ?2 WHERE transaction_id = ?1",
+            params![transaction_id, id as i64],
+        )?;
+        tx.commit()?;
+        Ok((id, peer))
+    }
+
+    /// A message's parts, in order; none for a text message.
+    pub fn parts(&self, id: u64) -> rusqlite::Result<Vec<MmsPart>> {
+        let mut q = self.db.prepare(
+            "SELECT content_type, name, path, size FROM message_parts
+             WHERE message = ?1 ORDER BY sequence",
+        )?;
+        q.query_map([id as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64))
+        })?
+        .collect()
+    }
+
+    /// Ids of messages that have parts, for clearing away files whose
+    /// message is gone.
+    pub fn messages_with_parts(&self) -> rusqlite::Result<Vec<u64>> {
+        let mut q = self
+            .db
+            .prepare("SELECT DISTINCT message FROM message_parts")?;
+        q.query_map([], |r| r.get::<_, i64>(0).map(|v| v as u64))?
+            .collect()
     }
 
     /// Shows multipart messages whose missing parts never came. Returns the new
@@ -745,6 +906,57 @@ mod tests {
     fn version(s: &Store) -> usize {
         s.db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap() as usize
+    }
+
+    #[test]
+    fn keeps_mms_notices_until_fetched() {
+        let mut s = Store::in_memory().unwrap();
+        assert!(
+            s.mms_notice("T1", "http://m/1", "+15550001111", Some(10), 100, 1000)
+                .unwrap()
+        );
+        // Resent: known
+        assert!(
+            !s.mms_notice("T1", "http://m/1", "+15550001111", Some(10), 105, 1000)
+                .unwrap()
+        );
+        assert!(
+            s.mms_notice("T2", "http://m/2", "+15550001111", None, 101, 150)
+                .unwrap()
+        );
+        assert_eq!(s.mms_next().unwrap(), Some(100));
+        let due = s.mms_due(120).unwrap();
+        assert_eq!(
+            due.iter()
+                .map(|n| n.transaction_id.as_str())
+                .collect::<Vec<_>>(),
+            ["T1", "T2"]
+        );
+        s.mms_retry("T1", 200).unwrap();
+        // T2 expired at 150
+        assert!(s.mms_due(160).unwrap().is_empty());
+        let due = s.mms_due(200).unwrap();
+        assert_eq!((due.len(), due[0].attempts), (1, 1));
+        let part = (
+            "image/jpeg".to_owned(),
+            "a.jpg".to_owned(),
+            "/x/a.jpg".to_owned(),
+            3,
+        );
+        let (id, peer) = s
+            .mms_fetched("T1", "+15550001111", "hi", 90, std::slice::from_ref(&part))
+            .unwrap();
+        assert_eq!(peer.as_deref(), Some("+15550001111"));
+        assert_eq!(s.parts(id).unwrap(), [part]);
+        assert_eq!(s.mms_next().unwrap(), None);
+        assert_eq!(s.messages_with_parts().unwrap(), [id]);
+        // A resent notice of a fetched message is still known
+        assert!(
+            !s.mms_notice("T1", "http://m/1", "+15550001111", None, 300, 1000)
+                .unwrap()
+        );
+        assert!(s.delete(id).unwrap());
+        assert!(s.parts(id).unwrap().is_empty());
     }
 
     #[test]

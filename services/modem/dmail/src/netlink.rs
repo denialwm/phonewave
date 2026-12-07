@@ -18,6 +18,8 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 
@@ -52,6 +54,12 @@ const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 
 const IFF_UP: u32 = 1;
 const RT_TABLE_MAIN: u8 = 254;
+/// rtm_table for a table past 255, given in RTA_TABLE.
+const RT_TABLE_COMPAT: u8 = 252;
+const FRA_PRIORITY: u16 = 6;
+const FRA_TABLE: u16 = 15;
+const FRA_OIFNAME: u16 = 17;
+const FR_ACT_TO_TBL: u8 = 1;
 const RTPROT_STATIC: u8 = 4;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
@@ -325,6 +333,54 @@ impl Netlink {
     /// The same for IPv6.
     pub fn add_default_route6(&self, name: &str, metric: u32) -> io::Result<()> {
         self.default_route(libc::AF_INET6, name, metric)
+    }
+
+    /// Default routes, IPv4 and IPv6, out of the link in a table of its
+    /// own, for sockets bound to it (see `oif_rule`). Removed with the link.
+    pub fn add_table_routes(&self, name: &str, table: u32) -> io::Result<()> {
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let mut body = vec![
+                family as u8,
+                0,
+                0,
+                0,
+                RT_TABLE_COMPAT,
+                RTPROT_STATIC,
+                RT_SCOPE_LINK,
+                RTN_UNICAST,
+            ];
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            attr(&mut body, RTA_OIF, &index(name)?.to_ne_bytes());
+            attr(&mut body, RTA_TABLE, &table.to_ne_bytes());
+            self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body)?;
+        }
+        Ok(())
+    }
+
+    /// Adds or removes the rules, IPv4 and IPv6, that send traffic of
+    /// sockets bound to link `name` to `table`. Removing rules that are not
+    /// there is not an error.
+    pub fn oif_rule(&self, add: bool, name: &str, table: u32, priority: u32) -> io::Result<()> {
+        let mut oif = name.as_bytes().to_vec();
+        oif.push(0);
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let mut body = vec![family as u8, 0, 0, 0, 0, 0, 0, FR_ACT_TO_TBL];
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            attr(&mut body, FRA_OIFNAME, &oif);
+            attr(&mut body, FRA_TABLE, &table.to_ne_bytes());
+            attr(&mut body, FRA_PRIORITY, &priority.to_ne_bytes());
+            let done = if add {
+                self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &body)
+            } else {
+                self.request(RTM_DELRULE, 0, &body)
+            };
+            match done {
+                Err(e) if add && e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) if !add && e.raw_os_error() == Some(libc::ENOENT) => {}
+                other => other?,
+            }
+        }
+        Ok(())
     }
 
     fn default_route(&self, family: i32, name: &str, metric: u32) -> io::Result<()> {

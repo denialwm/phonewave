@@ -95,6 +95,12 @@ pub struct CarrierExtras {
     pub ims_apn: Option<String>,
     pub ims_attach: Option<bool>,
     pub ims_user_agent: Option<String>,
+    pub mms_apn: Option<String>,
+    pub mmsc: Option<String>,
+    pub mms_proxy: Option<String>,
+    pub mms_append_transaction_id: Option<bool>,
+    pub mms_notify_location: Option<bool>,
+    pub mms_headers: Option<Vec<String>>,
 }
 
 /// The IMS APN that 459 of 518 carriers in stock's CarrierSettings use.
@@ -118,6 +124,17 @@ impl CarrierExtras {
                 .ims_user_agent
                 .clone()
                 .or_else(|| self.ims_user_agent.clone()),
+            mms_apn: over.mms_apn.clone().or_else(|| self.mms_apn.clone()),
+            mmsc: over.mmsc.clone().or_else(|| self.mmsc.clone()),
+            mms_proxy: over.mms_proxy.clone().or_else(|| self.mms_proxy.clone()),
+            mms_append_transaction_id: over
+                .mms_append_transaction_id
+                .or(self.mms_append_transaction_id),
+            mms_notify_location: over.mms_notify_location.or(self.mms_notify_location),
+            mms_headers: over
+                .mms_headers
+                .clone()
+                .or_else(|| self.mms_headers.clone()),
         }
     }
 }

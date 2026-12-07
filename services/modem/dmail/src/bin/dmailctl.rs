@@ -460,6 +460,12 @@ fn show(tpdu: &[u8]) {
             "status report for reference {}: status {:#04x}",
             r.reference, r.status
         ),
+        Ok(pdu::Tpdu::PortData(p)) => println!(
+            "from {}: {} octets for port {}",
+            p.sender,
+            p.data.len(),
+            p.port
+        ),
         Err(e) => println!("undecodable message ({e:?}), {} bytes", tpdu.len()),
     }
 }

@@ -351,7 +351,7 @@ last.
 | Microphones | works | 2026-11-27, devices-903 + oriole-aoc, user | The three PDM mics through the AoC, as stock records them: spatial module (stereo), DC blocker, 22 dB record gain; PipeWire through the shared UCM profile |
 | Headphone jack | none | | |
 | Mobile data | works | 2026-12-05, linux-perpetua#92, probe | dmail over SIT on the shannon driver: Verizon LTE, IPv4 and IPv6 on cid 2 (cid 1 is the IMS PDN), DNS through resolved, 51/4.9 Mbit/s |
-| SMS | works | 2026-12-05, linux-perpetua#92, user | Sent and received over IMS on Verizon; over SIT where the network has circuit-switched service (not tried) |
+| SMS | works | 2026-12-05, linux-perpetua#92, user | Sent and received over IMS on Verizon; over SIT where the network has circuit-switched service (not tried). MMS: a picture received and shown on Verizon (2026-12-07, user); sending MMS not done |
 | Calls | works | 2026-12-06, linux-perpetua#92, user | Outgoing and incoming over VoLTE on Verizon, DTMF, hold and resume; their audio is the Call audio row |
 | Call audio | not started | | |
 | VoLTE | works | 2026-12-06, linux-perpetua#92, user | The modem's IMS stack registers on Verizon about a second after its PDN, and carries the calls; APN "ims" for any SIM unless dmail's carriers.toml says otherwise |
