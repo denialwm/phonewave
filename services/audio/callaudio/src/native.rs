@@ -1,6 +1,6 @@
 //! alsa-lib and libpipewire, through src/native.c.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -21,6 +21,16 @@ unsafe extern "C" {
         max: *mut c_long,
     ) -> c_int;
     fn callaudio_ctl_set(card: c_int, id: *const c_char, value: c_long) -> c_int;
+    fn callaudio_ucm_device_value(
+        card: c_int,
+        verb: *const c_char,
+        device: *const c_char,
+        name: *const c_char,
+        out: *mut c_char,
+        len: usize,
+    ) -> c_int;
+    fn callaudio_pcm_hold(name: *const c_char, handle: *mut *mut c_void) -> c_int;
+    fn callaudio_pcm_release(handle: *mut c_void);
     fn callaudio_cards_watch() -> c_int;
     fn callaudio_cards_wait(fd: c_int) -> c_int;
     fn callaudio_pw_profile(
@@ -113,6 +123,45 @@ pub fn set(card: i32, id: &str, value: i64) -> io::Result<()> {
     let id = c(id)?;
     check(unsafe { callaudio_ctl_set(card, id.as_ptr(), value) })
 }
+
+/// The value `name` of UCM device `device` in `verb`; empty when it has none.
+pub fn device_value(card: i32, verb: &str, device: &str, name: &str) -> io::Result<String> {
+    let (verb, device, name) = (c(verb)?, c(device)?, c(name)?);
+    let mut out = [0u8; 256];
+    check(unsafe {
+        callaudio_ucm_device_value(
+            card,
+            verb.as_ptr(),
+            device.as_ptr(),
+            name.as_ptr(),
+            out.as_mut_ptr().cast(),
+            out.len(),
+        )
+    })?;
+    Ok(text(&out))
+}
+
+/// A capture PCM kept running, unread, until dropped.
+pub struct Hold(*mut c_void);
+
+impl Hold {
+    pub fn new(pcm: &str) -> io::Result<Self> {
+        let pcm = c(pcm)?;
+        let mut handle = std::ptr::null_mut();
+        check(unsafe { callaudio_pcm_hold(pcm.as_ptr(), &mut handle) })?;
+        Ok(Hold(handle))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        unsafe { callaudio_pcm_release(self.0) }
+    }
+}
+
+// The PCM handle is only used to close it, from whichever thread drops it.
+unsafe impl Send for Hold {}
+unsafe impl Sync for Hold {}
 
 /// Puts the card's PipeWire device on `profile` for now, without making it
 /// the stored choice. Returns the profile it had.

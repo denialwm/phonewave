@@ -19,6 +19,12 @@ Volume and mute are the controls the verb names as `PlaybackVolume` and
 `CaptureSwitch`. The audio server never sees call speech, so it cannot apply
 them itself.
 
+A device may name a `HoldCapturePCM`: a capture PCM that moves no data to
+the host but has to run while the call is on that device. callaudio starts
+it, never reads it, and closes it when the call leaves the device. Only the
+`Speaker` device's is used. On the Pixel 6 it brings the speaker
+amplifiers' feedback to the echo canceller.
+
 ## Build and install
 
 Requires Rust 1.88+, libpipewire 0.3 and alsa-lib development files.

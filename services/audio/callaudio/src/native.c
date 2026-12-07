@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /*
  * What callaudio needs from alsa-lib and libpipewire: the controls a UCM verb
- * names, reading and writing one control, and a PipeWire card's profile.
+ * names, reading and writing one control, holding a PCM a device names, and
+ * a PipeWire card's profile.
  * Each call opens what it uses and closes it again: calls start and end
  * rarely, and nothing stale survives an audio server restart.
  */
@@ -94,6 +95,60 @@ int callaudio_ucm_find(const char *verb, int *card, char *volume, size_t volume_
 		return 0;
 	}
 	return -ENOENT;
+}
+
+/*
+ * The value `name` of `device` in `verb` on card `card`, "" when it has none.
+ * As callaudio_ucm_find, it runs no sequences.
+ */
+int callaudio_ucm_device_value(int card, const char *verb, const char *device,
+			       const char *name, char *out, size_t len)
+{
+	char id[16];
+	snd_use_case_mgr_t *uc;
+
+	snprintf(id, sizeof(id), "hw:%d", card);
+	if (snd_use_case_mgr_open(&uc, id) < 0)
+		return -ENODEV;
+	copy(out, len, NULL);
+	ucm_value(uc, name, device, verb, out, len);
+	snd_use_case_mgr_close(uc);
+	return 0;
+}
+
+/*
+ * Starts capture PCM `name` and leaves it running unread: a stream that moves
+ * no data to the host, which a DSP needs running (on the Pixel 6, the
+ * speaker amplifiers' feedback into the echo canceller). It never wakes the
+ * reader, so it never overruns. *handle is for callaudio_pcm_release.
+ */
+int callaudio_pcm_hold(const char *name, void **handle)
+{
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_t *pcm;
+	int ret;
+
+	ret = snd_pcm_open(&pcm, name, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+	if (ret < 0)
+		return ret;
+	snd_pcm_hw_params_alloca(&hw);
+	if ((ret = snd_pcm_hw_params_any(pcm, hw)) < 0 ||
+	    (ret = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+	    (ret = snd_pcm_hw_params_set_format_first(pcm, hw, &(snd_pcm_format_t){ 0 })) < 0 ||
+	    (ret = snd_pcm_hw_params_set_channels_first(pcm, hw, &(unsigned int){ 0 })) < 0 ||
+	    (ret = snd_pcm_hw_params_set_rate_first(pcm, hw, &(unsigned int){ 0 }, NULL)) < 0 ||
+	    (ret = snd_pcm_hw_params(pcm, hw)) < 0 ||
+	    (ret = snd_pcm_start(pcm)) < 0) {
+		snd_pcm_close(pcm);
+		return ret;
+	}
+	*handle = pcm;
+	return 0;
+}
+
+void callaudio_pcm_release(void *handle)
+{
+	snd_pcm_close(handle);
 }
 
 /*
