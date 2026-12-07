@@ -1,0 +1,6 @@
+# Sony IMX386. Gain is 512 / (512 - code), 1x to 16x at 0-480, as its kernel
+# driver states.
+black = 64
+white = 1000
+analogue_gain = { m0 = 0, c0 = 512, m1 = -1, c1 = 512 }
+max_gain = 16

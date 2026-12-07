@@ -222,7 +222,24 @@ pub fn set(file: &File, id: u32, value: i32) -> io::Result<()> {
     ioctl(file, VIDIOC_S_CTRL, &mut control)
 }
 
-// The capture side of a video node, multi-planar, memory-mapped.
+// The capture side of a video node (single- or multi-planar, memory-mapped).
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PixFormat {
+    pub width: u32,
+    pub height: u32,
+    pub pixelformat: u32,
+    pub field: u32,
+    pub bytesperline: u32,
+    pub sizeimage: u32,
+    pub colorspace: u32,
+    pub priv_: u32,
+    pub flags: u32,
+    pub ycbcr_enc: u32,
+    pub quantization: u32,
+    pub xfer_func: u32,
+}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
@@ -250,13 +267,26 @@ pub struct PixFormatMplane {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub union FormatFmt {
+    pub pix: PixFormat,
+    pub pix_mp: PixFormatMplane,
+    pub raw: [u8; 200],
+    pub _align: [u64; 0],
+}
+
+impl Default for FormatFmt {
+    fn default() -> Self {
+        Self { raw: [0; 200] }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
 pub struct Format {
     pub kind: u32,
     pub _pad: u32,
-    pub pix: PixFormatMplane,
-    // The kernel's union is 200 bytes and 8-byte aligned.
-    pub _rest: [u8; 200 - std::mem::size_of::<PixFormatMplane>()],
-    pub _align: [u64; 0],
+    pub fmt: FormatFmt,
 }
 
 #[repr(C)]
@@ -281,6 +311,13 @@ pub struct Plane {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub union BufferMem {
+    pub offset: u32,
+    pub planes: *mut Plane,
+}
+
+#[repr(C)]
 pub struct Buffer {
     pub index: u32,
     pub kind: u32,
@@ -291,7 +328,7 @@ pub struct Buffer {
     pub timecode: [u32; 4],
     pub sequence: u32,
     pub memory: u32,
-    pub planes: *mut Plane,
+    pub m: BufferMem,
     pub length: u32,
     pub reserved2: u32,
     pub request_fd: i32,
@@ -317,6 +354,7 @@ pub const VIDIOC_DQBUF: libc::c_ulong = iowr(b'V', 17, size_of::<Buffer>());
 pub const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, size_of::<i32>());
 pub const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, size_of::<i32>());
 
+pub const BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const MEMORY_MMAP: u32 = 1;
 pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
@@ -325,6 +363,7 @@ const _: () = assert!(size_of::<SubdevFormat>() == 88);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
 const _: () = assert!(size_of::<ExtControl>() == 20);
 const _: () = assert!(size_of::<ExtControls>() == 32);
+const _: () = assert!(size_of::<PixFormat>() == 48);
 const _: () = assert!(size_of::<Format>() == 208);
 const _: () = assert!(size_of::<Buffer>() == 88);
 const _: () = assert!(size_of::<Plane>() == 64);
