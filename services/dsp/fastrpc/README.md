@@ -13,9 +13,10 @@ Installing fastrpc adds the CDSP libraries, listener and udev rule.
   firmware. They are not shipped: fastrpc-dsp-partition.service mounts the
   booted slot's dsp partition at /run/dsp, read-only (block device set
   read-only, journal never replayed). /usr/share/qcom/phonewave/dsp points
-  there. The package installs the Pad 3's model-specific search path in
-  /usr/share/qcom/conf.d/oneplus-pad3.yaml, so the CDSP finds its files in
-  /run/dsp/cdsp on a fresh installation.
+  there. /usr/lib/rfsa/adsp, the first of the library's default search
+  paths, points to its cdsp/, so every phone finds its files with no
+  per-model entry in /usr/share/qcom/conf.d. /usr/lib/dsp, the second, is
+  for skeletons other packages install.
 - Programs that use FastRPC run as a member of the fastrpc group.
 
 Smoke test, with the test program and skeletons of the upstream source tree
