@@ -1,0 +1,1 @@
+KERNEL=="q6apm-lpi", SUBSYSTEM=="misc", GROUP="audio", MODE="0660"

@@ -1,0 +1,39 @@
+[Unit]
+Description=AudioReach Low-Power Island speech-gating daemon
+After=sound.target adsprpcd_audiopd.service
+# On SM8750 (erhai), ADSP needs adsprpcd_audiopd (installed by fastrpc-audio)
+# to dynamically load stock eNPU/ACD libraries from /run/dsp/adsp.
+Wants=adsprpcd_audiopd.service
+ConditionPathExists=/dev/q6apm-lpi
+ConditionPathExists=/var/lib/lpi-gate/speech.eai
+
+[Service]
+Type=simple
+User=lpi-gate
+Group=audio
+SupplementaryGroups=audio
+RuntimeDirectory=lpi-gate
+RuntimeDirectoryMode=0755
+StateDirectory=lpi-gate
+StateDirectoryMode=0755
+ExecStart=/usr/bin/lpi-gate -q
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+DevicePolicy=closed
+DeviceAllow=/dev/q6apm-lpi rw
+DeviceAllow=char-alsa rw
+
+[Install]
+WantedBy=multi-user.target
