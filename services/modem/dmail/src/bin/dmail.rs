@@ -54,6 +54,9 @@ fn run() -> Result<(), String> {
             .await
             .map_err(|e| format!("D-Bus: {e}"))?;
         eprintln!("dmail: on the system bus");
+        if let Err(e) = dmail::geoclue::apply(bus.connection(), settings.wifi_location).await {
+            eprintln!("dmail: {}: {e}", dmail::geoclue::CONF);
+        }
         Daemon {
             ex: &ex,
             bus,

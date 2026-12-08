@@ -424,6 +424,27 @@ coarse steps, so it reports 1 m where Location1 says about 10 m. GeoClue
 serves no app until an agent of the app's user approves it: Denial's is in
 denial-portal.
 
+### Wi-Fi location
+
+GeoClue's Wi-Fi source finds the phone in seconds, indoors too, where a
+cold GNSS start takes 40 s or more under open sky: it sends the IDs (BSSIDs)
+and signal levels of the access points it sees to an online service that
+answers with a position. That tells the service where the phone is, so it
+is the user's choice, off by default. `90-dmail.conf` turns the source off;
+GeoClue's own default would send to beaconDB on every request.
+`Location1.SetWifiLocation(true)` saves `wifi-location` and writes
+`/run/dmail/geoclue-wifi.conf`, which `91-dmail-wifi.conf` links to, with
+the source on and Positon's service, the key GeoClue's configuration
+carries (Positon allows it for non-commercial distributions). GeoClue reads
+its configuration only as it starts, so dmail restarts it (systemd
+`TryRestartUnit`) when what it reads changes, and at start when the saved
+choice is on. Submitting data stays off. The unit keeps `/run/dmail` while
+dmail is stopped, so the choice holds then too; before dmail first writes
+the file after a boot the link dangles, which GeoClue logs and reads as off.
+Measured on the Pixel 6, 2026-12-08: Positon gave ±28 m about 5 s after
+the request, 34–40 m from the GNSS fix; beaconDB knew none of the access
+points there and fell back to the IP address (±25 km).
+
 ## SIT (Samsung Shannon)
 
 The Pixel 6 (`oriole`) has a Samsung Shannon 5123 modem on PCIe. Its kernel
@@ -655,6 +676,8 @@ Changes go out as PropertiesChanged.
 | | `SatellitesTracked` | `u`: heard now, each satellite once |
 | | `Start()` | the caller wants location until `Stop` or until it leaves the bus |
 | | `Stop()` | |
+| | `WifiLocation` | `b`: GeoClue may send the access points around the phone to Positon for a position (Wi-Fi location, below). Off by default |
+| | `SetWifiLocation(b enabled)` | saved; restarts GeoClue if it runs |
 
 A call log row is `(t id, s number, s direction, s outcome, x started, x
 connected, x ended)`: the number is empty when withheld, direction `in` or
@@ -671,7 +694,8 @@ peers, as `ListConversations` names them. `before` 0 means the newest.
 Access: root and the `dmail` group. Device config puts the phone's user in it.
 
 Settings belong to dmail, one number per file in `/var/lib/dmail/`:
-`data-enabled` (default 1), `delivery-reports` (0) and `sim-slot` (1). Apps
+`data-enabled` (default 1), `delivery-reports` (0), `sim-slot` (1) and
+`wifi-location` (0). Apps
 change them with the setters; access to the bus is the permission.
 
 ## Device config

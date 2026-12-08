@@ -252,6 +252,7 @@ pub fn apn_override(path: &Path) -> Result<Option<String>, String> {
 pub const DATA_ENABLED: &str = "data-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
 pub const SIM_SLOT: &str = "sim-slot";
+pub const WIFI_LOCATION: &str = "wifi-location";
 /// The SIM slots a phone can have, 1-based.
 pub const SIM_SLOTS: std::ops::RangeInclusive<u8> = 1..=2;
 
@@ -265,6 +266,9 @@ pub struct Settings {
     pub delivery_reports: bool,
     /// The slot whose SIM carries SMS and data.
     pub sim_slot: u8,
+    /// Off by default: on, GeoClue sends the access points around the phone
+    /// to an online service.
+    pub wifi_location: bool,
 }
 
 impl Settings {
@@ -280,6 +284,7 @@ impl Settings {
             sim_slot: read(SIM_SLOT)
                 .filter(|s| SIM_SLOTS.contains(s))
                 .unwrap_or(1),
+            wifi_location: read(WIFI_LOCATION) == Some(1),
         }
     }
 }
@@ -368,15 +373,22 @@ ims_apn = "VZWIMS"
             data_enabled: true,
             delivery_reports: false,
             sim_slot: 1,
+            wifi_location: false,
         };
         assert_eq!(Settings::load(&dir), defaults);
         save(&dir, DATA_ENABLED, 0).unwrap();
         save(&dir, DELIVERY_REPORTS, 1).unwrap();
         save(&dir, SIM_SLOT, 2).unwrap();
+        save(&dir, WIFI_LOCATION, 1).unwrap();
         let saved = Settings::load(&dir);
         assert_eq!(
-            (saved.data_enabled, saved.delivery_reports, saved.sim_slot),
-            (false, true, 2)
+            (
+                saved.data_enabled,
+                saved.delivery_reports,
+                saved.sim_slot,
+                saved.wifi_location
+            ),
+            (false, true, 2, true)
         );
         save(&dir, SIM_SLOT, 9).unwrap();
         assert_eq!(Settings::load(&dir).sim_slot, 1);
