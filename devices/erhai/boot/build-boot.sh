@@ -57,7 +57,7 @@ m4 -I $TP $TP/OnePlus-Pad3-tdm.m4 > $T/OnePlus-Pad3-tdm.conf
 mkdir -p $T/device/firmware/qcom/sm8750
 rc=0
 alsatplg -c $T/OnePlus-Pad3-tdm.conf -o $T/device/firmware/qcom/sm8750/OnePlus-Pad3-tplg.bin 2>$T/alsatplg.err || rc=$?
-grep -vE "undefined (sink|source) widget/stream '(Secondary TDM0 Playback|RX_CODEC_DMA_RX_0 Playback|TX_CODEC_DMA_TX_3 Capture|DISPLAY_PORT_RX_0 Playback)'" $T/alsatplg.err >&2 || true
+grep -vE "undefined (sink|source) widget/stream '(Secondary TDM0 Playback|RX_CODEC_DMA_RX_0 Playback|TX_CODEC_DMA_TX_3 Capture|DISPLAY_PORT_RX_0 Playback|VA_CODEC_DMA_TX_0 Capture)'" $T/alsatplg.err >&2 || true
 (( rc == 0 )) || exit $rc
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
