@@ -20,6 +20,26 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub name: String,
     pub limits: wgpu::Limits,
+    /// What textureStore does, per texture format, once probed.
+    stores: [OnceLock<Stores>; 2],
+}
+
+/// Where a compute shader's textureStore to a texture lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stores {
+    Right,
+    /// Right only when a row is an odd number of 512-byte units (the Adreno
+    /// 722, `probe`): textures kernels write are made that wide.
+    OddPitch,
+    /// Wrong whatever the width: the GEMMs use the buffer kernels.
+    Wrong,
+}
+
+/// `width` grown, if need be, to an odd number of 512-byte units.
+pub fn odd_pitch(width: u32, format: TexFormat) -> u32 {
+    let unit = 512 / format.texel_bytes() as u32;
+    let units = width.div_ceil(unit);
+    if units.is_multiple_of(2) { (units + 1) * unit } else { width }
 }
 
 impl Gpu {
@@ -44,7 +64,32 @@ impl Gpu {
             required_limits: limits.clone(),
             ..Default::default()
         }))?;
-        Ok(Gpu { device, queue, name: adapter.get_info().name, limits })
+        Ok(Gpu { device, queue, name: adapter.get_info().name, limits, stores: Default::default() })
+    }
+
+    /// Probes once per format where textureStore lands: at two and then at
+    /// three 512-byte units a row, over two layers.
+    pub fn stores(&self, format: TexFormat) -> Result<Stores> {
+        let slot = &self.stores[format as usize];
+        if let Some(&s) = slot.get() {
+            return Ok(s);
+        }
+        let unit = 512 / format.texel_bytes() as u32;
+        let s = if crate::probe::stores(self, format, 2 * unit, 64, 2)?.right() {
+            Stores::Right
+        } else if crate::probe::stores(self, format, 3 * unit, 64, 2)?.right() {
+            Stores::OddPitch
+        } else {
+            Stores::Wrong
+        };
+        if s != Stores::Right {
+            eprintln!(
+                "{}: textureStore to {format:?} textures lands wrong{}",
+                self.name,
+                if s == Stores::OddPitch { " at even pitches" } else { "; using buffers" }
+            );
+        }
+        Ok(*slot.get_or_init(|| s))
     }
 
     /// Multiply-adds one dispatch or submission may do. msm resets the GPU
@@ -65,6 +110,10 @@ impl Gpu {
             Ok("f32") => Some(TexFormat::F32),
             Ok("off") => None,
             Ok(other) => bail!("WALLPAPER_DEPTH_TEX={other}: use f16, f32 or off"),
+        };
+        let tex = match tex {
+            Some(f) if self.stores(f)? == Stores::Wrong => None,
+            t => t,
         };
         Ok(crate::plan::Options {
             budget: self.dispatch_budget(),
@@ -137,10 +186,7 @@ impl Lazy<'_> {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: match d.format {
-                        TexFormat::F16 => wgpu::TextureFormat::Rgba16Float,
-                        TexFormat::F32 => wgpu::TextureFormat::Rgba32Float,
-                    },
+                    format: d.format.wgpu(),
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
@@ -449,6 +495,11 @@ impl<'a> Runner<'a> {
             };
             tex_tenants[p].push(span);
             tex_of[t] = p;
+        }
+        for (d, init) in tex_descs.iter_mut().zip(&tex_init) {
+            if init.is_none() && gpu.stores(d.format)? == Stores::OddPitch {
+                d.width = odd_pitch(d.width, d.format);
+            }
         }
         for d in &tex_descs {
             ensure!(

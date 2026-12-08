@@ -34,6 +34,13 @@ installed in; `WALLPAPER_DEPTH_MODELS` overrides that. For development:
 | `wallpaper-depth check MODEL INPUT.npy REFERENCE.npy` | Runs a model and compares it with an ONNX Runtime reference |
 | `wallpaper-depth profile MODEL INPUT.npy` | Times each kernel |
 | `wallpaper-depth half MODEL OUT` | Writes the model with float16 weights |
+| `wallpaper-depth probe WIDTH HEIGHT LAYERS [f16\|f32]` | Stores texel coordinates into a texture from a shader and counts what reads back wrong |
+
+Before planning, it checks once where a shader's `textureStore` lands. On the
+Motorola Edge 70 (Adreno 722) rows 16 to 31 of every 32 land in the wrong place
+unless a row is an odd number of 512-byte units, so there the textures the
+kernels write are made that wide; where no width works, the GEMMs use storage
+buffers instead of textures.
 
 ## Build and install
 

@@ -11,6 +11,7 @@ mod kernels;
 mod onnx;
 mod pipeline;
 mod plan;
+mod probe;
 mod reference;
 mod tensor;
 mod tex;
@@ -30,12 +31,19 @@ fn main() -> Result<()> {
         Some("profile") if args.len() >= 4 => profile(&args[2], &args[3]),
         Some("mask") if args.len() >= 3 => mask(&args[2]),
         Some("half") if args.len() >= 4 => half(&args[2], &args[3]),
+        Some("probe") if args.len() >= 5 => {
+            let n = |i: usize| args[i].parse::<u32>().context("dimension");
+            let format = if args.get(5).map(String::as_str) == Some("f32") { tex::TexFormat::F32 } else { tex::TexFormat::F16 };
+            let o = probe::stores(&gpu::Gpu::new()?, format, n(2)?, n(3)?, n(4)?)?;
+            println!("{} texels wrong through textureLoad, {} through a copy; rows {:?}", o.loaded, o.copied, o.rows);
+            Ok(())
+        }
         Some("bench-gemm") if args.len() >= 5 => {
             let dim = |i: usize| args[i].parse::<usize>().context("dimension");
             bench::gemm(&gpu::Gpu::new()?, dim(2)?, dim(3)?, dim(4)?, args.get(5).map(String::as_str))
         }
         _ => bail!(
-            "usage: wallpaper-depth mask WALLPAPER\n       wallpaper-depth half MODEL.onnx OUT.onnx\n       wallpaper-depth check MODEL.onnx INPUT.npy REFERENCE.npy [nodes|nodes=OP]"
+            "usage: wallpaper-depth mask WALLPAPER\n       wallpaper-depth half MODEL.onnx OUT.onnx\n       wallpaper-depth check MODEL.onnx INPUT.npy REFERENCE.npy [nodes|nodes=OP]\n       wallpaper-depth probe WIDTH HEIGHT LAYERS [f16|f32]"
         ),
     }
 }

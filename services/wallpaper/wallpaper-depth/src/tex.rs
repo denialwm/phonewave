@@ -27,6 +27,13 @@ impl TexFormat {
         }
     }
 
+    pub fn wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            TexFormat::F16 => wgpu::TextureFormat::Rgba16Float,
+            TexFormat::F32 => wgpu::TextureFormat::Rgba32Float,
+        }
+    }
+
     pub fn texel_bytes(self) -> usize {
         match self {
             TexFormat::F16 => 8,
