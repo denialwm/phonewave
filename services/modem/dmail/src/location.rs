@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_io::Timer;
 use futures_lite::future;
 
-use crate::qmi::{Client, Error, Message};
+use crate::qmi::{Client, Error, INVALID_ARGUMENT, Message};
 
 pub const REGISTER_EVENTS: u16 = 0x21;
 const START: u16 = 0x22;
@@ -42,11 +42,16 @@ const EVENT_FIX_SESSION: u64 = 1 << 8;
 /// Without a client type the modem turns REGISTER_EVENTS down with
 /// InvalidArgument. 3: a privileged client. The 12R (SM8550) takes 1, the
 /// platform's own framework, too; the RedMagic 11 Pro (SM8850) turns 1 down
-/// with InvalidArgument and takes only 3 (tested 2026-11-18).
+/// with InvalidArgument and takes only 3 (tested 2026-11-18). Barbet
+/// (SM7250) turns 3 down and takes 1, so registration falls back to the
+/// framework client type.
 const CLIENT_TYPE: u32 = 3;
+const CLIENT_TYPE_FALLBACK: u32 = 1;
 
 /// Engine locks: who may start a session.
 pub const LOCK_NONE: u32 = 1;
+pub const LOCK_MOBILE: u32 = 2;
+pub const LOCK_NETWORK: u32 = 3;
 pub const LOCK_ALL: u32 = 4;
 
 const PERIODIC: u32 = 1;
@@ -123,9 +128,23 @@ pub async fn ask(loc: &Client, msg: Message) -> Result<Message, Error> {
 
 pub async fn engine_lock(loc: &Client) -> Result<u32, Error> {
     let ind = ask(loc, Message::request(GET_ENGINE_LOCK)).await?;
-    ind.tlv(0x10)
-        .and_then(u32_at)
-        .ok_or(Error::Malformed("engine lock"))
+    parse_engine_lock(&ind).ok_or(Error::Malformed("engine lock"))
+}
+
+/// The lock type in a Get Engine Lock indication. SM7250 answers with a
+/// bitmask in 0x12 and leaves the standard 0x10 out: bit 0 mobile-initiated,
+/// bit 1 network-initiated.
+fn parse_engine_lock(ind: &Message) -> Option<u32> {
+    if let Some(lock) = ind.tlv(0x10).and_then(u32_at) {
+        return Some(lock);
+    }
+    match ind.tlv(0x12).and_then(u32_at)? {
+        0 => Some(LOCK_NONE),
+        1 => Some(LOCK_MOBILE),
+        2 => Some(LOCK_NETWORK),
+        3 => Some(LOCK_ALL),
+        _ => None,
+    }
 }
 
 pub async fn set_engine_lock(loc: &Client, lock: u32) -> Result<(), Error> {
@@ -142,6 +161,21 @@ pub async fn operation_mode(loc: &Client) -> Result<u32, Error> {
 
 /// Asks for position and satellite reports, and for the engine's requests.
 pub async fn register(loc: &Client) -> Result<(), Error> {
+    match register_as(loc, CLIENT_TYPE).await {
+        Err(e) => match fallback_client_type(&e) {
+            Some(client_type) => register_as(loc, client_type).await,
+            None => Err(e),
+        },
+        ok => ok,
+    }
+}
+
+/// The client type to retry with when the modem turns the first one down.
+fn fallback_client_type(error: &Error) -> Option<u32> {
+    matches!(error, Error::Qmi(INVALID_ARGUMENT)).then_some(CLIENT_TYPE_FALLBACK)
+}
+
+async fn register_as(loc: &Client, client_type: u32) -> Result<(), Error> {
     let mask = EVENT_POSITION
         | EVENT_SATELLITES
         | EVENT_INJECT_TIME
@@ -150,7 +184,7 @@ pub async fn register(loc: &Client) -> Result<(), Error> {
         | EVENT_FIX_SESSION;
     let msg = Message::request(REGISTER_EVENTS)
         .with(0x01, mask.to_le_bytes())
-        .with(0x11, CLIENT_TYPE.to_le_bytes());
+        .with(0x11, client_type.to_le_bytes());
     loc.call(msg, TIMEOUT).await.map(drop)
 }
 
@@ -700,5 +734,47 @@ mod tests {
         let r = parse_report(&msg).unwrap();
         assert!(!r.is_fix());
         assert_eq!(status_name(r.status), "searching");
+    }
+
+    #[test]
+    fn reads_the_engine_lock() {
+        let msg = indication(
+            GET_ENGINE_LOCK,
+            &[
+                (0x01, 0u32.to_le_bytes().to_vec()),
+                (0x10, LOCK_ALL.to_le_bytes().to_vec()),
+            ],
+        );
+        assert_eq!(parse_engine_lock(&msg), Some(LOCK_ALL));
+    }
+
+    #[test]
+    fn reads_the_sm7250_engine_lock_mask() {
+        // SM7250 answers with a bitmask in 0x12 instead of the 0x10 lock
+        // type: none, mobile-initiated, network-initiated, all.
+        for (mask, lock) in [
+            (0u64, LOCK_NONE),
+            (1, LOCK_MOBILE),
+            (2, LOCK_NETWORK),
+            (3, LOCK_ALL),
+        ] {
+            let msg = indication(
+                GET_ENGINE_LOCK,
+                &[
+                    (0x01, 0u32.to_le_bytes().to_vec()),
+                    (0x12, mask.to_le_bytes().to_vec()),
+                ],
+            );
+            assert_eq!(parse_engine_lock(&msg), Some(lock));
+        }
+        let missing = indication(GET_ENGINE_LOCK, &[(0x01, 0u32.to_le_bytes().to_vec())]);
+        assert_eq!(parse_engine_lock(&missing), None);
+    }
+
+    #[test]
+    fn falls_back_to_the_framework_client_type() {
+        let rejected = Error::Qmi(crate::qmi::INVALID_ARGUMENT);
+        assert_eq!(fallback_client_type(&rejected), Some(CLIENT_TYPE_FALLBACK));
+        assert_eq!(fallback_client_type(&Error::Timeout), None);
     }
 }
