@@ -8,6 +8,7 @@ pub mod bus;
 pub mod config;
 pub mod daemon;
 pub mod data;
+pub mod geoclue;
 pub mod ims;
 pub mod location;
 pub mod mms;

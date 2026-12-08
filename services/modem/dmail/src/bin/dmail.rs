@@ -59,6 +59,9 @@ fn run() -> Result<(), String> {
             Some(path) => dmail::bcm::serve(&ex, path, &bus, &nmea, commands),
             None => commands,
         };
+        if let Err(e) = dmail::geoclue::apply(bus.connection(), settings.wifi_location).await {
+            eprintln!("dmail: {}: {e}", dmail::geoclue::CONF);
+        }
         Daemon {
             ex: &ex,
             bus,

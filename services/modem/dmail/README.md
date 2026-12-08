@@ -17,7 +17,8 @@ directly, for bring-up.
 
 `make install` (PREFIX=/usr) installs `dmail`, `dmailctl`, the unit,
 `modem-setup`, the bus policy, a sysusers file for the `dmail` group, and a
-GeoClue drop-in that reads dmail's NMEA socket. The unit starts it at
+GeoClue drop-in that reads dmail's NMEA socket and leaves Wi-Fi location to
+the user (off until `Location1.SetWifiLocation`). The unit starts it at
 boot; the bus does not start it. The phone's boot image carries the device
 file in its tail, from `devices/<codename>/boot/tail/dmail/device.toml`, and
 `/etc/dmail/device.toml` overrides it. Without a device file dmail stays off

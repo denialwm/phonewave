@@ -3,6 +3,7 @@
 //! are read from the store directly.
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,8 @@ use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
-use crate::config::{SIM_SLOTS, Settings};
+use crate::config::{self, SIM_SLOTS, Settings};
+use crate::geoclue;
 use crate::sms::pdu;
 use crate::sms::store::{Blocked, Conversation, Entry, Found, LoggedCall, Store};
 
@@ -799,6 +801,7 @@ pub type Position = (f64, f64, f64, f64, f64, f64, i64);
 pub struct Location {
     props: LocationProps,
     commands: Sender<Command>,
+    wifi_location: bool,
 }
 
 fn sender(header: &Header<'_>) -> Result<String, Error> {
@@ -913,6 +916,35 @@ impl Location {
         let name = sender(&header)?;
         ask(&self.commands, |reply| Command::LocationStop(name, reply)).await
     }
+
+    /// Whether GeoClue may send the access points around the phone to an
+    /// online service (Positon) for a position in seconds. Off by default.
+    #[zbus(property)]
+    fn wifi_location(&self) -> bool {
+        self.wifi_location
+    }
+
+    /// Saved; GeoClue restarts with it if it runs.
+    async fn set_wifi_location(
+        &mut self,
+        enabled: bool,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> Result<(), Error> {
+        let failed = |e: std::io::Error| Error::Failed(format!("Wi-Fi location: {e}"));
+        config::save(
+            Path::new(config::STATE_DIR),
+            config::WIFI_LOCATION,
+            enabled.into(),
+        )
+        .map_err(failed)?;
+        geoclue::apply(conn, enabled).await.map_err(failed)?;
+        if self.wifi_location != enabled {
+            self.wifi_location = enabled;
+            self.wifi_location_changed(&emitter).await?;
+        }
+        Ok(())
+    }
 }
 
 pub fn now() -> i64 {
@@ -1006,6 +1038,7 @@ impl Bus {
                 Location {
                     props: location.clone(),
                     commands: commands.clone(),
+                    wifi_location: settings.wifi_location,
                 },
             )?
             .name(NAME)?

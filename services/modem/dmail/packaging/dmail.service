@@ -11,9 +11,11 @@ RestartSec=2
 TimeoutStopSec=15
 StateDirectory=dmail
 StateDirectoryMode=0700
-# The NMEA socket for GeoClue.
+# The NMEA socket and the Wi-Fi location file for GeoClue. Kept while dmail
+# is stopped, so GeoClue goes on reading the user's choice.
 RuntimeDirectory=dmail
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
