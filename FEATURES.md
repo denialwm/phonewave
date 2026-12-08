@@ -399,7 +399,7 @@ last.
 | Calls | not started | | |
 | Call audio | not started | | |
 | VoLTE | not started | | |
-| GNSS | not started | | Not brought up |
+| GNSS | works | 2026-12-09, dmail barbet/gnss, probe | The modem's engine through dmail `Location1`. The SM7250 turns the privileged client type (3) down and takes the framework one (1), which dmail now retries as; it also reports its engine lock as a bitmask in TLV 0x12. Indoors, cold start: first fix after 243 s, then ±12 m on 6 satellites used of 12 tracked. GeoClue and Droidloom's GNSS HAL untried |
 | NFC | not started | | |
 | Camera | not started | | |
 | Video decode | ? | | |
