@@ -1735,7 +1735,7 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
-        Ok(pdu::Tpdu::PortData(p)) => return port_data(d, &p),
+        Ok(pdu::Tpdu::PortData(p)) => return port_data(d, tpdu, &p),
         Err(e) => {
             log(format!("undecodable SMS: {e}"));
             return;
@@ -1765,9 +1765,11 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
 const MMS_EXPIRY: i64 = 7 * 24 * 60 * 60;
 
 /// 8-bit data to an application port. A WAP push of an MMS notice is kept
-/// until the message is fetched (on a SIT modem; see sit::life). Every
-/// backend sends its port data here.
-pub(crate) fn port_data(d: &Daemon<'_>, p: &pdu::PortData) {
+/// until the message is fetched (on a SIT modem; see sit::life). A push
+/// split over several SMS waits in the store for its other parts: the SMS
+/// are acked as they come, so a part held only in memory would be lost.
+/// Every backend sends its port data here.
+pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
     use crate::mms::{self, pdu::Expiry};
     if p.port != mms::WAP_PUSH_PORT {
         return log(format!(
@@ -1776,10 +1778,24 @@ pub(crate) fn port_data(d: &Daemon<'_>, p: &pdu::PortData) {
             p.data.len()
         ));
     }
-    if p.part.is_some() {
-        return log("WAP push in several parts: not joined yet");
-    }
-    let push = match mms::wsp::push(&p.data) {
+    let joined;
+    let data = match p.part {
+        None => &p.data,
+        Some(part) => match d.store.lock().unwrap().port_part(tpdu, p, part, now()) {
+            Ok(Some(data)) => {
+                joined = data;
+                &joined
+            }
+            Ok(None) => {
+                return log(format!(
+                    "WAP push part {} of {}: kept",
+                    part.sequence, part.total
+                ));
+            }
+            Err(e) => return log(format!("storing a WAP push part: {e}")),
+        },
+    };
+    let push = match mms::wsp::push(data) {
         Ok(push) => push,
         Err(e) => return log(format!("WAP push: {e}")),
     };

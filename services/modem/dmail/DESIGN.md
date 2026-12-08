@@ -226,7 +226,11 @@ read it through D-Bus. Schema steps are counted in `PRAGMA user_version` and
 only ever added: each runs once, at start, in a transaction of its own. Step
 1 is the first schema, which stores from before the count already have; step
 2 adds blocked messages, the archive, the block list, delivery reports and
-search, and indexes the text already stored; step 3 adds the call log. An
+search, and indexes the text already stored; step 3 adds the call log; step
+4 deletes application data that older versions stored as text; step 5 adds
+MMS; step 6 keeps the parts of a WAP push split over several SMS until the
+last one comes (they are acked as they come, so memory alone would lose
+them) and drops a group whose last part has not come within a day. An
 older dmail on a newer store still runs and ignores what it does not know. Before a phone's store takes a
 step for the first time, a copy goes beside it as `messages.db.before-<date>`.
 
