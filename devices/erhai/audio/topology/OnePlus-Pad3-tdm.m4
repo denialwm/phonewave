@@ -21,6 +21,9 @@ dnl hw,2 = MultiMedia3 playback (stereo) -> RX_CODEC_DMA_RX_0, the WCD939x
 dnl HPH outputs on the USB-C headset (stock CODEC_DMA-LPAIF_RXTX-RX-0,
 dnl 48 kHz 16 bit stereo, the Pad 4's codec-DMA subgraph); stream gain
 dnl capped at 8192 as well. Added after hw,0/hw,1 so their numbers stay.
+dnl hw,3 = MultiMedia4 playback (stereo) -> DISPLAY_PORT_RX_0, external
+dnl display over USB-C DisplayPort (mdss_dp0), 48 kHz 16 bit stereo;
+dnl stream gain capped at 8192. Added last so hw,0..hw,2 keep their numbers.
 dnl TDM endpoint (pcm_tdm_api.h PARAM_ID_TDM_INTF_CFG / TDM_LANE_CFG): the
 dnl SoC drives bit clock and frame sync; data lane 1 (gpio124,
 dnl i2s1_data1, the stock graph's PARAM_ID_TDM_LANE_CFG lane_mask 0x2);
@@ -43,6 +46,9 @@ STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback-capped.m4, FRONTEND_DA
 STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback-capped.m4, FRONTEND_DAI_MULTIMEDIA3,
 	`S16_LE', 48000, 48000, 2, 2,
 	0x00004003, 0x00004003, 0x00006020, `110000')
+STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback-capped.m4, FRONTEND_DAI_MULTIMEDIA4,
+	`S16_LE', 48000, 48000, 2, 2,
+	0x00004004, 0x00004004, 0x00006030, `110000')
 DEVICE_AUDIO_IF_SG_ADD(`audioreach/subgraph-device-tdm-playback-sal.m4',
 	`Secondary TDM0', SECONDARY_TDM_RX_0,
 	`S32_LE', 48000, 48000, 8, 8,
@@ -61,9 +67,15 @@ DEVICE_SG_ADD(audioreach/subgraph-device-codec-dma-capture.m4, `TX_CODEC_DMA_TX_
 	`S16_LE', 48000, 48000, 1, 2,
 	LPAIF_INTF_TYPE_RXTX, CODEC_INTF_IDX_TX3, 0, DATA_FORMAT_FIXED_POINT,
 	0x00004009, 0x00004009, 0x00006090)
+DEVICE_SG_ADD(audioreach/subgraph-device-display-port-playback.m4, `DISPLAY_PORT_RX_0', DISPLAY_PORT_RX_0,
+	`S16_LE', 48000, 48000, 2, 2,
+	0, 0, 0, DATA_FORMAT_FIXED_POINT,
+	0x0000400a, 0x0000400a, 0x000060a0, `DISPLAY_PORT_RX_0')
 STREAM_DEVICE_PLAYBACK_MIXER(SECONDARY_TDM_RX_0, ``SECONDARY_TDM_RX_0'', ``MultiMedia2'')
 STREAM_DEVICE_PLAYBACK_ROUTE(SECONDARY_TDM_RX_0, ``SECONDARY_TDM_RX_0 Audio Mixer'', ``MultiMedia2, stream1.logger1'')
 STREAM_DEVICE_PLAYBACK_MIXER(RX_CODEC_DMA_RX_0, ``RX_CODEC_DMA_RX_0'', ``MultiMedia3'')
 STREAM_DEVICE_PLAYBACK_ROUTE(RX_CODEC_DMA_RX_0, ``RX_CODEC_DMA_RX_0 Audio Mixer'', ``MultiMedia3, stream2.logger1'')
+STREAM_DEVICE_PLAYBACK_MIXER(DISPLAY_PORT_RX_0, ``DISPLAY_PORT_RX_0'', ``MultiMedia4'')
+STREAM_DEVICE_PLAYBACK_ROUTE(DISPLAY_PORT_RX_0, ``DISPLAY_PORT_RX_0 Audio Mixer'', ``MultiMedia4, stream3.logger1'')
 STREAM_DEVICE_CAPTURE_MIXER(FRONTEND_DAI_MULTIMEDIA1, ``TX_CODEC_DMA_TX_3'')
 STREAM_DEVICE_CAPTURE_ROUTE(FRONTEND_DAI_MULTIMEDIA1, ``MultiMedia1 Mixer'', ``TX_CODEC_DMA_TX_3, device120.logger1'')

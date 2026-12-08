@@ -47,8 +47,18 @@ cp -a $HERE/tail/. $T/device/
 mkdir $T/device/firmware
 (cd $V/firmware/tail && find ath12k/WCN7860/hw2.0 novatek/erhai qcom/sm8750/erhai \
 	qcom/gen80000_sqe.fw qcom/gen80000_gmu.bin qcom/gen80000_aqe.fw qca/gng* \
-	qcom/sm8750/OnePlus-Pad3-tplg.bin \
 	-type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+# Build the audio topology from ../audio/topology/OnePlus-Pad3-tdm.m4 so the
+# boot image always carries the topology this repository describes (including
+# DisplayPort audio). Filter only the expected undefined-widget lines for
+# kernel-provided DAI widgets so real alsatplg errors stay visible on stderr.
+TP=$HERE/../audio/topology
+m4 -I $TP $TP/OnePlus-Pad3-tdm.m4 > $T/OnePlus-Pad3-tdm.conf
+mkdir -p $T/device/firmware/qcom/sm8750
+rc=0
+alsatplg -c $T/OnePlus-Pad3-tdm.conf -o $T/device/firmware/qcom/sm8750/OnePlus-Pad3-tplg.bin 2>$T/alsatplg.err || rc=$?
+grep -vE "undefined (sink|source) widget/stream '(Secondary TDM0 Playback|RX_CODEC_DMA_RX_0 Playback|TX_CODEC_DMA_TX_3 Capture|DISPLAY_PORT_RX_0 Playback)'" $T/alsatplg.err >&2 || true
+(( rc == 0 )) || exit $rc
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot
