@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::pdu::Deliver;
+use super::pdu::{Deliver, Part, PortData};
 
 /// Parts still missing after this long are shown as they are.
 const PART_WAIT: i64 = 24 * 60 * 60;
@@ -19,7 +19,7 @@ const MIN_DIGITS: usize = 7;
 
 /// The schema, one step per version. `PRAGMA user_version` counts the steps a
 /// store has taken. New steps go at the end; shipped ones never change.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     // 1: messages and received PDUs. Stores from before versions were counted
     // have these tables already.
     "CREATE TABLE IF NOT EXISTS messages (
@@ -110,6 +110,18 @@ const MIGRATIONS: [&str; 5] = [
      CREATE TRIGGER message_parts_deleted AFTER DELETE ON messages BEGIN
          DELETE FROM message_parts WHERE message = old.id;
      END;",
+    // 6: parts of application data split over several SMS (a long WAP push),
+    // kept until the last one comes, as the SMS that carry them are acked.
+    "CREATE TABLE port_parts (
+         pdu BLOB PRIMARY KEY,
+         arrived INTEGER NOT NULL,
+         peer TEXT NOT NULL,
+         port INTEGER NOT NULL,
+         reference INTEGER NOT NULL,
+         total INTEGER NOT NULL,
+         sequence INTEGER NOT NULL,
+         data BLOB NOT NULL
+     );",
 ];
 
 pub struct Store {
@@ -224,6 +236,74 @@ impl Store {
         };
         tx.commit()?;
         Ok(done)
+    }
+
+    /// Keeps a part of application data split over several SMS. Returns the
+    /// data joined once every part is here, and forgets the parts; nothing
+    /// while some are missing, or for a PDU stored before. Groups whose last
+    /// part never came are dropped after `PART_WAIT`.
+    pub fn port_part(
+        &mut self,
+        pdu: &[u8],
+        p: &PortData,
+        part: Part,
+        now: i64,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        if part.sequence == 0 || part.sequence > part.total {
+            return Ok(None);
+        }
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM port_parts WHERE arrived < ?1",
+            [now - PART_WAIT],
+        )?;
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO port_parts
+                 (pdu, arrived, peer, port, reference, total, sequence, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                pdu,
+                now,
+                p.sender,
+                p.port,
+                part.reference,
+                part.total,
+                part.sequence,
+                p.data
+            ],
+        )?;
+        if added == 0 {
+            return Ok(None);
+        }
+        let group = params![p.sender, p.port, part.reference, part.total];
+        let parts: Vec<(u8, Vec<u8>)> = tx
+            .prepare(
+                "SELECT sequence, data FROM port_parts
+                 WHERE peer = ?1 AND port = ?2 AND reference = ?3 AND total = ?4
+                 ORDER BY sequence, arrived",
+            )?
+            .query_map(group, |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut data = Vec::new();
+        let mut next = 1;
+        for (sequence, bytes) in parts {
+            // A resent part under another PDU: the first copy counts.
+            if sequence == next {
+                data.extend_from_slice(&bytes);
+                next += 1;
+            }
+        }
+        if next <= part.total {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM port_parts
+             WHERE peer = ?1 AND port = ?2 AND reference = ?3 AND total = ?4",
+            group,
+        )?;
+        tx.commit()?;
+        Ok(Some(data))
     }
 
     /// Keeps an MMS notice until its message is fetched. False when the
@@ -959,6 +1039,60 @@ mod tests {
     fn version(s: &Store) -> usize {
         s.db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap() as usize
+    }
+
+    #[test]
+    fn joins_port_data_parts() {
+        let mut s = Store::in_memory().unwrap();
+        let part = |reference, total, sequence| Part {
+            reference,
+            total,
+            sequence,
+        };
+        let data = |b: &[u8]| PortData {
+            sender: "+15550001111".into(),
+            time: None,
+            port: 2948,
+            part: None,
+            data: b.to_vec(),
+        };
+        // Out of order, one resent: joined in sequence once both are here
+        assert_eq!(
+            s.port_part(b"b", &data(b"BB"), part(7, 2, 2), 10).unwrap(),
+            None
+        );
+        assert_eq!(
+            s.port_part(b"b", &data(b"BB"), part(7, 2, 2), 11).unwrap(),
+            None
+        );
+        assert_eq!(
+            s.port_part(b"a", &data(b"A"), part(7, 2, 1), 12).unwrap(),
+            Some(b"ABB".to_vec())
+        );
+        // The group is gone: its reference can come back
+        assert_eq!(
+            s.port_part(b"c", &data(b"C"), part(7, 2, 1), 13).unwrap(),
+            None
+        );
+        // A part that never got its partner is dropped after a day
+        assert_eq!(
+            s.port_part(b"d", &data(b"D"), part(7, 2, 2), 14 + PART_WAIT)
+                .unwrap(),
+            None
+        );
+        // Nonsense sequences are not kept
+        assert_eq!(
+            s.port_part(b"e", &data(b"E"), part(8, 1, 0), 20).unwrap(),
+            None
+        );
+        assert_eq!(
+            s.port_part(b"f", &data(b"F"), part(8, 1, 2), 20).unwrap(),
+            None
+        );
+        let left: u32 =
+            s.db.query_row("SELECT COUNT(*) FROM port_parts", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(left, 1);
     }
 
     #[test]
