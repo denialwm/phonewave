@@ -1,0 +1,21 @@
+# Phonewave's lpi-gate (services/audio/lpi-gate) for devices with /dev/q6apm-lpi.
+# Build: image/pack lpi-gate
+pkgname=lpi-gate
+pkgdesc='AudioReach Low-Power Island speech-gating daemon'
+license=(MIT)
+_src=$startdir/../../../services/audio/lpi-gate
+. "$startdir/../recipe.sh"
+depends=(glibc alsa-lib)
+
+build() {
+  rm -rf "$srcdir/lpi-gate"
+  cp -r "$_src" "$srcdir/lpi-gate"
+  make -B -C "$srcdir/lpi-gate" \
+    CC=aarch64-linux-gnu-gcc \
+    CFLAGS="-O2 -g --sysroot=$sysroot -isystem $sysroot/usr/include" \
+    LDFLAGS="--sysroot=$sysroot -B$sysroot/usr/lib -Wl,-rpath-link,$sysroot/usr/lib"
+}
+
+package() {
+  make -C "$srcdir/lpi-gate" install DESTDIR="$pkgdir"
+}

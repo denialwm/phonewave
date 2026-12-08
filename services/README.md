@@ -27,6 +27,7 @@ tests, packaging and README.
 | [`sensors/steinerd`](sensors/steinerd) | Orientation, motion, compass, light and proximity from the Snapdragon Sensor Core, or from USF on the Pixel 6's AoC | `nx809j`, `pudding`, `oriole` |
 | [`sensors/hexagonrpcd`](sensors/hexagonrpcd) | Serves the ADSP's sensor drivers their configuration: linux-msm's hexagonrpcd with Phonewave's patches | `nx809j`, `pudding` |
 | [`dsp/fastrpc`](dsp/fastrpc) | Qualcomm's FastRPC userspace for the CDSP (cdsprpcd), with the stock dsp partition mounted read-only for its shells | any with a CDSP and a stock dsp partition (`erhai`) |
+| [`audio/lpi-gate`](audio/lpi-gate) | Low-Power Island speech-gating daemon over `/dev/q6apm-lpi` with clean ALSA VA capture handoff | any with `/dev/q6apm-lpi` (`erhai`) |
 | [`modem/dmail`](modem/dmail) | Modem service replacing ModemManager: SIM, registration, data, SMS | `aston`, `roadstr` |
 
 A service that works on any device never hard-codes one. It reads
