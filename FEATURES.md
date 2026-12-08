@@ -306,6 +306,7 @@ last.
 | Bluetooth | works | 2026-11-17, devices-71, user | WCN7860, hci_qca; the docked accessories pair by accessory-pair |
 | Speakers | works | 2026-11-17, devices-71, user | Six AW88261 over the stock TDM back end; the ADSP's MFC mixes the channels |
 | Microphones | works | 2026-11-17, devices-71, user | WCD9395: the main mic, the DMIC endfire pair, the digital mic, the USB-C headset's mic |
+| Always-on speech gating (LPI) | works | 2026-12-08, devices-157, user, probe | `services/audio/lpi-gate` over `/dev/q6apm-lpi` (linux-perpetua #99) on WCD9395 AMIC5 (`VA_CODEC_DMA_TX_0`, 16 kHz mono): runs Qualcomm `QC_ACD` + stock `speech.eai` in LPASS Island SW-AAD mode, wakes `s2idle` on speech (`adsp_island` 99.8%, `cxsd`/`ddr` 99.2%, ~0.23%/hr drain), and hands off `MultiMedia5` (`plughw:0,4`) to downstream wakeword/ASR clients. Requires the unit's own stock ACDB blobs (`acd_open.bin`, `acd_cfg.bin`) and `speech.eai` copied into `/var/lib/lpi-gate` by hand (no package installs them) |
 | Headphone jack | works | 2026-11-17, devices-71, user | USB-C analog (the WCD9395's HPH); no 3.5 mm |
 | Mobile data | none | | Wi-Fi model |
 | SMS | none | | |
