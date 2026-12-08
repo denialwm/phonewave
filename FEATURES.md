@@ -297,8 +297,9 @@ last.
 | Haptics | none | | No vibration motor: the PMIH0108's HAP530 is disabled in every erhai device tree |
 | Storage | works | 2026-11-17, devices-71, probe | UFS |
 | USB device | works | 2026-11-17, devices-71, probe | SSH over USB, 10.77.71.2. Data over Type-C while SuperVOOC holds D+/D- (the wcd939x mux): untested |
-| USB host | works | 2026-11-17, devices-71, probe | dwc3 role-switches to host on a UFP connect (a Wooting Two HE keyboard enumerates at full speed, its keyboard and mouse interfaces register as input devices) and back to device when a host is plugged in |
-| Video out (USB-C) | works | 2026-11-17, devices-71, user | DisplayPort over Type-C |
+| USB host | works | 2026-12-08, devices-151, user, probe | dwc3 role-switches to host on a UFP connect (a Wooting Two HE keyboard enumerates at full speed, its keyboard and mouse interfaces register as input devices) and back to device when a host is plugged in; OTG VBUS control (`qcom_battmgr`, linux-perpetua #98) powers bus-powered USB-C hubs and 5 Gbps SuperSpeed hub devices (GbE, storage, HID, USB audio) over USB3+DP docks |
+| Video out (USB-C) | works | 2026-12-08, devices-151, user, probe | DisplayPort over Type-C, including simultaneous USB 3.1 + 2-lane DP (Pin Assignment D) and PD fast charging on wall-powered DRP docks (Anker 575), cold-boot and hot-replug without bootloader DSC takeover underruns (linux-perpetua #98) |
+| Display audio (USB-C) | works | 2026-12-08, devices-151, user | DisplayPort: while a display is connected it is available as the External display output, and sound moves back to the speakers when it is unplugged. 48 kHz, 16 bit, stereo. Needs the kernel's dp-dai-link (linux-perpetua #98) and a boot image whose topology is built from `devices/erhai/audio/topology` |
 | Charging | works | 2026-12-03, devices-141, user, probe | 80 W SuperVOOC (sc8547_svooc, the stock charge strategy), 9 V / 3 A (~26 W) USB-PD via qcom_battmgr, and the pogo dock's stylus charger (cps8601) |
 | Battery | works | 2026-11-17, devices-71, user, probe | qcom_battmgr over pmic_glink, the data from the stock charger firmware |
 | Wi-Fi | works | 2026-11-17, devices-71, user, probe | WCN7860, ath12k |
