@@ -47,5 +47,8 @@ physical sensors.
 
 - The mount matrix the firmware reports is all zero; steinerd falls back to
   the identity matrix, which matches this device.
-- Compass is a fused virtual sensor; it needs a magnetometer calibration pass
-  before its heading is usable.
+- The sensor core offers no rotation vector: this sensor firmware has no
+  fusion (stock Android fused the rotation vector in its own sensor HAL).
+  steinerd fuses the compass itself from the accelerometer, gyroscope and
+  the `mag_cal`-corrected magnetometer; verified against the raw field's
+  geometry to within a degree, holding ±0.6 degrees at rest.
