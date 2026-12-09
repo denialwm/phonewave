@@ -767,6 +767,10 @@ impl Bridge {
                 c.arg("-");
             }
         }
+        c.env("UFF_CONTACT_AREA", &self.config.area);
+        if let Some((profile, _)) = &self.config.presentation {
+            c.env("UFF_PRESENTATION", profile);
+        }
         if let Some(a) = &self.argument {
             c.arg(a);
         }

@@ -35,6 +35,13 @@ int main(void)
     g6_put32(p + 0x2c, 101);
     assert(g6_added(p, &remaining, &id) == -EPROTO);
 
+    uint8_t fin[G6_END_SIZE], reply[G7_ADD_SIZE] = {0};
+    g6_put32(reply + 0x20, 1);
+    g6_put32(reply + 0x24, 0xdcc7c0f2u);
+    g6_add_finish_packet(fin, reply, 1);
+    assert(w(fin, 4) == 1001 && w(fin, 8) == 24 && w(fin, 0x20) == 1);
+    assert(w(fin, 0x24) == 0xdcc7c0f2u && w(fin, 0x28) == 1);
+
     /* T 377 and the port's matcher: (1001, 2) 0x28 1, 0x5c 2, 0x90 1, 0x98 1, 0x9c 0x19. */
     g6_compare_packet(p);
     assert(w(p, 8) == 2 && w(p, 0x28) == 1 && w(p, 0x5c) == 2 && w(p, 0x90) == 1);

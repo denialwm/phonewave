@@ -56,15 +56,211 @@ struct tipc_send_msg_req { uint64_t iov, shm, iov_cnt, shm_cnt; };
 #define G6_RUNTIME "/run/phonewave-fingerprint"
 #define G6_SOCKET G6_RUNTIME "/worker.sock"
 
+struct g6_geometry {
+    uint32_t tx, ty, cx, cy, radius_px, major, minor;
+    float radius_mm;
+};
+
 struct g6 {
     int fp, tipc, heap_fd;
     uint8_t *m;
+    bool is_g7;
+    struct g6_geometry geom;
     bool powered, session, authenticating;
     /* A Trusty call failed: the session is not trusted any more. */
     bool broken;
     uint32_t ids[G6_MAX_IDS], count;
     FILE *records;
 };
+
+static bool sensor_tail_dir(const char *firmware, char *buf, size_t cap)
+{
+    const char *p = strstr(firmware, "/firmware/");
+    if (!p || p == firmware) return false;
+    size_t len = (size_t)(p - firmware);
+    if (len >= cap) return false;
+    memcpy(buf, firmware, len);
+    buf[len] = 0;
+    return true;
+}
+
+static bool read_file_small(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t n = read(fd, buf + used, cap - 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = 0;
+    return used > 0;
+}
+
+/* A key of the tail's sensor.conf, which fprintd also reads. */
+static bool sensor_conf_get(const char *tail, const char *key, char *out, size_t cap)
+{
+    char pat[64];
+    size_t patlen = strlen(key) + 1;
+    char path[PATH_MAX], text[8192];
+    const char *candidates[2] = {NULL, "/run/phonewave-fingerprint/tail/fingerprint/sensor.conf"};
+    if (patlen >= sizeof(pat)) return false;
+    memcpy(pat, key, patlen - 1);
+    pat[patlen - 1] = '=';
+    pat[patlen] = 0;
+    if (*tail && snprintf(path, sizeof(path), "%s/fingerprint/sensor.conf", tail) < (int)sizeof(path))
+        candidates[0] = path;
+    for (int i = 0; i < 2; i++) {
+        if (!candidates[i] || !read_file_small(candidates[i], text, sizeof(text))) continue;
+        for (char *line = text; line && *line;) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            size_t len = strlen(line);
+            if (len && line[len - 1] == '\r') line[len - 1] = 0;
+            if (!strncmp(line, pat, patlen)) {
+                const char *val = line + patlen;
+                if (!*val || strlen(val) >= cap) return false;
+                strcpy(out, val);
+                return true;
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+    }
+    return false;
+}
+
+static bool read_presentation(const char *tail, char *out, size_t cap)
+{
+    const char *env = getenv("UFF_PRESENTATION");
+    if (env && *env && strlen(env) < cap) {
+        strcpy(out, env);
+        return true;
+    }
+    return sensor_conf_get(tail, "Presentation", out, cap);
+}
+
+/* "TouchOffset=6 14": one or two signed values, or -EINVAL. */
+static int conf_pair(const char *tail, const char *key, int32_t *first, int32_t *second)
+{
+    char text[64];
+    if (!sensor_conf_get(tail, key, text, sizeof(text))) return -ENODATA;
+    long a = 0, b = 0;
+    int n = second ? sscanf(text, "%ld %ld", &a, &b) : sscanf(text, "%ld", &a);
+    if (n != (second ? 2 : 1)) return -EINVAL;
+    if (a < INT32_MIN || a > INT32_MAX) return -EINVAL;
+    if (second && (b < INT32_MIN || b > INT32_MAX)) return -EINVAL;
+    *first = (int32_t)a;
+    if (second) *second = (int32_t)b;
+    return 0;
+}
+
+static int conf_radius(const char *tail, float *out)
+{
+    char text[64];
+    if (!sensor_conf_get(tail, "RadiusMm", text, sizeof(text))) return -ENODATA;
+    float value = 0;
+    char extra;
+    if (sscanf(text, "%f %c", &value, &extra) != 1 || !(value > 0) || value > 100) return -EINVAL;
+    *out = value;
+    return 0;
+}
+
+/* An unsigned top-level key of the profile: its own "x", not one inside a
+ * nested object or a string value. */
+static bool parse_json_u32(const char *json, const char *key, uint32_t *val)
+{
+    size_t keylen = strlen(key);
+    int depth = 0;
+    for (const char *p = json; *p; p++) {
+        if (*p == '{' || *p == '[') { depth++; continue; }
+        if (*p == '}' || *p == ']') { if (depth) depth--; continue; }
+        if (*p != '"') continue;
+        const char *start = ++p;
+        while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+        if (!*p) return false;
+        size_t len = (size_t)(p - start);
+        if (depth != 1 || len != keylen || memcmp(start, key, keylen)) continue;
+        const char *q = p + 1;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q < '0' || *q > '9') continue;
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(q, &end, 10);
+        if (errno || end == q || v > UINT32_MAX) return false;
+        *val = (uint32_t)v;
+        return true;
+    }
+    return false;
+}
+
+static bool read_fingerprint_area(const char *tail, uint32_t *x, uint32_t *y, uint32_t *size)
+{
+    const char *env = getenv("UFF_CONTACT_AREA");
+    if (env && sscanf(env, "%*u %*u %u %u %u", x, y, size) == 3 && *size >= 2)
+        return true;
+    char path[PATH_MAX], text[8192];
+    const char *candidates[2] = {NULL, "/etc/denial/fingerprint.json"};
+    if (*tail && snprintf(path, sizeof(path), "%s/denial/fingerprint.json", tail) < (int)sizeof(path))
+        candidates[0] = path;
+    for (int i = 0; i < 2; i++) {
+        if (!candidates[i] || !read_file_small(candidates[i], text, sizeof(text))) continue;
+        uint32_t h = 0;
+        if (parse_json_u32(text, "x", x) && parse_json_u32(text, "y", y) &&
+            parse_json_u32(text, "width", size) && *size >= 2 &&
+            (!parse_json_u32(text, "height", &h) || h == *size))
+            return true;
+    }
+    return false;
+}
+
+static int configure_sensor(struct g6 *g, const char *firmware)
+{
+    char tail[PATH_MAX] = {0}, pres[64] = {0};
+    (void)sensor_tail_dir(firmware, tail, sizeof(tail));
+    g->is_g7 = read_presentation(tail, pres, sizeof(pres)) && !strcmp(pres, "goodix-g7");
+
+    /* What differs between one Goodix sensor and the next: the touch point
+     * as an offset from the middle of the circle, the radius in mm and the
+     * fingertip ellipse, all from the tail's sensor.conf. The circle itself
+     * comes from Denial's profile. */
+    int32_t dx = 0, dy = 0, major = 0, minor = 0;
+    float radius_mm = 0;
+    int ret = conf_pair(tail, "TouchOffset", &dx, &dy);
+    if (!ret) ret = conf_radius(tail, &radius_mm);
+    if (!ret) ret = conf_pair(tail, "Fingertip", &major, &minor);
+    if (!ret && (major <= 0 || minor <= 0)) ret = -EINVAL;
+    if (ret) {
+        fprintf(stderr, "fingerprint sensor.conf: TouchOffset, RadiusMm and Fingertip are required (%s)\n",
+                ret == -ENODATA ? "missing" : "invalid");
+        return -ENODATA;
+    }
+
+    uint32_t x = 0, y = 0, size = 0;
+    if (!read_fingerprint_area(tail, &x, &y, &size)) {
+        fprintf(stderr, "fingerprint sensor circle missing from UFF_CONTACT_AREA and fingerprint.json\n");
+        return -ENODATA;
+    }
+    int64_t cx = (int64_t)x + size / 2, cy = (int64_t)y + size / 2;
+    int64_t tx = cx + dx, ty = cy + dy;
+    if (tx < 0 || ty < 0 || tx > UINT32_MAX || ty > UINT32_MAX) return -EINVAL;
+    g->geom = (struct g6_geometry){
+        .tx = (uint32_t)tx,
+        .ty = (uint32_t)ty,
+        .cx = (uint32_t)cx,
+        .cy = (uint32_t)cy,
+        .radius_px = size / 2,
+        .major = (uint32_t)major,
+        .minor = (uint32_t)minor,
+        .radius_mm = radius_mm,
+    };
+    return 0;
+}
 
 static int64_t milliseconds(void)
 {
@@ -185,6 +381,11 @@ static int inject_calibration(struct g6 *g)
     int ret = pread(fd, header, sizeof(header), 0) == (ssize_t)sizeof(header) ? 0 : -EIO;
     uint32_t size = 0;
     if (!ret) ret = g6_calibration_size(header, &size);
+    if (ret == -ENODATA && g->is_g7) {
+        close(fd);
+        fprintf(stderr, "G7 mfg_data has no header; relying on Trusty NSP calibration\n");
+        return 0;
+    }
     uint8_t *payload = NULL;
     size_t total = 0;
     if (!ret) {
@@ -249,7 +450,7 @@ static int g6_open(struct g6 *g)
     ret = sensor(g, 9, 36);                         /* wake up */
     if (!ret) ret = sensor(g, 0, 32);               /* init */
     if (!ret) ret = sensor(g, 1, 48);               /* detect */
-    if (!ret) ret = sensor(g, 2, 584);              /* CustomizedSensor init */
+    if (!ret) ret = sensor(g, 2, g->is_g7 ? G7_INIT_SIZE : G6_INIT_SIZE); /* CustomizedSensor init */
     if (!ret) ret = simple(g, 1001, 0, 48, 0, 0);   /* DelmarAlgo init */
     if (!ret) ret = inject_calibration(g);
     if (!ret) ret = simple(g, 1000, 13, 32, 0, 0);
@@ -364,7 +565,8 @@ static int capture(struct g6 *g, bool enroll, uint32_t index)
     ret = call(g, p, sizeof(p));
     if (ret) return ret;
     uint8_t r[G6_READ_SIZE] = {0};
-    g6_read_packet(r);
+    g6_read_packet_geom(r, g->geom.tx, g->geom.ty, g->geom.cx, g->geom.cy,
+                        g->geom.radius_mm, g->geom.radius_px, g->geom.major, g->geom.minor);
     ret = call(g, r, sizeof(r));
     explicit_bzero(r, sizeof(r));
     return ret;
@@ -378,9 +580,9 @@ static bool enrollment_fatal(int status)
     return status == 1058 || status == 1059 || status == 1142 || status == 1182;
 }
 
-static int save(struct g6 *g, uint32_t id)
+static int save(struct g6 *g, uint32_t id, bool finalized)
 {
-    int ret = simple(g, 1001, 24, 44, 0x24, id);
+    int ret = finalized ? 0 : simple(g, 1001, 24, G6_END_SIZE, 0x24, id);
     if (!ret) ret = simple(g, 1001, 4, G6_STATE_SIZE, 0, 0);
     if (!ret) ret = affinity(g, 6);
     if (!ret) ret = simple(g, 1000, 9, 40, 0x24, id);
@@ -411,19 +613,27 @@ static int enroll(struct g6 *g, uint32_t *result_id)
         ret = expect("capture", 120000);
         if (ret) break;
         uint32_t code = 3, remaining = last, id = 0;
+        bool finalized = false;
         int image = capture(g, true, attempt);
         if (image < 0) { ret = image; break; }
         ret = record(g, "UFW1 captured");
         if (!ret && !image) {
             ret = affinity(g, 6);
-            uint8_t p[G6_ADD_SIZE] = {0};
+            uint8_t p[G7_ADD_SIZE] = {0};
             g6_add_packet(p);
-            int added = ret ? ret : call(g, p, sizeof(p));
+            int added = ret ? ret : call(g, p, g->is_g7 ? sizeof(p) : G6_ADD_SIZE);
             int r = affinity(g, 4);
             if (added < 0) ret = added;
             else if (!added) {
                 ret = r ? r : g6_added(p, &remaining, &id);
                 if (!ret && remaining > last) ret = -EPROTO;
+                if (!ret && g->is_g7 && p[G7_ADD_COMPLETE]) {
+                    uint8_t fin[G6_END_SIZE];
+                    g6_add_finish_packet(fin, p, remaining);
+                    ret = call(g, fin, sizeof(fin));
+                    explicit_bzero(fin, sizeof(fin));
+                    if (!ret) { remaining = 0; finalized = true; }
+                }
                 if (!ret) code = 0;
             } else if (enrollment_fatal(added)) {
                 fprintf(stderr, "G6 enrollment ended by the app: %d\n", added);
@@ -447,7 +657,7 @@ static int enroll(struct g6 *g, uint32_t *result_id)
         if (ret) break;
         if (final) {
             if (!id || known(g, id)) { ret = -EPROTO; break; }
-            ret = save(g, id);
+            ret = save(g, id, finalized);
             if (!ret) *result_id = id;
             return ret;
         }
@@ -641,7 +851,7 @@ static bool runtime_private(void)
 /* The resident session: the app's session opened once and kept, the
  * sensor asleep between requests, one request at a time on G6_SOCKET. A
  * session whose Trusty call failed is closed and opened again. */
-static int resident_serve(void)
+static int resident_serve(const struct g6 *template)
 {
     if (!runtime_private()) return 1;
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -651,7 +861,7 @@ static int resident_serve(void)
     if (listener < 0) return 1;
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     memcpy(address.sun_path, G6_SOCKET, sizeof(G6_SOCKET));
-    struct g6 g = {.fp = -1, .tipc = -1, .heap_fd = -1};
+    struct g6 g = *template;
     int64_t start = milliseconds();
     int opened = g6_open(&g);
     if (!opened) opened = g6_settle(&g);
@@ -671,7 +881,7 @@ static int resident_serve(void)
         if (g.broken) {
             fprintf(stderr, "G6 resident session failed: opening it again\n");
             g6_close(&g);
-            g = (struct g6){.fp = -1, .tipc = -1, .heap_fd = -1};
+            g = *template;
             if (g6_open(&g) || g6_settle(&g)) {
                 fprintf(stderr, "G6 resident session did not open again\n");
                 goto done;
@@ -815,11 +1025,13 @@ int main(int argc, char **argv)
         if (errno || *end || !v || v > UINT32_MAX || argv[3][0] == '0') return 2;
         identifier = (uint32_t)v;
     }
+    struct g6 cfg = {.fp = -1, .tipc = -1, .heap_fd = -1};
+    if (configure_sensor(&cfg, argv[2])) return 2;
     signal(SIGPIPE, SIG_IGN);
     struct sigaction stop = {.sa_handler = stop_worker};
     sigemptyset(&stop.sa_mask);
     sigaction(SIGTERM, &stop, NULL); sigaction(SIGINT, &stop, NULL); sigaction(SIGHUP, &stop, NULL);
-    if (serving) return resident_serve();
+    if (serving) return resident_serve(&cfg);
 
     int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
     if (fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
@@ -831,8 +1043,7 @@ int main(int argc, char **argv)
         status = resident_client(resident, op, deleting ? argv[3] : NULL, records);
     } else {
         /* No resident session: this attempt opens its own. */
-        struct g6 g = {.fp = -1, .tipc = -1, .heap_fd = -1};
-        status = operate(&g, true, op, identifier, records);
+        status = operate(&cfg, true, op, identifier, records);
     }
     if (fclose(records)) status = 1;
     return status ? 1 : 0;
