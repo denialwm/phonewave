@@ -1,0 +1,75 @@
+name: Publish phone packages
+run-name: Publish Phonewave packages at ${{ github.sha }}
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'image/**'
+      - 'services/**'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phonewave-publish-phone-packages
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch denial-phone package build and publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: publish-phone-packages
+
+    steps:
+      - name: Mint short-lived GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          private-key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          owner: denialwm
+          repositories: denial
+          permission-actions: write
+
+      - name: Dispatch phone-packages workflow on denialwm/denial
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          dispatched_at="$(date -u +%s)"
+          gh workflow run phone-packages.yml \
+            --repo denialwm/denial \
+            --ref main
+
+          run_url=''
+          for _ in $(seq 1 20); do
+            run_url="$(
+              gh api "repos/denialwm/denial/actions/workflows/phone-packages.yml/runs?event=workflow_dispatch&branch=main&per_page=10" \
+                --jq ".workflow_runs[] | select((.created_at | fromdateiso8601) >= ${dispatched_at}) | .html_url" \
+                | head -n 1
+            )"
+            if [[ -n "$run_url" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          {
+            printf '### Dispatched denial-phone package build and publish\n\n'
+            printf -- '- Source commit: %s\n' "$SOURCE_SHA"
+            if [[ -n "$run_url" ]]; then
+              printf -- '- Publish run: %s\n' "$run_url"
+            else
+              printf -- '- Workflow: https://github.com/denialwm/denial/actions/workflows/phone-packages.yml\n'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          printf 'Dispatched phone-packages.yml: %s\n' "${run_url:-see denialwm/denial Actions}"
