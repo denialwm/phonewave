@@ -1,4 +1,4 @@
-/* fsr4-npud: Hexagon NPU daemon for live FSR 4.1.1 INT8 upscaling.
+/* npud: Hexagon NPU daemon for live FSR 4.1.1 INT8 upscaling.
  *
  * Listens on abstract Unix socket "\0denial-fsr4-npu", compiles/caches QNN HTP
  * graphs for arbitrary output resolutions (tw, th divisible by 4), allocates
@@ -7,7 +7,8 @@
  */
 #define _GNU_SOURCE
 #include "fsr4-graph.h"
-#include "fsr4-npu-proto.h"
+#include "fg-graph.h"
+#include "npud-proto.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -61,21 +62,22 @@ struct session {
 	Qnn_ContextHandle_t ctx;
 	Qnn_GraphHandle_t graph;
 	Qnn_Tensor_t tin_tpl, tout_tpl;
-	Qnn_Tensor_t tin[FSR4_NPU_MAX_SLOTS];
-	Qnn_Tensor_t tout[FSR4_NPU_MAX_SLOTS];
+	Qnn_Tensor_t tin[NPUD_MAX_SLOTS];
+	Qnn_Tensor_t tout[NPUD_MAX_SLOTS];
 	uint32_t in_dims[4];
 	uint32_t out_dims[4];
+	char in_name[32];
 	char out_name[32];
-	int tensor_fd[FSR4_NPU_MAX_SLOTS];
-	int head_fd[FSR4_NPU_MAX_SLOTS];
-	void *tensor_map[FSR4_NPU_MAX_SLOTS];
-	void *head_map[FSR4_NPU_MAX_SLOTS];
+	int tensor_fd[NPUD_MAX_SLOTS];
+	int head_fd[NPUD_MAX_SLOTS];
+	void *tensor_map[NPUD_MAX_SLOTS];
+	void *head_map[NPUD_MAX_SLOTS];
 	size_t tensor_bytes, head_bytes;
 	size_t alloc_tensor, alloc_head;
-	Qnn_MemHandle_t tensor_mem[FSR4_NPU_MAX_SLOTS];
-	Qnn_MemHandle_t head_mem[FSR4_NPU_MAX_SLOTS];
+	Qnn_MemHandle_t tensor_mem[NPUD_MAX_SLOTS];
+	Qnn_MemHandle_t head_mem[NPUD_MAX_SLOTS];
 	int db_fd;
-	struct fsr4_npu_doorbell *db;
+	struct npud_doorbell *db;
 	pthread_t db_thread;
 	int db_running;
 	uint64_t frames;
@@ -98,7 +100,7 @@ static uint32_t g_power_id = 0;
 static int g_burst_active = 0;
 static double g_last_run = 0.0;
 static void (*g_remote_register_buf)(void *buf, int size, int fd) = NULL;
-static char g_cache_dir[512] = "/var/cache/fsr4-npud";
+static char g_cache_dir[512] = "/var/cache/npud";
 
 static void on_sig(int sig)
 {
@@ -174,7 +176,7 @@ static int write_full(int fd, const void *buf, size_t len)
 	return 0;
 }
 
-static int send_rsp_fds(int fd, const struct fsr4_npu_rsp *rsp, const int *fds, int nfds)
+static int send_rsp_fds(int fd, const struct npud_rsp *rsp, const int *fds, int nfds)
 {
 	struct iovec iov = {.iov_base = (void *)rsp, .iov_len = sizeof(*rsp)};
 	union {
@@ -282,16 +284,16 @@ static void set_burst(int enable)
 		const QnnHtpPerfInfrastructure_PowerConfig_t *configs[] = {&dcvs, &latency, &polling, &hmx_to, &hmx_v2, NULL};
 		Qnn_ErrorHandle_t e = g_perf.setPowerConfig(g_power_id, configs);
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: full setPowerConfig(1) failed (%lu), retrying core+poll\n",
+			fprintf(stderr, "npud: full setPowerConfig(1) failed (%lu), retrying core+poll\n",
 				(unsigned long)e);
 			const QnnHtpPerfInfrastructure_PowerConfig_t *fb[] = {&dcvs, &latency, &polling, NULL};
 			e = g_perf.setPowerConfig(g_power_id, fb);
 		}
 		if (e == QNN_SUCCESS) {
 			g_burst_active = 1;
-			fprintf(stderr, "fsr4-npud: HTP power burst\n");
+			fprintf(stderr, "npud: HTP power burst\n");
 		} else {
-			fprintf(stderr, "fsr4-npud: setPowerConfig(1) failed: %lu\n", (unsigned long)e);
+			fprintf(stderr, "npud: setPowerConfig(1) failed: %lu\n", (unsigned long)e);
 		}
 	} else {
 		const QnnHtpPerfInfrastructure_PowerConfig_t *configs[] = {&dcvs, &latency, &polling, &hmx_to, &hmx_v2, NULL};
@@ -302,9 +304,9 @@ static void set_burst(int enable)
 		}
 		if (e == QNN_SUCCESS) {
 			g_burst_active = 0;
-			fprintf(stderr, "fsr4-npud: HTP power idle\n");
+			fprintf(stderr, "npud: HTP power idle\n");
 		} else {
-			fprintf(stderr, "fsr4-npud: setPowerConfig(0) failed: %lu\n", (unsigned long)e);
+			fprintf(stderr, "npud: setPowerConfig(0) failed: %lu\n", (unsigned long)e);
 		}
 	}
 }
@@ -347,7 +349,7 @@ static int mem_register(Qnn_ContextHandle_t ctx, int fd, void *map, size_t alloc
 	Qnn_MemHandle_t h = NULL;
 	Qnn_ErrorHandle_t e = g_q.memRegister(ctx, &d, 1, &h);
 	if (e != QNN_SUCCESS) {
-		fprintf(stderr, "fsr4-npud: memRegister failed: %lu\n", (unsigned long)e);
+		fprintf(stderr, "npud: memRegister failed: %lu\n", (unsigned long)e);
 		g_remote_register_buf(map, (int)alloc_size, -1);
 		return -EIO;
 	}
@@ -378,7 +380,7 @@ static Qnn_Tensor_t mk_io_tensor(uint32_t id, const char *nm, Qnn_TensorType_t t
 static void ensure_dir(const char *path)
 {
 	if (mkdir(path, 0755) < 0 && errno != EEXIST)
-		fprintf(stderr, "fsr4-npud: mkdir %s: %s\n", path, strerror(errno));
+		fprintf(stderr, "npud: mkdir %s: %s\n", path, strerror(errno));
 }
 
 static void cache_path(char *out, size_t cap, uint64_t whash, uint32_t tw, uint32_t th)
@@ -459,7 +461,7 @@ static void save_cached_graph(const char *path, uint64_t whash, uint32_t tw, uin
 	if (f && fclose(f))
 		ok = 0;
 	if (ok && rename(tmp, path) == 0) {
-		fprintf(stderr, "fsr4-npud: cached %ux%u graph in %s (%.1f MB)\n",
+		fprintf(stderr, "npud: cached %ux%u graph in %s (%.1f MB)\n",
 			tw, th, path, written / 1e6);
 	} else {
 		unlink(tmp);
@@ -479,7 +481,7 @@ static inline void cpu_relax(void)
 static void *doorbell_main(void *arg)
 {
 	struct session *s = arg;
-	struct fsr4_npu_doorbell *db = s->db;
+	struct npud_doorbell *db = s->db;
 	/* Elevate priority so NPU dispatch never stalls behind game threads. */
 	struct sched_param sp = {.sched_priority = 20};
 	pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
@@ -535,7 +537,7 @@ static void *doorbell_main(void *arg)
 			pthread_mutex_unlock(&g_exec_mu);
 			db->time_ns = dt;
 			if (e != QNN_SUCCESS) {
-				fprintf(stderr, "fsr4-npud: doorbell graphExecute failed: %lu\n", (unsigned long)e);
+				fprintf(stderr, "npud: doorbell graphExecute failed: %lu\n", (unsigned long)e);
 				db->status = -EIO;
 			} else {
 				db->status = 0;
@@ -554,7 +556,7 @@ static void *doorbell_main(void *arg)
 
 static void session_reset_fds(struct session *s)
 {
-	for (uint32_t i = 0; i < FSR4_NPU_MAX_SLOTS; i++) {
+	for (uint32_t i = 0; i < NPUD_MAX_SLOTS; i++) {
 		s->tensor_fd[i] = -1;
 		s->head_fd[i] = -1;
 	}
@@ -604,7 +606,7 @@ static void session_destroy(struct session *s)
 		if (s->head_fd[i] >= 0)
 			close(s->head_fd[i]);
 	}
-	fprintf(stderr, "fsr4-npud: closed session %ux%u x%u (%llu runs)\n",
+	fprintf(stderr, "npud: closed session %ux%u x%u (%llu runs)\n",
 		s->tw, s->th, s->n_slots, (unsigned long long)s->frames);
 	memset(s, 0, sizeof(*s));
 	session_reset_fds(s);
@@ -615,7 +617,7 @@ static int load_default_weights(uint8_t *buf, size_t want)
 	const char *env = getenv("FSR4_WEIGHTS_PATH");
 	const char *candidates[] = {
 		env,
-		"/var/lib/fsr4-npud/weights.bin",
+		"/var/lib/npud/weights.bin",
 		"/home/logix/.local/share/denial-fsr4/weights.bin",
 		NULL,
 	};
@@ -628,7 +630,7 @@ static int load_default_weights(uint8_t *buf, size_t want)
 		size_t n = fread(buf, 1, want, f);
 		fclose(f);
 		if (n == want) {
-			fprintf(stderr, "fsr4-npud: loaded default weights from %s\n", candidates[i]);
+			fprintf(stderr, "npud: loaded default weights from %s\n", candidates[i]);
 			return 0;
 		}
 	}
@@ -643,7 +645,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 
 	if (tw < 16 || th < 16 || (tw % 4) != 0 || (th % 4) != 0 || tw > 2048 || th > 2048)
 		return -EINVAL;
-	if (n_slots < 1 || n_slots > FSR4_NPU_MAX_SLOTS)
+	if (n_slots < 1 || n_slots > NPUD_MAX_SLOTS)
 		return -EINVAL;
 
 	uint64_t t0 = now_ns();
@@ -652,12 +654,12 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 	cache_path(cpath, sizeof(cpath), whash, tw, th);
 
 	if (load_cached_graph(cpath, whash, tw, th, s)) {
-		fprintf(stderr, "fsr4-npud: loaded cached %ux%u graph in %.1f ms\n",
+		fprintf(stderr, "npud: loaded cached %ux%u graph in %.1f ms\n",
 			tw, th, (now_ns() - t0) / 1e6);
 	} else {
 		Qnn_ErrorHandle_t e = g_q.contextCreate(g_be, g_dev, NULL, &s->ctx);
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: contextCreate failed: %lu\n", (unsigned long)e);
+			fprintf(stderr, "npud: contextCreate failed: %lu\n", (unsigned long)e);
 			return -EIO;
 		}
 		QnnHtpGraph_CustomConfig_t gc_opt = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
@@ -691,13 +693,13 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 		const QnnGraph_Config_t *gcfg_ptrs[] = {&gcfgs[0], &gcfgs[1], &gcfgs[2], &gcfgs[3], &gcfgs[4], NULL};
 		e = g_q.graphCreate(s->ctx, "fsr4", gcfg_ptrs, &s->graph);
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: graphCreate with O3+8MB+HVX8+pack+fuse failed (%lu), retrying O3+8MB+HVX8+pack\n",
+			fprintf(stderr, "npud: graphCreate with O3+8MB+HVX8+pack+fuse failed (%lu), retrying O3+8MB+HVX8+pack\n",
 				(unsigned long)e);
 			const QnnGraph_Config_t *gcfg_fb[] = {&gcfgs[0], &gcfgs[1], &gcfgs[2], &gcfgs[3], NULL};
 			e = g_q.graphCreate(s->ctx, "fsr4", gcfg_fb, &s->graph);
 		}
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: graphCreate failed: %lu\n", (unsigned long)e);
+			fprintf(stderr, "npud: graphCreate failed: %lu\n", (unsigned long)e);
 			g_q.contextFree(s->ctx, NULL);
 			s->ctx = NULL;
 			return -EIO;
@@ -711,7 +713,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 		}
 		e = g_q.graphFinalize(s->graph, NULL, NULL);
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: graphFinalize(%ux%u) failed: %lu\n",
+			fprintf(stderr, "npud: graphFinalize(%ux%u) failed: %lu\n",
 				tw, th, (unsigned long)e);
 			fsr4_arena_free(br.arena);
 			g_q.contextFree(s->ctx, NULL);
@@ -724,7 +726,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 			QnnContext_Property_t prop = {.option = QNN_CONTEXT_PROPERTY_OPTION_CUSTOM, .customProperty = &sp};
 			QnnContext_Property_t *props[] = {&prop, NULL};
 			if (g_q.contextGetProperty(s->ctx, props) == QNN_SUCCESS) {
-				fprintf(stderr, "fsr4-npud: spill/fill buffer = %.2f MB\n",
+				fprintf(stderr, "npud: spill/fill buffer = %.2f MB\n",
 					(double)sp.spillfillBufferSize / (1024.0 * 1024.0));
 			}
 		}
@@ -736,7 +738,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 		s->tout_tpl = mk_io_tensor(br.tout.v1.id, s->out_name, QNN_TENSOR_TYPE_APP_READ,
 					   br.tout.v1.dataType, s->out_dims);
 		fsr4_arena_free(br.arena);
-		fprintf(stderr, "fsr4-npud: finalized %ux%u (%u convs) in %.0f ms\n",
+		fprintf(stderr, "npud: finalized %ux%u (%u convs) in %.0f ms\n",
 			tw, th, br.conv_count, (now_ns() - t0) / 1e6);
 		save_cached_graph(cpath, whash, tw, th, s);
 		/* Reload serialized binary immediately so even the first launch at a new
@@ -745,7 +747,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 		s->ctx = NULL;
 		s->graph = NULL;
 		if (!load_cached_graph(cpath, whash, tw, th, s)) {
-			fprintf(stderr, "fsr4-npud: failed to reload freshly cached %s\n", cpath);
+			fprintf(stderr, "npud: failed to reload freshly cached %s\n", cpath);
 			return -EIO;
 		}
 	}
@@ -795,7 +797,7 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 	}
 
 	if (with_doorbell) {
-		s->db_fd = memfd_create("fsr4-db", MFD_CLOEXEC);
+		s->db_fd = memfd_create("npud-db", MFD_CLOEXEC);
 		if (s->db_fd < 0 || ftruncate(s->db_fd, 4096) < 0) {
 			int e = -errno;
 			session_destroy(s);
@@ -825,42 +827,338 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 	return 0;
 }
 
+static uint8_t *load_default_fg_weights(size_t *out_len)
+{
+	const char *env = getenv("NPUD_FG_WEIGHTS_PATH");
+	const char *candidates[] = {
+		env,
+		"/var/lib/npud/fg_rife422_qnn.bin",
+		"/home/logix/.local/share/denial-fsr4/fg_rife422_qnn.bin",
+		"/tmp/fg_rife422_qnn.bin",
+		NULL,
+	};
+	for (int i = 0; candidates[i] || i == 0; i++) {
+		if (i > 0 && !candidates[i])
+			break;
+		if (!candidates[i] || !candidates[i][0])
+			continue;
+		FILE *f = fopen(candidates[i], "rb");
+		if (!f)
+			continue;
+		fseek(f, 0, SEEK_END);
+		long sz = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		if (sz <= 20 || sz > (64L << 20)) {
+			fclose(f);
+			continue;
+		}
+		uint8_t *buf = malloc((size_t)sz);
+		if (!buf) {
+			fclose(f);
+			return NULL;
+		}
+		if (fread(buf, 1, (size_t)sz, f) == (size_t)sz) {
+			fclose(f);
+			fprintf(stderr, "npud: loaded FG weights from %s (%.2f MB)\n",
+				candidates[i], sz / 1048576.0);
+			*out_len = (size_t)sz;
+			return buf;
+		}
+		free(buf);
+		fclose(f);
+	}
+	return NULL;
+}
+
+static void fg_cache_path(char *out, size_t cap, uint64_t whash, uint32_t fw, uint32_t fh)
+{
+	snprintf(out, cap, "%s/fg_%016llx_%ux%u.bin", g_cache_dir,
+		 (unsigned long long)whash, fw, fh);
+}
+
+static int load_cached_fg_graph(const char *path, uint64_t whash, uint32_t fw, uint32_t fh,
+				struct session *s)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	struct cache_head h;
+	void *bin = NULL;
+	int ok = fread(&h, sizeof(h), 1, f) == 1 &&
+		 !memcmp(h.magic, "FG422C1\0", 8) &&
+		 h.weights_hash == whash && h.tw == fw && h.th == fh &&
+		 h.size > 0 && h.size < (64ULL << 20);
+	if (ok) {
+		bin = malloc(h.size);
+		ok = bin && fread(bin, 1, h.size, f) == h.size;
+	}
+	fclose(f);
+	if (ok) {
+		ok = g_q.contextCreateFromBinary(g_be, g_dev, NULL, bin, h.size, &s->ctx, NULL) == QNN_SUCCESS &&
+		     g_q.graphRetrieve(s->ctx, "rife422", &s->graph) == QNN_SUCCESS;
+	}
+	free(bin);
+	if (!ok) {
+		if (s->ctx) {
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			s->graph = NULL;
+		}
+		return 0;
+	}
+	s->in_dims[0] = 1; s->in_dims[1] = fh; s->in_dims[2] = fw; s->in_dims[3] = 6;
+	memcpy(s->out_dims, h.out_dims, sizeof(s->out_dims));
+	snprintf(s->in_name, sizeof(s->in_name), "fgt0");
+	snprintf(s->out_name, sizeof(s->out_name), "fgt%u", h.out_id);
+	s->tin_tpl = mk_io_tensor(h.in_id, s->in_name, QNN_TENSOR_TYPE_APP_WRITE,
+				  QNN_DATATYPE_UFIXED_POINT_8, s->in_dims);
+	s->tin_tpl.v1.quantizeParams.scaleOffsetEncoding.scale = 1.0f / 255.0f;
+	s->tin_tpl.v1.quantizeParams.scaleOffsetEncoding.offset = 0;
+	s->tout_tpl = mk_io_tensor(h.out_id, s->out_name, QNN_TENSOR_TYPE_APP_READ,
+				   QNN_DATATYPE_UFIXED_POINT_16, s->out_dims);
+	s->tout_tpl.v1.quantizeParams.scaleOffsetEncoding.scale = FG_OUT_SCALE;
+	s->tout_tpl.v1.quantizeParams.scaleOffsetEncoding.offset = FG_OUT_OFFSET;
+	return 1;
+}
+
+static void save_cached_fg_graph(const char *path, uint64_t whash, uint32_t fw, uint32_t fh,
+				 const struct session *s)
+{
+	Qnn_ContextBinarySize_t size = 0, written = 0;
+	if (g_q.contextGetBinarySize(s->ctx, &size) != QNN_SUCCESS || !size)
+		return;
+	void *bin = malloc(size);
+	if (!bin)
+		return;
+	if (g_q.contextGetBinary(s->ctx, bin, size, &written) != QNN_SUCCESS) {
+		free(bin);
+		return;
+	}
+	ensure_dir(g_cache_dir);
+	struct cache_head h;
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, "FG422C1\0", 8);
+	h.weights_hash = whash;
+	h.tw = fw;
+	h.th = fh;
+	h.in_id = s->tin_tpl.v1.id;
+	h.out_id = s->tout_tpl.v1.id;
+	h.out_type = s->tout_tpl.v1.dataType;
+	h.size = written;
+	memcpy(h.out_dims, s->out_dims, sizeof(h.out_dims));
+	char tmp[600];
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, getpid());
+	FILE *f = fopen(tmp, "wb");
+	int ok = f && fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(bin, 1, written, f) == written;
+	if (f && fclose(f))
+		ok = 0;
+	if (ok && rename(tmp, path) == 0) {
+		fprintf(stderr, "npud: cached FG %ux%u graph in %s (%.1f MB)\n",
+			fw, fh, path, written / 1e6);
+	} else {
+		unlink(tmp);
+	}
+	free(bin);
+}
+
+static int session_init_fg(struct session *s, uint32_t fw, uint32_t fh,
+			   const uint8_t *weights, size_t weights_len, uint64_t *elapsed_ns)
+{
+	session_destroy(s);
+	session_reset_fds(s);
+
+	if (fw < 64 || fh < 64 || (fw % 32u) != 0 || (fh % 32u) != 0 || fw > 1024 || fh > 1024)
+		return -EINVAL;
+
+	uint64_t t0 = now_ns();
+	uint64_t whash = fnv1a64(weights, weights_len);
+	char cpath[560];
+	fg_cache_path(cpath, sizeof(cpath), whash, fw, fh);
+
+	if (load_cached_fg_graph(cpath, whash, fw, fh, s)) {
+		fprintf(stderr, "npud: loaded cached FG %ux%u graph in %.1f ms\n",
+			fw, fh, (now_ns() - t0) / 1e6);
+	} else {
+		Qnn_ErrorHandle_t e = g_q.contextCreate(g_be, g_dev, NULL, &s->ctx);
+		if (e != QNN_SUCCESS)
+			return -EIO;
+		QnnHtpGraph_CustomConfig_t gc_opt = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_opt.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+		gc_opt.optimizationOption.type = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG;
+		gc_opt.optimizationOption.floatValue = 3.0f;
+
+		QnnHtpGraph_CustomConfig_t gc_vtcm = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_vtcm.option = QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE_IN_MB;
+		gc_vtcm.vtcmSizeInMB = 8;
+
+		QnnHtpGraph_CustomConfig_t gc_hvx = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_hvx.option = QNN_HTP_GRAPH_CONFIG_OPTION_NUM_HVX_THREADS;
+		gc_hvx.numHvxThreads = 8;
+
+		QnnHtpGraph_CustomConfig_t gc_pack = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_pack.option = QNN_HTP_GRAPH_CONFIG_OPTION_WEIGHTS_PACKING;
+		gc_pack.weightsPacking = true;
+
+		QnnGraph_Config_t gcfgs[4] = {
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_opt},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_vtcm},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_hvx},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_pack},
+		};
+		const QnnGraph_Config_t *gcfg_ptrs[] = {&gcfgs[0], &gcfgs[1], &gcfgs[2], &gcfgs[3], NULL};
+		e = g_q.graphCreate(s->ctx, "rife422", gcfg_ptrs, &s->graph);
+		if (e != QNN_SUCCESS) {
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return -EIO;
+		}
+		struct fg_build_result br;
+		int rc = fg_graph_build(&g_q, s->graph, weights, weights_len, fw, fh, &br);
+		if (rc < 0) {
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return rc;
+		}
+		e = g_q.graphFinalize(s->graph, NULL, NULL);
+		if (e != QNN_SUCCESS) {
+			fprintf(stderr, "npud: FG graphFinalize(%ux%u) failed: %lu\n",
+				fw, fh, (unsigned long)e);
+			fg_arena_free(br.arena);
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return -EIO;
+		}
+		s->in_dims[0] = 1; s->in_dims[1] = fh; s->in_dims[2] = fw; s->in_dims[3] = 6;
+		s->out_dims[0] = 1; s->out_dims[1] = fh; s->out_dims[2] = fw; s->out_dims[3] = 5;
+		snprintf(s->in_name, sizeof(s->in_name), "%s", br.tin.v1.name);
+		snprintf(s->out_name, sizeof(s->out_name), "%s", br.tout.v1.name);
+		s->tin_tpl = mk_io_tensor(br.tin.v1.id, s->in_name, QNN_TENSOR_TYPE_APP_WRITE,
+					  QNN_DATATYPE_UFIXED_POINT_8, s->in_dims);
+		s->tin_tpl.v1.quantizeParams.scaleOffsetEncoding.scale = 1.0f / 255.0f;
+		s->tin_tpl.v1.quantizeParams.scaleOffsetEncoding.offset = 0;
+		s->tout_tpl = mk_io_tensor(br.tout.v1.id, s->out_name, QNN_TENSOR_TYPE_APP_READ,
+					   QNN_DATATYPE_UFIXED_POINT_16, s->out_dims);
+		s->tout_tpl.v1.quantizeParams.scaleOffsetEncoding.scale = FG_OUT_SCALE;
+		s->tout_tpl.v1.quantizeParams.scaleOffsetEncoding.offset = FG_OUT_OFFSET;
+		fg_arena_free(br.arena);
+		fprintf(stderr, "npud: finalized FG %ux%u (%u convs) in %.0f ms\n",
+			fw, fh, br.conv_count, (now_ns() - t0) / 1e6);
+		save_cached_fg_graph(cpath, whash, fw, fh, s);
+		g_q.contextFree(s->ctx, NULL);
+		s->ctx = NULL;
+		s->graph = NULL;
+		if (!load_cached_fg_graph(cpath, whash, fw, fh, s)) {
+			fprintf(stderr, "npud: failed to reload freshly cached FG %s\n", cpath);
+			return -EIO;
+		}
+	}
+
+	s->tw = fw;
+	s->th = fh;
+	s->n_slots = 1;
+	s->tensor_bytes = (size_t)fw * fh * 6u;
+	s->head_bytes = (size_t)fw * fh * 5u * 2u;
+	s->alloc_tensor = align4096(s->tensor_bytes);
+	s->alloc_head = align4096(s->head_bytes);
+	s->active = 1;
+
+	s->tensor_fd[0] = heap_alloc(s->alloc_tensor, &s->tensor_map[0]);
+	if (s->tensor_fd[0] < 0) {
+		int e = s->tensor_fd[0];
+		s->tensor_fd[0] = -1;
+		session_destroy(s);
+		return e;
+	}
+	s->head_fd[0] = heap_alloc(s->alloc_head, &s->head_map[0]);
+	if (s->head_fd[0] < 0) {
+		int e = s->head_fd[0];
+		s->head_fd[0] = -1;
+		session_destroy(s);
+		return e;
+	}
+	int rc = mem_register(s->ctx, s->tensor_fd[0], s->tensor_map[0], s->alloc_tensor,
+			      s->in_dims, QNN_DATATYPE_UFIXED_POINT_8, &s->tensor_mem[0]);
+	if (rc < 0) {
+		session_destroy(s);
+		return rc;
+	}
+	rc = mem_register(s->ctx, s->head_fd[0], s->head_map[0], s->alloc_head,
+			  s->out_dims, QNN_DATATYPE_UFIXED_POINT_16, &s->head_mem[0]);
+	if (rc < 0) {
+		session_destroy(s);
+		return rc;
+	}
+	s->tin[0] = s->tin_tpl;
+	s->tin[0].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+	s->tin[0].v1.memHandle = s->tensor_mem[0];
+	s->tout[0] = s->tout_tpl;
+	s->tout[0].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+	s->tout[0].v1.memHandle = s->head_mem[0];
+
+	s->db_fd = memfd_create("fsr4-fg-db", MFD_CLOEXEC);
+	if (s->db_fd < 0 || ftruncate(s->db_fd, 4096) < 0) {
+		int e = -errno;
+		session_destroy(s);
+		return e;
+	}
+	s->db = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, s->db_fd, 0);
+	if (s->db == MAP_FAILED) {
+		int e = -errno;
+		s->db = NULL;
+		session_destroy(s);
+		return e;
+	}
+	memset(s->db, 0, sizeof(*s->db));
+	if (pthread_create(&s->db_thread, NULL, doorbell_main, s) != 0) {
+		session_destroy(s);
+		return -ENOMEM;
+	}
+	s->db_running = 1;
+
+	pthread_mutex_lock(&g_exec_mu);
+	g_burst_active = 0;
+	pthread_mutex_unlock(&g_exec_mu);
+
+	*elapsed_ns = now_ns() - t0;
+	return 0;
+}
+
 static int handle_client(struct client *cl)
 {
-	struct fsr4_npu_req req;
+	struct npud_req req;
 	int rc = read_full(cl->fd, &req, sizeof(req));
 	if (rc < 0)
 		return rc;
 
-	struct fsr4_npu_rsp rsp;
+	struct npud_rsp rsp;
 	memset(&rsp, 0, sizeof(rsp));
-	rsp.version = FSR4_NPU_PROTO_VERSION;
+	rsp.version = NPUD_PROTO_VERSION;
 
 	switch (req.op) {
-	case FSR4_NPU_OP_PING:
+	case NPUD_OP_PING:
 		rsp.status = 0;
 		return send_rsp_fds(cl->fd, &rsp, NULL, 0);
 
-	case FSR4_NPU_OP_INIT:
-	case FSR4_NPU_OP_INIT_STRIP: {
-		int is_strip = (req.op == FSR4_NPU_OP_INIT_STRIP);
+	case NPUD_OP_INIT_FSR4:
+	case NPUD_OP_INIT_FSR4_STRIP: {
+		int is_strip = (req.op == NPUD_OP_INIT_FSR4_STRIP);
 		uint32_t wlen = req.flags & 0x00ffffffu;
 		uint32_t n_slots = is_strip ? ((req.flags >> 24) & 0xffu) : 1u;
 		if (n_slots == 0)
 			n_slots = 1u;
-		uint8_t *wbuf = malloc(FSR4_NPU_WEIGHTS_SIZE);
+		uint8_t *wbuf = malloc(NPUD_FSR4_WEIGHTS_SIZE);
 		if (!wbuf) {
 			rsp.status = -ENOMEM;
 			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
 		}
-		if (wlen == FSR4_NPU_WEIGHTS_SIZE) {
-			rc = read_full(cl->fd, wbuf, FSR4_NPU_WEIGHTS_SIZE);
+		if (wlen == NPUD_FSR4_WEIGHTS_SIZE) {
+			rc = read_full(cl->fd, wbuf, NPUD_FSR4_WEIGHTS_SIZE);
 			if (rc < 0) {
 				free(wbuf);
 				return rc;
 			}
 		} else if (wlen == 0) {
-			rc = load_default_weights(wbuf, FSR4_NPU_WEIGHTS_SIZE);
+			rc = load_default_weights(wbuf, NPUD_FSR4_WEIGHTS_SIZE);
 			if (rc < 0) {
 				free(wbuf);
 				rsp.status = rc;
@@ -873,7 +1171,7 @@ static int handle_client(struct client *cl)
 		}
 
 		uint64_t elapsed = 0;
-		rc = session_init(&cl->sess, req.tw, req.th, n_slots, is_strip, wbuf, FSR4_NPU_WEIGHTS_SIZE, &elapsed);
+		rc = session_init(&cl->sess, req.tw, req.th, n_slots, is_strip, wbuf, NPUD_FSR4_WEIGHTS_SIZE, &elapsed);
 		free(wbuf);
 		rsp.status = rc;
 		if (rc < 0)
@@ -884,7 +1182,7 @@ static int handle_client(struct client *cl)
 		rsp.alloc_tensor = cl->sess.alloc_tensor;
 		rsp.alloc_head = cl->sess.alloc_head;
 		rsp.time_ns = elapsed;
-		int fds[FSR4_NPU_MAX_SLOTS * 2 + 1];
+		int fds[NPUD_MAX_SLOTS * 2 + 1];
 		int nfds = 0;
 		for (uint32_t i = 0; i < n_slots; i++)
 			fds[nfds++] = cl->sess.tensor_fd[i];
@@ -895,7 +1193,30 @@ static int handle_client(struct client *cl)
 		return send_rsp_fds(cl->fd, &rsp, fds, nfds);
 	}
 
-	case FSR4_NPU_OP_RUN: {
+	case NPUD_OP_INIT_FG: {
+		size_t wlen = 0;
+		uint8_t *wbuf = load_default_fg_weights(&wlen);
+		if (!wbuf) {
+			rsp.status = -ENOENT;
+			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
+		}
+		uint64_t elapsed = 0;
+		rc = session_init_fg(&cl->sess, req.tw, req.th, wbuf, wlen, &elapsed);
+		free(wbuf);
+		rsp.status = rc;
+		if (rc < 0)
+			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
+
+		rsp.tensor_bytes = cl->sess.tensor_bytes;
+		rsp.head_bytes = cl->sess.head_bytes;
+		rsp.alloc_tensor = cl->sess.alloc_tensor;
+		rsp.alloc_head = cl->sess.alloc_head;
+		rsp.time_ns = elapsed;
+		int fds[3] = {cl->sess.tensor_fd[0], cl->sess.head_fd[0], cl->sess.db_fd};
+		return send_rsp_fds(cl->fd, &rsp, fds, 3);
+	}
+
+	case NPUD_OP_RUN: {
 		if (!cl->sess.active) {
 			rsp.status = -EINVAL;
 			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
@@ -909,7 +1230,7 @@ static int handle_client(struct client *cl)
 		g_last_run = now_sec();
 		pthread_mutex_unlock(&g_exec_mu);
 		if (e != QNN_SUCCESS) {
-			fprintf(stderr, "fsr4-npud: graphExecute failed: %lu\n", (unsigned long)e);
+			fprintf(stderr, "npud: graphExecute failed: %lu\n", (unsigned long)e);
 			rsp.status = -EIO;
 		} else {
 			cl->sess.frames++;
@@ -929,13 +1250,13 @@ static int init_qnn(void)
 	void *rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
 	g_remote_register_buf = rpc ? dlsym(rpc, "remote_register_buf") : NULL;
 	if (!g_remote_register_buf) {
-		fprintf(stderr, "fsr4-npud: failed to load remote_register_buf from libcdsprpc.so: %s\n",
+		fprintf(stderr, "npud: failed to load remote_register_buf from libcdsprpc.so: %s\n",
 			dlerror());
 		return -ENOENT;
 	}
 
 	void *so = NULL;
-	const char *qdir = getenv("FSR4_QNN_DIR");
+	const char *qdir = getenv("NPUD_QNN_DIR");
 	if (qdir && qdir[0]) {
 		char p[512];
 		snprintf(p, sizeof(p), "%s/libQnnHtp.so", qdir);
@@ -944,27 +1265,27 @@ static int init_qnn(void)
 	if (!so)
 		so = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
-		fprintf(stderr, "fsr4-npud: dlopen libQnnHtp.so failed: %s\n", dlerror());
+		fprintf(stderr, "npud: dlopen libQnnHtp.so failed: %s\n", dlerror());
 		return -ENOENT;
 	}
 
 	typedef Qnn_ErrorHandle_t (*ProvidersFn)(const QnnInterface_t ***, uint32_t *);
 	ProvidersFn get_prov = (ProvidersFn)dlsym(so, "QnnInterface_getProviders");
 	if (!get_prov) {
-		fprintf(stderr, "fsr4-npud: QnnInterface_getProviders missing\n");
+		fprintf(stderr, "npud: QnnInterface_getProviders missing\n");
 		return -ENOENT;
 	}
 	const QnnInterface_t **prov = NULL;
 	uint32_t n = 0;
 	if (get_prov(&prov, &n) != QNN_SUCCESS || !n) {
-		fprintf(stderr, "fsr4-npud: getProviders failed\n");
+		fprintf(stderr, "npud: getProviders failed\n");
 		return -EIO;
 	}
 	g_q = prov[0]->QNN_INTERFACE_VER_NAME;
 	if (g_q.logCreate)
 		g_q.logCreate(qnn_logcb, QNN_LOG_LEVEL_WARN, &g_log);
 	if (g_q.backendCreate(g_log, NULL, &g_be) != QNN_SUCCESS) {
-		fprintf(stderr, "fsr4-npud: backendCreate failed\n");
+		fprintf(stderr, "npud: backendCreate failed\n");
 		return -EIO;
 	}
 	if (g_q.deviceCreate && g_q.deviceCreate(g_log, NULL, &g_dev) != QNN_SUCCESS)
@@ -1015,26 +1336,26 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 
-	const char *cdir = getenv("FSR4_CACHE_DIR");
+	const char *cdir = getenv("NPUD_CACHE_DIR");
 	if (cdir && cdir[0]) {
 		snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", cdir);
-	} else if (access("/var/cache/fsr4-npud", W_OK) != 0 &&
-		   mkdir("/var/cache/fsr4-npud", 0755) < 0 && errno != EEXIST) {
-		snprintf(g_cache_dir, sizeof(g_cache_dir), "/tmp/fsr4-npud-cache");
+	} else if (access("/var/cache/npud", W_OK) != 0 &&
+		   mkdir("/var/cache/npud", 0755) < 0 && errno != EEXIST) {
+		snprintf(g_cache_dir, sizeof(g_cache_dir), "/tmp/npud-cache");
 	}
 	ensure_dir(g_cache_dir);
 
 	if (init_qnn() < 0)
 		return 1;
 
-	int lfd = listen_abstract(FSR4_NPU_SOCK_NAME);
+	int lfd = listen_abstract(NPUD_SOCK_NAME);
 	if (lfd < 0) {
-		fprintf(stderr, "fsr4-npud: bind @%s failed: %s\n",
-			FSR4_NPU_SOCK_NAME, strerror(-lfd));
+		fprintf(stderr, "npud: bind @%s failed: %s\n",
+			NPUD_SOCK_NAME, strerror(-lfd));
 		return 1;
 	}
-	fprintf(stderr, "fsr4-npud: ready on @%s (cache: %s)\n",
-		FSR4_NPU_SOCK_NAME, g_cache_dir);
+	fprintf(stderr, "npud: ready on @%s (cache: %s)\n",
+		NPUD_SOCK_NAME, g_cache_dir);
 
 	struct client clients[MAX_CLIENTS];
 	for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -1065,7 +1386,7 @@ int main(int argc, char **argv)
 		if (pr < 0) {
 			if (errno == EINTR)
 				continue;
-			perror("fsr4-npud: poll");
+			perror("npud: poll");
 			break;
 		}
 
@@ -1088,11 +1409,11 @@ int main(int argc, char **argv)
 					}
 				}
 				if (slot < 0) {
-					fprintf(stderr, "fsr4-npud: too many clients, rejecting\n");
+					fprintf(stderr, "npud: too many clients, rejecting\n");
 					close(cfd);
 				} else {
 					clients[slot].fd = cfd;
-					fprintf(stderr, "fsr4-npud: client connected (slot %d)\n", slot);
+					fprintf(stderr, "npud: client connected (slot %d)\n", slot);
 				}
 			}
 		}
@@ -1123,6 +1444,6 @@ int main(int argc, char **argv)
 		g_q.deviceFree(g_dev);
 	if (g_be && g_q.backendFree)
 		g_q.backendFree(g_be);
-	fprintf(stderr, "fsr4-npud: shutdown complete\n");
+	fprintf(stderr, "npud: shutdown complete\n");
 	return 0;
 }

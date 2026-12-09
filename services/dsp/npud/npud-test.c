@@ -2,7 +2,7 @@
  *   fsr4-npud-test WEIGHTS.bin [INPUT.bin EXPECTED.bin] [TW TH] [RUNS]
  */
 #define _GNU_SOURCE
-#include "fsr4-npu-proto.h"
+#include "npud-proto.h"
 
 #include <errno.h>
 #include <linux/dma-buf.h>
@@ -45,7 +45,7 @@ static int write_full(int fd, const void *buf, size_t len)
 	return 0;
 }
 
-static int recv_rsp_fds(int fd, struct fsr4_npu_rsp *rsp, int *fds, int max_fds, int *got_fds)
+static int recv_rsp_fds(int fd, struct npud_rsp *rsp, int *fds, int max_fds, int *got_fds)
 {
 	struct iovec iov = {.iov_base = rsp, .iov_len = sizeof(*rsp)};
 	union {
@@ -117,8 +117,8 @@ int main(int argc, char **argv)
 	}
 	size_t wsz;
 	void *weights = slurp(argv[1], &wsz);
-	if (wsz != FSR4_NPU_WEIGHTS_SIZE) {
-		fprintf(stderr, "weights must be %u bytes (got %zu)\n", FSR4_NPU_WEIGHTS_SIZE, wsz);
+	if (wsz != NPUD_FSR4_WEIGHTS_SIZE) {
+		fprintf(stderr, "weights must be %u bytes (got %zu)\n", NPUD_FSR4_WEIGHTS_SIZE, wsz);
 		return 1;
 	}
 	const char *in_path = (argc >= 4 && argv[2][0] && strcmp(argv[2], "-") != 0) ? argv[2] : NULL;
@@ -132,27 +132,27 @@ int main(int argc, char **argv)
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
 	addr.sun_path[0] = '\0';
-	memcpy(addr.sun_path + 1, FSR4_NPU_SOCK_NAME, strlen(FSR4_NPU_SOCK_NAME));
-	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(FSR4_NPU_SOCK_NAME));
+	memcpy(addr.sun_path + 1, NPUD_SOCK_NAME, strlen(NPUD_SOCK_NAME));
+	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(NPUD_SOCK_NAME));
 	if (connect(fd, (struct sockaddr *)&addr, alen) < 0) {
 		perror("connect @denial-fsr4-npu");
 		return 1;
 	}
 
-	struct fsr4_npu_req req = {.op = FSR4_NPU_OP_PING};
-	struct fsr4_npu_rsp rsp;
+	struct npud_req req = {.op = NPUD_OP_PING};
+	struct npud_rsp rsp;
 	if (write_full(fd, &req, sizeof(req)) < 0 || recv_rsp_fds(fd, &rsp, NULL, 0, NULL) < 0) {
 		fprintf(stderr, "PING failed\n");
 		return 1;
 	}
 	printf("PING ok: proto v%u\n", rsp.version);
 
-	req.op = FSR4_NPU_OP_INIT;
-	req.flags = FSR4_NPU_WEIGHTS_SIZE;
+	req.op = NPUD_OP_INIT_FSR4;
+	req.flags = NPUD_FSR4_WEIGHTS_SIZE;
 	req.tw = tw;
 	req.th = th;
 	if (write_full(fd, &req, sizeof(req)) < 0 ||
-	    write_full(fd, weights, FSR4_NPU_WEIGHTS_SIZE) < 0) {
+	    write_full(fd, weights, NPUD_FSR4_WEIGHTS_SIZE) < 0) {
 		fprintf(stderr, "INIT send failed\n");
 		return 1;
 	}
@@ -198,7 +198,7 @@ int main(int argc, char **argv)
 
 	double sum_ms = 0.0, best_ms = 1e9;
 	for (int r = 0; r < runs; r++) {
-		req.op = FSR4_NPU_OP_RUN;
+		req.op = NPUD_OP_RUN;
 		req.flags = req.tw = req.th = 0;
 		if (write_full(fd, &req, sizeof(req)) < 0 ||
 		    recv_rsp_fds(fd, &rsp, NULL, 0, NULL) < 0 || rsp.status != 0) {

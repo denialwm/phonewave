@@ -1,14 +1,16 @@
 [Unit]
-Description=Hexagon NPU daemon for FSR 4 INT8 upscaling
+Description=Hexagon NPU inference daemon
 After=cdsprpcd.service fastrpc-dsp-partition.service
 
 [Service]
 Type=simple
 SupplementaryGroups=fastrpc video
+CacheDirectory=npud
+StateDirectory=npud
 Environment=ADSP_LIBRARY_PATH=/usr/lib/qnn/dsp;/usr/lib/rfsa/adsp;/usr/lib/dsp
 Environment=LD_LIBRARY_PATH=/usr/lib/qnn
-Environment=FSR4_CACHE_DIR=/var/cache/fsr4-npud
-ExecStart=/usr/bin/fsr4-npud
+Environment=NPUD_CACHE_DIR=/var/cache/npud
+ExecStart=/usr/bin/npud
 Restart=on-failure
 RestartSec=2
 

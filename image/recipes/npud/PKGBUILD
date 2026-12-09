@@ -1,0 +1,44 @@
+# Phonewave's npud (services/dsp/npud): Hexagon NPU inference daemon for
+# Qualcomm Snapdragon SoCs (FSR 4.1.1 INT8 upscaling, RIFE v4.22-lite frame
+# generation, and future NPU workloads). Build: image/pack npud
+pkgname=npud
+pkgdesc='Hexagon NPU inference daemon (QNN HTP over FastRPC)'
+license=(MIT)
+_src=$startdir/../../../services/dsp/npud
+. "$startdir/../recipe.sh"
+depends=(glibc fastrpc)
+install=npud.install
+
+_qairt=${QAIRT_ROOT:-$HOME/.cache/denial-gaming/qairt/qairt/2.44.0.260225}
+_rife=${NPUD_RIFE_WEIGHTS:-$HOME/.cache/denial-gaming/rife/fg_rife422_qnn.bin}
+
+build() {
+  if [ ! -d "$_qairt/include/QNN" ]; then
+    echo "npud: missing QAIRT headers at $_qairt/include/QNN (set QAIRT_ROOT)" >&2
+    return 1
+  fi
+  make -C "$_src" SYSROOT="$sysroot" QAIRT_ROOT="$_qairt" npud
+}
+
+package() {
+  make -C "$_src" install SYSROOT="$sysroot" QAIRT_ROOT="$_qairt" DESTDIR="$pkgdir"
+
+  # QNN HTP host runtime + Hexagon DSP skeletons
+  local qlib="$_qairt/lib/aarch64-oe-linux-gcc11.2"
+  if [ -f "$qlib/libQnnHtp.so" ]; then
+    install -d "$pkgdir/usr/lib/qnn" "$pkgdir/usr/lib/qnn/dsp"
+    install -Dm755 "$qlib/libQnnHtp.so" "$qlib/libQnnHtpPrepare.so" \
+      -t "$pkgdir/usr/lib/qnn"
+    for stub in "$qlib"/libQnnHtpV*Stub.so; do
+      [ -f "$stub" ] && install -Dm755 "$stub" -t "$pkgdir/usr/lib/qnn"
+    done
+    for skel in "$_qairt"/lib/hexagon-v*/unsigned/libQnnHtpV*.so; do
+      [ -f "$skel" ] && install -Dm755 "$skel" -t "$pkgdir/usr/lib/qnn/dsp"
+    done
+  fi
+
+  # MIT-licensed RIFE v4.22-lite quantized frame generation weights
+  if [ -f "$_rife" ]; then
+    install -Dm644 "$_rife" "$pkgdir/var/lib/npud/fg_rife422_qnn.bin"
+  fi
+}

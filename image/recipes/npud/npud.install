@@ -1,0 +1,19 @@
+post_install() {
+  systemctl enable npud.service >/dev/null 2>&1 || true
+  if systemctl is-system-running >/dev/null 2>&1; then
+    systemctl restart npud.service >/dev/null 2>&1 || true
+  fi
+}
+
+post_upgrade() {
+  if systemctl is-system-running >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart npud.service >/dev/null 2>&1 || true
+  fi
+}
+
+pre_remove() {
+  if systemctl is-system-running >/dev/null 2>&1; then
+    systemctl disable --now npud.service >/dev/null 2>&1 || true
+  fi
+}
