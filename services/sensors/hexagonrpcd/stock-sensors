@@ -105,11 +105,14 @@ def linear_table(device, partition, slot):
         geometry = f.read(4096)
         if struct.unpack_from("<I", geometry, 0)[0] != 0x616C4467:
             sys.exit("stock-sensors: super has no LP geometry")
-        metadata_size, = struct.unpack_from("<I", geometry, 40)
-        f.seek(4096 + 2 * 4096 + (1 if slot == "_b" else 0) * metadata_size)
+        metadata_size, slot_count = struct.unpack_from("<II", geometry, 40)
+        slot_index = 1 if slot == "_b" else 0
+        if slot_index >= slot_count:
+            return None
+        f.seek(4096 + 2 * 4096 + slot_index * metadata_size)
         meta = f.read(metadata_size)
-    if struct.unpack_from("<I", meta, 0)[0] != 0x414C5030:
-        sys.exit("stock-sensors: super has no LP metadata")
+    if len(meta) < 4 or struct.unpack_from("<I", meta, 0)[0] != 0x414C5030:
+        return None
     header_size, = struct.unpack_from("<I", meta, 8)
     tables = meta[header_size:]
     parts = struct.unpack_from("<III", meta, 80)
