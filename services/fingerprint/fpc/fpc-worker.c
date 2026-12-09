@@ -339,8 +339,6 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 		if (capture == 0) {
 			status = fpc_identify(tac, &id);
-			fprintf(stderr, "DIAG verify identify status=%d id=%08x\n",
-				status, id);
 			result->code = status || !id ? 1 : 0;
 			result->identifier = id;
 		} else {
