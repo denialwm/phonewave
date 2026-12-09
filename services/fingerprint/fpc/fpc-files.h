@@ -17,6 +17,13 @@
 #define FPC_FS_MAX_FDS 16
 #define FPC_FS_LISTENER_ID 0xa
 
+/* The application's second host service: the GlobalPlatform secure-file
+ * service (Qualcomm minkipc gpfs_msg.h). It carries FPC's gpFileIO/SFS
+ * traffic, including the template database, and uses much larger messages. */
+#define FPC_GPFS_LISTENER_ID 0x7000
+#define FPC_GPFS_BUF_LEN (504 * 1024)
+#define FPC_LISTENER_MAX_BUF FPC_GPFS_BUF_LEN
+
 /* Opcodes from Qualcomm's minkipc listeners/libfsservice/fs/fs_msg.h. */
 #define FS_OPEN		0x202
 #define FS_CREAT	0x206

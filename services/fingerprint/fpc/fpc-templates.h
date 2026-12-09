@@ -13,7 +13,9 @@
 #include "fpc-tac.h"
 
 #define FPC_TEMPLATE_LIMIT 5
-#define FPC_DB_PATH "/fpdata/user.db"
+/* The application only accepts its database under the Android vendor_de
+ * user directory; the file service roots that under the storage directory. */
+#define FPC_DB_PATH "/data/vendor_de/0/fpdata/user.db"
 
 /* The enrol statuses the HAL distinguishes: 1 and 5 accepted a sample,
  * 6 the same area again, 0 the enrollment is complete. */
@@ -23,6 +25,7 @@ int fpc_challenge(struct fpc_tac *t, uint64_t *challenge);
 int fpc_token(struct fpc_tac *t, const uint8_t *token, size_t len);
 int fpc_db_load(struct fpc_tac *t, const char *path);
 int fpc_db_store(struct fpc_tac *t, const char *path);
+int fpc_load_empty(struct fpc_tac *t);
 
 int fpc_begin(struct fpc_tac *t);
 /* Returns the TA's enrol status; remaining is the countdown at +12. */

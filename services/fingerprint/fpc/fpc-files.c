@@ -276,33 +276,245 @@ size_t fpc_files_handle(struct fpc_files *f, const uint8_t *req, size_t req_len,
 	return 8;
 }
 
+/* ---- The GlobalPlatform secure-file service (listener 0x7000) ----
+ *
+ * The application's gpFileIO/SFS layer speaks Qualcomm's gpfs_msg.h: the
+ * request is {cmd, path[256], offset, count, backup?, data}, the response
+ * {cmd, err, count, data}. Operations repeat by modulo four (read, write,
+ * remove, rename); 12 asks for the SFS version. Paths arrive absolute and are
+ * rooted, sandboxed, exactly like the plain file service's. */
+#define GP_PATH_OFF	4
+#define GP_OFFSET_OFF	0x104
+#define GP_COUNT_OFF	0x108
+#define GP_BACKUP_OFF	0x10c
+#define GP_DATA_OFF	0x110
+#define GP_RSP_DATA	0x0c
+#define GP_OP_VERSION	12
+
+static int copy_file(const char *from, const char *to)
+{
+	char data[4096];
+	ssize_t n;
+	int in, out;
+
+	in = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (in < 0)
+		return -1;
+	out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+		   0600);
+	if (out < 0) {
+		close(in);
+		return -1;
+	}
+	while ((n = read(in, data, sizeof(data))) > 0) {
+		ssize_t done = 0;
+
+		while (done < n) {
+			ssize_t w = write(out, data + done, (size_t)(n - done));
+
+			if (w <= 0) {
+				close(in);
+				close(out);
+				return -1;
+			}
+			done += w;
+		}
+	}
+	close(in);
+	if (n < 0 || fsync(out)) {
+		close(out);
+		return -1;
+	}
+	return close(out);
+}
+
+static size_t fpc_gpfs_handle(struct fpc_files *f, const uint8_t *req,
+			      size_t req_len, uint8_t *buf, size_t buf_len)
+{
+	uint32_t cmd, count = 0;
+	int32_t offset, err = 0;
+	char path[PATH_MAX];
+	int e;
+
+	if (req_len < GP_PATH_OFF || buf_len < 12)
+		return 0;
+	memcpy(&cmd, req, sizeof(cmd));
+
+	if (cmd == GP_OP_VERSION) {
+		uint32_t version = 2;
+
+		memset(buf, 0, buf_len);
+		memcpy(buf, &cmd, sizeof(cmd));
+		memcpy(buf + 4, &version, sizeof(version));
+		return 12;
+	}
+	if (cmd > 11) {
+		err = EINVAL;
+		goto reply;
+	}
+
+	e = path_of(f, req, req_len, GP_PATH_OFF, path, sizeof(path));
+	if (e) {
+		err = e;
+		goto reply;
+	}
+
+	switch (cmd % 4) {
+	case 0: {			/* read */
+		int fd;
+		ssize_t n;
+
+		if (req_len < GP_COUNT_OFF + 4 || buf_len < GP_RSP_DATA) {
+			err = EINVAL;
+			break;
+		}
+		memcpy(&offset, req + GP_OFFSET_OFF, sizeof(offset));
+		memcpy(&count, req + GP_COUNT_OFF, sizeof(count));
+		if (offset < 0 || count > buf_len - GP_RSP_DATA) {
+			err = EINVAL;
+			break;
+		}
+		fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0) {
+			err = errno;
+			break;
+		}
+		n = pread(fd, buf + GP_RSP_DATA, count, offset);
+		if (n < 0)
+			err = errno;
+		close(fd);
+		if (err)
+			break;
+		count = (uint32_t)n;
+		memset(buf, 0, GP_RSP_DATA);
+		memcpy(buf, &cmd, sizeof(cmd));
+		memcpy(buf + 8, &count, sizeof(count));
+		return GP_RSP_DATA + count;
+	}
+	case 1: {			/* write */
+		uint32_t backup;
+		int fd;
+		ssize_t n;
+
+		if (req_len < GP_DATA_OFF + 4) {
+			err = EINVAL;
+			break;
+		}
+		memcpy(&offset, req + GP_OFFSET_OFF, sizeof(offset));
+		memcpy(&count, req + GP_COUNT_OFF, sizeof(count));
+		memcpy(&backup, req + GP_BACKUP_OFF, sizeof(backup));
+		if (offset < 0 || count > req_len - GP_DATA_OFF) {
+			err = EINVAL;
+			break;
+		}
+		if (mkdir_parents(path)) {
+			err = errno ? errno : EIO;
+			break;
+		}
+		if (backup) {
+			char bak[PATH_MAX];
+
+			snprintf(bak, sizeof(bak), "%s.bak", path);
+			copy_file(path, bak);	/* best effort */
+		}
+		fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+		if (fd < 0) {
+			err = errno;
+			break;
+		}
+		n = pwrite(fd, req + GP_DATA_OFF, count, offset);
+		if (n < 0)
+			err = errno;
+		else if ((uint32_t)n != count)
+			err = EIO;
+		if (!err && fsync(fd))
+			err = errno;
+		close(fd);
+		if (err)
+			break;
+		if (backup) {
+			char bak[PATH_MAX];
+
+			snprintf(bak, sizeof(bak), "%s.bak", path);
+			copy_file(path, bak);
+		}
+		break;
+	}
+	case 2:				/* remove */
+		if (unlink(path) && errno != ENOENT)
+			err = errno;
+		break;
+	case 3: {			/* rename */
+		char to[PATH_MAX];
+
+		e = path_of(f, req, req_len, GP_OFFSET_OFF, to, sizeof(to));
+		if (e) {
+			err = e;
+			break;
+		}
+		if (rename(path, to))
+			err = errno;
+		break;
+	}
+	default:
+		err = EINVAL;
+		break;
+	}
+
+reply:
+	memset(buf, 0, buf_len < 12 ? buf_len : 12);
+	memcpy(buf, &cmd, sizeof(cmd));
+	memcpy(buf + 4, &err, sizeof(err));
+	if (!err)
+		memcpy(buf + 8, &count, sizeof(count));
+	return 12;
+}
+
 static void *fpc_files_thread(void *arg)
 {
 	struct fpc_files *f = arg;
-	uint8_t req[8 + FPC_QSEE_LISTENER_SIZE];
-	uint8_t reply[8 + FPC_QSEE_LISTENER_SIZE];
+	uint8_t *req, *reply;
+
+	req = malloc(8 + FPC_LISTENER_MAX_BUF);
+	reply = malloc(8 + FPC_LISTENER_MAX_BUF);
+	if (!req || !reply) {
+		free(req);
+		free(reply);
+		return NULL;
+	}
 
 	while (!*f->stop) {
 		struct pollfd p = {.fd = f->fd, .events = POLLIN};
-		struct fpc_qsee_listener_reply hdr = {
-			.id = FPC_FS_LISTENER_ID, .status = 0,
-		};
+		struct fpc_qsee_listener_hdr in;
+		struct fpc_qsee_listener_reply hdr;
 		ssize_t n;
-		size_t len;
+		size_t cap, len;
 
 		if (poll(&p, 1, 100) <= 0)
 			continue;
-		n = read(f->fd, req, sizeof(req));
+		n = read(f->fd, req, 8 + FPC_LISTENER_MAX_BUF);
 		if (n < 8)
 			break;
-		len = fpc_files_handle(f, req + 8, (size_t)n - 8, reply + 8,
-				       sizeof(reply) - 8);
-		/* The header tells the kernel the listener was served; the
-		 * served call's own result travels in the buffer. */
+		memcpy(&in, req, sizeof(in));
+		cap = in.size;
+		if (cap > FPC_LISTENER_MAX_BUF)
+			cap = FPC_LISTENER_MAX_BUF;
+		if (in.id == FPC_GPFS_LISTENER_ID)
+			len = fpc_gpfs_handle(f, req + 8, (size_t)n - 8,
+					      reply + 8, cap);
+		else
+			len = fpc_files_handle(f, req + 8, (size_t)n - 8,
+					       reply + 8,
+					       cap < FPC_QSEE_LISTENER_SIZE ?
+					       cap : FPC_QSEE_LISTENER_SIZE);
+		hdr.id = in.id;
+		hdr.status = 0;
 		memcpy(reply, &hdr, sizeof(hdr));
 		if (write(f->fd, reply, 8 + len) < 0)
 			break;
 	}
+	free(req);
+	free(reply);
 	return NULL;
 }
 

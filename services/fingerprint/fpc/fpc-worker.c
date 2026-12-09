@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <linux/fpc_qsee.h>
@@ -148,16 +150,20 @@ static int sensor_up(struct fpc_tac *tac)
 	return fpc_reset(tac, 0) || fpc_sensor_init(tac) ? -1 : 0;
 }
 
-static int db_open(struct fpc_tac *tac, int create_empty)
+static int db_open(struct fpc_tac *tac, const char *storage)
 {
-	/* The trusted application keeps its template database in its own
-	 * secure storage, and it survives between worker sessions.  Loading a
-	 * host file (string command 11) is what left the TA with no open
-	 * database when that file was absent, discarding a template enrolled
-	 * this boot, so leave the running TA's database alone. */
-	(void)tac;
-	(void)create_empty;
-	return 0;
+	char path[PATH_MAX];
+	struct stat st;
+
+	/* The application keeps its template database in its secure storage;
+	 * loading the host copy is what restores it after the trusted
+	 * application reloads (a reboot, or a driver rebind).  With no stored
+	 * copy, ask it for a fresh empty database; a load that finds nothing
+	 * would otherwise leave it with no database at all. */
+	snprintf(path, sizeof(path), "%s%s", storage, FPC_DB_PATH);
+	if (!stat(path, &st) && S_ISREG(st.st_mode))
+		return fpc_db_load(tac, FPC_DB_PATH) ? -1 : 0;
+	return fpc_load_empty(tac) ? -1 : 0;
 }
 
 
@@ -213,8 +219,6 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 		return -1;
 	memcpy(old, ids, sizeof(old));
 
-	if (db_open(tac, 1))
-		return -1;
 	if (fpc_challenge(tac, &challenge)) {
 		fprintf(stderr, "fpc-worker: the application refused a challenge\n");
 		return -1;
@@ -321,8 +325,6 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 {
 	int ret = -1;
 
-	if (db_open(tac, 1))
-		return -1;
 	if (record(records, "UFW1 prepared\n") || expect("capture", FPC_CAPTURE_TIMEOUT))
 		goto cleanup;
 	{
@@ -465,6 +467,16 @@ int main(int argc, char **argv)
 	if (sensor_up(&tac)) {
 		fprintf(stderr, "fpc-worker: the sensor did not initialise\n");
 		goto out;
+	}
+
+	/* Restore the stored database before anything reads or writes
+	 * templates: a reloaded trusted application starts with none. */
+	if (deleting || !strcmp(operation, "enroll") ||
+	    !strcmp(operation, "verify") || !strcmp(operation, "list")) {
+		if (db_open(&tac, storage)) {
+			fprintf(stderr, "fpc-worker: the database did not load\n");
+			goto out;
+		}
 	}
 
 	if (!strcmp(operation, "enroll"))

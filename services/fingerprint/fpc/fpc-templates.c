@@ -103,6 +103,19 @@ int fpc_db_store(struct fpc_tac *t, const char *path)
 	return fpc_tac_ta_status(page) ? -EIO : 0;
 }
 
+/* Create an empty template database when there is no stored copy yet. */
+int fpc_load_empty(struct fpc_tac *t)
+{
+	uint8_t page[FPC_QSEE_PAGE_SIZE];
+	int ret;
+
+	ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 6, NULL, 0,
+			      page, sizeof(page));
+	if (ret < 0)
+		return ret;
+	return fpc_tac_ta_status(page) ? -EIO : 0;
+}
+
 int fpc_begin(struct fpc_tac *t)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
