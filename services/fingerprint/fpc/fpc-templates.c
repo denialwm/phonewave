@@ -148,8 +148,10 @@ int fpc_identify(struct fpc_tac *t, uint32_t *id)
 
 	if (ret < 0)
 		return ret;
+	/* The matched template's identifier is at +0xc in the response, the
+	 * same word the end response carries it in; +0x10 holds a score. */
 	if (id)
-		memcpy(id, page + 16, sizeof(*id));
+		memcpy(id, page + 12, sizeof(*id));
 	return 0;
 }
 
