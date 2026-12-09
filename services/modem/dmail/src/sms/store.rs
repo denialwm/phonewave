@@ -285,15 +285,16 @@ impl Store {
             .query_map(group, |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut data = Vec::new();
-        let mut next = 1;
+        // Wider than a sequence number, so that 255 parts can complete.
+        let mut next: u16 = 1;
         for (sequence, bytes) in parts {
             // A resent part under another PDU: the first copy counts.
-            if sequence == next {
+            if u16::from(sequence) == next {
                 data.extend_from_slice(&bytes);
                 next += 1;
             }
         }
-        if next <= part.total {
+        if next <= u16::from(part.total) {
             tx.commit()?;
             return Ok(None);
         }
@@ -1093,6 +1094,27 @@ mod tests {
             s.db.query_row("SELECT COUNT(*) FROM port_parts", [], |r| r.get(0))
                 .unwrap();
         assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn joins_255_port_data_parts() {
+        let mut s = Store::in_memory().unwrap();
+        let data = PortData {
+            sender: "+15550001111".into(),
+            time: None,
+            port: 2948,
+            part: None,
+            data: b"x".to_vec(),
+        };
+        for sequence in 1..=255u8 {
+            let part = Part {
+                reference: 9,
+                total: 255,
+                sequence,
+            };
+            let joined = s.port_part(&[sequence], &data, part, 10).unwrap();
+            assert_eq!(joined.is_some(), sequence == 255);
+        }
     }
 
     #[test]
