@@ -374,6 +374,50 @@ last.
 | Android apps | ? | | |
 | CPU frequency | works | 2026-11-15, oriole branch, probe | cpufreq-dt, schedutil |
 
+## cheetah: Google Pixel 7 Pro (gs201)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-08, cheetah-v2, user, probe | `boot_b` carries legacy LZ4 `Image` + EROFS tail; `vendor_kernel_boot_b` carries Phonewave initramfs + vendor identity DTB for `fdt-handoff`; systemd boots with 0 failed units |
+| Display | works | 2026-12-08, cheetah-v2, user, probe | `samsung,s6e3hc4`, 1440x3120 at 60 and 120 Hz (`drm_panel_funcs.set_refresh`, `/dev/fp_illumination`, 256 MiB CMA) |
+| Brightness | works | 2026-12-08, cheetah-v2, probe | Backlight `1c2c0000.dsi.0/brightness` (`video` group writable) |
+| Wake from screen off | partial | 2026-12-08, cheetah-v2, probe | `/sys/module/panel_samsung_s6e3hc4/parameters/ambient` wired to `denial/ambient-display.json` |
+| GPU | works | 2026-12-08, cheetah-v2, user, probe | Mali-G710 MC10 on Panthor with `mali_csffw.bin` |
+| Touch | works | 2026-12-08, cheetah-v2, user | Synaptics S3908 TCM on SPI0 (`synaptics_tcm`) |
+| Keys | untested | | `gpio-keys` registers |
+| Haptics | works | 2026-12-08, cheetah-v2, probe | Cirrus Logic CS40L26A via `cs40l26-vibra` (`cs40l26.wmfw`/`.bin` loaded) and `hapticd` (`1 actuator(s) available`) |
+| Storage | works | 2026-12-08, cheetah-v2, probe | UFS (`ufs-exynos`) |
+| USB device | untested | | DWC3 USB peripheral high-speed (`11210000.usb`); fastboot gadget works |
+| USB host | not started | | |
+| Video out (USB-C) | not started | | |
+| Charging | works | 2026-12-08, cheetah-v2, probe | `max77759-charger` online charging; `charge_behaviour` exposes `inhibit-charge` on battery and charger |
+| Battery | works | 2026-12-08, cheetah-v2, probe | `max17042` fuel gauge |
+| Wi-Fi | works | 2026-12-08, cheetah-v2, probe | BCM4389 (`brcmfmac`) over `pcie-gs101` |
+| Bluetooth | partial | 2026-12-08, cheetah-v2, probe | BCM4389 (`hci_bcm`), `D4:3A:2C:B2:97:02` initialized; audio/transfer untested |
+| Speakers | works | 2026-12-08, cheetah-v2, probe | Two CS35L41 on AoC `TDM_0` (`google,gs101-sound`), speaker protection DSP + `persist` calibration (`CAL_R 8208/8797`) via `cheetah-speakers`, `Built-in Audio Speakers` active in PipeWire through `Pixel 7 Pro` UCM |
+| Microphones | partial | 2026-12-08, cheetah-v2, probe | PDM microphones through AoC spatial module (`google,gs101-sound`), `Internal Microphones` active in PipeWire; capture audio quality untested |
+| Headphone jack | none | | |
+| Mobile data | not started | | Modem (`cpif`) omitted from initial PR |
+| SMS | not started | | |
+| Calls | not started | | |
+| Call audio | not started | | |
+| VoLTE | not started | | |
+| GNSS | not started | | Omitted from initial PR |
+| NFC | not started | | Omitted from initial PR |
+| Camera | not started | | Omitted from initial PR |
+| Video decode | not started | | |
+| Rotation | works | 2026-12-08, cheetah-v2, probe | `steinerd` over `/dev/aoc-usf` lists 44 USF sensors, reports `LSM6DSV` accel/gyro and `Orientation` across warm reboots with `gs101_aoc_rproc` sensor rail cycling |
+| Light and proximity | works | 2026-12-08, cheetah-v2, probe | `steinerd` on USF: TMD3719 light and proximity live |
+| Compass and gyroscope | works | 2026-12-08, cheetah-v2, probe | `steinerd` on USF: LSM6DSV gyroscope and MMC5633NJ magnetometer live |
+| Barometer, steps and motion gestures | works | 2026-12-08, cheetah-v2, probe | `steinerd` on USF: ICP20100 pressure, step counter, pickup, double twist, and significant motion live |
+| Fingerprint | partial | 2026-12-08, cheetah-v2, probe | Goodix G7 (`g6-resident` session active with `g7.app`, `/dev/fp_illumination`, `/dev/tee_fp`, geometry read from `sensor.conf`/`fingerprint.json`); enroll/unlock after rebase awaits interactive test |
+| Suspend | not started | | |
+| Cooling | works | 2026-12-08, cheetah-v2, probe | `acpm-tmu` thermal zones 0..5 (CPU/GPU/ISP/TPU) and `max170xx_battery` |
+| Denial | works | 2026-12-08, cheetah-v2, user | Denial UI running via `exynos-drm` + Panthor |
+| Native apps | untested | | |
+| Android apps | ? | | |
+| CPU frequency | works | 2026-12-08, cheetah-v2, probe | Exynos ACPM cpufreq + `cheetah-cpufreq.conf` (`policy6` 2850 MHz) |
+
 ## barbet: Google Pixel 5a (SM7250)
 
 | Feature | Status | Tested | Notes |

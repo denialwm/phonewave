@@ -1,0 +1,17 @@
+# The sensor registry steinerd loads into USF on the AoC, as stock
+# SensorHal::LoadRegistry does. CDT 0x36100 matches MP1.0 hardware
+# (androidboot.cdt_hwid 0x000303060001...).
+cdt 0x36100
+mlb -1
+# The stock vendor image's scripts; build-boot.sh copies them from the vault.
+script cheetah_dvt.reg
+script append/motion_state.reg
+# This phone's factory calibration, from its persist partition.
+calibration /run/trusty/persist/sensors/registry/lsm6dsv_accel_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/lsm6dsv_gyro_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/tmd3719_als_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/tmd3719_prox_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/icp20100_baro_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/vd6282_rls_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/vd6282_spectral_fac_cal.reg
+calibration /run/trusty/persist/sensors/registry/fusion_mag_mag_fac_cal.reg
