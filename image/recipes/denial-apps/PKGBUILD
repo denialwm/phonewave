@@ -8,9 +8,9 @@ license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
 _src=$startdir/../../../../denial-apps
 . "$startdir/../recipe.sh"
 # The version follows denial-apps commits only. The apps also build against
-# gpui-touch main: raise this when a gpui-touch change should reach them, and
+# gpui main: raise this when a gpui change should reach them, and
 # set it back to 1 with the next denial-apps commit.
-pkgrel=2
+pkgrel=1
 depends=(glibc gcc-libs libxkbcommon wayland vulkan-icd-loader fontconfig)
 
 build() {

@@ -112,7 +112,7 @@ Phones update from two signed repositories at `packages.denialwm.org`:
 `[denial]` (`arch/$arch`), Denial's releases, and `[denial-phone]`
 (`phone/$arch`), every package `recipes/` builds. Denial's
 `tools/denial-builder phone-packages` builds `[denial-phone]` from Phonewave,
-denial-apps and gpui-touch `main` on the package builder, signs it with the
+denial-apps and gpui `main` on the package builder, signs it with the
 Denial key and publishes it. A recipe whose versions are all published
 already is downloaded, not built. The image itself installs the packages
 `image/pack` built here, so a test image needs no publish, and
