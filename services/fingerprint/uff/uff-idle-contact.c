@@ -45,6 +45,9 @@ int main(void)
 	signal(SIGPIPE, SIG_IGN);
 	if (geteuid() != 0) return 2;
 	puts("DFP1 waiting");
+	/* Rear-mounted: nothing is lit and the screen state is irrelevant, so the
+	 * "screen down" precondition the helper waits for holds immediately. */
+	puts("DFP1 down 1");
 	char buffer[32];
 	size_t length = 0;
 	int status = 2;
