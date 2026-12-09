@@ -1,6 +1,10 @@
 # Phonewave's npud (services/dsp/npud): Hexagon NPU inference daemon for
 # Qualcomm Snapdragon SoCs (FSR 4.1.1 INT8 upscaling, RIFE v4.22-lite frame
 # generation, and future NPU workloads). Build: image/pack npud
+#
+# Qualcomm's license forbids redistributing QNN libraries standalone, so QAIRT
+# is not downloaded automatically in CI; stage QAIRT locally on the build host
+# (see services/dsp/npud/README.md) so the runtime libs are bundled inside npud.
 pkgname=npud
 pkgdesc='Hexagon NPU inference daemon (QNN HTP over FastRPC)'
 license=(MIT)
@@ -9,22 +13,46 @@ _src=$startdir/../../../services/dsp/npud
 depends=(glibc fastrpc)
 install=npud.install
 
-_qairt=${QAIRT_ROOT:-$HOME/.cache/denial-gaming/qairt/qairt/2.44.0.260225}
-_rife=${NPUD_RIFE_WEIGHTS:-$HOME/.cache/denial-gaming/rife/fg_rife422_qnn.bin}
+_find_qairt() {
+  local d
+  for d in \
+    "${QAIRT_ROOT:-}" \
+    /srv/denial-builder/qairt/qairt/2.44.0.260225 \
+    /srv/denial-builder/qairt \
+    "$HOME/.cache/denial-gaming/qairt/qairt/2.44.0.260225"; do
+    [ -n "$d" ] && [ -d "$d/include/QNN" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+
+_find_rife() {
+  local f
+  for f in \
+    "${NPUD_RIFE_WEIGHTS:-}" \
+    /srv/denial-builder/rife/fg_rife422_qnn.bin \
+    "$HOME/.cache/denial-gaming/rife/fg_rife422_qnn.bin"; do
+    [ -n "$f" ] && [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
 
 build() {
-  if [ ! -d "$_qairt/include/QNN" ]; then
-    echo "npud: missing QAIRT headers at $_qairt/include/QNN (set QAIRT_ROOT)" >&2
+  local qairt
+  if ! qairt=$(_find_qairt); then
+    echo "npud: QAIRT SDK not found. Download QAIRT manually and set QAIRT_ROOT" >&2
+    echo "      (or unpack into /srv/denial-builder/qairt). See services/dsp/npud/README.md." >&2
     return 1
   fi
-  make -C "$_src" SYSROOT="$sysroot" QAIRT_ROOT="$_qairt" npud
+  make -C "$_src" SYSROOT="$sysroot" QAIRT_ROOT="$qairt" npud
 }
 
 package() {
-  make -C "$_src" install SYSROOT="$sysroot" QAIRT_ROOT="$_qairt" DESTDIR="$pkgdir"
+  local qairt rife
+  qairt=$(_find_qairt) || return 1
+  make -C "$_src" install SYSROOT="$sysroot" QAIRT_ROOT="$qairt" DESTDIR="$pkgdir"
 
-  # QNN HTP host runtime + Hexagon DSP skeletons
-  local qlib="$_qairt/lib/aarch64-oe-linux-gcc11.2"
+  # Bundle QNN HTP host runtime + Hexagon DSP skeletons inside npud
+  local qlib="$qairt/lib/aarch64-oe-linux-gcc11.2"
   if [ -f "$qlib/libQnnHtp.so" ]; then
     install -d "$pkgdir/usr/lib/qnn" "$pkgdir/usr/lib/qnn/dsp"
     install -Dm755 "$qlib/libQnnHtp.so" "$qlib/libQnnHtpPrepare.so" \
@@ -32,13 +60,13 @@ package() {
     for stub in "$qlib"/libQnnHtpV*Stub.so; do
       [ -f "$stub" ] && install -Dm755 "$stub" -t "$pkgdir/usr/lib/qnn"
     done
-    for skel in "$_qairt"/lib/hexagon-v*/unsigned/libQnnHtpV*.so; do
+    for skel in "$qairt"/lib/hexagon-v*/unsigned/libQnnHtpV*.so; do
       [ -f "$skel" ] && install -Dm755 "$skel" -t "$pkgdir/usr/lib/qnn/dsp"
     done
   fi
 
   # MIT-licensed RIFE v4.22-lite quantized frame generation weights
-  if [ -f "$_rife" ]; then
-    install -Dm644 "$_rife" "$pkgdir/var/lib/npud/fg_rife422_qnn.bin"
+  if rife=$(_find_rife); then
+    install -Dm644 "$rife" "$pkgdir/var/lib/npud/fg_rife422_qnn.bin"
   fi
 }

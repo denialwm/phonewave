@@ -614,11 +614,11 @@ static void session_destroy(struct session *s)
 
 static int load_default_weights(uint8_t *buf, size_t want)
 {
-	const char *env = getenv("FSR4_WEIGHTS_PATH");
+	const char *env = getenv("NPUD_FSR4_WEIGHTS_PATH");
 	const char *candidates[] = {
 		env,
 		"/var/lib/npud/weights.bin",
-		"/home/logix/.local/share/denial-fsr4/weights.bin",
+		"/usr/share/npud/weights.bin",
 		NULL,
 	};
 	for (int i = 0; i < 3; i++) {
@@ -833,7 +833,7 @@ static uint8_t *load_default_fg_weights(size_t *out_len)
 	const char *candidates[] = {
 		env,
 		"/var/lib/npud/fg_rife422_qnn.bin",
-		"/home/logix/.local/share/denial-fsr4/fg_rife422_qnn.bin",
+		"/usr/share/npud/fg_rife422_qnn.bin",
 		"/tmp/fg_rife422_qnn.bin",
 		NULL,
 	};
