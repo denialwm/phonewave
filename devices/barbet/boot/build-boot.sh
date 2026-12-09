@@ -15,9 +15,9 @@ if [ "${1:-}" = --name ]; then
 	NAME=${2:?name}
 	shift 2
 fi
-P=/mnt/development/denial-os/linux-perpetua-build
+P=${PERPETUA_BUILD:-/mnt/development/denial-os/linux-perpetua-build}
 V=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/barbet
-K=/mnt/development/denial-os/linux-perpetua
+K=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # The verified working image is the template of the version 2 header, the
 # AVB footer and the DTB placement.

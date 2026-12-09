@@ -11,9 +11,9 @@ N=${1:?number}
 shift
 NAME=$N
 [[ ${1:-} == --name ]] && { NAME=${2:?name}; shift 2 }
-P=/mnt/development/denial-os/linux-perpetua-build
+P=${PERPETUA_BUILD:-/mnt/development/denial-os/linux-perpetua-build}
 V=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/erhai
-K=/mnt/development/denial-os/linux-perpetua
+K=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}
 HERE=${0:A:h}
 # This unit's own stock boot_b, the template of the header and AVB
 # footer, checked against the vault's stock/SHA256SUMS.

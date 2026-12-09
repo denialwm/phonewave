@@ -2,8 +2,9 @@
 # Pack a kernel release's modules into the filesystem a boot image carries
 # after its kernel. Usage: image/boot-tail RELEASE_DIR DEVICE_DIR OUTPUT
 #
-# RELEASE_DIR is a linux-perpetua-build release. DEVICE_DIR holds what the
-# device adds next to the modules, laid out as the release folder:
+# RELEASE_DIR is a kernel release (devices/README.md, "A kernel release").
+# DEVICE_DIR holds what the device adds next to the modules, laid out as the
+# release folder:
 # firmware/ (looked up before /usr/lib/firmware), systemd/system/ (units
 # the early userspace hands to systemd, and <target>.wants/ links that turn
 # on the services the hardware has) and stock-firmware.conf with its

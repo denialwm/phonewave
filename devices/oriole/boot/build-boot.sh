@@ -14,9 +14,9 @@ INIT_BOOT=${2:?init_boot image}
 shift 2
 NAME=$N
 [[ ${1:-} == --name ]] && { NAME=${2:?name}; shift 2 }
-P=/mnt/development/denial-os/linux-perpetua-build
+P=${PERPETUA_BUILD:-/mnt/development/denial-os/linux-perpetua-build}
 V=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/oriole
-K=/mnt/development/denial-os/linux-perpetua
+K=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}
 HERE=${0:A:h}
 # The factory boot image of the tested release (CP1A.260405.005), the
 # template of the header and AVB footer, checked against the vault's
