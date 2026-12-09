@@ -13,8 +13,9 @@ mkdir -p "$cache/packages" "$cache/makepkg" "$cache/sources"
 
 listing=
 [ "${1:-}" != --list ] || { listing=1; shift; }
+all_recipes=
 recipes=("$@")
-[ ${#recipes[@]} -gt 0 ] || mapfile -t recipes < <(cd "$here/recipes" && ls -d */ | tr -d /)
+[ ${#recipes[@]} -gt 0 ] || { all_recipes=1; mapfile -t recipes < <(cd "$here/recipes" && ls -d */ | tr -d /); }
 
 # The recipes link against cross.sh's Arch Linux ARM root. This
 # workstation's is brought to the live repositories first, and a failed update
@@ -60,7 +61,34 @@ for recipe in "${recipes[@]}"; do
     name=$(basename "$file")
     pkg=${name%-*-*-*}
     for old in "$cache/packages/$pkg"-[0-9]*.pkg.tar.zst; do
+      [ -e "$old" ] || continue
       [ "$(basename "$old")" = "$name" ] || rm -f "$old"
     done
   done
 done
+
+# When publishing the full denial-phone repository from a workflow that has not
+# yet checked out denial-gaming separately, pack denial-gaming into the same
+# repository too.
+if [ -z "$listing" ] && [ -n "$all_recipes" ] && [ -n "${PHONEWAVE_PUBLISHED:-}" ] && [ -z "${DENIAL_GAMING_PACKED:-}" ]; then
+  dg_clone=$(cd "$here/../.." && pwd)/denial-gaming
+  [ -d "$dg_clone/.git" ] || git init --quiet "$dg_clone"
+  git -C "$dg_clone" fetch --quiet --prune \
+    https://github.com/denialwm/denial-gaming \
+    +refs/heads/main:refs/remotes/origin/main
+  git -C "$dg_clone" checkout --quiet --force --detach origin/main
+  git -C "$dg_clone" clean --quiet -ffd
+  dg_cache=${DENIAL_GAMING_CACHE:-/srv/denial-builder/cache/denial-gaming}
+  mkdir -p "$dg_cache"
+  DENIAL_GAMING_CACHE="$dg_cache" \
+  DENIAL_GAMING_PUBLISHED="$PHONEWAVE_PUBLISHED" \
+  DENIAL_GAMING_SYSROOT="${PHONEWAVE_SYSROOT:-}" \
+  CCACHE_DIR="${CCACHE_DIR:-/srv/denial-builder/cache/ccache}" \
+    "$dg_clone/tools/pack"
+  mapfile -t dg_files < <(
+    DENIAL_GAMING_CACHE="$dg_cache" \
+    DENIAL_GAMING_SYSROOT="${PHONEWAVE_SYSROOT:-}" \
+      "$dg_clone/tools/pack" --list
+  )
+  cp -- "${dg_files[@]}" "$cache/packages/"
+fi
