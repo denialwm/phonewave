@@ -13,7 +13,7 @@
 #include "fpc-tac.h"
 
 #define FPC_TEMPLATE_LIMIT 5
-#define FPC_DB_PATH "fpc/0/user.db"
+#define FPC_DB_PATH "/fpdata/user.db"
 
 /* The enrol statuses the HAL distinguishes: 1 and 5 accepted a sample,
  * 6 the same area again, 0 the enrollment is complete. */

@@ -148,40 +148,49 @@ static int sensor_up(struct fpc_tac *tac)
 	return fpc_reset(tac, 0) || fpc_sensor_init(tac) ? -1 : 0;
 }
 
-static int db_open(struct fpc_tac *tac)
+static int db_open(struct fpc_tac *tac, int create_empty)
 {
-	int ret = fpc_db_load(tac, FPC_DB_PATH);
-
-	if (ret < 0) {
-		fprintf(stderr, "fpc-worker: the database load failed (%d)\n", ret);
-		return -1;
-	}
-	if (ret == 1) {
-		/* The TA could not open it: start from an empty database. */
-		uint8_t page[FPC_QSEE_PAGE_SIZE];
-
-		fprintf(stderr, "fpc-worker: no database yet; loading an empty one\n");
-		if (fpc_tac_command(tac, FPC_GROUP_BIOMETRIC, 6, NULL, 0,
-				    page, sizeof(page)) < 0) {
-			fprintf(stderr, "fpc-worker: the empty database load failed\n");
-			return -1;
-		}
-	}
+	/* The trusted application keeps its template database in its own
+	 * secure storage, and it survives between worker sessions.  Loading a
+	 * host file (string command 11) is what left the TA with no open
+	 * database when that file was absent, discarding a template enrolled
+	 * this boot, so leave the running TA's database alone. */
+	(void)tac;
+	(void)create_empty;
 	return 0;
 }
 
 
 /* The HAL captures up to four times per touch; a lifted finger returns 1. */
+/* A rear sensor has no touch contact to withdraw, unlike the presentation
+ * and touch contacts, so each enrollment sample must be a fresh press: keep
+ * imaging until the finger has lifted (capture reports 1 when it has). */
+static int fpc_wait_for_lift(struct fpc_tac *tac)
+{
+	uint32_t quality = 0;
+	unsigned i;
+
+	for (i = 0; i < 200; i++) {
+		if (fpc_capture(tac, &quality) == 1)
+			return 0;
+		usleep(50 * 1000);
+	}
+	return -1;
+}
+
 static int fpc_capture_retry(struct fpc_tac *tac, uint32_t *quality)
 {
 	int capture = 0;
 	unsigned i;
 
-	for (i = 0; i < 4; i++) {
+	/* A finger often rolls into place over its first few hundred
+	 * milliseconds, so keep re-imaging well past that before giving the
+	 * sample up as off-centre. */
+	for (i = 0; i < 12; i++) {
 		capture = fpc_capture(tac, quality);
 		if (capture == 0)
 			break;
-		usleep(120 * 1000);
+		usleep(150 * 1000);
 	}
 	return capture;
 }
@@ -204,7 +213,7 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 		return -1;
 	memcpy(old, ids, sizeof(old));
 
-	if (db_open(tac))
+	if (db_open(tac, 1))
 		return -1;
 	if (fpc_challenge(tac, &challenge)) {
 		fprintf(stderr, "fpc-worker: the application refused a challenge\n");
@@ -259,8 +268,8 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 		/* Never enrol again after a complete one: end at once. */
 		if (!code && !remaining) {
-			int er = fpc_end(tac, &result->identifier);
-			fprintf(stderr, "DIAG commit: end=%d id=%u\n", er, result->identifier);
+			int er = fpc_end(tac, NULL);
+			fprintf(stderr, "DIAG commit: end=%d\n", er);
 			if (worker_stopping || er)
 				goto cleanup;
 			committed = true;
@@ -271,11 +280,33 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 					lr, after, count + 1);
 				if (lr || after != count + 1)
 					goto cleanup;
+				/* The new template is the one that was not there
+				 * before: this TA's end response does not carry
+				 * the identifier where the list does. */
+				for (size_t i = 0; i < after; i++) {
+					bool known = false;
+
+					for (size_t j = 0; j < count; j++)
+						known |= ids[i] == old[j];
+					if (!known) {
+						result->identifier = ids[i];
+						break;
+					}
+				}
 			}
+			if (fpc_db_store(tac, FPC_DB_PATH))
+				/* The template is live in the TA; the file write
+				 * only matters across a reboot. */
+				fprintf(stderr,
+					"fpc-worker: the database store failed\n");
 			result->code = 0;
 			ret = 0;
 			break;
 		}
+		/* The helper gates its next "capture" on the contact withdrawing,
+		 * which a rear sensor never reports, so wait for the lift here. */
+		if (remaining && fpc_wait_for_lift(tac))
+			goto cleanup;
 		if (record(records, "UFW1 idle\n"))
 			goto cleanup;
 	}
@@ -290,7 +321,7 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 {
 	int ret = -1;
 
-	if (db_open(tac))
+	if (db_open(tac, 1))
 		return -1;
 	if (record(records, "UFW1 prepared\n") || expect("capture", FPC_CAPTURE_TIMEOUT))
 		goto cleanup;
@@ -308,6 +339,8 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 		if (capture == 0) {
 			status = fpc_identify(tac, &id);
+			fprintf(stderr, "DIAG verify identify status=%d id=%08x\n",
+				status, id);
 			result->code = status || !id ? 1 : 0;
 			result->identifier = id;
 		} else {
@@ -449,8 +482,13 @@ int main(int argc, char **argv)
 
 	if (worker_stopping)
 		status = -1;
-	/* Metadata while the application still holds its database; the sensor
-	 * goes down after. */
+	/* The helper confirms the native cleanup ("cleaned") before it accepts
+	 * the final result, so drop the sensor and announce that first. */
+	fpc_reset(&tac, 1);
+	if ((!strcmp(operation, "enroll") || !strcmp(operation, "verify")) &&
+	    record(records, "UFW1 cleaned\n"))
+		status = -1;
+	/* Metadata while the application still holds its database. */
 	if (!status) {
 		if (!strcmp(operation, "list")) {
 			uint32_t ids[FPC_TEMPLATE_LIMIT];
@@ -466,11 +504,6 @@ int main(int argc, char **argv)
 		}
 		if (!status && record(records, "UFF1 result %u %u\n",
 				      result.code, result.identifier))
-			status = -1;
-	}
-	fpc_reset(&tac, 1);
-	if (!strcmp(operation, "enroll") || !strcmp(operation, "verify")) {
-		if (record(records, "UFW1 cleaned\n"))
 			status = -1;
 	}
 out:
