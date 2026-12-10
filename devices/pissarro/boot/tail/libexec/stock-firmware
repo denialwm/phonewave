@@ -1,0 +1,175 @@
+#!/bin/sh
+# Use the stock firmware the Xiaomi Redmi Note 11 Pro+ 5G (pissarro) keeps in
+# its own partitions, read-only: Wi-Fi, Bluetooth, Cirrus Logic CS35L41
+# firmware, and Beanpod TEE trusted applications (/run/stock-firmware/vendor/thh)
+# from super/vendor_<slot>, plus per-unit Wi-Fi RF calibration from nvdata.
+#
+# Run by early userspace before systemd:
+#   stock-firmware RELEASE_DIR [SLOT]
+release=V816.0.15.0.TKTEUXM
+dir=${1:?usage: stock-firmware RELEASE_DIR [SLOT]}
+slot=${2:-_b}
+say() { echo "stock-firmware: $*"; }
+
+part_dev() {
+	for b in /sys/class/block/*; do
+		grep -qx "PARTNAME=$1" "$b/uevent" 2>/dev/null && { echo "/dev/${b##*/}"; return 0; }
+	done
+	return 1
+}
+
+u32() { dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu4 | tr -d ' \n'; }
+u64() {
+	lo=$(u32 "$1" "$2")
+	hi=$(u32 "$1" "$(($2 + 4))")
+	echo $((hi * 4294967296 + lo))
+}
+
+# Parse Android LP metadata (slot 0 at skip=3 for _a, slot 1 at skip=19 for _b
+# in 4096-byte blocks) for all linear extents of logical partition $2 on $3.
+# Emits one "logical_start num_sectors linear <dev> <phys_start>" line per extent.
+lp_table() {
+	meta=$1 want=$2 dev=$3
+	[ "$(u32 "$meta" 0)" = 1095520304 ] || return 1
+	hsz=$(u32 "$meta" 8)
+	p_off=$(u32 "$meta" 80)
+	p_num=$(u32 "$meta" 84)
+	p_esz=$(u32 "$meta" 88)
+	e_off=$(u32 "$meta" 92)
+	e_esz=$(u32 "$meta" 100)
+	base=$hsz
+	i=0
+	while [ "$i" -lt "$p_num" ]; do
+		po=$((base + p_off + i * p_esz))
+		name=$(dd if="$meta" bs=1 skip="$po" count=36 2>/dev/null | tr -d '\0')
+		if [ "$name" = "$want" ]; then
+			first=$(u32 "$meta" $((po + 40)))
+			num=$(u32 "$meta" $((po + 44)))
+			[ "$num" -gt 0 ] || return 1
+			j=0
+			logical=0
+			while [ "$j" -lt "$num" ]; do
+				eo=$((base + e_off + (first + j) * e_esz))
+				nsect=$(u64 "$meta" "$eo")
+				ttype=$(u32 "$meta" $((eo + 8)))
+				phys=$(u64 "$meta" $((eo + 12)))
+				case "$ttype" in
+					0) echo "$logical $nsect linear $dev $phys" ;;
+					1) echo "$logical $nsect zero" ;;
+					*) return 1 ;;
+				esac
+				logical=$((logical + nsect))
+				j=$((j + 1))
+			done
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+run_dmsetup() {
+	if command -v dmsetup >/dev/null 2>&1; then
+		dmsetup "$@"
+	elif [ -x /newroot/usr/bin/dmsetup ] && [ -x /newroot/usr/lib/ld-linux-aarch64.so.1 ]; then
+		/newroot/usr/lib/ld-linux-aarch64.so.1 --library-path /newroot/usr/lib \
+			/newroot/usr/bin/dmsetup "$@"
+	else
+		return 1
+	fi
+}
+
+dm_dev_by_name() {
+	for b in /sys/class/block/dm-*; do
+		[ -r "$b/dm/name" ] || continue
+		if [ "$(cat "$b/dm/name")" = "$1" ]; then
+			echo "/dev/${b##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+mnt=/run/stock-firmware
+mkdir -p "$mnt/vendor" "$mnt/nvdata" "$mnt/nvram-wifi"
+
+case "$slot" in
+	_a) meta_skip=3;  want_vendor=vendor_a ;;
+	*)  meta_skip=19; want_vendor=vendor_b ;;
+esac
+
+super=$(part_dev super)
+if [ -n "$super" ]; then
+	meta=$mnt/lp.meta
+	dd if="$super" of="$meta" bs=4096 skip="$meta_skip" count=16 2>/dev/null
+	table=$(lp_table "$meta" "$want_vendor" "$super")
+	# Fall back to slot 0 metadata if the active slot metadata lacks vendor.
+	if [ -z "$table" ] && [ "$meta_skip" != 3 ]; then
+		dd if="$super" of="$meta" bs=4096 skip=3 count=16 2>/dev/null
+		table=$(lp_table "$meta" "$want_vendor" "$super")
+	fi
+	rm -f "$meta"
+	if [ -n "$table" ]; then
+		vdev=
+		extents=$(printf '%s\n' "$table" | wc -l)
+		if [ "$extents" -gt 1 ] && [ -c /dev/mapper/control ]; then
+			if printf '%s\n' "$table" | run_dmsetup create stock-vendor --readonly --noudevsync 2>/dev/null; then
+				vdev=$(dm_dev_by_name stock-vendor)
+			else
+				say "warning: dmsetup failed for $want_vendor ($extents extents); falling back to first extent"
+			fi
+		elif [ "$extents" -gt 1 ]; then
+			say "warning: /dev/mapper/control unavailable for $want_vendor ($extents extents); falling back to first extent"
+		fi
+		if [ -z "$vdev" ]; then
+			v_sec=$(printf '%s\n' "$table" | head -n 1 | awk '{print $5}')
+			lo=$(losetup -f)
+			if [ -n "$lo" ] && [ -n "$v_sec" ] && losetup -r -o "$((v_sec * 512))" "$lo" "$super"; then
+				vdev=$lo
+			fi
+		fi
+		if [ -n "$vdev" ]; then
+			mount -t ext4 -o ro,noload "$vdev" "$mnt/vendor" 2>/dev/null ||
+				mount -t erofs -o ro "$vdev" "$mnt/vendor" 2>/dev/null || true
+		fi
+	fi
+fi
+
+nvdata=$(part_dev nvdata)
+if [ -n "$nvdata" ] && mount -t ext4 -o ro,noload "$nvdata" "$mnt/nvdata" 2>/dev/null; then
+	if [ -r "$mnt/nvdata/APCFG/APRDEB/WIFI" ]; then
+		cp "$mnt/nvdata/APCFG/APRDEB/WIFI" "$mnt/nvram-wifi/pissarro-wifi-nvram.bin"
+		chmod 644 "$mnt/nvram-wifi/pissarro-wifi-nvram.bin"
+	fi
+	umount "$mnt/nvdata"
+fi
+rmdir "$mnt/nvdata" 2>/dev/null || true
+
+if [ -d "$mnt/vendor/firmware" ]; then
+	mount -t overlay overlay -o "ro,lowerdir=$mnt/nvram-wifi:$mnt/vendor/firmware" "$dir/firmware/mediatek"
+	mount --bind "$mnt/vendor/firmware" "$dir/firmware/cirrus"
+fi
+
+required="
+mediatek/WIFI_RAM_CODE_soc5_0_1_1.bin
+mediatek/soc5_0_ram_wmmcu_1_1_hdr.bin
+mediatek/soc5_0_ram_bt_1_1_hdr.bin
+mediatek/soc5_0_ram_mcu_1_1_hdr.bin
+cirrus/cs35l41-dsp1-spk-prot.wmfw
+cirrus/cs35l41-dsp1-spk-prot.bin
+cirrus/RCV-cs35l41-dsp1-spk-prot.bin
+"
+
+missing=
+for f in $required; do
+	[ -e "$dir/firmware/$f" ] || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+	say "super lacks$missing. Flash stock firmware $release for this phone."
+	exit 1
+fi
+if (cd "$dir/firmware" && sha256sum -c -s "$dir/stock-firmware.sha256"); then
+	say "super holds stock firmware $release."
+else
+	say "super holds stock firmware other than $release, the one tested; continuing."
+fi

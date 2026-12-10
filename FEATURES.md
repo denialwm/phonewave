@@ -141,7 +141,7 @@ last.
 | GNSS | ? | | |
 | NFC | ? | | |
 | Camera | partial | 2026-11-15, devices-387, user | Main S5KGNJ 4096x3072 over three C-PHY trios, ultrawide and front S5KJNS, all in the Camera app through braun, upright, untuned; the ultrawide is the 0.5x lens. The main camera focuses through its AK7377 (user, devices-386), the ultrawide through its DW9800S (user, devices-387); each motor answers only while its sensor is powered |
-| Video decode | not started | | No `/dev/video*` on perpetua |
+| Video decode | works | 2026-12-08, devices-533, probe | Iris (`qcom,eliza-iris`, two-pipe VPU 3.3, `vpu30_2v.mbn` from `modem_b`, video-firmware 3.4 IRIS3_2P) with VPU 3.3 ops and `bus`/`xo`/`core` resets. Through FFmpeg's v4l2m2m codecs: H.264 (4.06x real time), HEVC and VP9 at 1080p, and AV1 at 720p decode bit-exact against software; the encoder makes H.264 at 1080p60 (3.94x real time) and native 1220x2712 at 60 fps (2.61x real time), and HEVC at 1080p30 (5.83x real time). Idle, both video GDSCs suspend cleanly and resume without errors; `modprobe -r qcom_iris` unloads cleanly |
 | Rotation | works | 2026-11-15, devices-370, user | icm456xx accelerometer through the ADSP |
 | Light and proximity | works | 2026-11-15, devices-370, user | stk3bfx through the ADSP |
 | Compass and gyroscope | works | 2026-11-15, devices-370, user | icm456xx and qmc6308 through the ADSP, with gravity and rotation vectors |
@@ -157,7 +157,7 @@ last.
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Boot | works | 2026-11-11, devices-337, user, probe | The shared image on `denial`; shared init_boot, whose rescue fastboot writes this slot's `boot` and `init_boot` |
-| Display | works | 2026-11-12, devices-358, probe; 2026-11-11, devices-337, user, probe | NT36536, both DSI links, DSC 1.2. Taken over from the bootloader as it runs: the timing engine counts on at 120 frames a second through the kernel's start, no frame lost on two boots. Denial then runs it at 144 Hz. A first mode other than the bootloader's restarts the links cleanly (devices-357, console forced to 144 Hz) |
+| Display | works | 2026-12-09, devices-538, probe; 2026-11-12, devices-358, probe; 2026-11-11, devices-337, user, probe | NT36536, both DSI links, DSC 1.2. Taken over from the bootloader as it runs: the timing engine counts on at 120 frames a second through the kernel's start, no frame lost on two boots. Denial then runs it at 144 Hz. A first mode other than the bootloader's restarts the links cleanly (devices-357, console forced to 144 Hz). The refresh rate moves between 144, 120, 60 and 30 Hz without a modeset, in every direction, with no DSI errors (devices-538; before it every switch to or from 144 Hz froze the picture) |
 | Brightness | works | 2026-10-28, devices-14, user | |
 | Wake from screen off | works | 2026-11-12, devices-349, user | Power key; also double tap. The panel stays powered while blanked, as on stock, and its touch controller waits in gesture mode |
 | GPU | works | user | Adreno 840 |
@@ -541,3 +541,45 @@ last.
 | Denial | works | 2026-12-06, devices-62, user | |
 | Native apps | works | 2026-12-06, devices-62, user | All GPUI apps (`calls`, `camera`, `messages`, `sensors`, `settings`, `polkit`) accelerated on PanVK Vulkan |
 | Android apps | works | 2026-12-06, devices-62, user | Droidloom |
+
+## pissarro: Xiaomi Redmi Note 11 Pro+ 5G (MT6877)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-09, devices-15, probe | Slot `_b` only (`boot_b`, 128 MiB, header v2, stock DTB table kept for LK, FDT handoff, 14 MiB erofs tail). Stock firmware `V816.0.15.0.TKTEUXM` mounted read-only from `super/vendor_b` (`ext4`) and `nvdata` (`stock-firmware` SHA-256 verified). `boot_b` is UFS write-protected in Linux and flashes from LK fastboot; `reboot bootloader` / `reboot fastboot` sets `RTC_PDN1` + `WDT_NONRST_REG2`, and MT6359 `RG_PWRHOLD` handles clean power-off |
+| Display | works | 2026-12-09, devices-16, user | Native `mediatek-dpu` MT6877 video mode (OVL0 shadow flips + `MUTEX0` + mode-aware RDMA0 QoS + safe-window SOF gating without bogus `MUTEX_GET`) + `xiaomi,pissarro-k16` DSC OLED (1080x2400 at 60 Hz and 120 Hz, `/dev/dri/card0`, blank/unblank `0x28`/`0x10`/`0x11`/`0x29`; pure video-mode panel with no GRAM / hardware AOD) |
+| Brightness | works | 2026-12-09, devices-6, probe | 11-bit `DSI_VM_CMD` DCS `0x51` backlight (`0..2047`) |
+| Wake from screen off | works | 2026-12-09, devices-21, user | Power key and Goodix GT9896 double-tap-to-wake (gesture mode `0x0500` on `event2`); clean screen-off and wake without green static |
+| GPU | works | 2026-12-09, devices-15, probe | Mali-G68 MC4 (`panfrost` `/dev/dri/card1` + `renderD128`, `id 0x9204`, `shader_present=0x50005`, `vproc2` DVFS 385..950 MHz verified via hardware cycle counter, 18.2 GB/s bandwidth, PanVK + Denial GPU interaction floor active) |
+| Touch | works | 2026-12-09, devices-12, user | Goodix GT9896 (`goodix-gt9896` at `i2c0@5d`, fw `03030008`, 8640x19200, `/dev/input/event1`, `drm_panel_follower`) |
+| Keys | works | 2026-12-09, devices-12, user | Power and Volume Up (`mtk-pmic-keys`), Volume Down (`gpio-keys` GPIO 116 / EINT 59) |
+| Haptics | works | 2026-12-09, devices-12, user | Awinic AW8697 LRA (`aw8697-haptics` at `i2c7@5a`, chip ID `0x97`, EINT 60, hardware CONT mode 170 Hz + auto-brake, `FF_RUMBLE`) |
+| Storage | works | 2026-12-09, devices-2, probe | 256 GB SK Hynix UFS (`H9HQ21AFAMADAR`, `ufshcd-mtk`) |
+| USB device | works | 2026-12-09, devices-15, probe | MTU3 + T-PHY v2: USB 2.0 ECM SSH, ACM serial, FunctionFS fastboot |
+| USB host | not started | | Peripheral/sink-only |
+| Video out (USB-C) | none | | USB 2.0 only |
+| Charging | works | 2026-12-09, devices-8, probe | MT6360 TCPC USB-C PD + BC1.2 + MPS MP2762 (`mp2650_charger` at `i2c11@5c`, 2S buck-boost charger, active charging verified on USB) |
+| Battery | works | 2026-12-09, devices-5, probe | TI BQ28Z610 2S fuel gauge (`i2c9@55`) |
+| Wi-Fi | works | 2026-12-09, devices-15, probe | MT6635 consys (`mtk-consys` + `mt7921-soc`, SPM `srclken_o1` + `vcn33-1` & `vcn33-2` at 3.3 V, `soc5_0` `1_1` fw + per-unit `nvdata` NVRAM): 2.4 GHz and 5 GHz (80 MHz 2x2 MIMO HE-NSS 2, balanced chains `-56 [-60, -58] dBm`, DHCP + ping + 30 Mbit/s HTTPS verified) |
+| Bluetooth | works | 2026-12-09, devices-12, probe | MT6635 consys BTIF (`btmtksoc`, `hci0` UP, BLE discovery finds 7+ devices) |
+| Speakers | partial | 2026-12-09, devices-9, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c7@40` Bottom, `i2c7@42` Top, shared reset GPIO 138, EINT 45/64) + MT6877 AFE ALSA card `0 [xiaomipissarro]`; UCM2 profile and playback untested |
+| Microphones | partial | 2026-12-09, devices-9, probe | MT6359 codec capture PCMs registered; recording untested |
+| Headphone jack | partial | 2026-12-09, devices-9, probe | 3.5 mm jack (`mt6359-accdet`, `Headset Jack` input device probes); audio routing untested |
+| Mobile data | partial | 2026-12-09, devices-12, probe | MD1 disabled in DT until NVRAM/DRDI is resolved (booting MD1 without it asserts `custom_nvram_sec.c (-1001)` and resets CONSYS); BROM/DPMAIF/HS1+HS2/SIM1+SIM2 RPCs verified on devices-9 |
+| SMS | untested | | Blocked on MD1 NVRAM/DRDI |
+| Calls | untested | | Blocked on MD1 NVRAM/DRDI |
+| Call audio | not started | | |
+| VoLTE | untested | | |
+| GNSS | not started | | |
+| NFC | partial | 2026-12-09, devices-9, probe | NXP NCI (`nxp-nci_i2c` at `i2c3@28` via `imp_iic_wrap_e`, `nfc0` probes); tag read untested |
+| Camera | not started | | Sensors identified (`S5KHM2SD`, `S5K4H7`, `GC02M1`, `IMX471`, `fan53870@35`, `rt5133`) |
+| Video decode | not started | | |
+| Rotation | works | 2026-12-09, devices-17, user | InvenSense ICM-40607 accel on `spi2` (`inv_icm42600`) with direction-3 `mount-matrix` (`0, -1, 0; 1, 0, 0; 0, 0, 1`) via `steinerd` |
+| Light and proximity | partial | 2026-12-09, devices-21, user | Front ROHM BU27030NUC ALS on `i2c6@38` (`rohm-bu27030`, 256x behind-bezel calibration) works via `steinerd`; no dedicated optical IR proximity sensor hardware (stock uses Elliptic Labs ultrasonic virtual proximity) |
+| Compass and gyroscope | works | 2026-12-09, devices-19, user | Asahi Kasei AK09919 magnetometer on `i2c6@0e` (`ak8975`, big-endian + fixed 0.15 uT/LSB + direction-3 `mount-matrix`) and ICM-40607 gyro on `spi2` via `steinerd` |
+| Fingerprint | works | 2026-12-10, devices-27, user | Side power-button FPC1542 capacitive sensor (`spi5`, reset GPIO 21, IRQ GPIO 22, `/dev/tee_fp`) via Microtrust Beanpod `iSEE` (`teei/400`) TEE (`drivers/tee/beanpod/`, MT6359 `mediatek,min-year = <1968>` RTC epoch for Soter TA signature verification, `beanpod-daemon`, `fpc-resident`, `beanpod-gatekeeper`, `Contact=sensor` in `fingerprint-phonewave`); PIN enrollment, fingerprint enrollment, retry, and lockscreen unlock verified |
+| Suspend | untested | | |
+| Cooling | works | 2026-12-09, devices-5, probe | MT6877 LVTS thermal zones + CPUfreq/CCI DVFS active |
+| Denial | works | 2026-12-09, devices-15, user | Denial 0.6.14 + Stagecraft Vulkan / Impeller on PanVK at 120 Hz (`DENIAL_UI_CPU_MIN=1024`, panfrost GPU interaction floor active) |
+| Native apps | works | 2026-12-09, devices-12, user | Settings and GPUI apps accelerated on PanVK |
+| Android apps | partial | 2026-12-09, devices-12, probe | Droidloom services running; end-to-end app launch untested |

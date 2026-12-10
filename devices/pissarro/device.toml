@@ -1,0 +1,23 @@
+# Xiaomi Redmi Note 11 Pro+ 5G (21091116UG, pissarro).
+codename = "pissarro"
+model = "Xiaomi Redmi Note 11 Pro+ 5G"
+chassis = "handset"
+soc = "mt6877"
+dtb = "mediatek/mt6877-xiaomi-pissarro.dtb"
+
+[display]
+panel = "xiaomi,pissarro-k16"
+resolution = [1080, 2400]
+refresh_hz = [60, 120]
+
+[touch]
+# Goodix GT9896 (Yellowstone) on I2C0.
+controller = "goodix,gt9896"
+
+[gpu]
+# Mali-G68 MC4 (Valhall v9 JM), on panfrost and PanVK.
+compatible = "mediatek,mt6877-mali"
+
+[haptics]
+actuator = "Awinic AW8697 LRA"
+input_name = "aw8697-haptics"
