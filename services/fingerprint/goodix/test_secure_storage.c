@@ -44,8 +44,13 @@ int main(int argc,char **argv)
     assert(s.base>=0 && s.persist>=0 && s.data>=0);
     assert(!mkdirat(s.base,"Namespace",0700));
     int fd=openat(s.base,"Namespace/File",O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0 && write(fd,"stock",5)==5);close(fd);
+    assert(!mkdirat(s.base,"Ns+Base64_",0700));
+    fd=openat(s.base,"Ns+Base64_/Key+File",O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0 && write(fd,"sfs+",4)==4);close(fd);
     uint8_t *memory=calloc(1,GPFILE_SERVICE_BUF_LEN);assert(memory);
     tz_gpfile_write_req_t *w=(void *)memory;tz_gpfile_read_rsp_t *r=(void *)memory;
+    w->cmd_id=8;strcpy(w->pathname,"Ns+Base64_/Key+File");w->count=4;
+    assert(!secure_gpfs(&s,memory,GPFILE_SERVICE_BUF_LEN) && !r->err && r->num_bytes_read==4 && !memcmp(r->buf,"sfs+",4));
+    memset(memory,0,GPFILE_SERVICE_BUF_LEN);
     w->cmd_id=8;strcpy(w->pathname,"Namespace/File");w->count=5;
     assert(!secure_gpfs(&s,memory,GPFILE_SERVICE_BUF_LEN) && !r->err && r->num_bytes_read==5 && !memcmp(r->buf,"stock",5));
     memset(memory,0,GPFILE_SERVICE_BUF_LEN);w->cmd_id=9;strcpy(w->pathname,"Namespace/File");w->offset=1;w->count=2;memcpy(w->buf,"XX",2);w->backup=1;

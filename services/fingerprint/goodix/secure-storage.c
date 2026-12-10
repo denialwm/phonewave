@@ -31,7 +31,7 @@ static int names(const char *path,char dir[COMPONENT],char file[COMPONENT])
     if(!b || a>=COMPONENT || b>=COMPONENT)return -EACCES;
     for(size_t i=0;i<n;i++){
         unsigned char c=path[i];
-        if(c=='/' || (c>='A'&&c<='Z') || (c>='a'&&c<='z') || (c>='0'&&c<='9') || c=='_' || c=='-')continue;
+        if(c=='/' || (c>='A'&&c<='Z') || (c>='a'&&c<='z') || (c>='0'&&c<='9') || c=='_' || c=='-' || c=='+')continue;
         if(c=='.' && i>a && !strcmp(path+i,".bak"))break;
         return -EACCES;
     }
