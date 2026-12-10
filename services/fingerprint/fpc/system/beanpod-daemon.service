@@ -1,0 +1,31 @@
+# Microtrust Beanpod iSEE TEE daemon: VFS/RPMB relay and secure SPI driver
+# loader for MediaTek phones with Beanpod TEE (pissarro).
+[Unit]
+Description=Microtrust Beanpod iSEE TEE daemon
+Before=fprintd.service
+ConditionPathExists=/dev/beanpod_ctl
+ConditionPathExists=/dev/beanpod_vfs
+ConditionPathExists=/run/stock-firmware/vendor/thh/ta/93feffccd8ca11e796c7c7a21acb4932.ta
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/beanpod-daemon /run/stock-firmware/vendor/thh /var/lib/beanpod-tee
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=beanpod-tee
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/run/stock-firmware/vendor/thh
+DevicePolicy=closed
+DeviceAllow=/dev/beanpod_ctl rw
+DeviceAllow=/dev/beanpod_vfs rw
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/bsg/0:0:0:49476 rw
+CapabilityBoundingSet=CAP_SYS_RAWIO
+
+[Install]
+WantedBy=multi-user.target

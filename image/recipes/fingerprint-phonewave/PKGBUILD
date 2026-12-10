@@ -139,6 +139,9 @@ build() {
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trustonic-gatekeeper"' \
     "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trustonic}.c -o "$out/trustonic-gatekeeper-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/beanpod-gatekeeper"' \
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-beanpod}.c -o "$out/beanpod-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
     "$_src"/goodix/{secure-storage-service,secure-storage}.c \
@@ -152,6 +155,10 @@ build() {
     "$_src/g3s/g3s-worker.c" -o "$out/g3s-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/g3s/trustonic-daemon.c" -o "$out/trustonic-daemon"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
+    "$_src/fpc/fpc-worker.c" -o "$out/fpc-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
+    "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     "$_src/uff/uff-touch-contact.c" -o "$out/touch"
 
@@ -208,8 +215,9 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
-    uff/trustonic-daemon uff/presentation uff/touch uff/goodix-gatekeeper-worker \
-    uff/goodix-secure-storage uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker -t "$lib"
+    uff/fpc-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
+    uff/goodix-gatekeeper-worker uff/goodix-secure-storage \
+    uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,run-goodix-persist.mount,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
@@ -219,8 +227,11 @@ package_fingerprint-phonewave() {
   # Trustonic TEE daemon and Goodix G3s resident session, for MediaTek Trustonic phones.
   install -Dm644 "$_src"/g3s/system/{trustonic-daemon.service,g3s-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
-  # Trusty's and Trustonic's PIN providers, turned on from the phone's tail.
-  install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service} \
+  # Beanpod TEE daemon and FPC1542 resident session, for MediaTek Beanpod iSEE phones.
+  install -Dm644 "$_src"/fpc/system/{beanpod-daemon.service,fpc-resident.service} \
+    -t "$pkgdir/usr/lib/systemd/system"
+  # Trusty's, Trustonic's, and Beanpod's PIN providers, turned on from the phone's tail.
+  install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/goodix/system/fprintd-goodix.conf" "$lib/fprintd-goodix.conf"
   install -Dm644 "$_src/goodix/system/gatekeeper.sysusers" "$pkgdir/usr/lib/sysusers.d/gatekeeper.conf"

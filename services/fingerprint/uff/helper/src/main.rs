@@ -97,8 +97,10 @@ fn protected(path: &Path, limit: u64) -> Result<Vec<u8>> {
 #[derive(Clone)]
 struct Config {
     worker: PathBuf,
-    firmware: PathBuf,
-    contact: PathBuf,
+    firmware: Option<PathBuf>,
+    /// None when Contact=sensor: the native worker owns finger detection and
+    /// sleep transitions directly (capacitive sensors without a display area).
+    contact: Option<PathBuf>,
     /// Denial's profile and the lighting device, for an optical sensor.
     presentation: Option<(String, String)>,
     /// The worker keeps the sensor up asleep in standby and rests after a
@@ -155,41 +157,56 @@ fn configuration() -> Result<Config> {
         protected(&path, 32 * 1024 * 1024)?;
         Ok(path)
     };
-    let relative = Path::new(get("Firmware")?);
-    require(
-        relative.is_relative()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "firmware outside the tail",
-    )?;
-    let firmware = tail.join(relative);
-    protected(&firmware, 32 * 1024 * 1024)?;
-    let contact = get("Contact")?;
-    let presentation = if contact == "presentation" {
-        let profile = get("Presentation")?;
-        let lighting = get("Illumination")?;
+    let firmware = if let Some(rel) = sensor.get("Firmware").map(String::as_str) {
+        let relative = Path::new(rel);
         require(
-            name_ok(profile, 64, b"-")
-                && lighting
-                    .strip_prefix("/dev/")
-                    .is_some_and(|n| name_ok(n, 64, b"_")),
-            "invalid presentation",
+            !rel.is_empty()
+                && relative.is_relative()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "firmware outside the tail",
         )?;
-        Some((profile.to_string(), lighting.to_string()))
+        let path = tail.join(relative);
+        protected(&path, 32 * 1024 * 1024)?;
+        Some(path)
     } else {
         None
+    };
+    let contact_name = get("Contact")?;
+    let (contact, presentation, area) = if contact_name == "sensor" {
+        (None, None, String::new())
+    } else {
+        let presentation = if contact_name == "presentation" {
+            let profile = get("Presentation")?;
+            let lighting = get("Illumination")?;
+            require(
+                name_ok(profile, 64, b"-")
+                    && lighting
+                        .strip_prefix("/dev/")
+                        .is_some_and(|n| name_ok(n, 64, b"_")),
+                "invalid presentation",
+            )?;
+            Some((profile.to_string(), lighting.to_string()))
+        } else {
+            None
+        };
+        (
+            Some(program(contact_name)?),
+            presentation,
+            contact_area(Path::new(PROFILE))?,
+        )
     };
     let templates = number(get("Templates")?)?;
     require((1..=20).contains(&templates), "invalid sensor Templates")?;
     Ok(Config {
         worker: program(&format!("{}-worker", get("Worker")?))?,
         firmware,
-        contact: program(contact)?,
+        contact,
         presentation,
         warm: matches!(sensor.get("Warm").map(String::as_str), Some("true")),
         templates,
-        area: contact_area(Path::new(PROFILE))?,
+        area,
     })
 }
 /// The sensor's circle on the panel, from Denial's profile, as the contact
@@ -370,13 +387,17 @@ struct Native {
     /* Told to rest rather than finish: it stays up for the next attempt. */
     rest: bool,
     cleaned: bool,
+    /* Sleep state when Contact=sensor delegates finger detection to the worker. */
+    sensor_contact: bool,
+    suspended: bool,
+    pending: Option<bool>,
     sample: Option<Sample>,
     result: Option<(u32, u32)>,
     ids: Vec<u32>,
     templates: u32,
 }
 impl Native {
-    fn new(operation: &str, templates: u32) -> Self {
+    fn new(operation: &str, templates: u32, sensor_contact: bool) -> Self {
         Self {
             templates,
             operation: operation.into(),
@@ -384,6 +405,9 @@ impl Native {
             captured: false,
             rest: false,
             cleaned: false,
+            sensor_contact,
+            suspended: false,
+            pending: None,
             sample: None,
             result: None,
             ids: Vec::new(),
@@ -395,6 +419,36 @@ impl Native {
         match parts.as_slice() {
             ["UFW1", "standby"] if self.state == NState::Starting && self.operation == "verify" => {
                 self.state = NState::Standby
+            }
+            ["UFW1", "down"]
+                if self.sensor_contact
+                    && self.operation == "verify"
+                    && self.state == NState::Standby
+                    && !self.suspended =>
+            {
+                self.state = NState::Prepared
+            }
+            ["UFW1", "suspended"]
+                if self.sensor_contact
+                    && self.pending == Some(true)
+                    && self.state == NState::Standby =>
+            {
+                self.pending = None;
+                self.suspended = true;
+                emit("suspended")?;
+            }
+            ["UFW1", "resumed"]
+                if self.sensor_contact
+                    && self.pending == Some(false)
+                    && self.state == NState::Standby =>
+            {
+                self.pending = None;
+                self.suspended = false;
+                emit("resumed")?;
+            }
+            ["UFW1", "suspend-busy"] if self.sensor_contact && self.pending == Some(true) => {
+                self.pending = None;
+                emit("suspend-busy")?;
             }
             ["UFW1", "prepared"]
                 if (self.operation == "enroll" && self.state == NState::Starting)
@@ -669,8 +723,9 @@ struct Bridge {
 }
 impl Bridge {
     fn new(config: Config, operation: &str, argument: Option<String>) -> Self {
+        let sensor_contact = config.contact.is_none();
         Self {
-            n: Native::new(operation, config.templates),
+            n: Native::new(operation, config.templates, sensor_contact),
             config,
             operation: operation.into(),
             argument,
@@ -703,7 +758,15 @@ impl Bridge {
             }
         }
         let mut c = Command::new(&self.config.worker);
-        c.arg(&self.operation).arg(&self.config.firmware);
+        c.arg(&self.operation);
+        match &self.config.firmware {
+            Some(fw) => {
+                c.arg(fw);
+            }
+            None => {
+                c.arg("-");
+            }
+        }
         if let Some(a) = &self.argument {
             c.arg(a);
         }
@@ -711,7 +774,10 @@ impl Bridge {
         Ok(())
     }
     fn start_contact(&mut self) -> Result<()> {
-        let mut c = Command::new(&self.config.contact);
+        let Some(contact_bin) = &self.config.contact else {
+            return Ok(());
+        };
+        let mut c = Command::new(contact_bin);
         c.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("UFF_SUSPEND_PROTOCOL", "1")
@@ -735,6 +801,23 @@ impl Bridge {
             line == "suspend" || line == "resume",
             "invalid service control request",
         )?;
+        if self.config.contact.is_none() {
+            let p = self.native.as_mut();
+            if self.operation != "verify"
+                || self.n.state != NState::Standby
+                || p.is_none()
+                || p.as_ref().unwrap().eof
+            {
+                require(line == "suspend", "resume while capture active")?;
+                return emit("suspend-busy");
+            }
+            require(
+                self.n.pending.is_none() && (line == "resume") == self.n.suspended,
+                "invalid sleep transition",
+            )?;
+            self.n.pending = Some(line == "suspend");
+            return p.unwrap().send(line);
+        }
         let p = self.contact.as_mut();
         if self.operation != "verify"
             || self.n.state != NState::Standby
@@ -896,50 +979,75 @@ impl Bridge {
         if self.operation == "enroll" {
             self.wait(20, |s| s.n.state == NState::Prepared)?;
         }
+        let sensor_contact = self.config.contact.is_none();
         let mut stages = 0u32;
         for _ in 0..100 {
             self.start_contact()?;
             if self.operation == "verify" {
-                self.wait(20, |s| s.n.state == NState::Standby)?;
+                self.wait(20, |s| {
+                    s.n.state == NState::Standby
+                        || (sensor_contact && s.n.state == NState::Prepared)
+                })?;
                 // A warm worker keeps the sensor initialized and asleep
                 // until the touch; another waits with it off.
                 emit(if self.config.warm { "power 2" } else { "power 0" })?;
             }
-            self.wait(
-                if self.operation == "enroll" {
-                    120
+            let (touch, ready) = if sensor_contact {
+                if self.operation == "verify" {
+                    self.wait(86400, |s| s.n.state == NState::Prepared)?;
+                    let now = Instant::now();
+                    self.touch_at = Some(now);
+                    emit("power 1")?;
+                    (now, now)
                 } else {
-                    86400
-                },
-                |s| s.c.state == CState::Down,
-            )?;
-            let touch = Instant::now();
-            self.touch_at = Some(touch);
-            if self.operation == "verify" {
-                emit("power 1")?;
-                self.n.state = NState::Activating;
-                self.native.as_mut().unwrap().send("activate")?;
-            }
-            self.c.state = CState::Presenting;
-            self.contact.as_mut().unwrap().send("present")?;
-            self.wait(15, |s| {
-                s.c.state == CState::Ready && s.n.state == NState::Prepared
-            })?;
-            let ready = Instant::now();
+                    let now = Instant::now();
+                    self.touch_at = Some(now);
+                    (now, now)
+                }
+            } else {
+                self.wait(
+                    if self.operation == "enroll" {
+                        120
+                    } else {
+                        86400
+                    },
+                    |s| s.c.state == CState::Down,
+                )?;
+                let touch = Instant::now();
+                self.touch_at = Some(touch);
+                if self.operation == "verify" {
+                    emit("power 1")?;
+                    self.n.state = NState::Activating;
+                    self.native.as_mut().unwrap().send("activate")?;
+                }
+                self.c.state = CState::Presenting;
+                self.contact.as_mut().unwrap().send("present")?;
+                self.wait(15, |s| {
+                    s.c.state == CState::Ready && s.n.state == NState::Prepared
+                })?;
+                (touch, Instant::now())
+            };
             self.n.state = NState::Capturing;
             self.n.captured = false;
             self.native.as_mut().unwrap().send("capture")?;
-            self.wait(25, |s| s.n.captured || s.n.state == NState::Sample)?;
+            let capture_timeout = if sensor_contact && self.operation == "enroll" {
+                120
+            } else {
+                25
+            };
+            self.wait(capture_timeout, |s| {
+                s.n.captured || s.n.state == NState::Sample
+            })?;
             let captured = Instant::now();
             // The finger may lift once the image is taken; the comparison
             // goes on without it.
-            if self.n.captured {
+            if !sensor_contact && self.n.captured {
                 self.release_contact()?;
             }
             self.wait(25, |s| s.n.state == NState::Sample)?;
             let sample_at = Instant::now();
             let sample = self.n.sample.unwrap();
-            if self.c.state != CState::Finishing {
+            if !sensor_contact && self.c.state != CState::Finishing {
                 self.release_contact()?;
             }
             let verify = self.operation == "verify";
@@ -954,7 +1062,7 @@ impl Bridge {
             let rest = verify && sample.code != 0 && self.config.warm;
             // An enrollment commits its template at the finish: the contact
             // must have withdrawn first, Denial's overlay included.
-            if !verify {
+            if !sensor_contact && !verify {
                 self.wait(5, |s| s.joined_contact())?;
             }
             self.n.state = NState::Finishing;
@@ -963,9 +1071,11 @@ impl Bridge {
                 .as_mut()
                 .unwrap()
                 .send(if rest { "rest" } else { "finish" })?;
-            self.wait(5, |s| s.joined_contact())?;
-            self.c
-                .complete(self.contact.as_ref().unwrap().status.unwrap())?;
+            if !sensor_contact {
+                self.wait(5, |s| s.joined_contact())?;
+                self.c
+                    .complete(self.contact.as_ref().unwrap().status.unwrap())?;
+            }
             let final_sample = verify || (sample.code == 0 && sample.remaining == 0);
             if final_sample {
                 let mut result = None;
@@ -989,7 +1099,8 @@ impl Bridge {
                 emit("progress 20")?;
                 return emit(&format!("result {code} {id}"));
             }
-            self.wait(10, |s| s.n.state == NState::Prepared)?;
+            let idle_timeout = if sensor_contact { 120 } else { 10 };
+            self.wait(idle_timeout, |s| s.n.state == NState::Prepared)?;
             if sample.code == 3 {
                 emit("retry")?;
             }
@@ -1152,7 +1263,7 @@ mod tests {
         c.complete(true).unwrap();
     }
     fn sample() -> Native {
-        let mut n = Native::new("verify", 5);
+        let mut n = Native::new("verify", 5, false);
         n.record("UFW1 standby").unwrap();
         assert!(n.record("UFW1 prepared").is_err());
         n.state = NState::Activating;
@@ -1175,16 +1286,16 @@ mod tests {
     }
     #[test]
     fn verify_rejects_false_identifiers_and_list_duplicates() {
-        let mut n = Native::new("verify", 5);
+        let mut n = Native::new("verify", 5, false);
         n.state = NState::Capturing;
         assert!(n.record("UFW1 sample 1 0 123 0").is_err());
-        let mut n = Native::new("list", 5);
+        let mut n = Native::new("list", 5, false);
         n.record("UFF1 item 1").unwrap();
         assert!(n.record("UFF1 item 1").is_err());
     }
     #[test]
     fn enrollment_retry_keeps_session_but_cannot_finish_early() {
-        let mut n = Native::new("enroll", 5);
+        let mut n = Native::new("enroll", 5, false);
         n.record("UFW1 prepared").unwrap();
         n.state = NState::Capturing;
         n.record("UFW1 sample 3 100 0 0").unwrap();
@@ -1237,8 +1348,8 @@ mod tests {
         let mut bridge = Bridge::new(
             Config {
                 worker,
-                firmware: dir.join("firmware"),
-                contact,
+                firmware: Some(dir.join("firmware")),
+                contact: Some(contact),
                 presentation: None,
                 warm: warm_sensor,
                 templates: 5,
@@ -1368,5 +1479,51 @@ mod tests {
         warm.join().unwrap();
         std::fs::remove_dir_all(scratch("adopt")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sensor_contact_runs_verify_and_enroll_without_contact_child() {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, op, script) in [
+            (
+                "sensor-verify",
+                "verify",
+                "#!/bin/sh\necho 'UFW1 standby'\necho 'UFW1 down'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 captured'\necho 'UFW1 sample 0 0 77 0'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n",
+            ),
+            (
+                "sensor-enroll",
+                "enroll",
+                "#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 captured'\necho 'UFW1 sample 0 1 0 2'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 idle'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 captured'\necho 'UFW1 sample 0 0 0 2'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 99'\n",
+            ),
+        ] {
+            let dir = scratch(name);
+            let worker = dir.join("worker");
+            std::fs::write(&worker, script).unwrap();
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let mut bridge = Bridge::new(
+                Config {
+                    worker,
+                    firmware: None,
+                    contact: None,
+                    presentation: None,
+                    warm: false,
+                    templates: 5,
+                    area: String::new(),
+                },
+                op,
+                None,
+            );
+            bridge.control_fd = fds[0];
+            let result = bridge.run();
+            let cleanup = bridge.close();
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            result.and(cleanup).unwrap();
+        }
     }
 }

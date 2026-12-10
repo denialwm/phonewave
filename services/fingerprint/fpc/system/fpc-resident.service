@@ -1,0 +1,33 @@
+# Resident FPC1542 fingerprint session on Microtrust Beanpod iSEE TEE: keeps
+# one TEE session, biometric context, and template DB loaded for the whole
+# boot so verify is immediate and bio_init is called only once.
+[Unit]
+Description=FPC1542 fingerprint session
+Requires=beanpod-daemon.service
+After=beanpod-daemon.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/run/stock-firmware/vendor/thh/ta/7778c03fc30c4dd0a319ea29643d4d4b.ta
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/fpc-worker serve -
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

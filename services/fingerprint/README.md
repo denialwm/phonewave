@@ -12,6 +12,7 @@ each sensor family and the contact children.
 | [`goodix`](goodix) | Goodix GUM5228 ultrasonic | `goodixfp64` | `nx809j` |
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
 | [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
+| [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
@@ -32,7 +33,9 @@ calibration import and fprintd's drop-in.
 - **Contact**: `presentation` asks Denial, through `denial-fingerprint-v1`,
   to light the sensor area while a finger is down, with the screen on or
   off; `touch` waits for the touchscreen to report a finger on the mark and
-  lights nothing.
+  lights nothing; `sensor` lets capacitive sensors (`fpc-worker`) detect
+  finger contact directly through their own hardware IRQ with no display
+  overlay.
 
 A phone's boot image tail says what is its own: `fingerprint/sensor.conf`
 (the sensor's id and name, worker, signed app, contact and calibration
@@ -78,6 +81,12 @@ its tail links `trusty-gatekeeper.socket`, at the same
 `/run/gatekeeper/worker.sock`, and `trusty-gatekeeper-worker` keeps the
 SID and handle in `/var/lib/trusty-gatekeeper`. Its tokens are signed with
 the key `trusty-keymaster` agrees at boot (`services/trusty`).
+
+A Beanpod iSEE phone (`pissarro`) boots Soter and serves its VFS and UFS
+BSG RPMB relay (with RPMB key programming permanently refused) through
+`beanpod-daemon`, keeps the PIN in Beanpod's Gatekeeper via
+`beanpod-gatekeeper.socket` and `beanpod-gatekeeper-worker`, and holds the
+FPC1542 TA session in `fpc-resident.service`.
 
 The two workers are one program, [`gatekeeper/gatekeeper-worker.c`](gatekeeper):
 the framing, the one-PIN rule and the kept enrollment, with a backend for its
