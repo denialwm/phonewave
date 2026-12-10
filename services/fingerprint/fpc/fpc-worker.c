@@ -273,15 +273,12 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 		/* Never enrol again after a complete one: end at once. */
 		if (!code && !remaining) {
 			int er = fpc_end(tac, NULL);
-			fprintf(stderr, "DIAG commit: end=%d\n", er);
 			if (worker_stopping || er)
 				goto cleanup;
 			committed = true;
 			{
 				size_t after = 0;
 				int lr = fpc_list(tac, ids, FPC_TEMPLATE_LIMIT, &after);
-				fprintf(stderr, "DIAG commit: post-list=%d after=%zu expected=%zu\n",
-					lr, after, count + 1);
 				if (lr || after != count + 1)
 					goto cleanup;
 				/* The new template is the one that was not there

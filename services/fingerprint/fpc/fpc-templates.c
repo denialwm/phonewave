@@ -147,8 +147,6 @@ int fpc_end(struct fpc_tac *t, uint32_t *id)
 	if (ret < 0)
 		return ret;
 	ts = fpc_tac_ta_status(page);
-	fprintf(stderr, "DIAG end transport=%d ta_status=%d w12=%08x w16=%08x\n",
-		ret, ts, *(uint32_t *)(page + 12), *(uint32_t *)(page + 16));
 	if (id)
 		memcpy(id, page + 16, sizeof(*id));
 	return ts ? -EIO : 0;
@@ -180,12 +178,9 @@ int fpc_list(struct fpc_tac *t, uint32_t *ids, size_t max, size_t *count)
 			      page, sizeof(page));
 	if (ret < 0)
 		return ret;
-	if (fpc_tac_ta_status(page)) {
-		fprintf(stderr, "DIAG list ta_status=%d\n", fpc_tac_ta_status(page));
+	if (fpc_tac_ta_status(page))
 		return -EIO;
-	}
 	memcpy(&found, page + 12, sizeof(found));
-	fprintf(stderr, "DIAG list transport=0 ta_status=0 found=%u\n", found);
 	if (found > max)
 		return -EIO;
 	for (i = 0; i < found; i++)
