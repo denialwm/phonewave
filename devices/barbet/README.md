@@ -154,7 +154,10 @@ Linux never touches the bus: the kernel driver (linux-perpetua's
 QSEECOM, and relays command frames between one worker and the trusted
 application. The worker behind fprintd (`fingerprint-phonewave`'s
 `fpc/fpc-worker`) serves the application's file-service callbacks on the
-kernel's second node and drives the biometric API.
+kernel's second node and drives the biometric API. It answers both host
+services the application uses: the plain file service (listener `0xa`) and
+the GlobalPlatform secure-file service (`0x7000`, 504 KiB) through which
+the template database is stored and loaded.
 
 The boot image tail carries what the stock system used for the sensor:
 the signed `fpctzappfingerprint` split image, `fingerprint/sensor.conf`
@@ -164,10 +167,16 @@ fprintd drop-in allows the worker's two device nodes.
 To test: boot with the tail and the `fingerprint-phonewave` package, then
 `fprintd-list <user>` (discovery), `fprintd-enroll <user>` (capture
 stages; `dmesg | grep fpc` shows the application start and its build
-info), and `fprintd-verify <user>`. Enrollment currently captures but
-cannot commit: the trusted application wants the authorization token the
-stock system passes it, which we have not reproduced (see PR #27's
-description for where that stands).
+info), and `fprintd-verify <user>`. Enrollment (eight presses), verify and
+the template database all work: the worker stores the database through the
+GPFS listener and reloads it after the trusted application restarts.
+
+The trusted application commits a template only with an authorization
+token from the phone's Gatekeeper. The stock system passes it through the
+keymaster64 trusted application; until that provider is packaged here the
+worker needs a root HAT provider on `/run/fingerprint-enroll/enroll.sock`
+(see the FPC section of PR #27). That provider is a separate piece of work
+from this worker.
 
 ## Notes
 
