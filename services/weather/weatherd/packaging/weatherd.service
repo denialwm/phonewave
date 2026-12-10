@@ -1,0 +1,13 @@
+[Unit]
+Description=Weather provider for Denial (Open-Meteo)
+After=network-online.target
+
+[Service]
+Type=dbus
+BusName=org.denialwm.Weather
+ExecStart=/usr/bin/weatherd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

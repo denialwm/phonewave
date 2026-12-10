@@ -18,6 +18,7 @@ tests, packaging and README.
 | [`trusty/trusty-keymaster`](trusty/trusty-keymaster) | Trusty's Keymaster at boot: its versions and the shared HMAC key auth tokens are signed with | any with Trusty (`oriole`) |
 | [`wallpaper/wallpaper-depth`](wallpaper/wallpaper-depth) | Cuts the wallpaper's subject out so the lock screen clock sits behind it | any with Vulkan |
 | [`wallpaper/video-wallpaper`](wallpaper/video-wallpaper) | Plays a video as the home and lock screen wallpaper, decoded in hardware | any with a V4L2 decoder |
+| [`weather/weatherd`](weather/weatherd) | Session D-Bus weather provider (`org.denialwm.Weather1`) backed by Open-Meteo and GeoClue2 | any |
 | [`screen/screen-record`](screen/screen-record) | Records the screen; Denial's shade starts and stops it | any with GBM and EGL |
 | [`power/battery-stats`](power/battery-stats) | Books where the battery goes, per screen state, hour and build | any with a battery |
 | [`fingerprint/jiiov`](fingerprint/jiiov) | JIIOV JV0307 optical fingerprint | `roadstr` |
