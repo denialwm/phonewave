@@ -18,8 +18,8 @@ not part of any device's configuration.
   `failed wait_for_idle` about 12 times a second until Denial restarted
   (then `wake retained=0 ... result=0`). An earlier one, 21:08:07, warned of
   unbalanced regulator disables in `rm692h5_unprepare`. Denial 6fc90da7
-  no longer modesets for the grade; find why a modeset of the lit
-  rm692h5 fails while a wake from off works.
+  and perpetua 65f10c58d158 (devices-542) no longer modeset for a grade;
+  find why a modeset of the lit rm692h5 fails while a wake from off works.
 - **Shell animations stuck at 60 Hz after a Denial restart.** On
   2026-12-01 16:16, the RedMagic's first Denial restart (`systemctl restart
   denial.service`, Droidloom restarted with it) left every touch-driven shell
