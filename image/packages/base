@@ -20,6 +20,7 @@ polkit
 upower
 denial
 denial-flutter-engine
+noto-fonts-emoji
 xorg-xwayland
 kitty
 nano

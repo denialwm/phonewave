@@ -79,7 +79,7 @@ not part of any device's configuration.
     /var/lib/aston-fingerprint are in the backup; the fingerprint stack
     itself is the fingerprint-phonewave recipe and the boot image's tail now.
   - Packages the old root had that the image lacks, such as noto-fonts-cjk,
-    noto-fonts-emoji, firefox, chromium and fprintd: `pacman-explicit.txt`.
+    firefox, chromium and fprintd: `pacman-explicit.txt`.
   - Retired with the move: `devices/aston/tools/`, `rootfs/`,
     `boot/package_kernel.py`, `boot/firstboot/`, callaudio's
     `build-aston.sh` and the old denial-session.target.
