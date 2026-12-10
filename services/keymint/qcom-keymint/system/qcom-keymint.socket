@@ -1,0 +1,15 @@
+[Unit]
+Description=Qualcomm OneKeyMint host proxy socket
+ConditionPathExists=/dev/tee0
+
+[Socket]
+ListenStream=/run/keymint/worker.sock
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

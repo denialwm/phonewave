@@ -1,0 +1,58 @@
+# Qualcomm OneKeyMint host proxy (services/keymint/qcom-keymint).
+# Build: image/pack qcom-keymint
+pkgname=qcom-keymint
+pkgdesc='Host proxy for Qualcomm OneKeyMint (keymaster64) over qcomtee'
+url='https://github.com/denialwm/phonewave'
+license=(LGPL-2.1-or-later)
+_teec=736419e25a2036aac3292a10a93e394a90750ca3
+_qcbor=a3fce5f34d7b30f12d7b9161185171c6fe137737
+_src=$startdir/../../../services/keymint/qcom-keymint
+. "$startdir/../recipe.sh"
+source=("quic-teec::git+https://github.com/qualcomm/quic-teec.git#commit=$_teec"
+        "qcbor::git+https://github.com/laurencelundblade/QCBOR.git#commit=$_qcbor")
+sha256sums=(SKIP SKIP)
+
+build() {
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
+  local out=$srcdir/build include=$srcdir/build/include
+  rm -rf "$out"
+  mkdir -p "$out" "$include/linux"
+  cp "$sysroot/usr/include/linux/tee.h" "$include/linux/"
+
+  local cc=(aarch64-linux-gnu-gcc -std=gnu11 -D_GNU_SOURCE -O2 -g)
+  local deps=(-DUSE_QCBOR -I"$include" -Iquic-teec/libqcomtee/include -Iquic-teec/libqcomtee/src -Iqcbor/inc)
+  local f objects=()
+  for f in libqcomtee/src/qcomtee_object.c libqcomtee/src/objects/credentials_obj.c \
+      libqcomtee/src/objects/mem_obj.c; do
+    "${cc[@]}" "${deps[@]}" -Iquic-teec/libqcomtee/src -c "quic-teec/$f" -o "$out/$(basename "$f").o"
+    objects+=("$out/$(basename "$f").o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcomtee.a" "${objects[@]}"
+
+  objects=()
+  for f in UsefulBuf ieee754 qcbor_encode qcbor_decode qcbor_err_to_str; do
+    "${cc[@]}" "${deps[@]}" -c "qcbor/src/$f.c" -o "$out/$f.o"
+    objects+=("$out/$f.o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcbor.a" "${objects[@]}"
+
+  "${cc[@]}" -Wall -Wextra -Werror -static -pthread \
+    "${deps[@]}" -I"$_src" \
+    "$_src/qcom-keymintd.c" "$_src/keymint-filter.c" \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
+    -o "$out/qcom-keymintd"
+
+  # Host ASan/UBSan tests of the dual-boot safety filter.
+  gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -I"$_src" -Iqcbor/inc \
+    "$_src/test_keymint_filter.c" "$_src/keymint-filter.c" \
+    qcbor/src/{UsefulBuf,ieee754,qcbor_encode,qcbor_decode,qcbor_err_to_str}.c \
+    -lm -o "$out/test_keymint_filter"
+  ASAN_OPTIONS=detect_leaks=0 "$out/test_keymint_filter" > /dev/null
+}
+
+package() {
+  install -Dm755 "$srcdir/build/qcom-keymintd" "$pkgdir/usr/lib/phonewave-keymint/qcom-keymintd"
+  install -Dm644 "$_src/system/qcom-keymint.socket" "$pkgdir/usr/lib/systemd/system/qcom-keymint.socket"
+  install -Dm644 "$_src/system/qcom-keymint.service" "$pkgdir/usr/lib/systemd/system/qcom-keymint.service"
+}

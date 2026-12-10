@@ -1,0 +1,18 @@
+[Unit]
+Description=Qualcomm OneKeyMint host proxy daemon
+ConditionPathExists=/dev/tee0
+Requires=goodix-secure-storage.service qcom-keymint.socket
+After=goodix-secure-storage.service qcom-keymint.socket
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/lib/phonewave-keymint/qcom-keymintd
+StandardError=journal
+LimitCORE=0
+LimitMEMLOCK=1M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+Restart=on-failure
+RestartSec=2s
