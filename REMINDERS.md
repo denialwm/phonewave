@@ -10,6 +10,16 @@ not part of any device's configuration.
   with the block's power or clock off), and the phone reset. The console log
   is in the vault, `nx809j/crashes/ramoops-iris-20261130.txt`. Find which
   register `iris_vpu_prepare_pc` reads on SM8850 and what must be on first.
+- **A modeset on the lit RedMagic panel can leave it black.** On
+  2026-12-10 21:14:22, devices-541, a CTM put on the lit CRTC (msm turns
+  that into a full modeset to add the DSPP) logged `Turning OFF PHY while
+  PLL is on`, then DSI command timeouts (-110), `retained panel did not
+  wake (-110); restarting it` failing too, and `frame done timeout` /
+  `failed wait_for_idle` about 12 times a second until Denial restarted
+  (then `wake retained=0 ... result=0`). An earlier one, 21:08:07, warned of
+  unbalanced regulator disables in `rm692h5_unprepare`. Denial 6fc90da7
+  no longer modesets for the grade; find why a modeset of the lit
+  rm692h5 fails while a wake from off works.
 - **Shell animations stuck at 60 Hz after a Denial restart.** On
   2026-12-01 16:16, the RedMagic's first Denial restart (`systemctl restart
   denial.service`, Droidloom restarted with it) left every touch-driven shell
