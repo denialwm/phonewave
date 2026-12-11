@@ -76,6 +76,23 @@ struct SubdevFormat {
     reserved: [u32; 7],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SubdevFrameSizeEnum {
+    index: u32,
+    pad: u32,
+    code: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+    which: u32,
+    stream: u32,
+    reserved: [u32; 7],
+}
+
+const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
+    iowr(b'V', 74, size_of::<SubdevFrameSizeEnum>());
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<SubdevFormat>());
 const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<SubdevFormat>());
 const SUBDEV_FORMAT_ACTIVE: u32 = 1;
@@ -90,6 +107,29 @@ pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
     };
     ioctl(subdev, VIDIOC_SUBDEV_G_FMT, &mut format)?;
     Ok(format.format)
+}
+
+/// The frame sizes a subdevice gives in `code` on `pad`: its modes.
+pub fn frame_sizes(subdev: &File, pad: u32, code: u32) -> Vec<(u32, u32)> {
+    let mut sizes = Vec::new();
+    for index in 0..64 {
+        let mut size = SubdevFrameSizeEnum {
+            index,
+            pad,
+            code,
+            which: SUBDEV_FORMAT_ACTIVE,
+            ..Default::default()
+        };
+        if ioctl(subdev, VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &mut size).is_err() {
+            break;
+        }
+        // A range is its largest size: sensors list fixed modes.
+        let found = (size.max_width, size.max_height);
+        if found.0 > 0 && found.1 > 0 && !sizes.contains(&found) {
+            sizes.push(found);
+        }
+    }
+    sizes
 }
 
 pub fn set_subdev_format(
@@ -121,6 +161,7 @@ pub mod cid {
     pub const FOCUS_ABSOLUTE: u32 = 0x009a_090a;
     pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;
+    pub const VBLANK: u32 = 0x009e_0901;
     pub const HBLANK: u32 = 0x009e_0902;
     pub const ANALOGUE_GAIN: u32 = 0x009e_0903;
     pub const PIXEL_RATE: u32 = 0x009f_0902;
@@ -478,6 +519,7 @@ pub const SEL_TGT_CROP: u32 = 0;
 pub const ENC_CMD_STOP: u32 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
+const _: () = assert!(size_of::<SubdevFrameSizeEnum>() == 64);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
 const _: () = assert!(size_of::<ExtControl>() == 20);
 const _: () = assert!(size_of::<ExtControls>() == 32);

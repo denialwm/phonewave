@@ -170,6 +170,7 @@ pub const SHADING_COLUMNS: usize = 17;
 pub const SHADING_ROWS: usize = 13;
 pub const SHADING_NODES: usize = SHADING_COLUMNS * SHADING_ROWS;
 
+#[derive(Clone)]
 /// The gains, red, green and blue, that undo the lens's fall-off under a
 /// light of `ct` kelvin: row by row, corner to corner over the sensor.
 pub struct Shading {
@@ -177,6 +178,7 @@ pub struct Shading {
     pub gains: [[f32; SHADING_NODES]; 3],
 }
 
+#[derive(Clone)]
 pub struct Colour {
     /// Grey under the known illuminants, warm to cool; empty when the
     /// camera has no tuning, which leaves white balance to grey world.
@@ -204,6 +206,7 @@ impl Colour {
 }
 
 /// A focus motor.
+#[derive(Clone)]
 pub struct Lens {
     /// Its media entity.
     pub entity: String,
@@ -213,6 +216,7 @@ pub struct Lens {
     pub start: u32,
 }
 
+#[derive(Clone)]
 pub struct Camera {
     /// How clients name it: the sensor's driver, with its I2C address when
     /// the phone has two of the same sensor. Also its calibration's name.
@@ -232,8 +236,12 @@ pub struct Camera {
     /// The zoom at which the main camera shows what this one does; 1 for
     /// the main camera, none when the device does not say.
     pub zoom: Option<f32>,
+    /// The mode it streams in: photos and the preview take the largest,
+    /// video may take another (`Device::open` says which).
     pub width: u32,
     pub height: u32,
+    /// The sensor's modes: the frame sizes it gives.
+    pub modes: Vec<(u32, u32)>,
     pub bayer: Bayer,
     /// In 10-bit codes.
     pub black: f32,
@@ -301,11 +309,45 @@ impl Camera {
         }
     }
 
+    /// The mode for photos: the largest.
+    pub fn photo_mode(&self) -> (u32, u32) {
+        largest(&self.modes).unwrap_or((self.width, self.height))
+    }
+
+    /// The mode to record `width` x `height` from, one cell a pixel: the
+    /// largest 16:9 mode with the cells for it; without one, a 16:9 mode as
+    /// wide as the photo mode (it sees as much, and reads out faster);
+    /// else the photo mode, whose middle is cropped to 16:9.
+    pub fn video_mode(&self, width: u32, height: u32) -> (u32, u32) {
+        let wide: Vec<(u32, u32)> = self
+            .modes
+            .iter()
+            .copied()
+            .filter(|&(w, h)| (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.03)
+            .collect();
+        let enough: Vec<(u32, u32)> = wide
+            .iter()
+            .copied()
+            .filter(|&(w, h)| w / 2 >= width && h / 2 >= height)
+            .collect();
+        let photo = self.photo_mode();
+        largest(&enough)
+            .or_else(|| largest(&wide).filter(|&(w, _)| w >= photo.0))
+            .unwrap_or(photo)
+    }
+
     /// The frame's size once turned upright.
     pub fn upright(&self) -> (u32, u32) {
         let (width, height) = turned(self.width as usize, self.height as usize, self.rotation);
         (width as u32, height as u32)
     }
+}
+
+fn largest(modes: &[(u32, u32)]) -> Option<(u32, u32)> {
+    modes
+        .iter()
+        .copied()
+        .max_by_key(|&(width, height)| width as u64 * height as u64)
 }
 
 /// The cameras found, and the sensors that are not cameras braun can open,
@@ -386,6 +428,12 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
     let bayer = Bayer::from_code(format.code)
         .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
+    let mut modes = v4l2::frame_sizes(&sensor, 0, format.code);
+    if modes.is_empty() {
+        modes.push((format.width, format.height));
+    }
+    // Until a mode is set, the sensor's timing is for the one it is in.
+    let (width, height) = largest(&modes).unwrap_or((format.width, format.height));
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
@@ -503,8 +551,9 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         facing,
         role: None,
         zoom: None,
-        width: format.width,
-        height: format.height,
+        width,
+        height,
+        modes,
         bayer,
         black: sensor_profile.black.unwrap_or(BLACK),
         clip: sensor_profile.white.unwrap_or(WHITE),
@@ -603,6 +652,41 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
 }
 
 #[cfg(test)]
+fn tests_camera() -> Camera {
+    Camera {
+        id: "test".into(),
+        model: "test".into(),
+        name: "TEST".into(),
+        entity: String::new(),
+        media: PathBuf::new(),
+        phy: String::new(),
+        pipeline: Pipeline::QcomCamss,
+        facing: Facing::Back,
+        role: None,
+        zoom: None,
+        width: 4096,
+        height: 3072,
+        modes: Vec::new(),
+        bayer: Bayer::Rggb,
+        black: BLACK,
+        clip: WHITE,
+        line_us: 10.0,
+        min_lines: 1,
+        max_lines: 3000,
+        line_step: 1,
+        gain: None,
+        gain_codes: 0..=0,
+        max_gain: 1.0,
+        rotation: 0,
+        mirror: false,
+        lens: None,
+        colour: Colour::untuned(),
+        tuned: false,
+        notes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{GainModel, clockwise};
 
@@ -625,6 +709,18 @@ mod tests {
         };
         assert_eq!(linear.code(16.0), 0x4000);
         assert!((linear.gain(0x0400) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn video_modes() {
+        let mut camera = super::tests_camera();
+        camera.modes = vec![(4096, 3072), (4096, 2304), (3840, 2160), (2048, 1152)];
+        assert_eq!(camera.photo_mode(), (4096, 3072));
+        assert_eq!(camera.video_mode(1920, 1080), (4096, 2304));
+        camera.modes = vec![(3280, 2464), (3280, 1856), (3136, 1760), (1632, 1224)];
+        assert_eq!(camera.video_mode(1920, 1080), (3280, 1856));
+        camera.modes = vec![(4096, 3072)];
+        assert_eq!(camera.video_mode(1920, 1080), (4096, 3072));
     }
 
     #[test]

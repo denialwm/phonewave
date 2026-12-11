@@ -30,6 +30,24 @@ pub struct Summary {
     pub bytes: u64,
 }
 
+/// The size `recording` asks for, or braun's.
+pub fn wanted(recording: &Recording) -> (u32, u32) {
+    if recording.width > 0 && recording.height > 0 {
+        (recording.width, recording.height)
+    } else {
+        (WIDTH, HEIGHT)
+    }
+}
+
+/// The frame rate `recording` asks for, or braun's.
+pub fn fps(recording: &Recording) -> u32 {
+    if recording.fps > 0 {
+        recording.fps
+    } else {
+        FPS
+    }
+}
+
 pub struct Recorder {
     encoder: Encoder,
     width: usize,
@@ -39,6 +57,8 @@ pub struct Recorder {
     writer: Option<JoinHandle<io::Result<(u64, u64)>>>,
     pub dropped: u64,
     pub submitted: u64,
+    /// The last frame's count from the camera.
+    sequence: Option<u32>,
 }
 
 /// The size to record from a camera whose frame is `cells_x` x `cells_y`
@@ -61,12 +81,7 @@ impl Recorder {
         } else {
             Codec::H264
         };
-        let wanted = if recording.width > 0 && recording.height > 0 {
-            (recording.width, recording.height)
-        } else {
-            (WIDTH, HEIGHT)
-        };
-        let (width, height) = fit(wanted, camera.width / 2, camera.height / 2);
+        let (width, height) = fit(wanted(recording), camera.width / 2, camera.height / 2);
         if width == 0 || height == 0 {
             return Err(io::Error::other(
                 "the camera's frame is too small to record",
@@ -108,6 +123,7 @@ impl Recorder {
             writer: Some(writer),
             dropped: 0,
             submitted: 0,
+            sequence: None,
         })
     }
 
@@ -123,8 +139,10 @@ impl Recorder {
         self.encoder.notes()
     }
 
-    /// Turns raw frame `data` to NV12 on the CPU and hands it to the
-    /// encoder; a frame the encoder has no room for is dropped.
+    /// Turns raw frame `data`, taken at `time_us` and counted `sequence`
+    /// by the camera, to NV12 on the CPU and hands it to the encoder; a
+    /// frame the encoder has no room for is dropped, and so were the ones
+    /// the count skips.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
@@ -135,7 +153,12 @@ impl Recorder {
         digital: f32,
         tone: &Tone,
         pts_us: i64,
+        sequence: u32,
     ) -> io::Result<()> {
+        if let Some(last) = self.sequence {
+            self.dropped += u64::from(sequence.wrapping_sub(last).saturating_sub(1));
+        }
+        self.sequence = Some(sequence);
         match self.encoder.input()? {
             Some(index) => {
                 let layout = self.encoder.layout();
