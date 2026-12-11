@@ -17,13 +17,13 @@ top=$(cd "$(dirname "$0")/../../../.." && pwd)
 build=${PERPETUA_BUILD:-$top/linux-perpetua-build}
 source=${PERPETUA_SOURCE:-$top/linux-perpetua}
 vault=${PHONEWAVE_VAULT:-$top/device-vault}/tb373fu
-release=7.3.0-devices$n-tb373fu
 dir=$build/releases/devices-$n-tb373fu
 image=$vault/boot/boot_b-devices$n.img
 ssh=(ssh -o BatchMode=yes -o ConnectTimeout=3 tb373fu)
 low=30
 
 [[ -d $dir ]] || { echo "no release $dir"; exit 1; }
+release=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' "$dir/manifest.json")
 ! grep -qi warning "$dir/build.log" || { echo "warnings in $dir/build.log"; exit 1; }
 "$source/devices/handoff/test" "$dir/artifacts/tb373fu.dtb" "$vault/survey/bootloader-fdt.dtb" \
     0x40010000 0x42700000 >/dev/null || { echo 'the handoff test does not boot the built-in tree'; exit 1; }
@@ -74,7 +74,7 @@ if [[ $running == "$release" ]]; then
     journalctl -b -u tb373fu-perpetua-watch -o cat | head -1
     for p in /sys/class/power_supply/*/; do echo "battery: $(<$p/capacity)%, $(<$p/status), $(<$p/current_now) uA"; done
     # Keep the module trees of this release and the one before it.
-    ls -d /usr/lib/modules/7.3.0-devices*-tb373fu | sort -V | head -n -2 | xargs -r rm -rf
+    ls -d /usr/lib/modules/*-devices*-tb373fu | sort -V | head -n -2 | xargs -r rm -rf
 else
     echo "running $running, not $release: the watch reverted it"
     journalctl -b -1 -k -o cat | head -2

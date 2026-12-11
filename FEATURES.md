@@ -202,21 +202,21 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | devices-122 | `boot_b` |
+| Boot | works | 2026-12-11, devices-131, user, probe | Shared Phonewave image on `userdata` with shared `init_boot_b` and `boot_b` (erofs tail + AVB footer via `boot/build-boot.sh`) |
 | Display | works | devices-43, user | Own mediatek-dpu, 2944x1840 at 144 Hz |
 | Brightness | works | devices-14, probe | 2x SGM37604A |
 | Wake from screen off | works | devices-48, user | Power key |
-| GPU | works | devices-43, user | Panthor; panvk needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` |
+| GPU | works | 2026-12-11, devices-127, user, probe | Panthor (`arm/mali/arch11.8/mali_csffw.bin` in tail); panvk needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` |
 | Touch | works | devices-43 | Fingers |
 | Keys | works | devices-47 | Power and volume |
 | Haptics | none | | |
 | Storage | works | | UFS |
-| USB device | works | probe | High speed only |
+| USB device | works | probe | High speed only; SSH over USB (`10.77.71.2`) |
 | USB host | not started | | |
 | Video out (USB-C) | none | | |
-| Charging | partial | probe | Charges at 500 mA as the bootloader left it; no driver, no PD |
-| Battery | works | probe | mm8013 |
-| Wi-Fi | partial | devices-122 | Connects to WPA2 at about 12 Mbit/s |
+| Charging | works | 2026-12-11, devices-131, probe | MT6375 MFD + TCPCI + buck charger (`i2c5`) with UPM6720 VBUS OVP pass gate (`bq25980` passive mode, `0x65` on `i2c10`, 14 V VAC OVP); negotiates 9 V / 3 A USB-PD (8.91 V x 1.42 A, ~12.6 W in, ICHG 3.15 A, CV 4.50 V); UPower reports charging state and rate cleanly |
+| Battery | works | 2026-12-11, devices-131, probe | mm8013 (`current_now` sign fixed to Linux `power_supply` ABI: positive charging, negative discharging) |
+| Wi-Fi | works | 2026-12-11, devices-135, user, probe | MT6637 (`mt7921-soc`) on 5 GHz (5500 MHz); connects on first attempt at boot (~24 s) and reconnects in ~0.5 s with zero `4WAY_HANDSHAKE_TIMEOUT` failures after syncing `UPDATE_STA_RECORD` (`STA_STATE_3`) on `MCU_EVENT_ACTIVATE_STA_REC` (`0x0c`) |
 | Bluetooth | not started | | |
 | Speakers | not started | | No sound card on perpetua |
 | Microphones | not started | | |

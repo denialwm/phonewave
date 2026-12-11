@@ -36,14 +36,10 @@ Environment=XDG_SESSION_CLASS=user
 Environment=XDG_SESSION_DESKTOP=Denial
 Environment=XDG_CURRENT_DESKTOP=Denial
 Environment=LIBSEAT_BACKEND=logind
+Environment=EGL_PLATFORM=gbm
 Environment=RUST_LOG=deniald=info,smithay=warn
 Environment=DENIA_SHELL_PROFILE=mobile
-# The Mesa in /usr/local drives the Mali-G615; the system Mesa does not.
-Environment=LD_LIBRARY_PATH=/usr/local/lib
-Environment=LIBGL_DRIVERS_PATH=/usr/local/lib/dri
-Environment=GBM_BACKENDS_PATH=/usr/local/lib/gbm
-Environment=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/local/share/glvnd/egl_vendor.d/50_mesa.json
-# Its panvk, which the native apps render with, runs on this GPU only on request.
+# panvk, which the native apps render with, runs on Mali-G615 only on request.
 Environment=PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1
 # Denial writes its output configuration atomically into this directory.
 StateDirectory=tb373fu-perpetua
