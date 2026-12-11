@@ -559,7 +559,7 @@ last.
 | USB device | works | 2026-12-09, devices-15, probe | MTU3 + T-PHY v2: USB 2.0 ECM SSH, ACM serial, FunctionFS fastboot |
 | USB host | not started | | Peripheral/sink-only |
 | Video out (USB-C) | none | | USB 2.0 only |
-| Charging | works | 2026-12-09, devices-8, probe | MT6360 TCPC USB-C PD + BC1.2 + MPS MP2762 (`mp2650_charger` at `i2c11@5c`, 2S buck-boost charger, active charging verified on USB) |
+| Charging | works | 2026-12-11, devices-29, user | MT6360 TCPC USB-C PD (9 V / 2 A = 18 W negotiated) + BC1.2 + dual BQ25980/CPCHIPX VBUS OVP pass gates (`bq25980_charger` at `i2c11@65`/`0x67`, 12 V `VAC_OVP` with POR IRQ/resume recovery) + MPS MP2762 (`mp2650_charger` at `i2c11@5c`, ~15-17 W into 2S pack) |
 | Battery | works | 2026-12-09, devices-5, probe | TI BQ28Z610 2S fuel gauge (`i2c9@55`) |
 | Wi-Fi | works | 2026-12-09, devices-15, probe | MT6635 consys (`mtk-consys` + `mt7921-soc`, SPM `srclken_o1` + `vcn33-1` & `vcn33-2` at 3.3 V, `soc5_0` `1_1` fw + per-unit `nvdata` NVRAM): 2.4 GHz and 5 GHz (80 MHz 2x2 MIMO HE-NSS 2, balanced chains `-56 [-60, -58] dBm`, DHCP + ping + 30 Mbit/s HTTPS verified) |
 | Bluetooth | works | 2026-12-09, devices-12, probe | MT6635 consys BTIF (`btmtksoc`, `hci0` UP, BLE discovery finds 7+ devices) |
