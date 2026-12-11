@@ -1,0 +1,1725 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Turn a Qualcomm CamX Chromatix tuning file into a braun calibration.
+
+    chromatix-braun TUNING.bin             braun TOML ([[locus]], [[ccm]], [[shading]])
+    chromatix-braun TUNING.bin --list      the container and the modules in it
+    chromatix-braun TUNING.bin --check-dng DIR NAME
+                                           compare with the DNG colour matrices
+                                           DIR/ColorMatrix{1,2}_NAME.txt
+
+Containers: "QTI Chromatix Header" version 6.0.0 (Parameter Parser V6.x, e.g.
+Snapdragon 8 Elite Gen 5) and version 2.0.0 (Parameter Parser V2.0.0, e.g.
+SM8250). Anything else, and any module whose version or payload size is not
+one described below, is refused rather than guessed at.
+
+What is taken, and from where:
+
+  locus    refPtV1 1.0.0, the AWB reference points: grey under each light as
+           (R/G, B/G) of raw. Points 0..9 are 10000 (high CCT), 7500 (D75),
+           6500 (D65), 5000 (D50), 4100 (CW), 4000 (TL84), 3800, 2850 (A),
+           2300 (horizon) and 1500 K, as the stock AWB algorithm bins colour
+           temperature around them. By default only the daylight/blackbody
+           points 10000, 7500, 6500, 5000, 2850 and 2300 K are written; the
+           fluorescent ones lie off the locus.
+  ccm      the colour correction module (V6: cc132_ofe_v2 1.3.2, the offline
+           front end; V2: cc13_ipe 1.3.0): white-balanced raw RGB to linear
+           RGB, rows summing to one. One matrix per CCT band.
+  shading  the lens shading module (V6: lsc51_ofe_v2 5.1.1; V2: lsc40_ife
+           4.0.0 or lsc34_ife 3.4.1): 17 x 13 gains per channel, row by row,
+           corner to corner over the sensor's readout. Each channel is divided
+           by its centre node; green is the mean of the two greens.
+
+Which branch: the module's default mode (the symbol whose mode hangs directly
+off the root "Default" mode: no use case, scene or feature override). Its
+trigger tree is walked level by level; every level except the CCT one picks
+one node, the one containing a target value, else the nearest one, as CamX
+clamps:
+
+  lux_idx                0     the brightest band (low lux index = bright);
+                               for shading, the nearest band that is still
+                               split by CCT (the brightest one often holds a
+                               single map for all lights)
+  gain, effective_gain   1     no gain
+  drc_gain               1     no DRC boost
+  *_ratio                1     no HDR
+  led_idx, led_sensitivity 0   no flash
+  custom_*               0     vendor triggers off
+  others                 -     taken only when the level has a single node;
+                               otherwise pass --trigger NAME=VALUE
+
+Every value can be overridden with --trigger NAME=VALUE (e.g. lux_idx=300 for
+indoor light). The header of the output names the file, the modules, the
+symbols and the choices made.
+
+OPlus phones that run their own AWB (libOpo_awb.so) leave refPtV1 at the
+placeholder; --locus-awb odm/lib64/camera/awb_parameter_NAME.bin takes the
+locus from that AWB's own calibration instead (see OplusAwbParameter).
+"""
+import argparse
+import hashlib
+import math
+import os
+import struct
+import sys
+
+MAGIC = b"QTI Chromatix Header"
+NO_ID = 0xFFFFFFFF
+
+
+class FormatError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise FormatError(message)
+
+
+# ---------------------------------------------------------------------------
+# Trigger types (CamX enum, from the trigger-type-to-name switch in
+# camera.qcom.<soc>.so) and the default value each level is evaluated at.
+
+TRIGGERS = {
+    0: "lux_idx", 1: "gain", 2: "drc_gain", 3: "exp_time_ratio", 4: "exp_gain_ratio",
+    5: "aec_exp_sensitivity_ratio", 6: "cct", 7: "hdr_mode", 8: "lens_position",
+    9: "lens_zoom", 10: "led_sensitivity", 11: "ife_scale_ratio", 12: "effective_gain",
+    13: "pre_nr_scale_ratio", 14: "post_nr_scale_ratio", 15: "sr_scale_ratio",
+    16: "total_scale_ratio", 17: "t2t3_aec_exp_sensitivity_ratio",
+    18: "t1t2_aec_exp_sensitivity_ratio", 75: "instance", 76: "color_format", 100: "led_idx",
+}
+for _i in range(20):
+    for _j, _kind in enumerate(("aec", "awb", "af", "reserved")):
+        TRIGGERS[1000 + 4 * _i + _j] = "custom_%s%d" % (_kind, _i + 1)
+
+DEFAULT_TARGETS = {
+    "lux_idx": 0.0, "gain": 1.0, "effective_gain": 1.0, "drc_gain": 1.0,
+    "exp_time_ratio": 1.0, "exp_gain_ratio": 1.0, "aec_exp_sensitivity_ratio": 1.0,
+    "t2t3_aec_exp_sensitivity_ratio": 1.0, "t1t2_aec_exp_sensitivity_ratio": 1.0,
+    "led_idx": 0.0, "led_sensitivity": 0.0,
+}
+
+
+def trigger_name(code):
+    return TRIGGERS.get(code, "trigger_%d" % code)
+
+
+def default_target(name):
+    if name in DEFAULT_TARGETS:
+        return DEFAULT_TARGETS[name]
+    if name.startswith("custom_"):
+        return 0.0
+    return None
+
+
+# ---------------------------------------------------------------------------
+# A trigger tree, common to both container versions.
+
+class Node:
+    __slots__ = ("kind", "lo", "hi", "children", "leaf")
+
+    def __init__(self, kind, lo, hi, children, leaf):
+        self.kind, self.lo, self.hi, self.children, self.leaf = kind, lo, hi, children, leaf
+
+
+def pick(nodes, target):
+    """The node containing target, else the nearest one (CamX clamps)."""
+    inside = [n for n in nodes if n.lo <= target <= n.hi]
+    if inside:
+        return inside[0]
+    return min(nodes, key=lambda n: min(abs(target - n.lo), abs(target - n.hi)))
+
+
+def walk(nodes, targets, choices, resolved=False):
+    """Leaves under nodes, one per CCT band: [(cct_lo, cct_hi, leaf)].
+
+    With resolved, a lux_idx level without an explicit --trigger takes the
+    band nearest to its target whose subtree still has more than one CCT
+    band (a single all-CCT leaf is no use for interpolating by light)."""
+    require(nodes, "empty trigger level")
+    kind = nodes[0].kind
+    require(all(n.kind == kind for n in nodes), "mixed trigger types on one level")
+    if kind == "cct":
+        out = []
+        for n in nodes:
+            leaves = descend(n, targets, choices, resolved)
+            require(len(leaves) == 1, "more than one CCT level in a tree")
+            out.append((n.lo, n.hi, leaves[0][2]))
+        return out
+    if resolved and kind == "lux_idx" and kind not in targets.get("explicit", ()):
+        target = targets[kind]
+        order = sorted(nodes, key=lambda n: 0 if n.lo <= target <= n.hi
+                       else min(abs(target - n.lo), abs(target - n.hi)))
+        for node in order:
+            trial = {}
+            bands = descend(node, targets, trial, resolved)
+            if len(bands) > 1:
+                for k, v in trial.items():
+                    choices.setdefault(k, set()).update(v)
+                choices.setdefault(kind, set()).add(
+                    "%g -> [%g, %g] (nearest band resolved by CCT)" % (target, node.lo, node.hi))
+                return bands
+        node = order[0]
+        choices.setdefault(kind, set()).add("%g -> [%g, %g]" % (target, node.lo, node.hi))
+        return descend(node, targets, choices, resolved)
+    target = targets.get(kind, default_target(kind))
+    if target is None:
+        if len(nodes) == 1:
+            node = nodes[0]
+            choices.setdefault(kind, set()).add("only [%g, %g]" % (node.lo, node.hi))
+        else:
+            raise FormatError(
+                "trigger %s has %d branches (%s) and no rule; pass --trigger %s=VALUE" % (
+                    kind, len(nodes), ", ".join("[%g, %g]" % (n.lo, n.hi) for n in nodes), kind))
+    else:
+        node = pick(nodes, target)
+        choices.setdefault(kind, set()).add("%g -> [%g, %g]" % (target, node.lo, node.hi))
+    return descend(node, targets, choices, resolved)
+
+
+def descend(node, targets, choices, resolved=False):
+    if node.leaf is not None:
+        require(not node.children, "trigger node with both data and children")
+        return [(None, None, node.leaf)]
+    return walk(node.children, targets, choices, resolved)
+
+
+# ---------------------------------------------------------------------------
+# Container version 6.0.0
+#
+# Header: magic at 0; u32 at 0x1c = file size - 8 (8 trailing bytes follow
+# the last section); u16 major, u16 minor, u32 patch at 0x20 = 6.0.0; parser
+# string at 0x28; tuning name at 0x58; section directory <u32 offset, u32
+# count> at 0xa0 of 12-byte <u32 id, u32 offset, u32 size> entries:
+#   0 symbols, 32 bytes each: <u64 name hash, u16 major, u16 minor, u32 patch,
+#     u32 mode id, u32 payload offset (in section 1), u32 size, u32 symbol id>
+#   1 data
+#   2 modes: an 8-byte name ("Default"), then 24-byte <u32 id, u16 type,
+#     u16 subtype, u32 value, u32 parent, i32 inheritance, u32 flag>
+#   3 records, 12 bytes each: <u32 offset (in section 1), u32 size, u32 id>
+# Payloads are length-prefixed structures; arrays and nested structures are
+# held in records. A trigger level is a record of N 28-byte nodes:
+#   <u32 24, f32 lo, f32 hi, u32 child count, u32 child record,
+#    u32 has data, u32 data record>
+
+class V6:
+    version = (6, 0, 0)
+
+    def __init__(self, blob):
+        self.blob = blob
+        b = blob
+        require(len(b) >= 0xb0, "file too short")
+        require(struct.unpack_from("<I", b, 0x1c)[0] + 8 == len(b), "declared file size")
+        self.parser = b[0x28:0x58].split(b"\0", 1)[0].decode("ascii", "replace")
+        self.name = b[0x58:0x98].split(b"\0", 1)[0].decode("ascii", "replace")
+        table, count = struct.unpack_from("<II", b, 0xa0)
+        require(count == 4 and table + 12 * count <= len(b), "section directory")
+        self.sections = {}
+        for i in range(count):
+            sid, off, size = struct.unpack_from("<III", b, table + 12 * i)
+            require(off + size <= len(b), "section bounds")
+            self.sections[sid] = (off, size)
+        require(set(self.sections) == {0, 1, 2, 3}, "section ids")
+        so, ss = self.sections[0]
+        mo, ms = self.sections[2]
+        ro, rs = self.sections[3]
+        self.doff, self.dsize = self.sections[1]
+        require(ss % 32 == 0 and rs % 12 == 0 and ms >= 8 and (ms - 8) % 24 == 0, "section sizes")
+        self.symbols = []
+        for p in range(so, so + ss, 32):
+            h, vmaj, vmin, patch, mode, off, size, sid = struct.unpack_from("<QHHIIIII", b, p)
+            require(off + size <= self.dsize, "symbol payload bounds")
+            self.symbols.append({"id": sid, "hash": h, "version": (vmaj, vmin, patch),
+                                 "mode": mode, "offset": off, "size": size})
+        self.default_mode_name = b[mo:mo + 8].split(b"\0", 1)[0].decode("ascii", "replace")
+        self.modes = {}
+        for p in range(mo + 8, mo + ms, 24):
+            mid, mtype, sub, value, parent, inherit, flag = struct.unpack_from("<IHHIIiI", b, p)
+            self.modes[mid] = {"id": mid, "type": mtype, "subtype": sub, "value": value,
+                               "parent": parent}
+        require(0 in self.modes, "no root mode")
+        self.records = []
+        for p in range(ro, ro + rs, 12):
+            off, size, rid = struct.unpack_from("<III", b, p)
+            require(off + size <= self.dsize, "record bounds")
+            self.records.append((off, size))
+
+    def payload(self, symbol):
+        start = self.doff + symbol["offset"]
+        return self.blob[start:start + symbol["size"]]
+
+    def record(self, index):
+        require(0 <= index < len(self.records), "record %d out of range" % index)
+        off, size = self.records[index]
+        return self.blob[self.doff + off:self.doff + off + size]
+
+    def name_of(self, symbol):
+        return NAMES.get(symbol["hash"], "0x%016x" % symbol["hash"])
+
+    def find(self, name):
+        if name.startswith("0x"):
+            h = int(name, 16)
+        else:
+            h = HASHES.get(name)
+            if h is None:
+                return []
+        return [s for s in self.symbols if s["hash"] == h]
+
+    def base(self, name):
+        """The module's symbol in the default mode, or None."""
+        found = [s for s in self.find(name)
+                 if s["mode"] in self.modes and s["mode"] != 0
+                 and self.modes[s["mode"]]["parent"] == 0]
+        ids = sorted({s["id"] for s in found})
+        require(len(ids) <= 1, "%s: %d default-mode symbols %s" % (name, len(ids), ids))
+        return found[0] if found else None
+
+    def nodes(self, index, kind_codes, depth=0):
+        raw = self.record(index)
+        require(raw and len(raw) % 28 == 0, "record %d is not a trigger level" % index)
+        require(depth < len(kind_codes), "trigger tree deeper than its control variables")
+        kind = trigger_name(kind_codes[depth])
+        out = []
+        for k in range(0, len(raw), 28):
+            size, lo, hi, count, child, has, data = struct.unpack_from("<IffIIII", raw, k)
+            require(size == 24 and has in (0, 1) and lo <= hi, "bad trigger node in record %d" % index)
+            if has:
+                require(count == 0, "trigger node with data and children")
+                require(depth == len(kind_codes) - 1, "leaf above the last trigger level")
+                out.append(Node(kind, lo, hi, [], self.record(data)))
+            else:
+                children = self.nodes(child, kind_codes, depth + 1)
+                require(len(children) == count, "child count mismatch in record %d" % index)
+                out.append(Node(kind, lo, hi, children, None))
+        return out
+
+    def tree(self, symbol, expected_version, expected_size):
+        """Trigger tree of a cc132/lsc51-style module: (enable, types, roots)."""
+        require(symbol["version"] == expected_version and symbol["size"] == expected_size,
+                "%s: version %s size %d, expected %s size %d" % (
+                    self.name_of(symbol), ".".join(map(str, symbol["version"])), symbol["size"],
+                    ".".join(map(str, expected_version)), expected_size))
+        raw = self.payload(symbol)
+        w = struct.unpack_from("<%dI" % (len(raw) // 4), raw)
+        require(w[0] == len(raw) - 4 and w[1] == 4 and w[3] == 12 and w[7] == 8 and w[10] == 8
+                and w[-3] == 8, "%s: unexpected payload layout" % self.name_of(symbol))
+        require(tuple(w[4:7]) == expected_version, "%s: payload version mismatch" % self.name_of(symbol))
+        types_raw = self.record(w[12])
+        require(len(types_raw) == 4 * w[11] and w[11] > 0, "control variable list")
+        codes = struct.unpack_from("<%dI" % w[11], types_raw)
+        roots = self.nodes(w[-1], codes)
+        require(len(roots) == w[-2], "root count mismatch")
+        return w[2], [trigger_name(c) for c in codes], roots
+
+    def colour(self, options):
+        out = {"container": "6.0.0"}
+        cc_name = options.cc_module or first_present(self, ("cc132_ofe_v2", "cc132_tfe_v2"))
+        lsc_name = options.lsc_module or first_present(self, ("lsc51_ofe_v2", "lsc51_tfe_v2"))
+        refpt = self.base("refPtV1")
+        require(refpt is not None, "no default-mode refPtV1 (AWB reference points)")
+        out["locus_source"] = describe(self, refpt)
+        out["refpt"] = v6_refpt(self, refpt)
+        if cc_name:
+            sym = self.base(cc_name)
+            require(sym is not None, "%s has no default-mode symbol" % cc_name)
+            enable, kinds, roots = self.tree(sym, (1, 3, 2), 88)
+            out["ccm_source"] = describe(self, sym) + "; enable %d; levels %s" % (enable, ", ".join(kinds))
+            out["ccm_tree"] = (roots, leaf_cc_v6)
+        if lsc_name:
+            sym = self.base(lsc_name)
+            require(sym is not None, "%s has no default-mode symbol" % lsc_name)
+            enable, kinds, roots = self.tree(sym, (5, 1, 1), 356)
+            out["shading_source"] = describe(self, sym) + "; enable %d; levels %s" % (enable, ", ".join(kinds))
+            out["shading_tree"] = (roots, leaf_lsc_v6)
+        return out
+
+    def listing(self):
+        lines = ["container 6.0.0, %s, name %s" % (self.parser, self.name),
+                 "sections: " + ", ".join("%d @%d+%d" % (k, *v) for k, v in sorted(self.sections.items())),
+                 "%d symbols, %d records, %d modes (root mode %r)" % (
+                     len(self.symbols), len(self.records), len(self.modes), self.default_mode_name),
+                 "", "%-34s %-9s %5s %8s %6s" % ("module", "version", "count", "default", "size")]
+        groups = {}
+        for s in self.symbols:
+            groups.setdefault(s["hash"], []).append(s)
+        rows = []
+        for h, ss in groups.items():
+            base = [s for s in ss if s["mode"] in self.modes and s["mode"] != 0
+                    and self.modes[s["mode"]]["parent"] == 0]
+            rows.append((self.name_of(ss[0]), ".".join(map(str, ss[0]["version"])), len(ss),
+                         str(base[0]["id"]) if base else "-", ss[0]["size"]))
+        for row in sorted(rows):
+            lines.append("%-34s %-9s %5d %8s %6d" % row)
+        return "\n".join(lines)
+
+
+def first_present(container, names):
+    for name in names:
+        if container.base(name) is not None:
+            return name
+    return None
+
+
+def describe(c, symbol):
+    mode = c.modes.get(symbol["mode"], {})
+    return "%s %s, symbol %d, default mode %d (value %d)" % (
+        c.name_of(symbol), ".".join(map(str, symbol["version"])), symbol["id"], symbol["mode"],
+        mode.get("value", -1))
+
+
+def floats(raw, offset, count):
+    values = struct.unpack_from("<%df" % count, raw, offset)
+    require(all(math.isfinite(v) for v in values), "non-finite value")
+    return list(values)
+
+
+def leaf_cc_v6(raw):
+    require(len(raw) == 44 and struct.unpack_from("<II", raw, 0) == (40, 36), "cc132 leaf layout")
+    return floats(raw, 8, 9)
+
+
+def leaf_lsc_v6(raw):
+    require(len(raw) == 4612 and struct.unpack_from("<I", raw, 0)[0] == 4608, "lsc51 leaf layout")
+    channels = []
+    for i in range(4):
+        off = 4 + i * 888
+        require(struct.unpack_from("<I", raw, off)[0] == 884, "lsc51 channel layout")
+        channels.append(floats(raw, off + 4, 221))
+    return channels
+
+
+def v6_refpt(c, symbol):
+    require(symbol["version"] == (1, 0, 0) and symbol["size"] == 400,
+            "refPtV1: version %s size %d, expected 1.0.0 size 400" % (
+                ".".join(map(str, symbol["version"])), symbol["size"]))
+    raw = c.payload(symbol)
+    w = struct.unpack_from("<9I", raw)
+    require(w[0] == 396 and w[1] == 8 and w[2] == 2 and w[4] == 12 and tuple(w[5:8]) == (1, 0, 0),
+            "refPtV1: unexpected payload layout")
+    points = []
+    for i in range(15):
+        off = 36 + 12 * i
+        require(struct.unpack_from("<I", raw, off)[0] == 8, "refPtV1: point layout")
+        points.append(tuple(floats(raw, off + 4, 2)))
+    return points
+
+
+# ---------------------------------------------------------------------------
+# Container version 2.0.0 (from the generated CamX loaders of that era): u32
+# fields padded to 8 bytes, 72-byte symbols with 32-byte names, 32-byte modes.
+# Trigger levels are symbols mod_<module>_<stage>_data holding fixed records.
+
+class V2:
+    version = (2, 0, 0)
+
+    def __init__(self, blob):
+        self.blob = b = blob
+        require(struct.unpack_from("<I", b, 28)[0] == len(b), "declared file size")
+        self.parser = b[40:104].split(b"\0", 1)[0].decode("ascii", "replace")
+        self.name = ""
+        table, count = struct.unpack_from("<II", b, 152)
+        require(count == 3, "section directory")
+        sections = {}
+        for i in range(count):
+            p = table + 24 * i
+            sections[self.u32(p)] = (self.u32(p + 8), self.u32(p + 16))
+        require(set(sections) == {0, 1, 2}, "section ids")
+        self.sections = sections
+        self.doff, self.dsize = sections[1]
+        so, ss = sections[0]
+        mo, ms = sections[2]
+        require(ss % 72 == 0 and ms % 32 == 0, "section sizes")
+        self.symbols = {}
+        self.by_name = {}
+        for p in range(so, so + ss, 72):
+            sid = self.u32(p)
+            name = b[p + 8:p + 40].split(b"\0", 1)[0].decode("ascii")
+            version = struct.unpack_from("<HHI", b, p + 40)
+            item = {"id": sid, "name": name, "version": version, "mode": self.u32(p + 48),
+                    "offset": self.u32(p + 56), "size": self.u32(p + 64)}
+            require(item["offset"] + item["size"] <= self.dsize, "symbol payload bounds")
+            self.symbols[sid] = item
+            self.by_name.setdefault(name, []).append(item)
+        self.modes = {}
+        for p in range(mo, mo + ms, 32):
+            mid = self.u32(p)
+            self.modes[mid] = {"id": mid, "type": struct.unpack_from("<H", b, p + 8)[0],
+                               "value": struct.unpack_from("<I", b, p + 12)[0], "parent": self.u32(p + 16)}
+
+    def u32(self, offset):
+        value, pad = struct.unpack_from("<II", self.blob, offset)
+        require(pad == 0, "nonzero padding at %#x" % offset)
+        return value
+
+    def payload(self, symbol):
+        start = self.doff + symbol["offset"]
+        return self.blob[start:start + symbol["size"]]
+
+    def name_of(self, symbol):
+        return symbol["name"]
+
+    def base(self, name):
+        found = [s for s in self.by_name.get(name, ())
+                 if s["mode"] != NO_ID and s["mode"] != 0 and self.modes[s["mode"]]["parent"] == 0]
+        require(len(found) <= 1, "%s: %d default-mode symbols" % (name, len(found)))
+        return found[0] if found else None
+
+    def scalar(self, data, offset, kind):
+        require(not any(data[offset + 4:offset + 8]), "nonzero scalar padding")
+        return struct.unpack_from("<" + kind, data, offset)[0]
+
+    # stage: record bytes, trigger fields, offset of child count (id at +8)
+    STAGES = {
+        "lens_position": (32, ("lens_position",), 16),
+        "drc_gain": (32, ("drc_gain",), 16),
+        "hdr_aec": (64, ("exp_time_ratio", "aec_exp_sensitivity_ratio", "exp_gain_ratio"), 48),
+        "led_idx": (24, ("led_idx",), 8),
+        "aec": (48, ("lux_idx", "gain"), 32),
+    }
+
+    def tree(self, symbol_id, count, prefix, stages, leaf_size, aec, hdr):
+        stage = stages[0]
+        sym = self.symbols[symbol_id]
+        require(sym["name"] == "mod_%s_%s_data" % (prefix, stage), "unexpected tree symbol " + sym["name"])
+        data = self.payload(sym)
+        size = leaf_size if stage == "cct" else self.STAGES[stage][0]
+        require(0 < count <= 1024 and len(data) == count * size, "record count of " + sym["name"])
+        out = []
+        for i in range(count):
+            rec = data[i * size:(i + 1) * size]
+            if stage == "cct":
+                lo, hi = self.scalar(rec, 0, "f"), self.scalar(rec, 8, "f")
+                out.append(Node("cct", lo, hi, [], rec))
+                continue
+            _, fields, child = self.STAGES[stage]
+            if stage == "led_idx":
+                kind, lo = "led_idx", float(self.scalar(rec, 0, "I"))
+                hi = lo
+            else:
+                pair = {"aec": aec, "hdr_aec": hdr}.get(stage, 0)
+                kind = fields[pair]
+                lo, hi = self.scalar(rec, 16 * pair, "f"), self.scalar(rec, 16 * pair + 8, "f")
+            children = self.tree(self.scalar(rec, child + 8, "I"), self.scalar(rec, child, "I"),
+                                 prefix, stages[1:], leaf_size, aec, hdr)
+            out.append(Node(kind, lo, hi, children, None))
+        return out
+
+    def root(self, name, version, size, control, core, stages, leaf_size, version_at=8):
+        sym = self.base(name)
+        if sym is None:
+            return None
+        require(sym["version"] == version and sym["size"] == size,
+                "%s: version %s size %d not supported" % (name, sym["version"], sym["size"]))
+        data = self.payload(sym)
+        require(tuple(self.scalar(data, version_at + 8 * i, "I") for i in range(3)) == version,
+                name + ": payload version mismatch")
+        aec, hdr = self.scalar(data, control, "I"), self.scalar(data, control + 8, "I")
+        require(aec in (0, 1) and hdr in (0, 1, 2), name + ": trigger selectors")
+        prefix = name.split("_")[0]
+        roots = self.tree(self.scalar(data, core + 8, "I"), self.scalar(data, core, "I"),
+                          prefix, stages, leaf_size, aec, hdr)
+        source = "%s %s, symbol %d, default mode %d; enable %d" % (
+            name, ".".join(map(str, version)), sym["id"], sym["mode"], self.scalar(data, 0, "I"))
+        return source, roots
+
+    def colour(self, options):
+        out = {"container": "2.0.0"}
+        ref = self.base("refPtV1")
+        require(ref is not None, "no default-mode refPtV1")
+        require(ref["version"] == (1, 0, 0) and ref["size"] == 288, "refPtV1 version/size")
+        data = self.payload(ref)
+        out["locus_source"] = "refPtV1 1.0.0, symbol %d, default mode %d" % (ref["id"], ref["mode"])
+        out["refpt"] = [(self.scalar(data, 48 + 16 * i, "f"), self.scalar(data, 56 + 16 * i, "f"))
+                        for i in range(15)]
+        cc = options.cc_module or "cc13_ipe"
+        found = self.root(cc, (1, 3, 0), 144, 88, 128,
+                          ("drc_gain", "hdr_aec", "led_idx", "aec", "cct"), 72)
+        if found:
+            out["ccm_source"], roots = found
+            out["ccm_tree"] = (roots, lambda rec: floats(rec, 16, 9))
+        lsc_names = [options.lsc_module] if options.lsc_module else ["lsc40_ife", "lsc34_ife"]
+        for name in lsc_names:
+            stages = ("lens_position", "drc_gain", "hdr_aec", "led_idx", "aec", "cct")
+            if name.startswith("lsc40"):
+                found = self.root(name, (4, 0, 0), 192, 104, 160, stages, 3616, version_at=16)
+            else:
+                found = self.root(name, (3, 4, 1), 160, 96, 128, stages, 3568)
+            if found:
+                out["shading_source"], roots = found
+                out["shading_tree"] = (roots, lambda rec: [floats(rec, 16 + i * 888, 221) for i in range(4)])
+                break
+        return out
+
+    def listing(self):
+        lines = ["container 2.0.0, %s" % self.parser,
+                 "%d symbols, %d modes" % (len(self.symbols), len(self.modes)), "",
+                 "%-34s %-9s %5s %8s %6s" % ("module", "version", "count", "default", "size")]
+        for name, ss in sorted(self.by_name.items()):
+            if ss[0]["mode"] == NO_ID:
+                continue
+            base = [s for s in ss if s["mode"] != 0 and self.modes[s["mode"]]["parent"] == 0]
+            lines.append("%-34s %-9s %5d %8s %6d" % (name, ".".join(map(str, ss[0]["version"])), len(ss),
+                                                     str(base[0]["id"]) if base else "-", ss[0]["size"]))
+        return "\n".join(lines)
+
+
+def open_tuning(path):
+    with open(path, "rb") as f:
+        blob = f.read()
+    require(blob[:20] == MAGIC, "%s: not a Chromatix tuning file" % path)
+    if struct.unpack_from("<HHI", blob, 0x20) == (6, 0, 0):
+        return V6(blob)
+    if struct.unpack_from("<HHI", blob, 32) == (2, 0, 0):
+        return V2(blob)
+    raise FormatError("%s: unsupported container version %s" % (path, struct.unpack_from("<HHI", blob, 0x20)))
+
+
+# ---------------------------------------------------------------------------
+# From the tuning to braun's calibration.
+
+# Reference point index -> colour temperature. The stock AWB algorithm bins a
+# temperature to a point between the midpoints 8750, 7000, 6000, 4500, 3425,
+# 2575 and 1900 K (points 0, 1, 2, 3, 5, 7, 8, 9); points 4 and 6 form the
+# fluorescent segment 4100 to 3800 K.
+REFPT_CCT = (10000.0, 7500.0, 6500.0, 5000.0, 4100.0, 4000.0, 3800.0, 2850.0, 2300.0, 1500.0)
+REFPT_LABEL = ("high CCT", "D75", "D65", "D50", "CW", "TL84", "U30", "A", "horizon", "low CCT")
+LOCUS_SETS = {"daylight": (0, 1, 2, 3, 7, 8), "chain": (0, 1, 2, 3, 5, 7, 8, 9)}
+
+# Reference points that Qualcomm's own placeholder tunings carry (the SoC
+# default and test-pattern tunings). A sensor tuning that still holds them
+# was not AWB-calibrated in this module; its locus is not the sensor's.
+TEMPLATE_REFPTS = (
+    ((0.21527, 1.23689), (0.43758, 0.78527), (0.46921, 0.69733), (0.54500, 0.57911), (0.52400, 0.45060),
+     (0.55172, 0.45556), (0.59609, 0.47576), (0.83605, 0.37840), (1.02026, 0.31682), (1.33186, 0.22260)),
+    ((0.28500, 1.07020), (0.41500, 0.70360), (0.44500, 0.68500), (0.50500, 0.56280), (0.55430, 0.44530),
+     (0.59040, 0.44710), (0.62660, 0.44900), (0.78710, 0.35100), (0.92660, 0.32010), (1.12950, 0.27520)),
+)
+
+
+def is_template(points):
+    for template in TEMPLATE_REFPTS:
+        if all(abs(p[0] - t[0]) < 2e-4 and abs(p[1] - t[1]) < 2e-4 for p, t in zip(points, template)):
+            return True
+    return False
+
+
+def band_key(lo, hi):
+    """One colour temperature for a CCT band; open ends do not count."""
+    open_lo, open_hi = lo < 1000, hi >= 9000
+    if open_lo and open_hi:
+        return 5000.0
+    if open_lo:
+        return hi
+    if open_hi:
+        return lo
+    return (lo + hi) / 2
+
+
+def build(container, options):
+    c = container.colour(options)
+    targets = dict(DEFAULT_TARGETS)
+    targets.update(options.trigger)
+    targets["explicit"] = set(options.trigger)
+    result = {"sources": c, "locus": [], "ccm": [], "shading": [], "notes": []}
+
+    points = c["refpt"]
+    result["template"] = is_template(points)
+    if result["template"] and not (options.locus_dng or options.locus_awb):
+        sys.stderr.write("chromatix-braun: warning: refPtV1 holds Qualcomm's placeholder reference "
+                         "points; the locus is not this sensor's\n")
+    for i in sorted(LOCUS_SETS[options.locus], key=lambda i: REFPT_CCT[i]):
+        rg, bg = points[i]
+        require(rg > 0 and bg > 0, "reference point %d (%s) is empty" % (i, REFPT_LABEL[i]))
+        result["locus"].append((REFPT_CCT[i], rg, bg, "%s (point %d)" % (REFPT_LABEL[i], i)))
+    loc = result["locus"]
+    require(all(a[1] > b[1] and a[2] < b[2] for a, b in zip(loc, loc[1:])),
+            "reference points do not run warm to cool (R/G falling, B/G rising)")
+
+    if "ccm_tree" in c:
+        roots, decode = c["ccm_tree"]
+        choices = {}
+        bands = walk(roots, targets, choices)
+        result["ccm_choices"] = choices
+        entries = []
+        for lo, hi, leaf in bands:
+            m = decode(leaf)
+            for r in range(3):
+                require(abs(sum(m[3 * r:3 * r + 3]) - 1) < 0.05, "CCM row does not sum to 1")
+            if options.ccm_keys == "edges":
+                keys = [k for k in (lo, hi) if 1000 <= k < 9000] or [band_key(lo, hi)]
+            else:
+                keys = [lo if lo >= 1000 else hi]
+            for k in dict.fromkeys(keys):
+                entries.append((k, m, "CCT %g to %g K" % (lo, hi)))
+        entries.sort(key=lambda e: e[0])
+        require(all(a[0] < b[0] for a, b in zip(entries, entries[1:])), "CCM keys collide")
+        result["ccm"] = entries
+
+    if "shading_tree" in c:
+        roots, decode = c["shading_tree"]
+        choices = {}
+        bands = walk(roots, targets, choices, resolved=True)
+        result["shading_choices"] = choices
+        for lo, hi, leaf in bands:
+            r, g1, g2, b = decode(leaf)
+            centre = 6 * 17 + 8
+            maps = []
+            for ch in (r, [(x + y) / 2 for x, y in zip(g1, g2)], b):
+                require(ch[centre] > 0, "zero shading centre")
+                maps.append([v / ch[centre] for v in ch])
+            result["shading"].append((band_key(lo, hi), maps, "%g to %g K" % (lo, hi)))
+        result["shading"].sort(key=lambda e: e[0])
+        require(all(a[0] < b[0] for a, b in zip(result["shading"], result["shading"][1:])),
+                "shading keys collide")
+    return result
+
+
+def fmt_choices(choices):
+    return "; ".join("%s %s" % (k, " / ".join(sorted(v))) for k, v in choices.items())
+
+
+def toml(path, container, result, options):
+    digest = hashlib.sha256(container.blob).hexdigest()[:16]
+    s = result["sources"]
+    out = ["# Colour calibration generated by chromatix-braun from %s" % os.path.basename(path),
+           "# (%s%s, container %s, sha256 %s...)." % (
+               container.parser, ", " + container.name if container.name else "", s["container"], digest),
+           "# Add role, rotation and focus by hand. Branch: default mode, no flash,",
+           "# bright light unless --trigger says otherwise; see chromatix-braun --help.",
+           ""]
+    out += ["# Stock AWB reference points: %s." % s["locus_source"]]
+    if result["template"]:
+        out += ["# WARNING: these are Qualcomm's placeholder reference points (the same as in",
+                "# its default and test-pattern tunings), not this sensor's. The vendor's AWB",
+                "# probably calibrates elsewhere; check against DNG neutrals (--check-dng)."]
+    for ct, rg, bg, label in result["locus"]:
+        out += ["[[locus]]", "# %s" % label, "ct = %.1f" % ct, "rg = %.4f" % rg, "bg = %.4f" % bg, ""]
+    if result["ccm"]:
+        out += ["# Colour matrices: %s." % s["ccm_source"],
+                "# Triggers: %s." % fmt_choices(result["ccm_choices"]),
+                "# Keyed by the %s of each CCT band." % (
+                    "edges" if options.ccm_keys == "edges" else "start (the end for an open first band)")]
+        for ct, m, label in result["ccm"]:
+            out += ["[[ccm]]", "# %s" % label, "ct = %.1f" % ct,
+                    "m = [" + ", ".join("%.4f" % v for v in m) + "]", ""]
+    if result["shading"]:
+        out += ["# Lens shading: %s." % s["shading_source"],
+                "# Triggers: %s." % fmt_choices(result["shading_choices"]),
+                "# Per light, the gain that lifts each colour back to the centre's level, on",
+                "# 17 x 13 nodes corner to corner over the sensor's readout. Green is the",
+                "# mean of the two greens."]
+        for ct, maps, label in result["shading"]:
+            out += ["[[shading]]", "# %s" % label, "ct = %.1f" % ct]
+            for name, values in zip(("red", "green", "blue"), maps):
+                out.append("%s = [" % name)
+                for row in range(13):
+                    out.append("    " + ", ".join("%.3f" % v for v in values[row * 17:(row + 1) * 17]) + ",")
+                out.append("]")
+            out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Comparison with the DNG colour matrices (ColorMatrix1 = illuminant A,
+# ColorMatrix2 = D65), as braun would use them.
+
+XYZ_TO_SRGB = [3.2404542, -1.5371385, -0.4985314, -0.9692660, 1.8760108, 0.0415560,
+               0.0556434, -0.2040259, 1.0572252]
+BRADFORD = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+WHITE = {2856.0: [1.09850, 1.0, 0.35585], 6504.0: [0.95047, 1.0, 1.08883]}
+
+
+def mul(a, b):
+    return [sum(a[r * 3 + k] * b[k * 3 + c] for k in range(3)) for r in range(3) for c in range(3)]
+
+
+def apply(m, v):
+    return [sum(m[r * 3 + k] * v[k] for k in range(3)) for r in range(3)]
+
+
+def inverse(m):
+    a, b, c, d, e, f, g, h, i = m
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    return [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+            (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+            (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det]
+
+
+def dng_reference(directory, name):
+    out = []
+    for index, ct in ((1, 2856.0), (2, 6504.0)):
+        with open(os.path.join(directory, "ColorMatrix%d_%s.txt" % (index, name))) as f:
+            cm = [float(x) for x in f.read().replace("\n", " ").split(",") if x.strip()]
+        require(len(cm) == 9, "ColorMatrix%d: 9 values expected" % index)
+        n = apply(cm, WHITE[ct])
+        n = [x / n[1] for x in n]
+        s, d = apply(BRADFORD, WHITE[ct]), apply(BRADFORD, WHITE[6504.0])
+        adapt = mul(inverse(BRADFORD), mul([d[0] / s[0], 0, 0, 0, d[1] / s[1], 0, 0, 0, d[2] / s[2]], BRADFORD))
+        m = mul(XYZ_TO_SRGB, mul(adapt, inverse(cm)))
+        m = mul(m, [n[0], 0, 0, 0, n[1], 0, 0, 0, n[2]])
+        m = [m[r * 3 + c] / sum(m[r * 3:r * 3 + 3]) for r in range(3) for c in range(3)]
+        out.append((ct, n[0], n[2], m))
+    return out
+
+
+def locus_at(locus, ct):
+    """As braun's isp.rs locus_at: interpolated in mired, clamped."""
+    upper = next((i for i, p in enumerate(locus) if p[0] >= ct), len(locus) - 1)
+    upper = max(upper, 1)
+    a, b = locus[upper - 1], locus[upper]
+    t = min(max((1e6 / ct - 1e6 / a[0]) / (1e6 / b[0] - 1e6 / a[0]), 0.0), 1.0)
+    return a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t
+
+
+def ccm_at(ccms, ct):
+    """As braun's isp.rs ccm_at: linear in kelvin, clamped."""
+    upper = next((i for i, e in enumerate(ccms) if e[0] >= ct), None)
+    if upper is None:
+        return ccms[-1][1]
+    if upper == 0:
+        return ccms[0][1]
+    a, b = ccms[upper - 1], ccms[upper]
+    t = (ct - a[0]) / (b[0] - a[0])
+    return [x + (y - x) * t for x, y in zip(a[1], b[1])]
+
+
+def check_dng(result, directory, name):
+    lines = ["DNG check against %s (ColorMatrix1 = A 2856 K, ColorMatrix2 = D65 6504 K)" % name]
+    worst = 0.0
+    for ct, rg, bg, m in dng_reference(directory, name):
+        trg, tbg = locus_at(result["locus"], ct)
+        worst = max(worst, abs(trg - rg) / rg, abs(tbg - bg) / bg)
+        lines.append("%6.0f K locus  dng rg %.4f bg %.4f | tuning rg %.4f bg %.4f | diff %+.4f %+.4f (%+.1f%%, %+.1f%%)" % (
+            ct, rg, bg, trg, tbg, trg - rg, tbg - bg, 100 * (trg - rg) / rg, 100 * (tbg - bg) / bg))
+        if result["ccm"]:
+            tm = ccm_at(result["ccm"], ct)
+            lines.append("        ccm dng    [" + ", ".join("%.2f" % v for v in m) + "]")
+            lines.append("        ccm tuning [" + ", ".join("%.2f" % v for v in tm) + "]")
+            lines.append("        max |diff| %.3f" % max(abs(x - y) for x, y in zip(m, tm)))
+    lines.append("largest relative locus difference: %.1f%%" % (100 * worst))
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# OPlus AWB Core V4 (libOpo_awb.so) tuning: odm/lib64/camera/awb_parameter_<name>.bin.
+# Some OPlus phones run their own AWB and leave refPtV1 at Qualcomm's
+# placeholder; this file holds the AWB's real calibration.
+#
+#   0x00 u32 0, 0x04 u32 sizeof(AwbBaseParameter) 0x2eac0, 0x08 u32
+#   sizeof(AwbTuningParameter) 0x9916c (libOpo_awb.so 0x5d82c refuses any
+#   other), 0x0c tools commit id, 0x2c u32 mode count (at most 10), 0x30 u64[3]
+#   section offsets, 0x48 u64[modes] per-mode tuning offsets, all from the
+#   file start (pointers made at 0x5df20); AwbBaseParameter at 0xac8.
+#   AwbBaseParameter+0x2e1f0: f64 rg0, rg_end, rg_step, bg0, bg_end, bg_step,
+#   i32 n_rg, n_bg (end exclusive). Section 0: i32[n_bg][n_rg] colour
+#   temperature of raw (R/G, B/G), section 2: i32 duv of the same cells
+#   (section 1, 16 bytes a cell, is not used). The grid layout is read from
+#   the data: the section sizes match it exactly and each camera's own
+#   XYZ->camera matrices (used by CommonCctDuv2XYZ2RpgBpg, 0xc8c30) put
+#   Planckian light on its duv=0 ridge.
+#
+# The locus is that ridge: for each colour temperature the (R/G, B/G) where
+# the table gives that temperature and duv 0, by bilinear interpolation.
+
+AWB_BASE_OFF = 0xac8
+AWB_BASE_SIZE = 0x2eac0
+AWB_TUNING_SIZE = 0x9916c
+AWB_GRID_OFF = 0x2e1f0
+AWB_CLAMP = (1500, 12000)
+AWB_LOCUS_CT = (2300, 2856, 3500, 4100, 5000, 6500, 7500, 9000)
+
+
+class OplusAwbParameter:
+    def __init__(self, blob, name):
+        self.name = name
+        require(len(blob) >= AWB_BASE_OFF + AWB_BASE_SIZE, "%s: too small for OPlus AWB V4" % name)
+        zero, base_size, tuning_size = struct.unpack_from("<III", blob, 0)
+        require(zero == 0 and base_size == AWB_BASE_SIZE and tuning_size == AWB_TUNING_SIZE,
+                "%s: not an OPlus AWB V4 parameter file (struct sizes %#x/%#x, expected %#x/%#x)" % (
+                    name, base_size, tuning_size, AWB_BASE_SIZE, AWB_TUNING_SIZE))
+        modes = min(struct.unpack_from("<I", blob, 0x2c)[0], 10)
+        require(modes >= 1, "%s: no modes" % name)
+        sections = struct.unpack_from("<3Q", blob, 0x30)
+        mode_offsets = struct.unpack_from("<%dQ" % modes, blob, 0x48)
+        require(all(o + AWB_TUNING_SIZE <= len(blob) for o in mode_offsets), "%s: mode offset out of range" % name)
+        self.version = blob[AWB_BASE_OFF:AWB_BASE_OFF + 16].split(b"\0")[0].decode("latin1", "replace")
+        g = struct.unpack_from("<6d2i", blob, AWB_BASE_OFF + AWB_GRID_OFF)
+        self.rg0, rg_end, self.rgs, self.bg0, bg_end, self.bgs, self.nrg, self.nbg = g
+        require(0 < self.rgs < 0.1 and 0 < self.bgs < 0.1 and 2 < self.nrg < 5000 and 2 < self.nbg < 5000
+                and abs(self.rg0 + self.nrg * self.rgs - rg_end) < 1e-6
+                and abs(self.bg0 + self.nbg * self.bgs - bg_end) < 1e-6,
+                "%s: unknown CCT table grid %r" % (name, g))
+        n = self.nrg * self.nbg
+        s0, s1, s2 = sections
+        require(AWB_BASE_OFF + AWB_BASE_SIZE <= s0 <= AWB_BASE_OFF + AWB_BASE_SIZE + 16
+                and s1 - s0 == 4 * n and s2 - s1 == 16 * n and s2 + 4 * n <= min(mode_offsets),
+                "%s: sections %s do not match a %d x %d table" % (name, [hex(s) for s in sections], self.nrg, self.nbg))
+        self.cct = struct.unpack_from("<%di" % n, blob, s0)
+        self.duv = struct.unpack_from("<%di" % n, blob, s2)
+        require(min(self.cct) >= 1000 and max(self.cct) <= 25000, "%s: CCT table out of range" % name)
+
+    def solve(self, ct):
+        n, cct, duv = self.nrg, self.cct, self.duv
+        found = []
+        for j in range(self.nbg - 1):
+            for i in range(n - 1):
+                k = j * n + i
+                c = (cct[k], cct[k + 1], cct[k + n], cct[k + n + 1])
+                if not min(c) <= ct <= max(c) or AWB_CLAMP[0] in c or AWB_CLAMP[1] in c or max(c) - min(c) > 0.2 * ct:
+                    continue
+                u = (duv[k], duv[k + 1], duv[k + n], duv[k + n + 1])
+                if not min(u) <= 0 <= max(u):
+                    continue
+                s = t = 0.5
+                for _ in range(30):
+                    def at(q):
+                        return q[0] * (1 - s) * (1 - t) + q[1] * s * (1 - t) + q[2] * (1 - s) * t + q[3] * s * t
+                    def d_s(q):
+                        return (q[1] - q[0]) * (1 - t) + (q[3] - q[2]) * t
+                    def d_t(q):
+                        return (q[2] - q[0]) * (1 - s) + (q[3] - q[1]) * s
+                    r1, r2 = at(c) - ct, at(u)
+                    a, b, e, h = d_s(c), d_t(c), d_s(u), d_t(u)
+                    det = a * h - b * e
+                    if abs(det) < 1e-12:
+                        break
+                    s -= (r1 * h - b * r2) / det
+                    t -= (a * r2 - e * r1) / det
+                if -1e-3 <= s <= 1 + 1e-3 and -1e-3 <= t <= 1 + 1e-3:
+                    found.append((self.rg0 + self.rgs * (i + s), self.bg0 + self.bgs * (j + t)))
+        require(found, "%s: no duv 0 point at %d K" % (self.name, ct))
+        rg = sum(p[0] for p in found) / len(found)
+        bg = sum(p[1] for p in found) / len(found)
+        require(all(abs(p[0] - rg) < 2 * self.rgs and abs(p[1] - bg) < 2 * self.bgs for p in found),
+                "%s: %d K is ambiguous in the CCT table" % (self.name, ct))
+        return rg, bg
+
+    def locus(self):
+        points = [(float(ct),) + self.solve(ct) for ct in AWB_LOCUS_CT]
+        require(all(a[1] > b[1] and a[2] < b[2] for a, b in zip(points, points[1:])),
+                "%s: the CCT table's locus does not run warm to cool" % self.name)
+        return points
+
+
+# ---------------------------------------------------------------------------
+
+def parse_trigger(text):
+    name, sep, value = text.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError("expected NAME=VALUE")
+    return name.strip(), float(value)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="chromatix-braun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tuning", help="com.qti.tuned.*.bin")
+    parser.add_argument("--list", action="store_true", help="list the container's modules")
+    parser.add_argument("--check-dng", nargs=2, metavar=("DIR", "NAME"),
+                        help="compare locus and CCM with DIR/ColorMatrix{1,2}_NAME.txt")
+    parser.add_argument("--trigger", action="append", type=parse_trigger, default=[], metavar="NAME=VALUE",
+                        help="evaluate trigger NAME at VALUE (e.g. lux_idx=300)")
+    parser.add_argument("--locus", choices=sorted(LOCUS_SETS), default="daylight",
+                        help="reference points to write (default: daylight)")
+    parser.add_argument("--locus-dng", nargs=2, metavar=("DIR", "NAME"),
+                        help="write the locus from DIR/ColorMatrix{1,2}_NAME.txt neutrals instead "
+                             "(for tunings whose refPtV1 is a placeholder)")
+    parser.add_argument("--locus-awb", metavar="FILE",
+                        help="write the locus from an OPlus AWB V4 awb_parameter_*.bin (the duv=0 "
+                             "ridge of its R/G,B/G -> CCT table) instead; refused if the layout differs")
+    parser.add_argument("--ccm-keys", choices=("start", "edges"), default="start",
+                        help="key each matrix by its CCT band's start, or by both edges")
+    parser.add_argument("--cc-module", help="colour correction module (name or 0xHASH)")
+    parser.add_argument("--lsc-module", help="lens shading module (name or 0xHASH)")
+    options = parser.parse_args(argv)
+    options.trigger = dict(options.trigger)
+    try:
+        container = open_tuning(options.tuning)
+        if options.list:
+            sys.stdout.write(container.listing() + "\n")
+            return 0
+        result = build(container, options)
+        if options.locus_dng and not options.check_dng:
+            result["locus"] = [(ct, rg, bg, "DNG ColorMatrix neutral")
+                               for ct, rg, bg, _ in dng_reference(*options.locus_dng)]
+            result["template"] = False
+            result["sources"]["locus_source"] = "neutrals of %s/ColorMatrix{1,2}_%s.txt (--locus-dng)" % (
+                os.path.basename(os.path.normpath(options.locus_dng[0])), options.locus_dng[1])
+        if options.locus_awb:
+            require(not options.locus_dng, "--locus-awb and --locus-dng exclude each other")
+            with open(options.locus_awb, "rb") as f:
+                awb = OplusAwbParameter(f.read(), os.path.basename(options.locus_awb))
+            result["locus"] = [(ct, rg, bg, "%s, %.0f K, duv 0" % (awb.name, ct))
+                               for ct, rg, bg in awb.locus()]
+            result["template"] = False
+            result["sources"]["locus_source"] = (
+                "duv=0 ridge of the CCT table in %s (OPlus AWB V4, version %r, --locus-awb)" % (
+                    awb.name, awb.version))
+        if options.check_dng:
+            sys.stdout.write(check_dng(result, *options.check_dng))
+        else:
+            sys.stdout.write(toml(options.tuning, container, result, options))
+    except (FormatError, OSError, struct.error) as error:
+        sys.stderr.write("chromatix-braun: %s\n" % error)
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Module name hashes of container 6.0.0. The tuning stores only a 64-bit hash
+# of each module's name; the generated factories in camera.qcom.core.so
+# compare the hash with a constant before naming the type they create
+# (mov/movk constant, cmp, then b.eq/b.ne/csel to the name string). The
+# hashing function itself is not in the library, so names come from there.
+
+NAMES_TEXT = """
+47636144666e496d mMacroDacGravityComp
+6361446f7263614d mMacroGyroZ
+67616c46666e496d mInfDacGravityComp
+8008ea9304c8c68a anr14_ofe_v2
+8009efccb7e4d4a1 globalalign13_eva_mac_v2
+801a86032a245d0d hdr22_ife
+803eef2018e256fe versions1080_sw
+8058c52d0a042f92 cac23_ipe
+809eeebb9480c6bc abf40_ife
+80ca41ae0279dcfd cc14_ipe_v2
+80df13daa09c0cb2 Arbitration
+8109bedab274072f jbu102_ipe_blur_v2
+81135d6846e9f5cd rgbhdr51_ipe_v2
+8160ad2b91f19c94 anr13_ope_v2
+81c451046ccfb4f0 asf30_ipe_v2
+81f3d1acb807b258 wb21_ife_v2
+82318e010142e6e2 video12_sw_v2
+8245fe537393df18 aecxev
+82a537f74f6dad37 DAV1
+83017a588bc0277f hdr50_sfe
+8345b24b579be47c dme30_eva_sat_v2
+83cd63ec25fa3e32 blur10_ipe
+83dbfd145353c95d gic31_bps_v2
+8424f5f2e35009e3 lsc41_ife
+843133b95f3520b0 wb14_tfe
+84393e74f305b850 bayerhdr52_sfe_v2
+8474701a0df26fbd pdpc32_tfe
+84ad6e3bc6667d51 pdpc31_ife
+84deead9fcc6c651 aligncontrol14_eva_mac_v2
+84e84248fb0aec3f eis15_sw
+85110ed96f8d7daa lsc42_ife_v2
+85191a79b67b59c5 depth10_eva
+8523ab8c3d5b9e0f awbrsceneanalyzer
+856eb9a4841d30b3 awbSceneChangeConvergeV1
+85d066c24e01f821 gtmfd132_ife_v2
+85e54152630f0d8c asf35_ipe_v2
+85ece739836eda53 faceAssistV1
+8605b160664f6558 asf36_ipe_v2
+860fe7ae48781775 hdrvideo10_sw
+86736be6c19dee22 xcfaremosaic20_ofe_v2
+86f1feeb6acd157e lsc41_ife_v2
+86f364ddde4106b5 tmc12_sw
+873413ab3649a95b ltm16_ipe_v2
+873c3d06a21ea767 aecDepth
+873ef4fe23a15497 nrm10_sw_s
+87530279226fd206 bds10_tfe
+8762aff627140b6f ledTorchV1
+876c1e23e31730ab aecxdbconvstretch
+87d9ce46f645d084 bayerhdr51_sfe_v2
+886afa37d4fcad0f cst12_ipe_rgb_out_10b
+889cee03d213ef89 lenr10_ipe
+88c638457e8df979 chromatixAFMONITOR
+88cad7608d182aa6 ldc11_sw
+88fe62b27559c940 aonbls12_aon
+8934f74cabcd3d83 swbica10_sw_v2
+894519943555224e tdl11_ipe_v2
+89989b9c4f9df56b lcac11_ife_v2
+89abf7cc2baed358 tintless232_sw_v2
+89ba0d10d1f7461f cac232_ipe_v2
+8a7a0eddbf7d4808 dme30_eva_mac_v2
+8a9774d08f468f02 bincorr10_bps
+8aa5e9a630154a9a tdl12_ipe_v2
+8aa6bd9ef7e06a69 cc132_ofe_v2
+8ab598a78f082b6f uvg10_ife
+8ab71a762f8e288e hnr10_bps
+8ac00d515773a3a0 sat10_sw
+8b39d141d24bd4d9 bgtm10_ife_v2
+8b4d9c4bd1c219f4 aecxconvergence
+8c133f4880d26366 upscale202_ope_v2
+8c464d153b7e0126 cs20_ipe_v2
+8c4eca003f7a19be cv12_ope_v2
+8c6fa23f24ecbcbd lsc36_sfe_s
+8cae1da018d55763 lscgolden37_sfe_v2
+8cb7c1b5dcf15a08 dpp10_eva_v2
+8cc3efc834286352 bgtm10_bps
+8d03618e14892ff3 anr142_ipe_v2
+8d431cfc6b196021 qpdpc10_sfe_v2
+8d45959dc6563ca1 gce12_eva_stereo_rect
+8db8573920d9bf56 demosaic37_ife
+8ddcd0c10768b156 mmfp10_sw_v2
+8e3c20f30228d982 mmfp20_sw_v2
+8e57d7ec5a42a216 bpcabf41_ife_v2
+8e817486b648c609 hdr10p102_ipe_v2
+8e8b498e707f828b lrme10_ipe
+8e9086139c208c94 ltm20_ipe_v2
+8e99b7cc9b0cd05a bica20_ofe_module2_v2
+8f0a5993cf66ff53 dualcamSyncV1
+8f3acb8b7f9efa6c depth11_eva_v2
+8f90ccd1275c7e0e dmm10_eva
+90351d0d75985458 nrm11_sw_s_v2
+905f20a5345e61e8 cvp20_ipe_temporal_v2
+90714d721133f50a tintless20_sw_v2
+90792cdd20cc3bc9 video132_sw_v2
+90fb12e0aea6db6f asf30_ipe
+911b60eac5a5beaa csmce11_ope_v2
+9139e88c8558fbd8 cc132_tfe_fd_v2
+915259ef082c0bf1 AONAEC
+915a40718fb32f3c ica40_eva_dpp_align
+91935ece843350ab sensorBinSocIdMap
+91bc206c6611e7bb acb10_sw_v2
+91d9a643a207eeec flashDecV1
+922965efbf9ce1da cc12_ife
+925cd05e63518f6f acb20_sw_v2
+929b8d00d7ea890b awbrextensionparam
+9371376693eae8f6 gtm12_ais
+937cd75c267edd9f Flash
+938e270b220a56ba demuxblklevel15_sfe_0_v2
+94411384f1c5079c abf21_tfe
+94a0d722f9558818 pedestal13_ife_v2
+94a80b22043d4fa2 hnr112_ipe_v2
+94bacfe66bb36a7a hnr10_ipe_v2
+94d3ec4250c277b7 lscgolden42_ife_v2
+94e75cf499834947 mf11_sw_v2
+953f2b1ac765b5fa OISDriver
+95413979489bffea gtm12_ope_v2
+9565c16604a9413d xcfademux30_sfe_v2
+95b78a422d31159c cac30_ofe_v2
+95dc0e8c6b7f84c8 globalalign12_eva_v2
+95e9008c420be0be chromatixAFExtension
+95e9ce46ea3f0785 nrm10_sw_s_v2
+962b4a95d0333837 lenr10_ipe_v2
+963cfebe6e3fec1c globalalign11_eva_v2
+97088cef08027871 gtm10_bps_v2
+97331c7055821f63 lscgolden41_ife_v2
+976fb455ff001346 sgm11_eva_v2
+978962b47c4a2681 bls12_ife_lite_v2
+979457f2ee58a078 SAAGWV2
+97c1aa61e370efc4 cv12_ope
+97d41d622e1fa8af bnoiselut10_sw_v2
+981ce1183b229d85 uvg10_bps_v2
+9824ad0feba0d01b qll20_sw
+9844e0b3a331f831 qsegnet122_sw_v2
+9858da16f5e8b303 SAGenV1DataArray
+98883d436b21660e SFIlluWVV1
+98906dbba3dceddf SFMLCZV3
+989cc930f65d57ae ica50_ipe_module1_v2
+99aa5c7ccde9954c tintless23_sw
+9a0ea674a9836e6b tf12_ope
+9c137cf69e93cfd7 tdl10_ipe
+9c3aca1be952a4e0 asf34_ipe
+9ce444cc9b194d59 abfbincorr45_ofe_v2
+9ce912fbc91644d8 ica40_eva_dpp_align_v2
+9cf7104161c7c9c2 uvg103_ofe_v2
+9d0215dd1ec9c1a5 ica33_ipe_module1
+9d1c72c781262e8a rgbhdr512_ofe_v2
+9d6cff3b279a5d7e lsc37_sfe_v2
+9d88b1abe69caca1 sce11_ope
+9d8bc5024541e94c pdpc31_ife_v2
+9db08ece2f90b32a sblur102_ipe_v2
+9df179dd16024556 tmc13_sw_v2
+9df1ef35eaa23842 eis10_sw
+9e0585fc0fce377e xcfabinning20_sfe_v2
+9e6f23ca0b9bc24f ChromatixAFDSpectralSensorTuningData
+9e74a2b8771f1821 anr12_ope
+9ea256c4fa01d787 lsc34_ife
+9eae899f9a23846c ltm203_ipe_v2
+9ed8e9f38e90beed ica30_ipe_module1
+9ed972cca47f5eee linearization34_ife_v2
+9f04b4fe9e59258d abfbincorr46_ofe_v2
+9f1c0360e142f97c uvg10_ofe_v2
+9f84c18145ba086b gic31_bps
+9fe20510c51bd0a3 SFSubSmpV1
+a013181bdf582b80 hdr30_ife
+a046331b8dc46268 tf21_ipe_v2
+a04a9b490d6ba390 lscgolden52_tfe_v2
+a05e38581656ba91 SFDepthMap16V1
+a06d2978371ba03c lscgolden35_bps_v2
+a0740764a8e74625 SFMLCZV2
+a0ba456d163d293e bdsfour10_bps_v2
+a0f9894924bf86a6 bgtm10_ope_v2
+a1393ca8c32c7c89 bayergamma10_bps_v2
+a1a0d5f376b9ecd0 demux50_tfe_v2
+a1bffce7f712fbed is.need.emitApp2
+a1cdb408b41d5652 vse10_ipe_v2
+a2048d2b09c089f3 aecxdbroi
+a210c3e60f0c2b38 cac22_ipe
+a2495220961f582c dfssgm12_eva_v2
+a25280c82f2c59a7 hdr23_ife
+a26f9da575a501ee ltm14_ipe
+a283c4a8aa64b71f aecxmeteringstatscalculator
+a29aa17f9912f634 arbiter10_tfe_v2
+a2a8a25fd9ba9e83 gtmfd13_ife
+a308674ae34d4e86 ica10_ipe_module2
+a31de596473e6dd5 gamma162_ife_lite_3_v2
+a34f63889bedc1fb chromatixQseg3ATuning
+a3a6638b48142fce demosaic39_ofe_v2
+a3a6c32988840abc tf22_ipe_v2
+a3aa6b7b082bcb44 lscgolden51_tfe_v2
+a414fa721d638014 aecxdbactiveanalyzers
+a415e23b0c2e0886 dme30_eva_sat
+a45aa0ed5eebb89c qsegnet11_sw_v2
+a467234d8204db14 tf24_ipe_v2
+a4cccc258cb0917f bayergamma10_tfe
+a4d3b54ed5bc6adf hdr40_ipe
+a4dfbb5f461891ca temporalAWBV1
+a4f8614298fea7b4 ldc10_sw
+a50fc457d7ada478 demosaic38_ope_v2
+a51b04b22767d6ac bds11_tfe
+a51e50bf79859bed demuxblklevel15_ofe_v2
+a53c5960c8d3f2dd cc13_ope
+a596480292ccf04d lscgolden42_tfe_v2
+a5978fe4acb6f069 bpcabf41_ope_v2
+a5b5717953a3f6f7 ltm15_ope
+a5f32c349b77dff4 sgm10_eva_dfs
+a6256b090ad345a1 sensorDriverData
+a6268ee8dd8ac4e6 demuxblklevel143_ofe_v2
+a63cfcab3798c1d8 gra10_ope_v2
+a66cf339e6580d49 lsc40_ife
+a6725944c94d8dc3 pedestal13_ife
+a698ad63d03d9b5f remosaic10_sfe_v2
+a6b64e0f1f507fd6 abfbincorr452_tfe_v2
+a6c33986e27d7d8c anr142_ofe_v2
+a6d760afe8efa89b aecxarbitration
+a6e4030290f98aba abf40_ife_v2
+a6e568f0c36e79fb pdpc30_ife
+a73c8a34575a6541 chromatixStatsNNMLAWB
+a759f0ca2b96733c mfnr20_sw
+a797cb3c5b14e21e qpdr10_tfe_v2
+a7b2ec84a5b8776f sblur10_ipe_v2
+a857ddaa28d731b7 jbu10_ipe_vse
+a88e4f71cc764e02 wb20_bps
+a8c5b109823580b3 demosaic36_bps_v2
+a8daf46aeeec612d eis14_sw
+a93581a0b3088eda ChromatixAFDFlickerCorrection
+a9624909819d4828 aecxdbconvbase
+a98f967e22d0d9a8 mrc10_sw_v2
+a9b76a4b8d4ec480 lsc35_ope
+a9cf27d6ac7b1608 mf12_sw
+a9d7995805518308 sblur20_ipe_v2
+a9e0747425680603 hdr50_sfe_v2
+a9f2bee0fbfd1679 qpdr20_tfe_v2
+aa9252b99a2eda4a dme30_eva_mac
+aac1d2ffcba78ba7 tmc13_sw
+aad30560b01da7b2 rgbhdr51_ofe_v2
+aad6a587c9eec401 chromatixPDAF
+aaf82921bc888540 mf132_sw_v2
+aafd591e5781abb1 video13_sw_v2
+ab288dac65f6d62d aecx1dvectorprocessor
+ab4ebac95fcd9e69 asf353_ipe_v2
+ab960b8f05c7b414 gtm132_ope_v2
+ab9acc000b2a0f68 wb20_bps_v2
+abc8b29bf23c94f5 anr14_ipe_v2
+ac40004869fb09dd bltm10_bps
+ac483d757e59e541 pdpc20_bps
+ac98e347d9e0a84e lsc40_bps_v2
+ace0889be3848a90 Extension
+acf91f520a676d0e bayergamma10_bps
+ad45ef3e99b1bddd Convergence
+adba02af73cac5ac tmpConvV1
+adc8ef47993a19f0 chromatixTOF
+ae324801483d38f9 actuatorDriver
+ae44d2749c279f6a lsc50_ofe_v2
+af2e9170820f0662 pdpc32_tfe_v2
+af37fee9975234ec bds11_tfe_v2
+af5abd80a906caa0 video12_sw
+af641e721969b984 aecxexternalmapprocessor
+af7aaf95027ef242 ica20_ipe_module2
+afa8c1d414f4a235 vse20_ipe_v2
+afb11e3703e0eddd chromatixBAF
+afd3ad7a4c5c7846 swmctf20_sw
+aff051f225d1bbfc demosaic36_ife
+aff39745910d0751 ds4to1v10_ipe
+b0041411ca14e2dd bltm10_ife_v2
+b0391d6021192684 awbraecmulticamsync
+b060468bfd18cc76 hdr30_ife_v2
+b087018706d9e38d aondemosaic36_aon
+b08817727bbf2bd9 gamma152_ofe_v2
+b08a6a2f90107437 blur10_ipe_v2
+b0b675ec7a0935a2 wb21_tfe_v2
+b10d4035f94b19dc bdsfour10_ais
+b18879d23224a98d lsc52_tfe_v2
+b1985a76677d6fbc aongamma16_aon_v2
+b19eef95088a100b uvg102_ife_v2
+b1afcbe30854aa21 lsc35_bps_v2
+b1c35917ff44b550 eis11_sw
+b22febed401863da tmc142_sw_v2
+b23a45e14dd75d05 panningadj10_sw_v2
+b2534076c07e1c77 cv12_ipe
+b26889e03764c159 lsc51_tfe_v2
+b2cdfc31b2c4288b bica30_ofe_module2_v2
+b302cae4294c5851 pdpc33_ofe_v2
+b35fdb0273794d69 versions880_sw
+b3e2bd4d6fd3b4ef versions00015_sw
+b446aa97931528bd aecxdbarbitrationorder
+b454aa99ad83fa50 lsc42_tfe_v2
+b4b2d24e1eb3715b dme31_eva_mac_v2
+b4eafbf1843fc335 bnr20_ofe_v2
+b4f989d71fe8f8c9 SASpatialGenV1DataArray
+b4fe500911897d61 pdpc332_tfe_v2
+b5650fda7f275ac7 aecxdbsnapshot
+b56538e54ac1f0c8 rgbdecompand20_ipe
+b56ed1976cd7d613 ltm203_ofe_v2
+b59ece2dff32c22f bls12_tfe
+b5c636ce8405e3a0 aecxadvancedinfo
+b5ec003ea13ce4b0 asccst12_asc
+b60eb7db73881e6d gtm13_bps
+b61abeff2d18eb1f aecxhwstatsconfig
+b63ac6431c21ebed bdsfour10_bps
+b6514dc4ef9f1f71 lsc502_ofe_v2
+b6895160a5b555bf aecxspectralsensor
+b6952a5965f9d5bb cvp20_ipe_sat
+b6dc2acf77d27cf5 rgbhdr512_ipe_v2
+b715b5a943b65821 mpm10_ipe_v2
+b743c9a910813f8d depth112_eva_v2
+b79c27daf46d815a aoncst12_aon
+b79d191eb96d7e63 EEPROMDriverData
+b7e2d8aef66c547c pdpc30_bps_v2
+b8129adbf3f90777 cvp20_ipe_mac
+b81a5bbcc5925f12 sce11_ipe
+b84bf13341227cea cac23_ipe_v2
+b8504b4688d91c72 abf34_ife
+b8649ed494b4a56c cv122_ope_v2
+b87076c8b907fb6c chromatixPDLib
+b87a759647275cfc hnr10_bps_v2
+b889332df3b0e38d Touch
+b890d1033cc1f6da gce12_eva_stereo_rect_v2
+b89aa3897677823f sce11_ipe_v2
+b89e2530a6004893 dpga52_sw_v2
+b8ba2d73e09014cf PDConfigData
+b90cba2cf65458e9 gamma16_ope
+b9119aa8fb25bb71 aidenoiser20_sw
+b9c50d7a5a056ece awbrsubmodule
+b9d3303202feb3b3 hnr11_ope_v2
+ba0ad57c76c99ad5 demuxblklevel142_tfe_v2
+ba218f65b1eb8b7b decompand20_bps
+ba2804e3a632137e bpcabf41_bps
+ba51cc00e6ca997a cvp10_ipe
+ba6766609b762e1a viull10_sw_v2
+baad6bb65796ac51 demosaic36_ope
+bae6a7e08c8ae182 aecxparamextension
+bb2e28b7c78d9830 videoretouch10_sw_v2
+bb35e22387bcc2f2 SFDistWVV1
+bb4d39616f6fa84d linearization34_bps
+bb7938d58904c52c qpdpc10_sfe
+bbc484770443162b aecxmetering
+bbe7318671f4a80f sce112_ipe_v2
+bc16b491f82cc134 upscale20_ope_v2
+bc2f121c75443d38 xcfapdpc20_sfe_v2
+bc381f32cb2b89b5 aecxdb2dmeterweight
+bc3ca47372171c8b anr13_ope
+bc662c265dd7e0fe SASpectralAWBV1
+bcc215ce2ab9f2b4 ChromatixRERTuningData
+bcd589b8f1b26daf lcac11_ife
+bcfedecbbcdadb18 demux13_ife
+bd5a01dce6afa253 lscgolden40_bps_v2
+bd8d6ed8f655dd2f dme31_eva_sat_v2
+bdc50ab36fd41ace faceROIProcessorV1
+bdccc74a40b20cc1 gic30_bps
+bdd9d9f3518d903d gra102_ope_v2
+be0f15349af6179c bdsfour10_tfe
+be306c054d016a84 sensorCalV1
+be32b1addf7e4e1f bica10_ofe_module1_v2
+be3922b5ce406fd1 tmc14_sw_gtmfd_v2
+be4d7eb134b62006 cvp20_ipe_temporal
+be5e5bfd1585ff37 MWBGainV1
+be93ecd063cfc08e aecxdbactivehwstats
+bea6ec2f48b52adf qpdpdpcbpc10_ofe_v2
+bea6f5e148ad561d Metering
+beb556ac345f3c84 cameraModuleData
+bee27a8d3ecbf0f0 gtm10_ife
+beef1ff330f98050 blur20_ipe_v2
+bf602ccc65d8395f linearization33_ife
+bf69df91d33d56a8 wnr24_ope
+bf8630efa3689577 lscgolden50_ofe_v2
+bf98824c310bc3ba bincorr10_ife_v2
+bfd60637e96ec908 demuxblklevel152_tfe_v2
+bfd8b2803b4e7832 versions780_sw
+bfe2e31c5b72f6fd aecxdb1dmeterweight
+c0003c1832c8c432 dme30_eva_temporal_v2
+c07dbb116b7b9ebb scConv
+c09e801f76a3c610 gtm10_ife_v2
+c0a510802b23a102 lscgolden41_bps_v2
+c0bfe3812373bed8 bestShotV1
+c0fd1a900c920441 gme10_eva_mac_v2
+c106200e66f3f908 chromatixHAF
+c125d56f8045caaa chromatixContrastAF
+c141f8ac962ee7b0 bpcabf41_ope
+c15493659e10605d chromatixAFAlgoTuning
+c1817bc1d34acb6c rge10_eva_tof_v2
+c199d1816ba4fef2 lscgolden52_ofe_v2
+c1c497f9678a589f demosaic36_bps
+c1cb5c115d459f66 dpga51_sw_v2
+c211550ccbe0fbc3 SFStatDistV1
+c257f18feb0417ba chromatixSotrTrackerTuning
+c274c6432ba0eabe bltm10_ife
+c2769f56e59ecac8 tmc14_sw_v2
+c276fa07b0a8a021 chromatixDepthAF
+c27921b36ee49626 lscgolden51_ofe_v2
+c2ebc743150e0dfc demuxblklevel14_ope
+c336dbd287f43679 pedestal13_bps_v2
+c345e0b22e63c9d6 lscgolden42_bps_v2
+c3515fde5928b574 compand20_sfe
+c3bc21488fcdfe8b nrm10_sw_m_v2
+c3c00e0703ebd791 shdr10_sw
+c431b273a1e18ff8 swmfnr20_sw
+c44c49cfe2b3bb93 initDataV1
+c458c8ccc6d513ff ASCAEC
+c47ba60fb6f8323f hdr10p10_ipe
+c48a8b9520345459 hdr20_ife
+c535eb7fe8977d6a lsc36_sfe_m
+c5532b65e3437908 aecxstartup
+c57ef2ca3405d3e1 mf13_sw_v2
+c5948371c16f2266 eis12_sw
+c5949f3b22bd2d90 tmc202_sw_v2
+c64481f43ddbbf7c qpdr10_ofe_v2
+c660f203106aad56 nrm11_sw_m_v2
+c669edddaa9210a5 bdsfour10_tfe_v2
+c6953bbcf00df863 aidfs10_sw_v2
+c69a26578cefbfbd bica30_ofe_module1_v2
+c6b04d2b6ac16267 aecxmeteringoperator
+c6ba897a8e2dad61 wb20_ife
+c6be81c88bb499a7 lscgolden35_tfe_v2
+c6de541c4df9ef94 refPtV1
+c6ef7a65e2862d8d versions1190_sw
+c76504c7799f22b4 abfbincorr452_ofe_v2
+c76789054c9627c5 aecxmeteringsaalgorithm
+c7a2ccd2b8b7cc11 wb14_ofe
+c7b52f8cb58336ea hme10_sw_v2
+c7cc29350a5bccab Tracker
+c7ea94187f834512 bayergamma10_tfe_v2
+c7f5c420bb459984 demuxblklevel143_tfe_v2
+c821f4289d324b1b qpdr20_ofe_v2
+c83be29b9aff81f4 hdr10p10_ipe_v2
+c8469f4f8b166ea0 pedestal13_bps
+c8583532a403ee2a lsc40_bps
+c8764e033d49739f ltm13_ipe
+c87f8af16b6aefc4 pdpc11_ife
+c891c0cba15bd542 ltm202_ofe_v2
+c8af583c6cae8afb flashRefPtV1
+c8d15b09a5ca692a ldc112_sw_v2
+c8d1aefb81359a98 pdpc30_bps
+c8e6929c7b44f4a9 csmce11_ope
+c90ba627434475b8 swmctf10_sw
+c94f7e3cdadee08f linearization34_bps_v2
+c9a697893d8628b7 dpp10_eva
+c9b9499abc0f35d2 gce11_eva_stereo_rect
+c9c2a606e474a835 gme10_eva_sat_v2
+c9dbd21e0aa01993 gamma15_ofe_v2
+ca1dc9f23be0572d pdpc31_bps_v2
+ca263a8e0e20e37a aecxtouch
+ca656bcbe155d929 bica10_ofe_module2_v2
+cab73e195aa7acbf ChromatixASDTuningData
+cacd6e1711ee53e7 ascbls12_asc_v2
+cbcdfb4edee35ce8 tmc20_sw_gtmfd_v2
+cbf72b158836754d aondemosaic36_aon_v2
+cc0eaf3fb6348326 SFSpectralSensorAssistV1
+cc9c25518eaef1b5 chromatixTrackerROIMixer
+cd94d373adae823b ds4to1v11_eva_dc4_dc16_mvds
+cdf2b9f3cfce91b5 cmc10_sw
+cdf99f1b8001463f lsc35_ope_v2
+ce1bf57f02d88958 bltm12_ife_v2
+ce27de109d03c8e3 hdr30_bps
+ce64bdbeefda9540 nrm10_sw_m
+cf6febf1b16cdae7 ascdemosaic36_asc_v2
+cf8aede8458323e4 uvg10_ife_v2
+cfc3560b8b20b4be aecxmeteringsceneanalyzer
+d05b331a54ebf4ef lsc52_ofe_v2
+d0967211c614ed57 cs20_ipe
+d0ad41ace784189d aecxdbarbitrationtable3D
+d0be7b2322394b20 ica43_eva_dpp_align_v2
+d0c0d0b8c909d05a cvp20_ipe_sat_v2
+d0d6bc867c901393 gtm10_bps
+d167f21b146cab1f lsc41_bps_v2
+d1e4ddf083ee7e9f triggerthreshold10_sw
+d216b39130702ed8 anr10_ipe_v2
+d220c8f97159ff82 hdr40_ipe_v2
+d2870229112cc3cb lsc42_bps_v2
+d2abcdb3fc3689a9 awbrstatsprocessor
+d2b24fbecd4e06bc asf33_ope_v2
+d2ca18c0fe81387b demux13_bps
+d2d1802c4f830533 pdpc33_tfe_v2
+d2de9604bd52304e lsc35_bps
+d2e14fb3b3e98ecc lcac11_bps
+d2e47f48c63747ad demuxblklevel142_ofe_qcfa_v2
+d3249a8ff7c3e32f aongamma16_aon
+d34736b1d2fd79c0 tf20_ipe
+d3af5c28fcff1601 xcfaremosaic20_sfe_v2
+d3b1f3aa82b02522 asf33_ope
+d3bbc32851ab9c3b lsc51_ofe_v2
+d41cc2e8e469f01d bpcabf41_ife
+d42eaabc03853dab ica33_ipe_module2
+d4420d1197c81b17 ltm15_ope_v2
+d44c0c2e3c9c2ff3 hnr10_ipe
+d44df1e42df2773c gic31_ife_v2
+d454f96a73b93a0a gtm12_tfe_ai_v2
+d493e5f10a606cad demosaic36_ope_v2
+d4d0f360c825e785 SFDDV1
+d4d37ad43977c9ad jbu10_ipe_vse_v2
+d4d87be5eb6d5f53 dsx10_eva_tf_dc4_mvds
+d52d1ac177462003 pdpc332_ofe_v2
+d573afdac7ced714 asf35_ope_v2
+d579ff6a2d344b2e linearization34_ife
+d58ac3f2d9a202fa chromatixStatsNNSaliency
+d5cadc56e2db435b flashWV1
+d617bbb43c2306d5 StatsDefaultConfig
+d61a80fc6a5d43a1 chromatixStatsNNPDNet
+d637a3c73fb097a4 anr15_ipe_v2
+d665dd5cc6a60c39 wb21_bps_v2
+d6691ad3c84bb745 gtm133_ope_v2
+d66bedb10cee632a StartUp
+d6a81771f01a7d8d gamma16_ife_lite_3_v2
+d6a82be0075b7eee aecMultiCamSync
+d6b1ab9592419d38 asf352_ipe_v2
+d6fc0abe9b68db4c awbrmulticamsync
+d77c6353b4fb93ba lsc35_tfe_v2
+d7c6488c8c1532b0 versions980_sw
+d7c752d3bc98abc3 EEbinDriver
+d7f4569293dc42e3 ica30_ipe_module2
+d83a71d031d3fd0e gtm13_ife
+d85166289b0e2171 ldc11_sw_v2
+d855a4d96184d907 colorlut20_ipe_v2
+d8656dc3a68b6945 tfblend25_ipe_v2
+d89f2b32567b9802 qpdpc10_ofe_v2
+d8afcf47a758ddba ltm21_ofe_v2
+d8d374e7eafa05a6 chromatixAFTuningSoftwareStatistics
+d8d502aa14071ecf actuatorDriver1
+d8e141e3b40998bc demuxblklevel14_ofe_v2
+d92ce39875369c87 cac232_ope_v2
+d94961e0dd785084 rgbhdr60_ofe_v2
+d961e2a3e0b23116 eis30_sw
+d98317e42492bc5c demux41_tfe_v2
+d99832114f88d845 tf25_ipe_v2
+d9c1db1c24e31c77 bpcabf41_bps_v2
+d9c5c110d3160397 SFGeneralWVV1
+d9ff6c2e21ef7c2e cvp20_ipe_mac_v2
+da1d71c8d556a8ea nradj10_sw
+da78c2234ac8b091 tf26_ipe_v2
+dab1b9160025f113 DSFV1
+dade746d19b13233 rgbcompand20_ipe
+daeb45733b85cc3f lsc35_tfe
+daee8526ee1c4727 lcac12_ofe_v2
+db0d67e6972d5d96 video11_sw
+db3c28da2ff17edd anr143_ofe_v2
+db848b015ebf656d ica41_eva_dpp_align_v2
+db859df1a3cb0191 tfblend26_ipe_v2
+db88b8275c60a663 aecxscenechangedetector
+db9d039f6abb3784 aecxdbstatscalculator
+dbd99fb41006c7b7 demuxblklevel142_ofe_v2
+dc85d1c02413b9fe upscale202_ipe_v2
+dc87237246d84788 ica20_ipe_module2_v2
+dc8d2e0cd0c7f61b eis17_sw
+dcafddb1acea6ab8 bgtm10_bps_v2
+dcd824889bbbc326 cv12_ipe_v2
+dcf2871b47f0f77e aligncontrol14_eva_v2
+dd0fd9cca5ae6f69 qsegnet12_sw_v2
+dd958f06b048f56b anr142_ope_v2
+dd98fdb09250813e mf11_sw
+dd9da5fc49fcc15c bdsfour10_tfe_ai_v2
+ddb9224740486139 tf20_ipe_v2
+de054cff8fa1946a demuxblklevel152_ofe_v2
+de0e976c313c4b0a lcac11_bps_v2
+de1eb3a745da47ca histCtrlV1
+de32d6c6b36cb1b1 shdr10_sw_v2
+de4a9986fa0e45ef aicontrol11_sw_v2
+de4fa73fb2e2df42 jbu102_ipe_vse_v2
+de59d275450809ed tf23_ipe_v2
+de6fae00cc481a51 custRefPtV1
+de960899f58c1c91 tmc10_sw
+deb8e893f3145c76 SAAGWV1
+df75a6e72e7a77bd qpdpdpcbpc10_tfe_v2
+dfc991f5f43db68f aidenoiser10_sw
+dfd4b171f94c5517 gamma15_ope
+e008cb752b4f96fe mrc102_sw_v2
+e074d45e88cdea1d pdpc30_ife_v2
+e0877bac132ce611 jbu103_ipe_vse_v2
+e093ee67ea165e2f lsc36_sfe_v2
+e0e3639b4caa2ddb rgbhdr513_ofe_v2
+e108011dac4bca93 uvg102_ofe_v2
+e1597d07d70293fd jbu10_ipe_blur
+e1a78340dcee18cc vse10_ipe
+e1d3deffdbeedd68 aecxflash
+e23f8a769dc49780 aecxflashsnapshot
+e29bea447c692dfb gra10_ipe
+e2cafc4164622b21 aonbls12_aon_v2
+e2f729c376738031 bgtm10_ife
+e337e7c16e820b0f aecxirisparam
+e35198c357af873d ltm202_ipe_v2
+e3ac792a20154bdc SALocalAdjV1
+e44740fedef3b32b aecxface
+e4815eaccd53c80c uvg10_bps
+e4a3b2dbcd1d6c61 bincorr10_ife
+e4ed3dce75a6fca5 gic31_ope
+e517e7c953026097 vrs10_sw_v2
+e5ce858c0e83c782 hdr10p102_sw_v2
+e5dbad77f42cdb27 bltm12_ope_v2
+e5ffcd1cfc5c796b qll20_sw_v2
+e608e365762bae6a uvg102_bps_v2
+e61f3d2ef91c11bf qll10_sw_v2
+e679b4b8a4e98b52 swmfnr30_sw
+e68e4baccb804806 cc13_ofe_ai_v2
+e6ff90337fb508ba ltm16_ipe
+e7442747ed53ef60 aecxdbconvconstraints
+e744f0cee807fa77 tmc20_sw_v2
+e79218e1b4b55cbc bltm10_bps_v2
+e799214a83cc6d51 aecxdbarbitrationtable
+e7ca0b9d1fb7a4ef gtmfd13_ife_v2
+e7e05810ad2d5ce8 tf222_ipe_v2
+e7f64a7b83b97217 hdr30_bps_v2
+e80c4d01d2b658a7 sce11_ope_v2
+e80e8ebc4faa7ddb bincorr10_bps_v2
+e81a3eca6d2d8a7a upscale20_ipe
+e8231fd0a6f38799 globalalign13_eva_v2
+e8a2ee35add5ba36 cs202_ipe_v2
+e8ad2588ad3460af ascgamma16_asc_v2
+e8be28258517fcbb gtm13_ope_v2
+e8dd1fbbe5e3a672 cac23_ope_v2
+e8f2705c30757ff4 cv122_ipe_v2
+e8f5a183609a1910 gtm13_ipe
+e9243453ea7622ff tintless23_sw_v2
+e945debaa63f692b hnr11_ipe_v2
+e94d62d7fb0897e1 aecGyro
+e958b805b5abba2b SFMLCZV1
+e9648de47ff73e7f AWBExtensionParam
+e96bf0fce62d0e11 dmmsgm11_eva_v2
+e9a63553d489af74 eis13_sw
+e9c117be565cc52f aecxcorestatsconfig
+e9c2c9e474506f23 ica32_ope
+e9f325d24826c51b xcfapdpc20_ofe_v2
+ea01beb2f99a3265 aecxdbsceneanalyzer
+ea1033f9a10bea80 lsc41_bps
+ea24d82bfe01b288 ica10_ipe_module1
+ea524421058c2044 nrm11_sw_l_v2
+ea99a830843d9e32 pdpc31_bps
+eaa52e88a37f01ff hnr12_ipe_v2
+eacc0d2c980e1c32 lscgolden40_ife_v2
+eb445496ec941620 aecSkipCtrl
+eb71df0ed5357297 sce112_ope_v2
+eb7f0f2d959a2594 demosaic38_ope
+eba3512241b80600 hdr10p10_sw
+ebbd13c6f1c245fe tmc14_sw
+ebffd5c5a0bfff94 aecxdbactivecalculators
+ec04a636c37f7283 jbu10_ipe_blur_v2
+ec355063f6fac7fe aecxdbconvsettle
+ec805a195ced1bac upscale20_ipe_v2
+eccb1356c876c098 ica50_ipe_module2_v2
+ed20a7a1dfb43265 t2tconfigdata
+ed4f377bf54c4aa5 gra102_ipe_v2
+edb225d562c69eb2 mf12_sw_v2
+edfd861af3c2027a tintless20_sw
+ee2e4008687fbe6e hdr22_bps
+ee3ff80ea5995171 aecxskipcontrol
+eeaa28b0d6db25df abf40_bps
+eed7055ed33a6c6f lscgolden502_ofe_v2
+ef07a345ce32b823 aidenoiser20_sw_v2
+ef2f4d5f469cee09 gtm12_ope
+ef497b982d726960 bpcbcc50_ife
+ef79f893e3407bb9 hme11_sw_v2
+ef8e976a9a2b7399 nrm10_sw_l_v2
+efec629fb843f4db pdpc15_ife_v2
+eff2b825160d5a83 shdr11_sw
+effedc460f7cd156 aecxhdrsensor
+f0134205a52f55cd aecxsync
+f09690cfb85a34e4 lsc34_bps
+f0bf982ec5217b09 eis16_sw
+f0fc70d2d9052ca2 anr143_ipe_v2
+f10f307ad7f57d6a tf21_ipe
+f1199779a61aceb7 lme10_eva_v2
+f148d0e9117d5959 dpp11_eva_v2
+f1510cfcd5595432 lscgolden36_sfe_v2
+f1720ff2ee5834db abf40_bps_v2
+f1966a58b2154034 compand20_sw
+f1aa4b9287b60c2c mf10_sw
+f1b0078a07e1eb08 gic31_ife
+f1ef709b0b157af6 sgm10_eva_dfs_v2
+f1f9f56187b82188 asf32_ope
+f22ea26c0b15495c dsx10_eva_tf_dc4_mvds_v2
+f2a4bebbe06a9183 tmc11_sw
+f2c5dad7b212f93d depth10_eva_v2
+f3302da12c45d024 tf22_ope_v2
+f3449aaded5f637c remosaic10_ofe_v2
+f36f974f51ac8fc5 ltm21_ipe_v2
+f38f358f46e5db5c HDRStatsMergerV1
+f4ba08c8f8d9211f tdl10_ipe_v2
+f51b986f74629be6 SFStatScrV1
+f5217bd07326b855 cc132_ofe_ai_v2
+f5ec31072ce44b67 aecxextension
+f6004461f75ab5d5 demosaic39_ofe_1_v2
+f6166a40582ccc1d dmm10_eva_v2
+f680d761e4e13eba nrm10_sw_l
+f6864e99accd08bc aicontrol10_sw_v2
+f6945da7dea8e6df abf21_tfe_v2
+f69542c5691f7b23 flashDriverData
+f6aa122393591b40 gra10_ipe_v2
+f6fe01d9e5affce2 shdr11_sw_v2
+f71534484e34e067 blur102_ipe_v2
+f7339568f474c32b lenr102_ipe_v2
+f73fd1c482cbd084 video10_sw
+f75af8fafd9949cb tdl13_ipe_v2
+f803bb002d3aa0d7 gme10_eva_temporal_v2
+f81a500eae830edd asf34_ipe_v2
+f82a99496452c8fe Face
+f843e651bbb46399 lcdFlashV1
+f8876378dc643ff4 bgStatsConfigV1
+f8ae7c586e6ea0b5 dme30_eva_temporal
+f8c1a2d8fcdcb421 aecxdbconvactivescd
+f92bf2c5fe85c2de ltm14_ipe_v2
+f9480b740c142a45 aecxdbconvdrc
+fa5070ed78250efe tmc142_sw_gtmfd_v2
+fac8bf1fad2c5d0d SnapshotControl
+face6daaa527476c bica20_ofe_module1_v2
+fb0c41f5809d948c tf10_ipe
+fb0eefb7a741162f lsc40_ife_v2
+fb18337318664c2c ppm10_sw_v2
+fb4b9f9c66546636 aecxdbarbitrationlut
+fb591afbebc3b2b4 hdr10p10_sw_v2
+fb5bcfbe8304a340 SAGenV2DataArray
+fb5e5c1356fd4e6d anr14_ope_v2
+fb64f720fa073117 video11_sw_v2
+fbd5b51a546285de cag10_sw_v2
+fbfe0a02e3ac729a demuxblklevel152_sfe_0_v2
+fc0cc0f0758bb109 wb20_ife_v2
+fc5477e51b003ce3 dme31_eva_temporal_v2
+fc8ac82020910ee3 aecxdbarbitrationrange
+fc9fbc775c7d9fc5 anr12_ope_v2
+fce0ab8df30f090a jbu103_ipe_blur_v2
+fcec4c348b65f69c rgbhdr50_ipe_v2
+fd0799d318d8c92c aecxmtrtablegen
+fd11095471db1797 VendorTagSections
+fd3550f2cff5dfac cc15_ipe_v2
+fd370e04fdd6103b abfbincorr45_tfe_v2
+fd55587d8cac2443 tf12_ope_v2
+fdd181a0e3acd690 lsc36_sfe_l
+fdd3e756f2100539 triglGAV1
+fdf7fbcfc944c5db anr15_ofe_v2
+fe24ec489edfca0c gic30_bps_v2
+fe56b8c6c8a29080 remosaic10_sfe
+fed7fe36f89678ef abfbincorr46_tfe_v2
+fefca652e4b8dde5 qll10_sw
+ff53bdf9fc943ed2 demosaic36_ife_v2
+ff7645395e01e2c6 anr10_ipe
+ff8d0aded230e94b AECParamExtension
+ff8da9ecdb062543 gic31_ope_v2
+ff95d10d884b8b42 ChromatixAFDTuningData
+ffb2c1f21f26d29b SensorHDRDefaultConfig
+"""
+
+NAMES = {}
+for _line in NAMES_TEXT.split("\n"):
+    if _line.strip():
+        _h, _n = _line.split()
+        NAMES[int(_h, 16)] = _n.split(",")[0]
+HASHES = {}
+for _line in NAMES_TEXT.split("\n"):
+    if _line.strip():
+        _h, _n = _line.split()
+        for _name in _n.split(","):
+            HASHES.setdefault(_name, int(_h, 16))
+
+if __name__ == "__main__":
+    sys.exit(main())
