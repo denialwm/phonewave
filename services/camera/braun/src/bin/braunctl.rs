@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use braun::camera;
 use braun::client::{self, Session};
 use braun::encode::{self, Codec, Encoder, Settings};
-use braun::proto::{Reply, Request};
+use braun::proto::{RECORDING, Recording, Reply, Request};
 
 const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
@@ -15,7 +15,9 @@ const USAGE: &str = "usage:
   braunctl preview ID FILE    one preview frame, as a PPM
   braunctl shot ID FILE       a photo, as a JPEG
   braunctl encoders           the video encoders found here
-  braunctl encode FILE [hevc] a test pattern, 1080p30 for 2 s, as a raw stream";
+  braunctl encode FILE [hevc] a test pattern, 1080p30 for 2 s, as a raw stream
+  braunctl record ID FILE [SECONDS] [hevc] [WIDTHxHEIGHT] [FPS fps] [MBIT mbit]
+                              video, as MP4 (10 s, H.264 1080p30 unless asked)";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -38,6 +40,7 @@ fn main() -> ExitCode {
         }
         ["encode", file] => encode_pattern(file, Codec::H264),
         ["encode", file, "hevc"] => encode_pattern(file, Codec::Hevc),
+        ["record", id, file, rest @ ..] => record(id, file, rest),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -328,4 +331,81 @@ fn encode_pattern(file: &str, codec: Codec) -> Result<(), String> {
         out.len()
     );
     Ok(())
+}
+
+/// Records `seconds` of camera `id` into `file`.
+fn record(id: &str, file: &str, options: &[&str]) -> Result<(), String> {
+    let mut seconds = 10.0f32;
+    let mut recording = Recording::default();
+    let mut words = options.iter();
+    while let Some(&word) = words.next() {
+        if word == "hevc" {
+            recording.hevc = true;
+        } else if let Some((width, height)) = word.split_once('x') {
+            recording.width = width.parse().map_err(|_| USAGE.to_string())?;
+            recording.height = height.parse().map_err(|_| USAGE.to_string())?;
+        } else if let Ok(number) = word.parse::<f32>() {
+            match words.as_slice().first() {
+                Some(&"fps") => {
+                    recording.fps = number as u32;
+                    words.next();
+                }
+                Some(&"mbit") => {
+                    recording.bitrate = (number * 1e6) as u32;
+                    words.next();
+                }
+                _ => seconds = number,
+            }
+        } else {
+            return Err(USAGE.to_string());
+        }
+    }
+    let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    settled(&mut session, id)?;
+    let video = std::fs::File::create(file).map_err(|error| format!("{file}: {error}"))?;
+    session
+        .send(&Request::Record(recording), &[video.as_fd()])
+        .map_err(|error| error.to_string())?;
+    drop(video);
+    let mut started = None;
+    let mut stopping = false;
+    loop {
+        if let Some(at) = started
+            && !stopping
+            && Instant::now().duration_since(at) >= Duration::from_secs_f32(seconds)
+        {
+            session
+                .send(&Request::StopRecording, &[])
+                .map_err(|error| error.to_string())?;
+            stopping = true;
+        }
+        match session.next(true).map_err(|error| error.to_string())? {
+            Some(Reply::Frame { slot, .. }) => session
+                .send(&Request::Release(slot), &[])
+                .map_err(|error| error.to_string())?,
+            Some(Reply::Recording {
+                width,
+                height,
+                fps,
+                encoder,
+            }) => {
+                eprintln!("braunctl: recording {width}x{height} at {fps} fps on {encoder}");
+                started = Some(Instant::now());
+            }
+            Some(Reply::Recorded {
+                frames,
+                dropped,
+                bytes,
+            }) => {
+                let elapsed = started.map_or(0.0, |at| at.elapsed().as_secs_f32());
+                eprintln!(
+                    "braunctl: {file}: {frames} frames, {dropped} dropped, {bytes} bytes, {elapsed:.2} s"
+                );
+                return Ok(());
+            }
+            Some(Reply::Failed(RECORDING, error)) => return Err(error),
+            Some(Reply::Failed(0, error)) => return Err(error),
+            Some(_) | None => {}
+        }
+    }
 }
