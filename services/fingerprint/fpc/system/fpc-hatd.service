@@ -9,8 +9,9 @@ Documentation=man:fpc-hatd(8)
 Requires=qsee-rpmbd.service
 After=qsee-rpmbd.service
 Before=fprintd.service
-ConditionPathExists=/dev/qsee_app
-ConditionPathExists=/dev/fpc_qsee
+# No path conditions: conditions evaluate before ExecStartPre loads the
+# command-channel module, and the daemon exits and restarts when a device
+# is not up yet.
 
 [Service]
 Type=simple
