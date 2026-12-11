@@ -1,0 +1,23 @@
+# Google Pixel 7 Pro.
+codename = "cheetah"
+model = "Google Pixel 7 Pro"
+chassis = "handset"
+soc = "gs201"
+dtb = "exynos/google/gs201-cheetah.dtb"
+
+[display]
+panel = "samsung,s6e3hc4"
+resolution = [1440, 3120]
+refresh_hz = [60, 120]
+
+[touch]
+# Synaptics S3908 TCM on SPI0.
+controller = "syna,s3908"
+
+[gpu]
+# Mali-G710 MC10, on panthor.
+compatible = "google,gs201-mali"
+
+[haptics]
+actuator = "Cirrus Logic CS40L26A LRA"
+input_name = "cs40l26_vibra"

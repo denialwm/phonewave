@@ -1,0 +1,11 @@
+# Allow DWC3 USB peripheral controller to runtime suspend when no cable is
+# attached, letting the PHY power down until a host connects.
+[Unit]
+Description=Let the USB controller suspend without a cable
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/devices/platform/soc@0/11210000.usb/power/control
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo auto > /sys/devices/platform/soc@0/11210000.usb/power/control'

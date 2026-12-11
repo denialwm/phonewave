@@ -302,6 +302,33 @@ static int mgmt_send(int fd, unsigned int opcode, unsigned int index,
 }
 
 /*
+ * A controller the device tree describes is built in. Its own address, where
+ * the bootloader passed one, is in its node: the handoff fills in
+ * local-bd-address, and a controller that has it needs nothing from here.
+ */
+static int bluetooth_needs_address(unsigned int index)
+{
+	char path[256], address[6];
+	size_t size, i;
+	FILE *file;
+
+	snprintf(path, sizeof(path),
+		 "/sys/class/bluetooth/hci%u/device/of_node/local-bd-address",
+		 index);
+	file = fopen(path, "r");
+	if (!file)
+		return 1;
+	size = fread(address, 1, sizeof(address), file);
+	fclose(file);
+	if (size != sizeof(address))
+		return 1;
+	for (i = 0; i < sizeof(address); i++)
+		if (address[i])
+			return 0;
+	return 1;
+}
+
+/*
  * The address for the controllers, least significant byte first as they take
  * it. Derived when one is first found missing its own, so a device whose
  * controllers all have one never needs the serial.
@@ -362,6 +389,8 @@ static int mgmt_handle(int fd, const uint8_t *packet, size_t length)
 		return 0;
 	case MGMT_OP_READ_CONFIG_INFO:
 		if (size < 10 || !(le32(data + 6) & MGMT_OPTION_PUBLIC_ADDRESS))
+			return 0;
+		if (!bluetooth_needs_address(index))
 			return 0;
 		/* Without the serial this controller stays unconfigured. */
 		if (controller_address(bdaddr))

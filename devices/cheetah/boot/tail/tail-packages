@@ -1,0 +1,4 @@
+# Trusty's storage proxy and Keymaster setup, required by Tensor devices
+# and installed at first boot by phonewave-system.
+trusty-storage
+trusty-keymaster
