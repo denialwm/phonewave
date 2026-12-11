@@ -1,6 +1,5 @@
 {
   "output": "DSI-1",
   "switch": "/sys/module/panel_raydium_rm692h5/parameters/ambient",
-  "brightness": 400,
-  "refresh": 60
+  "brightness": 400
 }
