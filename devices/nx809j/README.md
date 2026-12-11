@@ -230,6 +230,12 @@ the panel stays in idle mode, and clears it on wake, which leaves idle
 mode at the backlight's level. The image lets the video group write it.
 Kernels from devices166.
 
+Idle mode scans at 60 Hz (the driver drops the panel to its 60 Hz timing
+before entering it). With the host's mode at 144 Hz meanwhile, the
+always-on picture flickered faintly and every new picture tore across a
+few lines, so the profile also names `refresh` (60): Denial switches
+DSI-1 to 60 Hz, without a modeset, from the blank until the wake.
+
 ## Modem
 
 dmail (services/modem/dmail) owns it, as on every phone: its `modem-setup`
