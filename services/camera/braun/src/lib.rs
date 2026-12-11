@@ -22,9 +22,13 @@ pub mod isp;
 #[cfg(feature = "service")]
 pub mod media;
 #[cfg(feature = "service")]
+pub mod mp4;
+#[cfg(feature = "service")]
 pub mod photo;
 #[cfg(feature = "service")]
 pub mod profile;
+#[cfg(feature = "service")]
+pub mod record;
 #[cfg(feature = "service")]
 pub mod session;
 #[cfg(feature = "service")]

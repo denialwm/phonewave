@@ -704,6 +704,131 @@ pub fn preview(
     )
 }
 
+/// A video frame: the middle `width` x `height` cells of the raw frame,
+/// one cell a pixel, in the preview's colour, as NV12 (BT.709, limited
+/// range) into `y` and `uv`, `stride` bytes a row. `width` and `height`
+/// are even. Unturned and unmirrored: the file says how to show it.
+#[allow(clippy::too_many_arguments)]
+pub fn video(
+    data: &[u8],
+    stride: usize,
+    camera: &Camera,
+    rendering: &Rendering,
+    digital: f32,
+    tone: &Tone,
+    (width, height): (usize, usize),
+    y: &mut [u8],
+    uv: &mut [u8],
+    out_stride: usize,
+) {
+    let cells_x = camera.width as usize / 2;
+    let cells_y = camera.height as usize / 2;
+    let (first_x, first_y) = ((cells_x - width) / 2, (cells_y - height) / 2);
+    let cell = camera.bayer.cell();
+    let black = camera.black;
+    let scale = 1.0 / (1023.0 - black);
+    let knee = camera.clip - CLIP_RAMP;
+    let knee_u16 = knee as u16;
+    let [wr, wg, wb] = rendering.wb;
+    let m = rendering.ccm;
+    let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+    let has_shading = !camera.colour.shading.is_empty();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, 4);
+    // Bands of whole chroma rows.
+    let band = (height / 2).div_ceil(workers) * 2;
+    std::thread::scope(|scope| {
+        for (number, (y_band, uv_band)) in y
+            .chunks_mut(band * out_stride)
+            .zip(uv.chunks_mut(band / 2 * out_stride))
+            .enumerate()
+        {
+            scope.spawn(move || {
+                let mut shader = has_shading.then(|| Shader::new(cells_x));
+                let mut rgb = vec![[0u8; 3]; width * 2];
+                let top_row = number * band;
+                let rows = band.min(height.saturating_sub(top_row));
+                for pair in (0..rows).step_by(2) {
+                    for line in 0..2 {
+                        let cell_y = first_y + top_row + pair + line;
+                        if let Some(shader) = &mut shader {
+                            shader.row(&rendering.shading, cell_y, cells_y);
+                        }
+                        let top = cell_y * 2;
+                        let raw_rows = [
+                            &data[top * stride..][..stride],
+                            &data[(top + 1) * stride..][..stride],
+                        ];
+                        for x in 0..width {
+                            let cell_x = first_x + x;
+                            let left = cell_x * 2;
+                            let sample = |(dx, dy): (usize, usize)| -> u16 {
+                                let row = raw_rows[dy];
+                                if is_mtk {
+                                    let off = (left + dx) * 2;
+                                    (u16::from_le_bytes([row[off], row[off + 1]]) >> 4).min(1023)
+                                } else {
+                                    let px = left + dx;
+                                    let group = (px >> 2) * 5;
+                                    let sub = px & 3;
+                                    ((row[group + sub] as u16) << 2)
+                                        | ((row[group + 4] >> (sub * 2)) & 3) as u16
+                                }
+                            };
+                            let raw = cell.map(sample);
+                            let [sr, sg, sb] = shader.as_ref().map_or([1.0; 3], |s| s.at(cell_x));
+                            let r = (raw[0] as f32 - black).max(0.0) * scale * sr;
+                            let g = ((raw[1] + raw[2]) as f32 * 0.5 - black).max(0.0) * scale * sg;
+                            let b = (raw[3] as f32 - black).max(0.0) * scale * sb;
+                            let mut light = [
+                                lift(r * wr, digital),
+                                lift(g * wg, digital),
+                                lift(b * wb, digital),
+                            ];
+                            let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
+                            if brightest > knee_u16 {
+                                let clipping = ((brightest as f32 - knee) / CLIP_RAMP).min(1.0);
+                                let clipped = [
+                                    raw[0] >= knee_u16,
+                                    raw[1] >= knee_u16 || raw[2] >= knee_u16,
+                                    raw[3] >= knee_u16,
+                                ];
+                                light = clipped_light(light, clipped, clipping);
+                            }
+                            let [r, g, b] = light;
+                            rgb[line * width + x] = tone.display([
+                                m[0] * r + m[1] * g + m[2] * b,
+                                m[3] * r + m[4] * g + m[5] * b,
+                                m[6] * r + m[7] * g + m[8] * b,
+                            ]);
+                        }
+                    }
+                    for line in 0..2 {
+                        let out = &mut y_band[(pair + line) * out_stride..][..width];
+                        for (luma, &[r, g, b]) in out.iter_mut().zip(&rgb[line * width..]) {
+                            let (r, g, b) = (r as i32, g as i32, b as i32);
+                            *luma = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8;
+                        }
+                    }
+                    let out = &mut uv_band[pair / 2 * out_stride..][..width];
+                    for x in (0..width).step_by(2) {
+                        let mut sum = [0i32; 3];
+                        for at in [x, x + 1, width + x, width + x + 1] {
+                            for channel in 0..3 {
+                                sum[channel] += rgb[at][channel] as i32;
+                            }
+                        }
+                        let [r, g, b] = sum.map(|value| value / 4);
+                        out[x] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128) as u8;
+                        out[x + 1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8;
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Builds `Stats` from gathered highlight histogram, zone colour sums/counts,
 /// and total linear luminance over `cells` sampled Bayer cells.
 pub fn stats_from_raw(

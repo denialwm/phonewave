@@ -17,7 +17,8 @@ use crate::device::Device;
 use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
-use crate::proto::{self, Reply, Request, Shared};
+use crate::proto::{self, RECORDING, Reply, Request, Shared};
+use crate::record::Recorder;
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
@@ -43,6 +44,9 @@ static WANTED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// The cameras last found.
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
+/// Where recording times count from.
+static EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
 
@@ -222,7 +226,14 @@ impl Session {
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
                 ),
-                Request::Close | Request::Focus(..) | Request::Release(_) => {}
+                Request::Record(_) => tell(
+                    &self.socket,
+                    &Reply::Failed(RECORDING, "no camera is open".into()),
+                ),
+                Request::Close
+                | Request::Focus(..)
+                | Request::Release(_)
+                | Request::StopRecording => {}
             }
         }
     }
@@ -285,8 +296,12 @@ impl Session {
         let tone = Tone::new();
         let mut since_exposure = 0;
         let mut sequence = 0u64;
+        let mut recorder: Option<Recorder> = None;
+        let socket = self.socket.clone();
+        let finish = |recorder: &mut Option<Recorder>| finish(&socket, recorder);
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
+                finish(&mut recorder);
                 tell(
                     &self.socket,
                     &Reply::Failed(0, "another app took the camera".into()),
@@ -300,9 +315,54 @@ impl Session {
                     Err(()) => return Ok(Stop::Gone),
                 };
                 match request {
-                    Request::Open(next) if next != id => return Ok(Stop::Open(next)),
+                    Request::Open(next) if next != id => {
+                        finish(&mut recorder);
+                        return Ok(Stop::Open(next));
+                    }
                     Request::Open(_) => {}
-                    Request::Close => return Ok(Stop::Close),
+                    Request::Close => {
+                        finish(&mut recorder);
+                        return Ok(Stop::Close);
+                    }
+                    Request::Record(recording) => {
+                        finish(&mut recorder);
+                        let Some(file) = fds.into_iter().next().map(File::from) else {
+                            tell(
+                                &self.socket,
+                                &Reply::Failed(RECORDING, "no file for the video".into()),
+                            );
+                            continue;
+                        };
+                        match Recorder::start(&camera, &recording, file) {
+                            Ok(started) => {
+                                let (width, height) = started.size();
+                                eprintln!(
+                                    "braun: {}: recording {width}x{height} at {} fps on {}",
+                                    camera.id,
+                                    started.fps,
+                                    started.encoder_name()
+                                );
+                                for note in started.notes() {
+                                    eprintln!("braun: {}: encoder: {note}", camera.id);
+                                }
+                                tell(
+                                    &self.socket,
+                                    &Reply::Recording {
+                                        width,
+                                        height,
+                                        fps: started.fps,
+                                        encoder: started.encoder_name(),
+                                    },
+                                );
+                                recorder = Some(started);
+                            }
+                            Err(error) => tell(
+                                &self.socket,
+                                &Reply::Failed(RECORDING, format!("recording: {error}")),
+                            ),
+                        }
+                    }
+                    Request::StopRecording => finish(&mut recorder),
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
@@ -314,6 +374,10 @@ impl Session {
                             *held = false;
                         }
                     }
+                    Request::Shoot(shot, _) if recorder.is_some() => tell(
+                        &self.socket,
+                        &Reply::Failed(shot, "no photos while recording".into()),
+                    ),
                     Request::Shoot(shot, size) => {
                         self.shoot(shot, size, fds, &mut device, exposure, &rendering)
                             .map_err(failed)?;
@@ -327,6 +391,26 @@ impl Session {
             }
 
             let frame = device.latest_frame().map_err(failed)?;
+            if let Some(active) = &mut recorder {
+                let now = std::time::Instant::now();
+                let pts_us = now.duration_since(*EPOCH).as_micros() as i64;
+                if let Err(error) = active.frame(
+                    frame.data,
+                    frame.stride,
+                    &camera,
+                    &rendering,
+                    exposure.digital,
+                    &tone,
+                    pts_us,
+                ) {
+                    eprintln!("braun: {}: recording: {error}", camera.id);
+                    recorder = None;
+                    tell(
+                        &self.socket,
+                        &Reply::Failed(RECORDING, format!("recording: {error}")),
+                    );
+                }
+            }
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
@@ -455,6 +539,23 @@ impl Session {
             tell(&socket, &reply);
         });
         Ok(())
+    }
+}
+
+/// Ends the recording, if one is going, and says how it went.
+fn finish(socket: &OwnedFd, recorder: &mut Option<Recorder>) {
+    if let Some(recorder) = recorder.take() {
+        tell(
+            socket,
+            &match recorder.stop() {
+                Ok(summary) => Reply::Recorded {
+                    frames: summary.frames,
+                    dropped: summary.dropped,
+                    bytes: summary.bytes,
+                },
+                Err(error) => Reply::Failed(RECORDING, format!("recording: {error}")),
+            },
+        );
     }
 }
 
