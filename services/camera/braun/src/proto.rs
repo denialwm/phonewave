@@ -26,7 +26,26 @@ pub enum Request {
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
+    /// Record video from the open camera into the descriptor beside this,
+    /// as fragmented MP4.
+    Record(Recording),
+    /// Stop the recording; `Recorded` follows once the file is whole.
+    StopRecording,
 }
+
+/// What to record. A zero says "braun's choice".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Recording {
+    pub hevc: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Bits per second.
+    pub bitrate: u32,
+}
+
+/// The `Failed` shot of a recording that failed.
+pub const RECORDING: u32 = u32::MAX;
 
 /// What braun says.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,8 +71,23 @@ pub enum Reply {
     Captured(u32),
     /// Photo `shot` is written.
     Saved(u32),
-    /// Photo `shot` failed, or, for 0, the camera did: it is closed.
+    /// Photo `shot` failed, or, for 0, the camera did: it is closed; for
+    /// `RECORDING`, the recording did.
     Failed(u32, String),
+    /// The recording started: `width` x `height` at `fps`, by `encoder`.
+    Recording {
+        width: u32,
+        height: u32,
+        fps: u32,
+        encoder: String,
+    },
+    /// The recording is written: `frames` frames, `dropped` frames lost on
+    /// the way, `bytes` long.
+    Recorded {
+        frames: u64,
+        dropped: u64,
+        bytes: u64,
+    },
 }
 
 /// The most descriptors beside one message.
@@ -112,6 +146,19 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
+            Request::Record(recording) => {
+                out.push(7);
+                out.push(recording.hevc as u8);
+                for value in [
+                    recording.width,
+                    recording.height,
+                    recording.fps,
+                    recording.bitrate,
+                ] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            Request::StopRecording => out.push(8),
         }
         out
     }
@@ -133,6 +180,14 @@ impl Request {
                 )
             }
             6 => Request::Release(reader.u32()?),
+            7 => Request::Record(Recording {
+                hevc: reader.take::<1>()?[0] != 0,
+                width: reader.u32()?,
+                height: reader.u32()?,
+                fps: reader.u32()?,
+                bitrate: reader.u32()?,
+            }),
+            8 => Request::StopRecording,
             _ => return None,
         })
     }
@@ -186,6 +241,32 @@ impl Reply {
                 }
                 out.extend_from_slice(&text.as_bytes()[..end]);
             }
+            Reply::Recording {
+                width,
+                height,
+                fps,
+                encoder,
+            } => {
+                out.push(6);
+                for value in [width, height, fps] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                let mut end = encoder.len().min(MAX_MESSAGE - 16);
+                while !encoder.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.extend_from_slice(&encoder.as_bytes()[..end]);
+            }
+            Reply::Recorded {
+                frames,
+                dropped,
+                bytes,
+            } => {
+                out.push(7);
+                for value in [frames, dropped, bytes] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
         }
         out
     }
@@ -210,6 +291,17 @@ impl Reply {
             3 => Reply::Captured(reader.u32()?),
             4 => Reply::Saved(reader.u32()?),
             5 => Reply::Failed(reader.u32()?, reader.rest()),
+            6 => Reply::Recording {
+                width: reader.u32()?,
+                height: reader.u32()?,
+                fps: reader.u32()?,
+                encoder: reader.rest(),
+            },
+            7 => Reply::Recorded {
+                frames: reader.u64()?,
+                dropped: reader.u64()?,
+                bytes: reader.u64()?,
+            },
             _ => return None,
         })
     }
@@ -442,7 +534,7 @@ impl Drop for Shared {
 mod tests {
     use std::os::fd::AsFd;
 
-    use super::{Reply, Request, Shared, pair, recv, send};
+    use super::{Recording, Reply, Request, Shared, pair, recv, send};
 
     #[test]
     fn messages_round_trip() {
@@ -454,6 +546,14 @@ mod tests {
             Request::Shoot(7, None),
             Request::Shoot(8, Some((1440, 1080))),
             Request::Release(2),
+            Request::Record(Recording {
+                hevc: true,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bitrate: 17_000_000,
+            }),
+            Request::StopRecording,
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -474,6 +574,17 @@ mod tests {
             Reply::Captured(3),
             Reply::Saved(3),
             Reply::Failed(0, "OV50E40: no frame from the sensor".into()),
+            Reply::Recording {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                encoder: "Iris Encoder (/dev/video16)".into(),
+            },
+            Reply::Recorded {
+                frames: 300,
+                dropped: 1,
+                bytes: 1 << 33,
+            },
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }
