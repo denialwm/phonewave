@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::camera::{self, Camera, Lens};
 use crate::device::Device;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GpuSession};
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, RECORDING, Reply, Request, Shared};
-use crate::record::Recorder;
+use crate::record::{self, Recorder};
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
@@ -44,7 +44,7 @@ static WANTED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// The cameras last found.
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
-/// Where recording times count from.
+/// Where recording times count from when the driver gives none.
 static EPOCH: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 /// Shared Vulkan compute context, initialized once on first camera open.
@@ -245,28 +245,12 @@ impl Session {
         let _hardware = HARDWARE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let camera = find(id).ok_or_else(|| format!("no camera {id}"))?;
-        let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
-        let gpu = gpu();
-        let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
-        let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
-        let mut gpu_session = gpu.as_ref().and_then(|gpu| {
-            match gpu.open_session(
-                &camera,
-                device.stride(),
-                &device.dmabufs(),
-                device.max_frame_bytes(),
-            ) {
-                Ok(session) => Some(session),
-                Err(error) => {
-                    eprintln!(
-                        "braun: {}: GPU session failed ({error}); using CPU",
-                        camera.id
-                    );
-                    None
-                }
-            }
-        });
+        let found = find(id).ok_or_else(|| format!("no camera {id}"))?;
+        let name = found.name.clone();
+        let failed = |error: std::io::Error| format!("{name}: {error}");
+        let (mut device, mut gpu_session) =
+            open_stream(&found, found.photo_mode(), None).map_err(failed)?;
+        let mut camera = device.camera.clone();
         let mut exposure = Exposure::of(20_000.0, &camera);
         device
             .expose(exposure.lines, exposure.gain)
@@ -333,6 +317,23 @@ impl Session {
                             );
                             continue;
                         };
+                        // Video streams in the sensor's 16:9 mode when it has
+                        // one, at the recording's rate.
+                        let (width, height) = record::wanted(&recording);
+                        let fps = record::fps(&recording);
+                        let mode = found.video_mode(width, height);
+                        let total = exposure.total(&camera);
+                        drop(gpu_session.take());
+                        drop(device);
+                        (device, gpu_session) =
+                            open_stream(&found, mode, Some(fps)).map_err(failed)?;
+                        camera = device.camera.clone();
+                        exposure = Exposure::of(total, &camera);
+                        device
+                            .expose(exposure.lines, exposure.gain)
+                            .map_err(failed)?;
+                        device.focus(focus).map_err(failed)?;
+                        since_exposure = 0;
                         match Recorder::start(&camera, &recording, file) {
                             Ok(started) => {
                                 let (width, height) = started.size();
@@ -362,7 +363,23 @@ impl Session {
                             ),
                         }
                     }
-                    Request::StopRecording => finish(&mut recorder),
+                    Request::StopRecording if recorder.is_some() => {
+                        finish(&mut recorder);
+                        // Back to the photo mode.
+                        let total = exposure.total(&camera);
+                        drop(gpu_session.take());
+                        drop(device);
+                        (device, gpu_session) =
+                            open_stream(&found, found.photo_mode(), None).map_err(failed)?;
+                        camera = device.camera.clone();
+                        exposure = Exposure::of(total, &camera);
+                        device
+                            .expose(exposure.lines, exposure.gain)
+                            .map_err(failed)?;
+                        device.focus(focus).map_err(failed)?;
+                        since_exposure = 0;
+                    }
+                    Request::StopRecording => {}
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
@@ -390,10 +407,20 @@ impl Session {
                 }
             }
 
-            let frame = device.latest_frame().map_err(failed)?;
+            // A recording takes every frame, in order; the preview alone
+            // skips to the newest.
+            let frame = if recorder.is_some() {
+                device.next_frame()
+            } else {
+                device.latest_frame()
+            }
+            .map_err(failed)?;
             if let Some(active) = &mut recorder {
-                let now = std::time::Instant::now();
-                let pts_us = now.duration_since(*EPOCH).as_micros() as i64;
+                let time_us = if frame.time_us > 0 {
+                    frame.time_us
+                } else {
+                    EPOCH.elapsed().as_micros() as i64
+                };
                 if let Err(error) = active.frame(
                     frame.data,
                     frame.stride,
@@ -401,7 +428,8 @@ impl Session {
                     &rendering,
                     exposure.digital,
                     &tone,
-                    pts_us,
+                    time_us,
+                    frame.sequence,
                 ) {
                     eprintln!("braun: {}: recording: {error}", camera.id);
                     recorder = None;
@@ -540,6 +568,36 @@ impl Session {
         });
         Ok(())
     }
+}
+
+/// Opens `camera` streaming in `mode`, at `fps` if asked, with the GPU
+/// preview on its buffers when there is a GPU.
+fn open_stream(
+    camera: &Camera,
+    mode: (u32, u32),
+    fps: Option<u32>,
+) -> std::io::Result<(Device, Option<GpuSession>)> {
+    let gpu = gpu();
+    let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
+    let device = Device::open(camera, mode, fps, gpu_dmabuf)?;
+    let session = gpu.as_ref().and_then(|gpu| {
+        match gpu.open_session(
+            &device.camera,
+            device.stride(),
+            &device.dmabufs(),
+            device.max_frame_bytes(),
+        ) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!(
+                    "braun: {}: GPU session failed ({error}); using CPU",
+                    camera.id
+                );
+                None
+            }
+        }
+    });
+    Ok((device, session))
 }
 
 /// Ends the recording, if one is going, and says how it went.
