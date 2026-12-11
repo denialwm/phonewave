@@ -41,6 +41,8 @@ pub enum Command {
     SetData(bool, Reply),
     /// End the data session and start a new one.
     Reconnect(Reply),
+    /// Radio off (airplane mode) or on.
+    SetRadioPower(bool, Reply),
     /// Radio off and on.
     RestartRadio(Reply),
     /// Start the modem over, from its setup.
@@ -87,6 +89,8 @@ pub struct ModemProps {
     pub attached: bool,
     /// VoLTE: off, registering, registered.
     pub ims: String,
+    /// Whether the cellular radio is powered on; false in airplane mode.
+    pub radio_powered: bool,
     /// What the network last refused and when; empty and 0 for nothing.
     pub last_reject: (String, i64),
 }
@@ -105,6 +109,7 @@ impl ModemProps {
             number: String::new(),
             attached: false,
             ims: "off".into(),
+            radio_powered: true,
             last_reject: (String::new(), 0),
         }
     }
@@ -175,6 +180,12 @@ impl Modem {
         self.props.ims.clone()
     }
 
+    /// Whether the cellular radio is powered on; false in airplane mode.
+    #[zbus(property)]
+    fn radio_powered(&self) -> bool {
+        self.props.radio_powered
+    }
+
     /// The last registration the network refused, in words, and when (Unix
     /// time); empty and 0 while there was none. Kept when the modem starts
     /// over.
@@ -201,6 +212,12 @@ impl Modem {
             )));
         }
         ask(&self.commands, |reply| Command::SetSimSlot(slot, reply)).await
+    }
+
+    /// Turns the cellular radio off (airplane mode) or back on. Saved across
+    /// restarts.
+    async fn set_radio_power(&self, powered: bool) -> Result<(), Error> {
+        ask(&self.commands, |reply| Command::SetRadioPower(powered, reply)).await
     }
 
     /// Turns the radio off and on, which ends calls and data for a few
@@ -990,7 +1007,11 @@ impl Bus {
         store: Arc<Mutex<Store>>,
         settings: Settings,
     ) -> zbus::Result<Self> {
-        let modem = ModemProps::starting(settings.sim_slot);
+        let mut modem = ModemProps::starting(settings.sim_slot);
+        modem.radio_powered = settings.radio_enabled;
+        if !settings.radio_enabled {
+            modem.state = "off".into();
+        }
         let data = DataProps {
             enabled: settings.data_enabled,
             state: if settings.data_enabled {
@@ -1214,6 +1235,12 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.attached != p.attached {
                 m.attached_changed(e).await?;
+            }
+            if old.ims != p.ims {
+                m.ims_changed(e).await?;
+            }
+            if old.radio_powered != p.radio_powered {
+                m.radio_powered_changed(e).await?;
             }
             if old.last_reject != p.last_reject {
                 m.last_reject_changed(e).await?;

@@ -250,6 +250,7 @@ pub fn apn_override(path: &Path) -> Result<Option<String>, String> {
 }
 
 pub const DATA_ENABLED: &str = "data-enabled";
+pub const RADIO_ENABLED: &str = "radio-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
 pub const SIM_SLOT: &str = "sim-slot";
 pub const WIFI_LOCATION: &str = "wifi-location";
@@ -262,6 +263,8 @@ pub const SIM_SLOTS: std::ops::RangeInclusive<u8> = 1..=2;
 pub struct Settings {
     /// Mobile data: on by default, as on any phone.
     pub data_enabled: bool,
+    /// Cellular radio: on by default; off in airplane mode.
+    pub radio_enabled: bool,
     /// Off by default: every report is an SMS from the network.
     pub delivery_reports: bool,
     /// The slot whose SIM carries SMS and data.
@@ -280,6 +283,7 @@ impl Settings {
         };
         Self {
             data_enabled: read(DATA_ENABLED) != Some(0),
+            radio_enabled: read(RADIO_ENABLED) != Some(0),
             delivery_reports: read(DELIVERY_REPORTS) == Some(1),
             sim_slot: read(SIM_SLOT)
                 .filter(|s| SIM_SLOTS.contains(s))
@@ -371,12 +375,14 @@ ims_apn = "VZWIMS"
         fs::create_dir_all(&dir).unwrap();
         let defaults = Settings {
             data_enabled: true,
+            radio_enabled: true,
             delivery_reports: false,
             sim_slot: 1,
             wifi_location: false,
         };
         assert_eq!(Settings::load(&dir), defaults);
         save(&dir, DATA_ENABLED, 0).unwrap();
+        save(&dir, RADIO_ENABLED, 0).unwrap();
         save(&dir, DELIVERY_REPORTS, 1).unwrap();
         save(&dir, SIM_SLOT, 2).unwrap();
         save(&dir, WIFI_LOCATION, 1).unwrap();
@@ -384,11 +390,12 @@ ims_apn = "VZWIMS"
         assert_eq!(
             (
                 saved.data_enabled,
+                saved.radio_enabled,
                 saved.delivery_reports,
                 saved.sim_slot,
                 saved.wifi_location
             ),
-            (false, true, 2, true)
+            (false, false, true, 2, true)
         );
         save(&dir, SIM_SLOT, 9).unwrap();
         assert_eq!(Settings::load(&dir).sim_slot, 1);

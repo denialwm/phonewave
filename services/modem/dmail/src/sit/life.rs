@@ -593,6 +593,20 @@ impl Life {
                 break;
             }
         }
+        if !d.settings.radio_enabled {
+            self.phase = Phase::Up;
+            props.radio_powered = false;
+            props.state = "off".into();
+            props.technology = "none".into();
+            props.signal = 0;
+            props.operator.clear();
+            props.roaming = false;
+            props.attached = false;
+            self.attached = false;
+            d.publish_modem(props);
+            d.publish_data("off");
+            return Ok(());
+        }
         self.port
             .request(id::SET_RADIO_POWER, &msg::radio_power(true), ASK * 2)
             .await
@@ -627,6 +641,19 @@ impl Life {
         props: &mut ModemProps,
         signal: bool,
     ) -> Result<()> {
+        props.radio_powered = d.settings.radio_enabled;
+        if !d.settings.radio_enabled {
+            props.state = "off".into();
+            props.technology = "none".into();
+            props.signal = 0;
+            props.operator.clear();
+            props.roaming = false;
+            props.attached = false;
+            self.attached = false;
+            d.publish_modem(props);
+            d.publish_data("off");
+            return Ok(());
+        }
         let state = |ps: bool| {
             let port = &self.port;
             async move {
@@ -1333,7 +1360,50 @@ impl Life {
                 self.data.retry = data::FIRST_RETRY;
                 self.check_data(d).await?;
             }
+            Command::SetRadioPower(powered, reply) => {
+                d.settings.radio_enabled = powered;
+                d.save(config::RADIO_ENABLED, powered.into());
+                props.radio_powered = powered;
+                if !powered {
+                    log("turning cellular radio off");
+                    self.data.stop(&self.port).await?;
+                    self.ims.stopped();
+                    self.publish_ims(d, props);
+                    self.step(
+                        "radio off",
+                        id::SET_RADIO_POWER,
+                        &msg::radio_power(false),
+                        ASK * 2,
+                    )
+                    .await?;
+                    props.state = "off".into();
+                    props.technology = "none".into();
+                    props.signal = 0;
+                    props.operator.clear();
+                    props.roaming = false;
+                    props.attached = false;
+                    self.attached = false;
+                    d.publish_modem(props);
+                    d.publish_data("off");
+                    let _ = reply.try_send(Ok(()));
+                } else if self.phase == Phase::Up {
+                    log("turning cellular radio on");
+                    let up = self.radio_up(d, props).await;
+                    let _ = reply.try_send(match &up {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(Error::Failed(e.to_string())),
+                    });
+                    up?;
+                } else {
+                    d.publish_modem(props);
+                    let _ = reply.try_send(Ok(()));
+                }
+            }
             Command::RestartRadio(reply) => {
+                if !d.settings.radio_enabled {
+                    let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
+                    return Ok(());
+                }
                 if self.phase != Phase::Up {
                     let _ = reply.try_send(Err(Error::NotReady("the radio is not up yet".into())));
                     return Ok(());

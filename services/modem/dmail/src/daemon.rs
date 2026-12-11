@@ -212,6 +212,17 @@ impl Daemon<'_> {
                     let _ = reply.try_send(Ok(()));
                     self.publish_data(if enabled { "failed" } else { "off" });
                 }
+                Command::SetRadioPower(powered, reply) => {
+                    self.settings.radio_enabled = powered;
+                    self.save(config::RADIO_ENABLED, powered.into());
+                    let _ = reply.try_send(Ok(()));
+                    let props = ModemProps {
+                        state: if powered { "failed" } else { "off" }.into(),
+                        radio_powered: powered,
+                        ..ModemProps::starting(self.settings.sim_slot)
+                    };
+                    self.publish_modem(&props);
+                }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
                     log("starting the modem over, as asked");
@@ -311,6 +322,13 @@ impl Daemon<'_> {
     async fn life_qmi(&mut self) -> Result<End, String> {
         let mut props = ModemProps {
             last_reject: self.bus.last_reject(),
+            radio_powered: self.settings.radio_enabled,
+            state: if self.settings.radio_enabled {
+                "starting"
+            } else {
+                "off"
+            }
+            .into(),
             ..ModemProps::starting(self.settings.sim_slot)
         };
         self.publish_modem(&props);
@@ -338,8 +356,9 @@ impl Daemon<'_> {
             let _ = rx.recv().await;
             Ok(false)
         };
+        let radio_enabled = self.settings.radio_enabled;
         let up = async {
-            when_ready(|| configure(&m))
+            when_ready(|| configure(&m, radio_enabled))
                 .await
                 .map(|()| true)
                 .map_err(|(step, e)| format!("{step}: {e}"))
@@ -512,16 +531,20 @@ where
     }
 }
 
-/// Puts the modem online and asks for the indications dmail follows. Every
-/// step is safe to repeat. Errors carry the step.
-async fn configure(m: &Modem) -> Result<(), (&'static str, qmi::Error)> {
+/// Puts the modem online (or low power when radio is disabled) and asks for
+/// the indications dmail follows. Every step is safe to repeat.
+async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
-    if mode != modem::ONLINE {
+    if radio_enabled && mode != modem::ONLINE {
         modem::set_online(&m.dms)
             .await
             .map_err(|e| ("going online", e))?;
+    } else if !radio_enabled && mode == modem::ONLINE {
+        modem::set_low_power(&m.dms)
+            .await
+            .map_err(|e| ("going low power", e))?;
     }
     // Until IMS registers: see DESIGN.md, Boot, step 4.
     network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
@@ -1039,6 +1062,18 @@ impl Life {
     /// Reads registration, and the signal when the radio changed; publishes
     /// Modem1.
     async fn refresh_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
+        props.radio_powered = d.settings.radio_enabled;
+        if !d.settings.radio_enabled {
+            props.state = "off".into();
+            props.technology = "none".into();
+            props.signal = 0;
+            props.operator.clear();
+            props.roaming = false;
+            props.attached = false;
+            self.attached = false;
+            d.publish_modem(props);
+            return;
+        }
         match network::serving(&self.m.nas).await {
             Ok(s) => {
                 let technology = match network::shown_technology(&self.m.nas, &s).await {
@@ -1121,6 +1156,9 @@ impl Life {
                 }
             }
             network::SIGNAL_INFO_IND => {
+                if !d.settings.radio_enabled {
+                    return;
+                }
                 if let Some(signal) = network::parse_signal(&msg).filter(|&s| s != props.signal) {
                     props.signal = signal;
                     d.publish_modem(props);
@@ -1228,7 +1266,7 @@ impl Life {
 
     /// Brings the session up if it is wanted and possible.
     async fn connect(&mut self, d: &Daemon<'_>) {
-        if !d.settings.data_enabled {
+        if !d.settings.data_enabled || !d.settings.radio_enabled {
             d.publish_data("off");
             return;
         }
@@ -1488,7 +1526,20 @@ impl Life {
                 self.retry = FIRST_RETRY;
                 self.connect(d).await;
             }
+            Command::SetRadioPower(powered, reply) => {
+                let done = self.set_radio_power(d, props, powered).await;
+                let changed_on = powered && done.is_ok();
+                let _ = reply.try_send(done);
+                if changed_on {
+                    self.refresh_network(d, props).await;
+                    self.connect(d).await;
+                }
+            }
             Command::RestartRadio(reply) => {
+                if !d.settings.radio_enabled {
+                    let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
+                    return;
+                }
                 if !self.calls.is_empty() {
                     let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
                     return;
@@ -1600,6 +1651,45 @@ impl Life {
                 d.ex.spawn(task).detach();
             }
         }
+    }
+
+    /// Turns the cellular radio off (LPM) or online.
+    async fn set_radio_power(
+        &mut self,
+        d: &mut Daemon<'_>,
+        props: &mut ModemProps,
+        powered: bool,
+    ) -> Result<(), Error> {
+        let failed = |e: qmi::Error| Error::Failed(format!("the modem refused: {e}"));
+        if !powered {
+            log("turning cellular radio off");
+            self.end_session().await;
+            d.publish_data("off");
+            modem::set_low_power(&self.m.dms).await.map_err(failed)?;
+            d.settings.radio_enabled = false;
+            d.save(config::RADIO_ENABLED, 0);
+            props.radio_powered = false;
+            props.state = "off".into();
+            props.technology = "none".into();
+            props.signal = 0;
+            props.operator.clear();
+            props.roaming = false;
+            props.attached = false;
+            props.ims = "off".into();
+            self.attached = false;
+            self.ims = Registration::Off;
+            d.publish_modem(props);
+        } else {
+            log("turning cellular radio on");
+            modem::set_online(&self.m.dms).await.map_err(failed)?;
+            d.settings.radio_enabled = true;
+            d.save(config::RADIO_ENABLED, 1);
+            props.radio_powered = true;
+            self.refused = false;
+            self.retry = FIRST_RETRY;
+            d.publish_modem(props);
+        }
+        Ok(())
     }
 
     /// Radio off and on: the modem registers anew and asks for packet

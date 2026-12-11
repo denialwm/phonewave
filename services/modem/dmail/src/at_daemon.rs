@@ -926,15 +926,27 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         }
     }
 
-    // Bring RF online if not already
+    // Bring RF online (or off if airplane mode was saved)
     if let Ok(lines) = at.cmd("AT+CFUN?").await {
         let is_on = lines.iter().any(|l| l.contains("+CFUN: 1"));
-        if !is_on && let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
-            log(format!("AT+CFUN=1: {e}"));
+        if d.settings.radio_enabled && !is_on {
+            if let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
+                log(format!("AT+CFUN=1: {e}"));
+            }
+        } else if !d.settings.radio_enabled && is_on {
+            if let Err(e) = at.cmd_timeout("AT+CFUN=4", Duration::from_secs(10)).await {
+                log(format!("AT+CFUN=4: {e}"));
+            }
         }
     }
 
-    props.state = "starting".into();
+    props.radio_powered = d.settings.radio_enabled;
+    props.state = if d.settings.radio_enabled {
+        "starting"
+    } else {
+        "off"
+    }
+    .into();
     let mut st = AtLife {
         cfg: cfg.clone(),
         at,
@@ -1041,6 +1053,17 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 
 impl AtLife {
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
+        self.props.radio_powered = d.settings.radio_enabled;
+        if !d.settings.radio_enabled {
+            self.props.state = "off".into();
+            self.props.technology = "none".into();
+            self.props.signal = 0;
+            self.props.operator.clear();
+            self.props.roaming = false;
+            self.props.attached = false;
+            d.bus.publish_modem(&self.props);
+            return;
+        }
         // 1. SIM presence & PIN state
         let sim_present = match self.at.cmd("AT+ESIMS?").await {
             Ok(lines) => lines
@@ -1247,7 +1270,7 @@ impl AtLife {
     }
 
     async fn maybe_connect_data(&mut self, d: &Daemon<'_>) {
-        if !d.settings.data_enabled {
+        if !d.settings.data_enabled || !d.settings.radio_enabled {
             if self.session.is_some() {
                 self.disconnect_data(d, "off").await;
             }
@@ -1736,7 +1759,38 @@ impl AtLife {
                 self.retry_at = None;
                 self.maybe_connect_data(d).await;
             }
+            Command::SetRadioPower(powered, reply) => {
+                d.settings.radio_enabled = powered;
+                let _ = config::save(&d.state_dir, config::RADIO_ENABLED, powered.into());
+                self.props.radio_powered = powered;
+                if !powered {
+                    self.retry_at = None;
+                    self.disconnect_data(d, "off").await;
+                    let r = self
+                        .at
+                        .cmd_timeout("AT+CFUN=4", Duration::from_secs(10))
+                        .await
+                        .map(|_| ())
+                        .map_err(Error::Failed);
+                    self.refresh_modem(d).await;
+                    let _ = reply.try_send(r);
+                } else {
+                    let r = self
+                        .at
+                        .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
+                        .await
+                        .map(|_| ())
+                        .map_err(Error::Failed);
+                    let _ = reply.try_send(r);
+                    self.refresh_modem(d).await;
+                    self.maybe_connect_data(d).await;
+                }
+            }
             Command::RestartRadio(reply) => {
+                if !d.settings.radio_enabled {
+                    let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
+                    return None;
+                }
                 if !self.calls.is_empty() {
                     let _ = reply.try_send(Err(Error::Failed("call in progress".into())));
                     return None;
