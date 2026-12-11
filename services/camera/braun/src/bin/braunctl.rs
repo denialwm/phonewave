@@ -6,13 +6,16 @@ use std::time::{Duration, Instant};
 
 use braun::camera;
 use braun::client::{self, Session};
+use braun::encode::{self, Codec, Encoder, Settings};
 use braun::proto::{Reply, Request};
 
 const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
   braunctl cameras            the cameras braun offers
   braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE       a photo, as a JPEG";
+  braunctl shot ID FILE       a photo, as a JPEG
+  braunctl encoders           the video encoders found here
+  braunctl encode FILE [hevc] a test pattern, 1080p30 for 2 s, as a raw stream";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -29,6 +32,12 @@ fn main() -> ExitCode {
         ["cameras"] => cameras(),
         ["preview", id, file] => preview(id, file),
         ["shot", id, file] => shot(id, file),
+        ["encoders"] => {
+            encoders();
+            Ok(())
+        }
+        ["encode", file] => encode_pattern(file, Codec::H264),
+        ["encode", file, "hevc"] => encode_pattern(file, Codec::Hevc),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -225,4 +234,98 @@ fn shot(id: &str, file: &str) -> Result<(), String> {
         }
     }
     Err("no photo after a minute".into())
+}
+
+fn encoders() {
+    let found = encode::find();
+    if found.is_empty() {
+        println!("no V4L2 encoder");
+    }
+    for encoder in found {
+        println!(
+            "{}: {} ({}), {}, {}",
+            encoder.path.display(),
+            encoder.card,
+            encoder.driver,
+            encoder
+                .codecs
+                .iter()
+                .map(|codec| codec.name())
+                .collect::<Vec<_>>()
+                .join(" "),
+            if encoder.contiguous { "NV12" } else { "NV12M" }
+        );
+    }
+}
+
+/// Encodes a moving test pattern to `file` as an Annex B stream.
+fn encode_pattern(file: &str, codec: Codec) -> Result<(), String> {
+    const FRAMES: u32 = 60;
+    let (width, height, fps) = (1920, 1080, 30);
+    let settings = Settings {
+        codec,
+        width,
+        height,
+        fps,
+        bitrate: Settings::default_bitrate(codec, width, height, fps),
+    };
+    let mut encoder = Encoder::open(&settings).map_err(|error| error.to_string())?;
+    let layout = encoder.layout();
+    eprintln!(
+        "braunctl: {} on {}: stride {}, {} rows, {} bytes a frame",
+        codec.name(),
+        encoder.name(),
+        layout.stride,
+        layout.height,
+        layout.bytes
+    );
+    for note in encoder.notes() {
+        eprintln!("braunctl: note: {note}");
+    }
+    let started = Instant::now();
+    let mut packets = Vec::new();
+    let mut sent = 0;
+    while sent < FRAMES {
+        let Some(index) = encoder.input().map_err(|error| error.to_string())? else {
+            packets.extend(encoder.packets(100).map_err(|error| error.to_string())?);
+            continue;
+        };
+        let planes = encoder.planes(index);
+        for y in 0..height as usize {
+            let row = &mut planes.y[y * layout.stride..][..width as usize];
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = (((x + sent as usize * 8) / 64 + y / 64) % 2 * 160 + 40) as u8;
+            }
+        }
+        for y in 0..height as usize / 2 {
+            let row = &mut planes.uv[y * layout.stride..][..width as usize];
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = if x % 2 == 0 {
+                    (x / 8) as u8
+                } else {
+                    (y / 4) as u8
+                };
+            }
+        }
+        encoder
+            .submit(index, sent as i64 * 1_000_000 / fps as i64)
+            .map_err(|error| error.to_string())?;
+        sent += 1;
+        packets.extend(encoder.packets(0).map_err(|error| error.to_string())?);
+    }
+    packets.extend(encoder.finish().map_err(|error| error.to_string())?);
+    let elapsed = started.elapsed().as_secs_f32();
+    let mut out = Vec::new();
+    let keys = packets.iter().filter(|packet| packet.key).count();
+    for packet in &packets {
+        out.extend(encode::annexb(packet, encoder.headers()));
+    }
+    std::fs::write(file, &out).map_err(|error| format!("{file}: {error}"))?;
+    eprintln!(
+        "braunctl: {sent} frames in, {} packets out ({keys} key), {} headers, {} bytes, {elapsed:.2} s",
+        packets.len(),
+        encoder.headers().len(),
+        out.len()
+    );
+    Ok(())
 }
