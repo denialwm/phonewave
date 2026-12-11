@@ -230,6 +230,12 @@ the panel stays in idle mode, and clears it on wake, which leaves idle
 mode at the backlight's level. The image lets the video group write it.
 Kernels from devices166.
 
+Idle mode keeps the rate the panel runs (144 Hz): at its 60 Hz timing the
+always-on picture flickers faintly and each new picture tears across a
+few lines for a moment, even with the host's mode at 60 Hz too. The
+driver's `idle_low_rate` drops to 60 Hz anyway, for about 39 mW less; it
+is off from the first kernel after devices545 (on by default before).
+
 ## Modem
 
 dmail (services/modem/dmail) owns it, as on every phone: its `modem-setup`
