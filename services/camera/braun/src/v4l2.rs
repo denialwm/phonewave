@@ -1,6 +1,6 @@
 //! The V4L2 ioctls braun uses, with the kernel's structs laid out as the
-//! kernel lays them: subdevice formats, controls, and the capture side of a
-//! video node.
+//! kernel lays them: subdevice formats, controls, the capture side of a
+//! video node, and memory-to-memory encoders.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -9,6 +9,13 @@ use std::path::Path;
 
 pub const fn iowr(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
     (3 << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((kind as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
+}
+
+pub const fn ior(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
+    (2 << 30)
         | ((size as libc::c_ulong) << 16)
         | ((kind as libc::c_ulong) << 8)
         | nr as libc::c_ulong
@@ -110,12 +117,26 @@ pub fn set_subdev_format(
 /// Control IDs.
 pub mod cid {
     pub const EXPOSURE: u32 = 0x0098_0911;
+    pub const MIN_BUFFERS_FOR_OUTPUT: u32 = 0x0098_0928;
     pub const FOCUS_ABSOLUTE: u32 = 0x009a_090a;
     pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;
     pub const HBLANK: u32 = 0x009e_0902;
     pub const ANALOGUE_GAIN: u32 = 0x009e_0903;
     pub const PIXEL_RATE: u32 = 0x009f_0902;
+    // Stateful encoders: the codec class.
+    pub const B_FRAMES: u32 = 0x0099_09ca;
+    pub const GOP_SIZE: u32 = 0x0099_09cb;
+    pub const BITRATE_MODE: u32 = 0x0099_09ce;
+    pub const BITRATE: u32 = 0x0099_09cf;
+    pub const BITRATE_PEAK: u32 = 0x0099_09d0;
+    pub const HEADER_MODE: u32 = 0x0099_09d8;
+    pub const FORCE_KEY_FRAME: u32 = 0x0099_09e5;
+    pub const H264_LEVEL: u32 = 0x0099_0a67;
+    pub const H264_PROFILE: u32 = 0x0099_0a6b;
+    pub const HEVC_PROFILE: u32 = 0x0099_0b67;
+    pub const HEVC_LEVEL: u32 = 0x0099_0b68;
+    pub const PREPEND_SPSPPS_TO_IDR: u32 = 0x0099_0b84;
 }
 
 #[repr(C)]
@@ -171,6 +192,7 @@ pub struct Range {
     pub min: i64,
     pub max: i64,
     pub step: i64,
+    pub default: i64,
 }
 
 fn query(file: &File, id: u32) -> io::Result<QueryExtCtrl> {
@@ -188,6 +210,7 @@ pub fn range(file: &File, id: u32) -> io::Result<Range> {
         min: query.minimum,
         max: query.maximum,
         step: query.step.max(1) as i64,
+        default: query.default_value,
     })
 }
 
@@ -318,8 +341,141 @@ pub const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, size_of::<i32>());
 pub const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, size_of::<i32>());
 
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+pub const BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10;
 pub const MEMORY_MMAP: u32 = 1;
 pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
+pub const BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+pub const BUF_FLAG_ERROR: u32 = 0x0000_0040;
+pub const BUF_FLAG_LAST: u32 = 0x0010_0000;
+
+// What a video node is: its capabilities and the formats it takes.
+
+#[repr(C)]
+pub struct Capability {
+    pub driver: [u8; 16],
+    pub card: [u8; 32],
+    pub bus_info: [u8; 32],
+    pub version: u32,
+    pub capabilities: u32,
+    pub device_caps: u32,
+    pub reserved: [u32; 3],
+}
+
+pub const CAP_VIDEO_M2M_MPLANE: u32 = 0x0000_4000;
+pub const CAP_STREAMING: u32 = 0x0400_0000;
+pub const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+
+#[repr(C)]
+pub struct FmtDesc {
+    pub index: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub description: [u8; 32],
+    pub pixelformat: u32,
+    pub mbus_code: u32,
+    pub reserved: [u32; 3],
+}
+
+pub const FMT_FLAG_COMPRESSED: u32 = 1;
+
+pub const VIDIOC_QUERYCAP: libc::c_ulong = ior(b'V', 0, size_of::<Capability>());
+pub const VIDIOC_ENUM_FMT: libc::c_ulong = iowr(b'V', 2, size_of::<FmtDesc>());
+pub const VIDIOC_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<Format>());
+
+/// A buffer's timestamp in microseconds.
+// time_t is 32 bits on some targets.
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+pub fn micros(time: libc::timeval) -> i64 {
+    time.tv_sec as i64 * 1_000_000 + time.tv_usec as i64
+}
+
+/// A NUL-padded string from a kernel struct.
+pub fn text(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// What the node at `file` can do, and its driver's and card's names.
+pub fn capability(file: &File) -> io::Result<Capability> {
+    // SAFETY: all-zero is a valid Capability.
+    let mut capability: Capability = unsafe { std::mem::zeroed() };
+    ioctl(file, VIDIOC_QUERYCAP, &mut capability)?;
+    Ok(capability)
+}
+
+/// The pixel formats of buffer type `kind`, with their flags.
+pub fn formats(file: &File, kind: u32) -> Vec<(u32, u32)> {
+    let mut formats = Vec::new();
+    for index in 0.. {
+        // SAFETY: all-zero is a valid FmtDesc.
+        let mut desc: FmtDesc = unsafe { std::mem::zeroed() };
+        desc.index = index;
+        desc.kind = kind;
+        if ioctl(file, VIDIOC_ENUM_FMT, &mut desc).is_err() {
+            break;
+        }
+        formats.push((desc.pixelformat, desc.flags));
+    }
+    formats
+}
+
+// Memory-to-memory encoders: frame rate, visible rectangle, stop.
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Fract {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+#[repr(C)]
+pub struct StreamParm {
+    pub kind: u32,
+    pub capability: u32,
+    pub mode: u32,
+    pub timeperframe: Fract,
+    pub extendedmode: u32,
+    pub buffers: u32,
+    pub reserved: [u32; 4],
+    // The kernel's union is 200 bytes.
+    pub _rest: [u8; 160],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Selection {
+    pub kind: u32,
+    pub target: u32,
+    pub flags: u32,
+    pub rect: Rect,
+    pub reserved: [u32; 9],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct EncoderCmd {
+    pub cmd: u32,
+    pub flags: u32,
+    pub data: [u32; 8],
+}
+
+pub const VIDIOC_S_PARM: libc::c_ulong = iowr(b'V', 22, size_of::<StreamParm>());
+pub const VIDIOC_ENCODER_CMD: libc::c_ulong = iowr(b'V', 77, size_of::<EncoderCmd>());
+pub const VIDIOC_S_SELECTION: libc::c_ulong = iowr(b'V', 95, size_of::<Selection>());
+pub const SEL_TGT_CROP: u32 = 0;
+pub const ENC_CMD_STOP: u32 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
@@ -329,3 +485,8 @@ const _: () = assert!(size_of::<Format>() == 208);
 const _: () = assert!(size_of::<Buffer>() == 88);
 const _: () = assert!(size_of::<Plane>() == 64);
 const _: () = assert!(size_of::<ExportBuffer>() == 64);
+const _: () = assert!(size_of::<Capability>() == 104);
+const _: () = assert!(size_of::<FmtDesc>() == 64);
+const _: () = assert!(size_of::<StreamParm>() == 204);
+const _: () = assert!(size_of::<Selection>() == 64);
+const _: () = assert!(size_of::<EncoderCmd>() == 40);
