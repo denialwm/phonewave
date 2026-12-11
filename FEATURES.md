@@ -67,6 +67,7 @@ last.
 | Android apps | works | 2026-12-10, Droidloom 0.1.0-64.4, user | Droidloom from the image with the local Google apps package; the old Android storage restored with its apps. Media volume and screen brightness are the host's, both ways: an app's change moves the host's, and apps read the host's level (2026-11-26, Droidloom 0.1.0-49.15, probe). Findroid's player swipes move the host's backlight and volume; leaving the player gives the host its level back. Hardware KeyMint and Google RKP attestation work over `qcom-keymint.socket` (`keymaster64`, dual-boot safe filter) with `HybridTa` keeping existing local Keystore keys and host device identity (`Nubia/droidloom_nx809j/nx809j`) across reboots |
 | Shoulder triggers | works | 2026-11-25, devices-403, user | Two AW96205 as keys: "Left shoulder trigger" BTN_TL, "Right shoulder trigger" BTN_TR, set up from the stock register files in the tail. No game mapping yet |
 | RGB light | works | 2026-11-25, devices-403, user | AW22127: `rgb:trigger-left`, `rgb:trigger-right`, `rgb:fan-1` to `-4`, `rgb:logo`, `rgb:gamemode` as multicolor LEDs, with hardware patterns. No Settings page yet |
+| Flashlight | works | 2026-12-11, devices-544, user | PMH0101 flash controller (`yellow:flash-0`, `white:flash-1`) via `leds-qcom-flash` with in-place torch brightness updates and Denial's quick tile + slider |
 
 ## aston: OnePlus 12R (SM8550)
 
