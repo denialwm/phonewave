@@ -46,6 +46,10 @@ calibration where it sets one, through `converters` where it does not. An
 endpoint handed another width plays silence; voiceprofile.py refuses such a
 profile and names the converter.
 
+The TX graph reads as many microphone channels as the ACDB gives its
+endpoint, unless the TX side names `channels`: Fluence Endfire, for one,
+takes more than the single channel stock's ACDB defaults to.
+
 The kernel finds the profile as it finds the card's topology,
 `qcom/<driver>/<card>-voice.bin` (`firmware` in voice.toml), and reads it
 when the card probes: it goes in the boot image's firmware with the

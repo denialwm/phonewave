@@ -280,11 +280,13 @@ def main():
         voice = tomllib.load(f)
     acdb = os.path.join(options.vault, voice['acdb'])
 
-    # The DSP's channel info must match what the ACDB gives the microphones.
-    channels = 1
+    # The DSP's channel info must match what the ACDB gives the microphones,
+    # unless the device names its own: the ACDB's endpoint format is only
+    # its default, and the kernel's backend sets what the codec records.
+    channels = voice['tx'].get('channels', 1)
     recording = record(voice, acdb, channels)
     found = endpoint_channels(recording, voice['tx']['endpoint'])
-    if found != channels:
+    if 'channels' not in voice['tx'] and found != channels:
         channels = found
         recording = record(voice, acdb, channels)
     levels = volume_levels(voice, acdb)
