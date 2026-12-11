@@ -135,13 +135,14 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 	memcpy(request + new_off, desired, desired_size);
 	size_t size = new_off + desired_size;
 
-	uint8_t *reply = calloc(1, KEYMASTER_REPLY_CAPACITY);
+	uint8_t *reply = calloc(1, QSEE_APP_BUF_SIZE);
 	if (!reply)
 		return -ENOMEM;
 	size_t handle_size = 0;
 	result->stage = "exchange";
+	/* The channel's read only accepts its full buffer size. */
 	int32_t status = km_command(backend, request, size, reply,
-				    KEYMASTER_REPLY_CAPACITY, &handle_size);
+				    QSEE_APP_BUF_SIZE, &handle_size);
 	result->exchange_status = status;
 	if (!status && (!handle_size || handle_size > GATEKEEPER_HANDLE_MAX)) {
 		status = -EBADMSG;
@@ -191,13 +192,13 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 	memcpy(request + pw_off, password, password_size);
 	size_t size = pw_off + password_size;
 
-	uint8_t *reply = calloc(1, KEYMASTER_REPLY_CAPACITY);
+	uint8_t *reply = calloc(1, QSEE_APP_BUF_SIZE);
 	if (!reply)
 		return -ENOMEM;
 	size_t token_size = 0;
 	result->stage = "exchange";
 	int32_t status = km_command(backend, request, size, reply,
-				    KEYMASTER_REPLY_CAPACITY, &token_size);
+				    QSEE_APP_BUF_SIZE, &token_size);
 	result->exchange_status = status;
 	if (!status && token_size != GATEKEEPER_HAT_SIZE) {
 		status = -EBADMSG;
