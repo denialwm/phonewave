@@ -334,14 +334,22 @@ impl Session {
                             .map_err(failed)?;
                         device.focus(focus).map_err(failed)?;
                         since_exposure = 0;
-                        match Recorder::start(&camera, &recording, file) {
+                        let dmabufs = device.dmabufs();
+                        let gpu = gpu();
+                        let source = gpu.as_ref().map(|gpu| record::Source {
+                            gpu,
+                            dmabufs: &dmabufs,
+                            stride: device.stride(),
+                        });
+                        match Recorder::start(&camera, &recording, file, source) {
                             Ok(started) => {
                                 let (width, height) = started.size();
                                 eprintln!(
-                                    "braun: {}: recording {width}x{height} at {} fps on {}",
+                                    "braun: {}: recording {width}x{height} at {} fps on {}, {}",
                                     camera.id,
                                     started.fps,
-                                    started.encoder_name()
+                                    started.encoder_name(),
+                                    if started.on_gpu() { "GPU" } else { "CPU" }
                                 );
                                 for note in started.notes() {
                                     eprintln!("braun: {}: encoder: {note}", camera.id);
@@ -407,6 +415,18 @@ impl Session {
                 }
             }
 
+            // The frame the GPU turned goes to the encoder before its
+            // buffer goes back to the camera.
+            if let Some(active) = &mut recorder
+                && let Err(error) = active.settle()
+            {
+                eprintln!("braun: {}: recording: {error}", camera.id);
+                recorder = None;
+                tell(
+                    &self.socket,
+                    &Reply::Failed(RECORDING, format!("recording: {error}")),
+                );
+            }
             // A recording takes every frame, in order; the preview alone
             // skips to the newest.
             let frame = if recorder.is_some() {
@@ -422,6 +442,7 @@ impl Session {
                     EPOCH.elapsed().as_micros() as i64
                 };
                 if let Err(error) = active.frame(
+                    frame.index,
                     frame.data,
                     frame.stride,
                     &camera,

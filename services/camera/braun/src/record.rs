@@ -1,14 +1,18 @@
 //! A recording: the camera's frames turned to NV12, encoded, and written as
 //! fragmented MP4 by a thread of its own, so a slow file never holds up the
-//! camera.
+//! camera. With a GPU that imports both, the frames go from the camera's
+//! buffers to the encoder's on it, without a copy; otherwise the CPU turns
+//! them.
 
 use std::fs::File;
 use std::io::{self, BufWriter};
+use std::os::fd::RawFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use crate::camera::Camera;
 use crate::encode::{Codec, Encoder, Packet, Settings};
+use crate::gpu::{Gpu, GpuVideo, VideoTarget};
 use crate::isp::{self, Rendering, Tone};
 use crate::mp4::{self, Track};
 use crate::proto::Recording;
@@ -59,6 +63,17 @@ pub struct Recorder {
     pub submitted: u64,
     /// The last frame's count from the camera.
     sequence: Option<u32>,
+    gpu: Option<GpuVideo>,
+    /// The encoder buffer the GPU is writing, and its frame's time.
+    pending: Option<(usize, i64)>,
+}
+
+/// The camera's side of a GPU recording: its GPU, its buffers' DMA-BUFs
+/// and their row length.
+pub struct Source<'a> {
+    pub gpu: &'a std::sync::Arc<Gpu>,
+    pub dmabufs: &'a [Option<(RawFd, usize)>],
+    pub stride: usize,
 }
 
 /// The size to record from a camera whose frame is `cells_x` x `cells_y`
@@ -75,7 +90,12 @@ pub fn fit(wanted: (u32, u32), cells_x: u32, cells_y: u32) -> (u32, u32) {
 
 impl Recorder {
     /// Starts recording `camera`'s frames into `file`.
-    pub fn start(camera: &Camera, recording: &Recording, file: File) -> io::Result<Self> {
+    pub fn start(
+        camera: &Camera,
+        recording: &Recording,
+        file: File,
+        source: Option<Source<'_>>,
+    ) -> io::Result<Self> {
         let codec = if recording.hevc {
             Codec::Hevc
         } else {
@@ -104,6 +124,22 @@ impl Recorder {
             fps,
             bitrate,
         })?;
+        let layout = encoder.layout();
+        let gpu = source.and_then(|source| {
+            let target = VideoTarget {
+                width,
+                height,
+                stride: layout.stride,
+                uv_offset: layout.uv_offset,
+            };
+            source
+                .gpu
+                .open_video(source.dmabufs, source.stride, &encoder.dmabufs(), target)
+                .inspect_err(|reason| {
+                    eprintln!("braun: {}: video on the CPU ({reason})", camera.id)
+                })
+                .ok()
+        });
         let track = Track {
             codec,
             width,
@@ -124,6 +160,8 @@ impl Recorder {
             dropped: 0,
             submitted: 0,
             sequence: None,
+            gpu,
+            pending: None,
         })
     }
 
@@ -139,13 +177,33 @@ impl Recorder {
         self.encoder.notes()
     }
 
-    /// Turns raw frame `data`, taken at `time_us` and counted `sequence`
-    /// by the camera, to NV12 on the CPU and hands it to the encoder; a
-    /// frame the encoder has no room for is dropped, and so were the ones
-    /// the count skips.
+    /// Whether the GPU turns the frames.
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Hands the frame the GPU was turning to the encoder, once it is
+    /// done: before its camera buffer goes back to the camera.
+    pub fn settle(&mut self) -> io::Result<()> {
+        if let Some((index, pts_us)) = self.pending.take() {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.wait_last().map_err(io::Error::other)?;
+            }
+            self.encoder.submit(index, pts_us)?;
+            self.submitted += 1;
+        }
+        Ok(())
+    }
+
+    /// Turns raw frame `data` (camera buffer `raw`), taken at `pts_us`
+    /// and counted `sequence` by the camera, to NV12 and hands it to the
+    /// encoder: on the GPU, it starts there and goes to the encoder at the
+    /// next `settle`. A frame the encoder has no room for is dropped, and
+    /// so were the ones the count skips.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
+        raw: usize,
         data: &[u8],
         stride: usize,
         camera: &Camera,
@@ -159,7 +217,14 @@ impl Recorder {
             self.dropped += u64::from(sequence.wrapping_sub(last).saturating_sub(1));
         }
         self.sequence = Some(sequence);
+        self.settle()?;
         match self.encoder.input()? {
+            Some(index) if self.gpu.is_some() => {
+                let gpu = self.gpu.as_mut().expect("a GPU");
+                gpu.submit(raw, index, camera, rendering, digital)
+                    .map_err(io::Error::other)?;
+                self.pending = Some((index, pts_us));
+            }
             Some(index) => {
                 let layout = self.encoder.layout();
                 let planes = self.encoder.planes(index);
@@ -201,7 +266,7 @@ impl Recorder {
 
     /// Drains the encoder and closes the file.
     pub fn stop(mut self) -> io::Result<Summary> {
-        let drained = self.encoder.finish();
+        let drained = self.settle().and_then(|()| self.encoder.finish());
         let sent = drained.and_then(|packets| self.send(packets));
         let _ = self.sender.send(Message::Stop);
         let written = self

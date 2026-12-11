@@ -15,6 +15,10 @@ use crate::camera::{Camera, Pipeline, SHADING_NODES, turned};
 use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X, ZONES_Y};
 
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
+const VIDEO_WGSL: &str = include_str!("video.wgsl");
+/// Pixels across and down one video invocation makes, and its workgroup.
+const VIDEO_BLOCK: (u32, u32) = (4, 2);
+const VIDEO_GROUP: u32 = 8;
 const WORKGROUP_SIZE: u32 = 16;
 const STATS_U32S: usize = 256 + ZONES_X * ZONES_Y * 4 + 1;
 
@@ -36,10 +40,34 @@ struct Params {
 
 const _: () = assert!(size_of::<Params>() == 3696);
 
+/// What `video.wgsl` takes, laid out as it is there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VideoParams {
+    dims0: [u32; 4],
+    dims1: [u32; 4],
+    dims2: [u32; 4],
+    cell_dx: [u32; 4],
+    cell_dy: [u32; 4],
+    levels: [f32; 4],
+    wb_dig: [f32; 4],
+    ccm0: [f32; 4],
+    ccm1: [f32; 4],
+    ccm2: [f32; 4],
+    shading: [[f32; 4]; SHADING_NODES],
+}
+
+const _: () = assert!(size_of::<VideoParams>() == 3696);
+
 /// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
 fn compile_shader() -> Result<Vec<u32>, String> {
-    let module = naga::front::wgsl::parse_str(SHADER_WGSL)
-        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(SHADER_WGSL)))?;
+    compile(SHADER_WGSL)
+}
+
+/// Compiles WGSL `source` into SPIR-V 1.3 words for Vulkan 1.1.
+fn compile(source: &str) -> Result<Vec<u32>, String> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(source)))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -73,6 +101,87 @@ pub struct Gpu {
     tone_memory: vk::DeviceMemory,
     tone_size: vk::DeviceSize,
     device_name: String,
+    /// The video pipeline, when it built.
+    video: Option<VideoPipeline>,
+}
+
+/// `video.wgsl`'s pipeline: raw in, NV12 out, the tone LUT and its
+/// parameters.
+struct VideoPipeline {
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+/// Builds a compute pipeline from `spirv` whose bindings are `kinds`, in
+/// order.
+fn build_pipeline(
+    device: &ash::Device,
+    spirv: &[u32],
+    kinds: &[vk::DescriptorType],
+) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
+    let bindings: Vec<vk::DescriptorSetLayoutBinding> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, &kind)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(index as u32)
+                .descriptor_type(kind)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: valid descriptor set layout info.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
+        .map_err(|err| format!("create descriptor set layout: {err}"))?;
+    let set_layouts = [set_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: valid pipeline layout info.
+    let layout = match unsafe { device.create_pipeline_layout(&pl_info, None) } {
+        Ok(layout) => layout,
+        Err(err) => {
+            // SAFETY: created above and unused.
+            unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+            return Err(format!("create pipeline layout: {err}"));
+        }
+    };
+    let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    // SAFETY: spirv was emitted and validated by naga.
+    let module = match unsafe { device.create_shader_module(&shader_info, None) } {
+        Ok(module) => module,
+        Err(err) => {
+            // SAFETY: created above and unused.
+            unsafe {
+                device.destroy_pipeline_layout(layout, None);
+                device.destroy_descriptor_set_layout(set_layout, None);
+            }
+            return Err(format!("create shader module: {err}"));
+        }
+    };
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let cp_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: valid compute pipeline info.
+    let created =
+        unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
+    // SAFETY: the module is no longer needed once the pipeline is built.
+    unsafe { device.destroy_shader_module(module, None) };
+    match created {
+        Ok(pipelines) => Ok((set_layout, layout, pipelines[0])),
+        Err((_, err)) => {
+            // SAFETY: created above and unused.
+            unsafe {
+                device.destroy_pipeline_layout(layout, None);
+                device.destroy_descriptor_set_layout(set_layout, None);
+            }
+            Err(format!("create compute pipeline: {err}"))
+        }
+    }
 }
 
 // SAFETY: All mutable Vulkan state (`queue`) is guarded by a Mutex; immutable
@@ -275,6 +384,29 @@ impl Gpu {
             tone_buf.flush(&device)?;
             let (tone_buffer, tone_memory) = tone_buf.into_unmapped(&device);
 
+            let video = compile(VIDEO_WGSL)
+                .and_then(|spirv| {
+                    build_pipeline(
+                        &device,
+                        &spirv,
+                        &[
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            vk::DescriptorType::UNIFORM_BUFFER,
+                        ],
+                    )
+                })
+                .map(
+                    |(descriptor_set_layout, pipeline_layout, pipeline)| VideoPipeline {
+                        descriptor_set_layout,
+                        pipeline_layout,
+                        pipeline,
+                    },
+                )
+                .inspect_err(|reason| eprintln!("braun: no GPU video ({reason})"))
+                .ok();
+
             Ok(Self {
                 _entry: entry,
                 instance: instance.clone(),
@@ -290,6 +422,7 @@ impl Gpu {
                 tone_memory,
                 tone_size: tone_bytes,
                 device_name,
+                video,
             })
         })();
 
@@ -649,6 +782,13 @@ impl Drop for Gpu {
         // after waiting for device idle.
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(video) = &self.video {
+                self.device.destroy_pipeline(video.pipeline, None);
+                self.device
+                    .destroy_pipeline_layout(video.pipeline_layout, None);
+                self.device
+                    .destroy_descriptor_set_layout(video.descriptor_set_layout, None);
+            }
             self.device.destroy_buffer(self.tone_buffer, None);
             self.device.free_memory(self.tone_memory, None);
             self.device.destroy_pipeline(self.pipeline, None);
@@ -1112,9 +1252,417 @@ impl Drop for GpuSession {
     }
 }
 
+/// The encoder's input frames as the video shader writes them: NV12, the
+/// UV plane `uv_offset` bytes into the same buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoTarget {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub uv_offset: usize,
+}
+
+/// One frame in flight on the GPU.
+struct VideoSlot {
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+    params: MappedBuffer,
+    descriptor_sets: Vec<vk::DescriptorSet>,
+    busy: bool,
+}
+
+/// A recording's frames turned to NV12 on the GPU, from the camera's
+/// buffers straight into the encoder's: no copy on the CPU. Two slots, each
+/// with its command buffer, fence and parameters, so one frame can be on
+/// the GPU while the next is prepared.
+pub struct GpuVideo {
+    gpu: Arc<Gpu>,
+    raw: Vec<ImportedBuffer>,
+    out: Vec<ImportedBuffer>,
+    raw_stride: usize,
+    target: VideoTarget,
+    descriptor_pool: vk::DescriptorPool,
+    command_pool: vk::CommandPool,
+    slots: Vec<VideoSlot>,
+    next: usize,
+}
+
+// SAFETY: used from the one thread that owns the recording; the queue it
+// submits to is behind the Gpu's mutex.
+unsafe impl Send for GpuVideo {}
+
+/// Frames the GPU works on at once.
+const VIDEO_SLOTS: u32 = 2;
+
+impl Gpu {
+    /// Sets up turning a camera's capture buffers (`raw`, `raw_stride`
+    /// bytes a row) into the encoder's input buffers `out`, laid out as
+    /// `target`, by DMA-BUF on both sides.
+    pub fn open_video(
+        self: &Arc<Self>,
+        raw: &[Option<(RawFd, usize)>],
+        raw_stride: usize,
+        out: &[Option<(RawFd, usize)>],
+        target: VideoTarget,
+    ) -> Result<GpuVideo, String> {
+        let video = self.video.as_ref().ok_or("no video pipeline")?;
+        if !target.width.is_multiple_of(VIDEO_BLOCK.0 * 2)
+            || !target.height.is_multiple_of(VIDEO_BLOCK.1)
+            || !target.stride.is_multiple_of(4)
+            || !target.uv_offset.is_multiple_of(4)
+        {
+            return Err(format!(
+                "an NV12 layout the shader does not write: {target:?}"
+            ));
+        }
+        let RawSource::Dmabuf(raw) = self.try_import_dmabufs(raw)? else {
+            return Err("camera buffers not imported".into());
+        };
+        let out = match self.try_import_dmabufs(out) {
+            Ok(RawSource::Dmabuf(out)) => out,
+            other => {
+                for buffer in raw {
+                    buffer.destroy(&self.device);
+                }
+                return Err(match other {
+                    Err(reason) => format!("encoder buffers: {reason}"),
+                    Ok(_) => "encoder buffers not imported".into(),
+                });
+            }
+        };
+        let mut session = GpuVideo {
+            gpu: Arc::clone(self),
+            raw,
+            out,
+            raw_stride,
+            target,
+            descriptor_pool: vk::DescriptorPool::null(),
+            command_pool: vk::CommandPool::null(),
+            slots: Vec::new(),
+            next: 0,
+        };
+        // A descriptor set for every camera buffer and encoder buffer pair,
+        // in each slot.
+        let pairs = (session.raw.len() * session.out.len()) as u32;
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(pairs * VIDEO_SLOTS * 3),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(pairs * VIDEO_SLOTS),
+        ];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(pairs * VIDEO_SLOTS)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: valid pool info.
+        session.descriptor_pool = unsafe { self.device.create_descriptor_pool(&pool_info, None) }
+            .map_err(|err| format!("create descriptor pool: {err}"))?;
+        let cp_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid command pool create info.
+        session.command_pool = unsafe { self.device.create_command_pool(&cp_info, None) }
+            .map_err(|err| format!("create command pool: {err}"))?;
+        let cb_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(session.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(VIDEO_SLOTS);
+        // SAFETY: valid command buffer allocate info.
+        let command_buffers = unsafe { self.device.allocate_command_buffers(&cb_info) }
+            .map_err(|err| format!("allocate command buffers: {err}"))?;
+        for command_buffer in command_buffers {
+            let params = MappedBuffer::create(
+                &self.device,
+                &self.memory_properties,
+                size_of::<VideoParams>() as vk::DeviceSize,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                true,
+            )?;
+            // SAFETY: valid fence create info.
+            let fence = match unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            } {
+                Ok(fence) => fence,
+                Err(err) => {
+                    params.destroy(&self.device);
+                    return Err(format!("create fence: {err}"));
+                }
+            };
+            session.slots.push(VideoSlot {
+                command_buffer,
+                fence,
+                params,
+                descriptor_sets: Vec::new(),
+                busy: false,
+            });
+            let layouts = vec![video.descriptor_set_layout; pairs as usize];
+            let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(session.descriptor_pool)
+                .set_layouts(&layouts);
+            // SAFETY: valid descriptor set allocation info.
+            let descriptor_sets = unsafe { self.device.allocate_descriptor_sets(&alloc_info) }
+                .map_err(|err| format!("allocate descriptor sets: {err}"))?;
+            let slot = session.slots.last().expect("a slot");
+            for (pair, &set) in descriptor_sets.iter().enumerate() {
+                let raw = &session.raw[pair / session.out.len()];
+                let out = &session.out[pair % session.out.len()];
+                let infos = [
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(raw.buffer)
+                        .range(raw.size)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(out.buffer)
+                        .range(out.size)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(self.tone_buffer)
+                        .range(self.tone_size)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(slot.params.buffer)
+                        .range(slot.params.size)],
+                ];
+                let writes: Vec<vk::WriteDescriptorSet> = infos
+                    .iter()
+                    .enumerate()
+                    .map(|(binding, info)| {
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(binding as u32)
+                            .descriptor_type(if binding == 3 {
+                                vk::DescriptorType::UNIFORM_BUFFER
+                            } else {
+                                vk::DescriptorType::STORAGE_BUFFER
+                            })
+                            .buffer_info(info)
+                    })
+                    .collect();
+                // SAFETY: all referenced buffers and the set are live.
+                unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            }
+            session.slots.last_mut().expect("a slot").descriptor_sets = descriptor_sets;
+        }
+        Ok(session)
+    }
+}
+
+impl GpuVideo {
+    /// Starts turning camera buffer `raw` into encoder buffer `out`: the
+    /// middle of `camera`'s frame, with `rendering` and `digital` gain.
+    /// Returns without waiting for it, once the slot it takes is free.
+    pub fn submit(
+        &mut self,
+        raw: usize,
+        out: usize,
+        camera: &Camera,
+        rendering: &Rendering,
+        digital: f32,
+    ) -> Result<(), String> {
+        if raw >= self.raw.len() || out >= self.out.len() {
+            return Err(format!("buffer {raw} or {out} out of range"));
+        }
+        let index = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        self.wait_slot(index)?;
+        let target = self.target;
+        let cells_x = camera.width / 2;
+        let cells_y = camera.height / 2;
+        if target.width > cells_x || target.height > cells_y {
+            return Err("the frame has too few cells for the video".into());
+        }
+        let cell = camera.bayer.cell();
+        let black = camera.black;
+        let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+        let has_shading = !camera.colour.shading.is_empty();
+        let mut shading = [[1.0f32; 4]; SHADING_NODES];
+        if has_shading {
+            for (dst, src) in shading.iter_mut().zip(&rendering.shading) {
+                *dst = [src[0], src[1], src[2], 0.0];
+            }
+        }
+        let m = rendering.ccm;
+        let params = VideoParams {
+            dims0: [
+                target.width,
+                target.height,
+                self.raw_stride as u32,
+                (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2),
+            ],
+            dims1: [
+                (cells_x - target.width) / 2,
+                (cells_y - target.height) / 2,
+                cells_x,
+                cells_y,
+            ],
+            dims2: [target.stride as u32, target.uv_offset as u32, 0, 0],
+            cell_dx: cell.map(|(x, _)| x as u32),
+            cell_dy: cell.map(|(_, y)| y as u32),
+            levels: [
+                black,
+                1.0 / (1023.0 - black),
+                camera.clip,
+                camera.clip - CLIP_RAMP,
+            ],
+            wb_dig: [rendering.wb[0], rendering.wb[1], rendering.wb[2], digital],
+            ccm0: [m[0], m[1], m[2], 0.0],
+            ccm1: [m[3], m[4], m[5], 0.0],
+            ccm2: [m[6], m[7], m[8], 0.0],
+            shading,
+        };
+        let device = &self.gpu.device;
+        let video = self.gpu.video.as_ref().ok_or("no video pipeline")?;
+        let out_count = self.out.len();
+        let slot = &mut self.slots[index];
+        // SAFETY: the slot's parameters are mapped for VideoParams and its
+        // last frame is done.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const params).cast::<u8>(),
+                slot.params.ptr,
+                size_of::<VideoParams>(),
+            );
+        }
+        slot.params.flush(device)?;
+        let set = slot.descriptor_sets[raw * out_count + out];
+        let cb = slot.command_buffer;
+        // SAFETY: the command buffer is not in flight: its fence was waited.
+        unsafe {
+            device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|err| format!("reset command buffer: {err}"))?;
+            device
+                .begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|err| format!("begin command buffer: {err}"))?;
+            // The camera wrote the raw buffer and the host the parameters;
+            // the encoder read the output buffer last.
+            let before = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &before,
+                &[],
+                &[],
+            );
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, video.pipeline);
+            device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                video.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_dispatch(
+                cb,
+                (target.width / VIDEO_BLOCK.0).div_ceil(VIDEO_GROUP),
+                (target.height / VIDEO_BLOCK.1).div_ceil(VIDEO_GROUP),
+                1,
+            );
+            // The encoder reads what the shader wrote.
+            let after = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ)];
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &after,
+                &[],
+                &[],
+            );
+            device
+                .end_command_buffer(cb)
+                .map_err(|err| format!("end command buffer: {err}"))?;
+            device
+                .reset_fences(&[slot.fence])
+                .map_err(|err| format!("reset fence: {err}"))?;
+            let cbs = [cb];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            let queue = self
+                .gpu
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            device
+                .queue_submit(*queue, &submit, slot.fence)
+                .map_err(|err| format!("queue submit: {err}"))?;
+        }
+        slot.busy = true;
+        Ok(())
+    }
+
+    fn wait_slot(&mut self, index: usize) -> Result<(), String> {
+        let slot = &mut self.slots[index];
+        if !slot.busy {
+            return Ok(());
+        }
+        // SAFETY: the fence belongs to a submitted batch.
+        unsafe {
+            self.gpu
+                .device
+                .wait_for_fences(&[slot.fence], true, 2_000_000_000)
+        }
+        .map_err(|err| format!("wait fence: {err}"))?;
+        slot.busy = false;
+        Ok(())
+    }
+
+    /// Waits for the frame submitted last.
+    pub fn wait_last(&mut self) -> Result<(), String> {
+        let last = (self.next + self.slots.len() - 1) % self.slots.len();
+        self.wait_slot(last)
+    }
+
+    /// Waits for every frame on the GPU.
+    pub fn wait(&mut self) -> Result<(), String> {
+        for index in 0..self.slots.len() {
+            self.wait_slot(index)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GpuVideo {
+    fn drop(&mut self) {
+        let _ = self.wait();
+        let device = &self.gpu.device;
+        // SAFETY: nothing of this session is in flight any more.
+        unsafe {
+            for slot in self.slots.drain(..) {
+                device.destroy_fence(slot.fence, None);
+                slot.params.destroy(device);
+            }
+            if self.command_pool != vk::CommandPool::null() {
+                device.destroy_command_pool(self.command_pool, None);
+            }
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                device.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+        }
+        for buffer in self.raw.drain(..).chain(self.out.drain(..)) {
+            buffer.destroy(device);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compile_shader;
+    use super::{VIDEO_WGSL, compile, compile_shader};
+
+    #[test]
+    fn video_shader_compiles_to_spirv() {
+        let words = compile(VIDEO_WGSL).expect("video.wgsl must compile to SPIR-V");
+        assert_eq!(words[0], 0x0723_0203);
+    }
 
     #[test]
     fn shader_compiles_to_spirv() {
