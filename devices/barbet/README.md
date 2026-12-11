@@ -164,6 +164,11 @@ the signed `fpctzappfingerprint` split image, `fingerprint/sensor.conf`
 naming `fpc` for the helper, and Denial's `denial/fingerprint.json`. The
 fprintd drop-in allows the worker's two device nodes.
 
+For kernel testing, `boot/swap-kernel.sh` replaces the kernel inside a
+working boot image while keeping the tail byte for byte (the packer
+builds a fresh image without the tail), and re-signs the AVB hash with
+the template's parameters.
+
 To test: boot with the tail and the `fingerprint-phonewave` package, then
 `fprintd-list <user>` (discovery), `fprintd-enroll <user>` (capture
 stages; `dmesg | grep fpc` shows the application start and its build
