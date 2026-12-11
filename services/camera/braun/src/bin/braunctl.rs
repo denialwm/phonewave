@@ -76,6 +76,15 @@ fn list() {
             if camera.mirror { ", mirrored" } else { "" }
         );
         println!(
+            "  modes {}",
+            camera
+                .modes
+                .iter()
+                .map(|(width, height)| format!("{width}x{height}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        println!(
             "  lines of {:.3} us, {} to {} by {}",
             camera.line_us, camera.min_lines, camera.max_lines, camera.line_step
         );

@@ -44,6 +44,11 @@ pub struct Frame<'a> {
     pub index: usize,
     pub data: &'a [u8],
     pub stride: usize,
+    /// When the driver says it was taken, in microseconds of the
+    /// monotonic clock; 0 when it does not say.
+    pub time_us: i64,
+    /// The driver's frame count: a gap is frames lost.
+    pub sequence: u32,
 }
 
 pub struct Device {
@@ -63,11 +68,22 @@ pub struct Device {
 unsafe impl Send for Device {}
 
 impl Device {
-    /// Routes `camera` through its media pipeline, sets every pad to its mode
-    /// and starts streaming. When `gpu_dmabuf` is true, MediaTek buffers are
-    /// requested coherent (zero CPU cache invalidation per preview frame since
-    /// the GPU reads the DMA-BUF directly from DRAM).
-    pub fn open(camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
+    /// Routes `camera` through its media pipeline, sets every pad to `mode`
+    /// and starts streaming, at `fps` frames a second if asked (and the
+    /// sensor can), otherwise at the mode's own rate. The device's camera
+    /// is `camera` in that mode, with its timing. When `gpu_dmabuf` is
+    /// true, MediaTek buffers are requested coherent (zero CPU cache
+    /// invalidation per preview frame since the GPU reads the DMA-BUF
+    /// directly from DRAM).
+    pub fn open(
+        camera: &Camera,
+        mode: (u32, u32),
+        fps: Option<u32>,
+        gpu_dmabuf: bool,
+    ) -> io::Result<Self> {
+        let mut moded = camera.clone();
+        (moded.width, moded.height) = mode;
+        let camera = &moded;
         let graph = Graph::open(&camera.media)?;
         let format = |file: &File, pad: u32| {
             v4l2::set_subdev_format(
@@ -136,6 +152,7 @@ impl Device {
             Some(lens) => Some(graph.node(&lens.entity)?),
             None => None,
         };
+        let camera = Arc::new(timed(moded.clone(), &sensor, fps));
 
         let mut format = Format {
             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
@@ -261,6 +278,12 @@ impl Device {
         self.dequeue(true)
     }
 
+    /// Waits up to a second for the next frame, without dropping any; when
+    /// the caller is slow, the driver drops them, and `sequence` shows it.
+    pub fn next_frame(&mut self) -> io::Result<Frame<'_>> {
+        self.dequeue(false)
+    }
+
     fn dequeue(&mut self, drain: bool) -> io::Result<Frame<'_>> {
         if let Some(index) = self.held.take() {
             self.queue(index)?;
@@ -285,6 +308,8 @@ impl Device {
         let mut buffer = self.buffer(0, &mut planes);
         ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
         let mut index = buffer.index;
+        let mut time_us = v4l2::micros(buffer.timestamp);
+        let mut sequence = buffer.sequence;
         if drain {
             for _ in 0..self.buffers.len() {
                 poll.revents = 0;
@@ -296,6 +321,8 @@ impl Device {
                 let mut next = self.buffer(0, &mut planes);
                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
                 index = next.index;
+                time_us = v4l2::micros(next.timestamp);
+                sequence = next.sequence;
             }
         }
         self.held = Some(index);
@@ -308,6 +335,8 @@ impl Device {
             index: index as usize,
             data,
             stride: self.stride,
+            time_us,
+            sequence,
         })
     }
 
@@ -346,6 +375,63 @@ impl Device {
             None => Ok(()),
         }
     }
+}
+
+/// Exposure lines past the frame's lines the sensor needs, when its
+/// driver does not say by its exposure range.
+const EXPOSURE_MARGIN: i64 = 8;
+
+/// `camera`, in the mode its sensor was just set to, with that mode's
+/// timing, run at `fps` if asked and the sensor can: the frame time is the
+/// line time by the lines and the vertical blanking.
+fn timed(mut camera: Camera, sensor: &File, fps: Option<u32>) -> Camera {
+    let hblank = v4l2::value(sensor, cid::HBLANK);
+    let pixel_rate = v4l2::value(sensor, cid::PIXEL_RATE);
+    if let (Ok(hblank), Ok(pixel_rate)) = (hblank, pixel_rate)
+        && pixel_rate > 0
+    {
+        camera.line_us = (camera.width as f32 + hblank as f32) / pixel_rate as f32 * 1e6;
+    }
+    if let Ok(vblank) = v4l2::range(sensor, cid::VBLANK) {
+        let wanted = match fps {
+            Some(fps) if fps > 0 => {
+                let lines = (1e6 / fps as f32 / camera.line_us).round() as i64;
+                lines - camera.height as i64
+            }
+            // The mode's own rate: what the driver starts it at.
+            _ => vblank.default,
+        };
+        let value = (wanted.clamp(vblank.min, vblank.max) - vblank.min) / vblank.step * vblank.step
+            + vblank.min;
+        match v4l2::set(sensor, cid::VBLANK, value as i32) {
+            Ok(()) => {
+                let lines = camera.height as i64 + value;
+                eprintln!(
+                    "braun: {}: {}x{}, {:.2} fps (vertical blanking {value})",
+                    camera.id,
+                    camera.width,
+                    camera.height,
+                    1e6 / (lines as f32 * camera.line_us)
+                );
+                // The longest exposure is one frame, less what the sensor
+                // keeps for itself.
+                if let Ok(exposure) = v4l2::range(sensor, cid::EXPOSURE) {
+                    camera.min_lines = exposure.min.max(1) as u32;
+                    camera.max_lines = exposure
+                        .max
+                        .min(lines - EXPOSURE_MARGIN)
+                        .max(exposure.min.max(1)) as u32;
+                    camera.line_step = exposure.step.max(1) as u32;
+                }
+            }
+            Err(error) => eprintln!("braun: {}: vertical blanking: {error}", camera.id),
+        }
+    } else if let Ok(exposure) = v4l2::range(sensor, cid::EXPOSURE) {
+        camera.min_lines = exposure.min.max(1) as u32;
+        camera.max_lines = exposure.max.max(1) as u32;
+        camera.line_step = exposure.step.max(1) as u32;
+    }
+    camera
 }
 
 impl Drop for Device {
