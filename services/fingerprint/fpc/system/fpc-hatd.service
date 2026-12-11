@@ -14,6 +14,8 @@ ConditionPathExists=/dev/fpc_qsee
 
 [Service]
 Type=simple
+# The command channel has no device tree binding, so nothing autoloads it.
+ExecStartPre=-/usr/bin/modprobe qsee_app
 ExecStart=/usr/lib/phonewave-fingerprint/fpc-hatd
 Restart=on-failure
 RestartSec=3
