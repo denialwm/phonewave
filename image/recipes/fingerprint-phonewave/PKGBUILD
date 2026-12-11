@@ -158,6 +158,10 @@ build() {
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
     "$_src/fpc/fpc-worker.c" -o "$out/fpc-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
+    -I"$_src/fpc-qsee/include" \
+    "$_src"/fpc-qsee/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates}.c \
+    -o "$out/fpc-qsee-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     "$_src/uff/uff-touch-contact.c" -o "$out/touch"
@@ -213,6 +217,7 @@ package_fingerprint-phonewave() {
   depends=(fprintd libfprint-phonewave wayland util-linux)
   local lib=$pkgdir/usr/lib/phonewave-fingerprint
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
+  install -Dm755 "$srcdir/uff/fpc-qsee-worker" "$lib/fpc-qsee-worker"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
     uff/fpc-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
