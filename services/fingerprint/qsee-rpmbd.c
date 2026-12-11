@@ -54,8 +54,7 @@ static uint32_t get32be(const uint8_t *p)
 { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 static int sg_io(int fd, const uint8_t *cdb, uint8_t cdb_len, const uint8_t *dout,
-		 size_t dout_len, uint8_t *din, size_t din_len, uint8_t *sense,
-		 size_t sense_len, int *resid)
+		 size_t dout_len, uint8_t *din, size_t din_len, int *resid)
 {
 	struct sg_io_v4 io = {0};
 	io.guard = 'Q';
@@ -63,8 +62,8 @@ static int sg_io(int fd, const uint8_t *cdb, uint8_t cdb_len, const uint8_t *dou
 	io.subprotocol = BSG_SUB_PROTOCOL_SCSI_CMD;
 	io.request_len = cdb_len;
 	io.request = (uintptr_t)cdb;
-	io.max_response_len = sense_len;
-	io.response = (uintptr_t)sense;
+	/* No sense buffer: the proven proxy leaves the capacity at zero, and
+	 * the command's verdict lives in the status fields. */
 	io.dout_iovec_count = 0;
 	io.dout_xfer_len = dout ? dout_len : 0;
 	io.din_iovec_count = 0;
@@ -89,7 +88,7 @@ static int sg_io(int fd, const uint8_t *cdb, uint8_t cdb_len, const uint8_t *dou
 }
 
 /* One SECURITY PROTOCOL OUT/IN with protocol 0xec, spsp 0x0001. */
-static int secproto(int fd, bool sp_out, uint8_t *data, size_t length, uint8_t *sense, size_t sense_len, int *resid)
+static int secproto(int fd, bool sp_out, uint8_t *data, size_t length, int *resid)
 {
 	uint8_t cdb[12] = {0};
 	cdb[0] = sp_out ? 0xb5 : 0xa2;
@@ -98,29 +97,28 @@ static int secproto(int fd, bool sp_out, uint8_t *data, size_t length, uint8_t *
 	/* The transfer length in the CDB is big-endian. */
 	put32be(cdb + 6, length);
 	return sg_io(fd, cdb, sizeof(cdb), sp_out ? data : NULL, sp_out ? length : 0,
-		     sp_out ? NULL : data, sp_out ? 0 : length, sense, sense_len, resid);
+		     sp_out ? NULL : data, sp_out ? 0 : length, resid);
 }
 
 /* ufs_rpmb_route_frames(): OUT the request, then the result-read and the
  * response reads for the ops that need them. */
 static int route_frames(int fd, const uint8_t *req, size_t req_len, uint8_t *resp, size_t resp_len)
 {
-	uint8_t sense[96];
 	uint16_t req_type = get16be(req + 510);
-	int ret = secproto(fd, true, (uint8_t *)req, req_len, sense, sizeof(sense), NULL);
+	int ret = secproto(fd, true, (uint8_t *)req, req_len, NULL);
 	if (ret)
 		return ret;
 
 	if (req_type == 0x0003 || req_type == 0x0001) {
 		uint8_t result[512] = {0};
 		put16be(result + 510, 0x0005);
-		ret = secproto(fd, true, result, sizeof(result), sense, sizeof(sense), NULL);
+		ret = secproto(fd, true, result, sizeof(result), NULL);
 		if (ret)
 			return ret;
 	}
 
 	int resid = 0;
-	ret = secproto(fd, false, resp, resp_len, sense, sizeof(sense), &resid);
+	ret = secproto(fd, false, resp, resp_len, &resid);
 	if (ret)
 		return ret;
 	if (resid > 0 && (size_t)resid > resp_len)
@@ -157,13 +155,16 @@ static int serve_request(int dev, int bsg, uint8_t *buf)
 
 		for (unsigned attempt = 0;; attempt++) {
 			ret = route_frames(bsg, frame, 512, din, n);
-			if (ret)
+			if (!ret)
+				result = get16be(din + 508);
+			/* The first exchange after a cold boot can fail at
+			 * either level: the device answers an RPMB failure,
+			 * or the security protocol itself dies with a check
+			 * condition. Both clear on a retry. */
+			if ((!ret && !result) || attempt + 1 == READ_ATTEMPTS)
 				break;
-			result = get16be(din + 508);
-			if (!result || attempt + 1 == READ_ATTEMPTS)
-				break;
-			fprintf(stderr, "qsee-rpmbd: read attempt %u -> result %u, retrying\n",
-				attempt, result);
+			fprintf(stderr, "qsee-rpmbd: read attempt %u -> %s, retrying\n",
+				attempt, ret ? strerror(-ret) : "rpmb failure");
 		}
 		if (!ret) {
 			uint16_t raddr = get16be(din + 504);
