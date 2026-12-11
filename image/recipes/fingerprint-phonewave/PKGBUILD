@@ -133,6 +133,14 @@ build() {
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/goodix-gatekeeper"' "$_src/gatekeeper/gatekeeper-worker.c" \
     "$_src"/goodix/{gatekeeper-qcomtee,gatekeeper,keymaster-shared-secret}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-gatekeeper-worker"
+  # barbet's PIN provider: the same worker over /dev/qsee_app, because this
+  # firmware's qcomtee loader rejects every operation. The boot image tail
+  # points the Gatekeeper socket's unit at it.
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
+    -I"$include" \
+    -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/goodix-gatekeeper"' "$_src/gatekeeper/gatekeeper-worker.c" \
+    "$_src"/gatekeeper/gatekeeper-qsee.c \
+    -o "$out/qsee-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trusty-gatekeeper"' \
     "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trusty}.c -o "$out/trusty-gatekeeper-worker"
@@ -230,6 +238,7 @@ package_fingerprint-phonewave() {
     uff/fpc-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker \
+    uff/qsee-gatekeeper-worker \
     uff/qsee-rpmbd uff/fpc-hatd -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
