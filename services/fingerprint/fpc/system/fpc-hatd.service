@@ -1,0 +1,33 @@
+# The root HAT provider for barbet's FPC worker: turns the worker's enroll
+# challenge into the Gatekeeper-signed token the trusted application requires
+# before it commits a template. No PIN crosses this socket; the provider owns
+# a synthetic Gatekeeper credential and talks to keymaster64 through
+# /dev/qsee_app.
+[Unit]
+Description=FPC HAT provider for the fingerprint worker
+Documentation=man:fpc-hatd(8)
+Requires=qsee-rpmbd.service
+After=qsee-rpmbd.service
+Before=fprintd.service
+ConditionPathExists=/dev/qsee_app
+ConditionPathExists=/dev/fpc_qsee
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/phonewave-fingerprint/fpc-hatd
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=fingerprint-enroll
+RuntimeDirectoryMode=0700
+StateDirectory=fpc-hatd
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

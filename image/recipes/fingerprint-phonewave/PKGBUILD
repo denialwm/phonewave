@@ -161,6 +161,13 @@ build() {
     -I"$_src/fpc-qsee/include" \
     "$_src"/fpc-qsee/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates}.c \
     -o "$out/fpc-qsee-worker"
+  # barbet's keymaster64 storage bridge and HAT provider, turned on from the
+  # boot image's tail alongside the FPC worker.
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    "$_src/fpc/qsee-rpmbd.c" -o "$out/qsee-rpmbd"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    -I"$include" \
+    "$_src/fpc/fpc-hatd.c" -o "$out/fpc-hatd"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
@@ -222,7 +229,8 @@ package_fingerprint-phonewave() {
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
     uff/fpc-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage \
-    uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
+    uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker \
+    uff/qsee-rpmbd uff/fpc-hatd -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
   # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,run-goodix-persist.mount,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
@@ -234,6 +242,9 @@ package_fingerprint-phonewave() {
     -t "$pkgdir/usr/lib/systemd/system"
   # Beanpod TEE daemon and FPC1542 resident session, for MediaTek Beanpod iSEE phones.
   install -Dm644 "$_src"/fpc/system/{beanpod-daemon.service,fpc-resident.service} \
+    -t "$pkgdir/usr/lib/systemd/system"
+  # barbet's keymaster64 storage bridge and HAT provider, turned on from its tail.
+  install -Dm644 "$_src"/fpc/system/{qsee-rpmbd.service,fpc-hatd.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   # Trusty's, Trustonic's, and Beanpod's PIN providers, turned on from the phone's tail.
   install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service} \

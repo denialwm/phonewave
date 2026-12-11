@@ -177,10 +177,28 @@ the template database all work: the worker stores the database through the
 GPFS listener and reloads it after the trusted application restarts.
 
 The trusted application commits a template only with an authorization
-token from the phone's Gatekeeper. The stock system passes it through the
-keymaster64 trusted application; until that provider is packaged here the
-worker needs a root HAT provider on `/run/fingerprint-enroll/enroll.sock`.
-That provider is a separate piece of work from this worker.
+token from the phone's Gatekeeper. Two root daemons provide that, and the
+boot image tail enables both:
+
+- `qsee-rpmbd` serves `/dev/qsee_rpmb`, the kernel's bridge to the QSEE
+  RPMB listener (0x2000) through which the keymaster64 trusted
+  application reaches its RPMB-backed store. The frames go to the UFS
+  RPMB well-known LUN over SG_IO. The proxy answers every request, even
+  a failed one: a request left hanging makes the secure world give up
+  and take the phone down with it. The response frames are written
+  exactly once, at the answer's +0x14.
+- `fpc-hatd` answers the worker's authorization requests on
+  `/run/fingerprint-enroll/enroll.sock` (the NXEA1 shape): it installs
+  the wrapped auth-token key into the trusted application, keeps one
+  synthetic Gatekeeper credential (no PIN ever crosses the socket), and
+  returns the signed 69-byte token for the worker's challenge. It talks
+  to keymaster64 through `/dev/qsee_app`, because this firmware's
+  qcomtee application loader rejects every operation and userspace
+  cannot borrow the application directly.
+
+The boot order matters: the RPMB bridge must serve before anything
+touches the Gatekeeper store, and neither daemon restarts keymaster64 -
+the bootloader loads it, and that instance works.
 
 ## Notes
 
