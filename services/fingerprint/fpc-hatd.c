@@ -305,11 +305,15 @@ static int32_t make_hat(struct keymaster *km, int fpc, uint32_t uid_in,
 			uint64_t challenge, uint8_t token[TOKEN_SIZE])
 {
 	int32_t status = keymaster_handshake(km);
-	if (status)
+	if (status) {
+		fprintf(stderr, "fpc-hatd: handshake: %d\n", status);
 		return status;
+	}
 	status = install_token_key(km->fd, km->app_id, fpc);
-	if (status)
+	if (status) {
+		fprintf(stderr, "fpc-hatd: token key: %d\n", status);
 		return status;
+	}
 
 	struct credential c = {0};
 	c.uid = uid_in ? uid_in : 941004u;
@@ -326,9 +330,12 @@ static int32_t make_hat(struct keymaster *km, int fpc, uint32_t uid_in,
 	if (status) {
 		/* A stale handle (the store moved underneath us): enroll
 		 * once more and retry before giving up. */
+		fprintf(stderr, "fpc-hatd: verify %d, re-enrolling\n", status);
 		status = gk_enroll(km->fd, km->app_id, &c);
-		if (status)
+		if (status) {
+			fprintf(stderr, "fpc-hatd: re-enroll: %d\n", status);
 			return status;
+		}
 		status = gk_verify(km->fd, km->app_id, &c, challenge, token);
 	}
 	return status;
