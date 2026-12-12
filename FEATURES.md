@@ -213,7 +213,7 @@ last.
 | Storage | works | | UFS |
 | USB device | works | probe | High speed only; SSH over USB (`10.77.71.2`) |
 | USB host | not started | | |
-| Video out (USB-C) | none | | |
+| Video out (USB-C) | works | 2026-12-12, devices-153, user, probe | USB-C DP Alt Mode (`mt6375` TCPC dual-role + 5 V OTG boost via `upm6720` pass-FET, `fsa4480` SBU mux, `usb-dp-selector`, MT6897 `dp-tx@11e10000`, `OVL2_2L` -> `DP_INTF0` + `TVDPLL`/`MUX_DP`, ATF SMC unmute); verified 2560x1440 at 120 Hz (4-lane HBR2 5.4 Gbps) in both normal and flipped cable orientations concurrently with the internal 2944x1840 at 120 Hz panel |
 | Charging | works | 2026-12-11, devices-131, probe | MT6375 MFD + TCPCI + buck charger (`i2c5`) with UPM6720 VBUS OVP pass gate (`bq25980` passive mode, `0x65` on `i2c10`, 14 V VAC OVP); negotiates 9 V / 3 A USB-PD (8.91 V x 1.42 A, ~12.6 W in, ICHG 3.15 A, CV 4.50 V); UPower reports charging state and rate cleanly |
 | Battery | works | 2026-12-11, devices-131, probe | mm8013 (`current_now` sign fixed to Linux `power_supply` ABI: positive charging, negative discharging) |
 | Wi-Fi | works | 2026-12-11, devices-135, user, probe | MT6637 (`mt7921-soc`) on 5 GHz (5500 MHz); connects on first attempt at boot (~24 s) and reconnects in ~0.5 s with zero `4WAY_HANDSHAKE_TIMEOUT` failures after syncing `UPDATE_STA_RECORD` (`STA_STATE_3`) on `MCU_EVENT_ACTIVATE_STA_REC` (`0x0c`) |
