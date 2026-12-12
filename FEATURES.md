@@ -205,7 +205,7 @@ last.
 | Boot | works | 2026-12-11, devices-131, user, probe | Shared Phonewave image on `userdata` with shared `init_boot_b` and `boot_b` (erofs tail + AVB footer via `boot/build-boot.sh`) |
 | Display | works | devices-43, user | Own mediatek-dpu, 2944x1840 at 144 Hz |
 | Brightness | works | devices-14, probe | 2x SGM37604A |
-| Wake from screen off | works | devices-48, user | Power key |
+| Wake from screen off | works | 2026-12-12, devices-143, user | Power key (MT6363 SPMI PMIC wake) and power-button fingerprint unlock |
 | GPU | works | 2026-12-11, devices-127, user, probe | Panthor (`arm/mali/arch11.8/mali_csffw.bin` in tail); panvk needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` |
 | Touch | works | devices-43 | Fingers |
 | Keys | works | devices-47 | Power and volume |
@@ -217,7 +217,7 @@ last.
 | Charging | works | 2026-12-11, devices-131, probe | MT6375 MFD + TCPCI + buck charger (`i2c5`) with UPM6720 VBUS OVP pass gate (`bq25980` passive mode, `0x65` on `i2c10`, 14 V VAC OVP); negotiates 9 V / 3 A USB-PD (8.91 V x 1.42 A, ~12.6 W in, ICHG 3.15 A, CV 4.50 V); UPower reports charging state and rate cleanly |
 | Battery | works | 2026-12-11, devices-131, probe | mm8013 (`current_now` sign fixed to Linux `power_supply` ABI: positive charging, negative discharging) |
 | Wi-Fi | works | 2026-12-11, devices-135, user, probe | MT6637 (`mt7921-soc`) on 5 GHz (5500 MHz); connects on first attempt at boot (~24 s) and reconnects in ~0.5 s with zero `4WAY_HANDSHAKE_TIMEOUT` failures after syncing `UPDATE_STA_RECORD` (`STA_STATE_3`) on `MCU_EVENT_ACTIVATE_STA_REC` (`0x0c`) |
-| Bluetooth | not started | | |
+| Bluetooth | works | 2026-12-11, devices-140, probe | MT6637 BGFSYS (`btmtksoc`) over consys EMI BEIF using LK-preloaded `connsys_bt_b`; autoloads at boot, discovers BLE/BR-EDR devices, and power-cycles cleanly while Wi-Fi is connected |
 | Speakers | not started | | No sound card on perpetua |
 | Microphones | not started | | |
 | Headphone jack | ? | | |
@@ -230,17 +230,17 @@ last.
 | NFC | ? | | |
 | Camera | not started | | |
 | Video decode | not started | | |
-| Rotation | not started | | |
-| Light and proximity | not started | | |
-| Compass and gyroscope | ? | | |
-| Fingerprint | not started | | |
+| Rotation | works | 2026-12-11, devices-140, probe | ICM-42607P (`spi7`) via Linux IIO and `steinerd`; reports live acceleration and `Orientation=normal` in landscape |
+| Light and proximity | partial | 2026-12-11, devices-140, probe | TCS3701 (`i2c-gpio` on GPIO 171/172) reports live ambient light (lux) through `steinerd`; tablet has no physical proximity window (`Near=false`) |
+| Compass and gyroscope | partial | 2026-12-11, devices-140, probe | ICM-42607P gyroscope reports live via `steinerd`; no magnetometer on AP buses |
+| Fingerprint | works | 2026-12-12, devices-143, user, probe | Goodix GF3626 capacitive power-button sensor over SPI1 via Beanpod iSEE 5.10 FF-A TEE (`beanpod-daemon`, `beanpod-gatekeeper.socket`, `gf3626-resident.service`, `libfprint-phonewave` `uff` driver) with stock `super/vendor_b` TAs and `libgf_hal.so` ML weights mounted read-only in early userspace; hardware Gatekeeper PIN enroll/verify, fingerprint enrollment, and screen-off unlock verified in hand (0 IRQs/s idle) |
 | Suspend | not started | | |
 | Cooling | not started | | |
 | Denial | works | user | |
 | Native apps | works | | Settings, through panvk |
 | Android apps | ? | | |
 | Pen | partial | devices-43 | Registered; coordinates not transformed |
-| CPU frequency | works | devices-47 | mediatek-cpufreq-hw |
+| CPU frequency | works | 2026-12-11, devices-140, probe | mediatek-cpufreq-hw; scales down to 480-600 / 400 / 400 MHz at idle (~0.2% total CPU, ~0.77 W system draw screen off) after fixing MT6363 SPMI 1,750 Hz IRQ storm, `steinerd` 468/s socket loop, and disabling unused `vaud18`/`mt6368_vaux18` rails; PSCI deep CPUidle remains unconfigured (TF-A requires vendor MCUPM/SPM LPM) |
 | Cover sensor | not started | | |
 
 ## pudding: Xiaomi 17 (SM8850)

@@ -1,0 +1,159 @@
+#!/bin/sh
+# Mount the Lenovo Idea Tab Pro (tb373fu) stock vendor logical partition
+# read-only at /run/stock-firmware/vendor for Beanpod iSEE TEE trusted
+# applications (/run/stock-firmware/vendor/thh), vendor build.prop, and
+# Goodix GF3626 model weights (/run/stock-firmware/vendor/lib64/libgf_hal.so).
+#
+# Run by early userspace before systemd:
+#   stock-firmware RELEASE_DIR [SLOT]
+release=TB373FU_ROW_OPEN_USER_M21.814_A16_ZUI_17.5.10.057_ST_260311
+dir=${1:?usage: stock-firmware RELEASE_DIR [SLOT]}
+slot=${2:-_b}
+say() { echo "stock-firmware: $*"; }
+
+part_dev() {
+	for b in /sys/class/block/*; do
+		grep -qx "PARTNAME=$1" "$b/uevent" 2>/dev/null && { echo "/dev/${b##*/}"; return 0; }
+	done
+	return 1
+}
+
+u32() { dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu4 | tr -d ' \n'; }
+u64() {
+	lo=$(u32 "$1" "$2")
+	hi=$(u32 "$1" "$(($2 + 4))")
+	echo $((hi * 4294967296 + lo))
+}
+
+# Parse Android LP metadata (slot 0 at skip=3 for _a, slot 1 at skip=19 for _b
+# in 4096-byte blocks) for all linear extents of logical partition $2 on $3.
+# Emits one "logical_start num_sectors linear <dev> <phys_start>" line per extent.
+lp_table() {
+	meta=$1 want=$2 dev=$3
+	[ "$(u32 "$meta" 0)" = 1095520304 ] || return 1
+	hsz=$(u32 "$meta" 8)
+	p_off=$(u32 "$meta" 80)
+	p_num=$(u32 "$meta" 84)
+	p_esz=$(u32 "$meta" 88)
+	e_off=$(u32 "$meta" 92)
+	e_esz=$(u32 "$meta" 100)
+	base=$hsz
+	i=0
+	while [ "$i" -lt "$p_num" ]; do
+		po=$((base + p_off + i * p_esz))
+		name=$(dd if="$meta" bs=1 skip="$po" count=36 2>/dev/null | tr -d '\0')
+		if [ "$name" = "$want" ]; then
+			first=$(u32 "$meta" $((po + 40)))
+			num=$(u32 "$meta" $((po + 44)))
+			[ "$num" -gt 0 ] || return 1
+			j=0
+			logical=0
+			while [ "$j" -lt "$num" ]; do
+				eo=$((base + e_off + (first + j) * e_esz))
+				nsect=$(u64 "$meta" "$eo")
+				ttype=$(u32 "$meta" $((eo + 8)))
+				phys=$(u64 "$meta" $((eo + 12)))
+				case "$ttype" in
+					0) echo "$logical $nsect linear $dev $phys" ;;
+					1) echo "$logical $nsect zero" ;;
+					*) return 1 ;;
+				esac
+				logical=$((logical + nsect))
+				j=$((j + 1))
+			done
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+run_dmsetup() {
+	if command -v dmsetup >/dev/null 2>&1; then
+		dmsetup "$@"
+	elif [ -x /newroot/usr/bin/dmsetup ] && [ -x /newroot/usr/lib/ld-linux-aarch64.so.1 ]; then
+		/newroot/usr/lib/ld-linux-aarch64.so.1 --library-path /newroot/usr/lib \
+			/newroot/usr/bin/dmsetup "$@"
+	else
+		return 1
+	fi
+}
+
+dm_dev_by_name() {
+	for b in /sys/class/block/dm-*; do
+		[ -r "$b/dm/name" ] || continue
+		if [ "$(cat "$b/dm/name")" = "$1" ]; then
+			echo "/dev/${b##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+mnt=/run/stock-firmware
+mkdir -p "$mnt/vendor"
+
+case "$slot" in
+	_a) meta_skip=3;  want_vendor=vendor_a ;;
+	*)  meta_skip=19; want_vendor=vendor_b ;;
+esac
+
+super=$(part_dev super)
+if [ -n "$super" ]; then
+	meta=$mnt/lp.meta
+	dd if="$super" of="$meta" bs=4096 skip="$meta_skip" count=16 2>/dev/null
+	table=$(lp_table "$meta" "$want_vendor" "$super")
+	# Fall back to slot 0 metadata if the active slot metadata lacks vendor.
+	if [ -z "$table" ] && [ "$meta_skip" != 3 ]; then
+		dd if="$super" of="$meta" bs=4096 skip=3 count=16 2>/dev/null
+		table=$(lp_table "$meta" "$want_vendor" "$super")
+	fi
+	rm -f "$meta"
+	if [ -n "$table" ]; then
+		vdev=
+		extents=$(printf '%s\n' "$table" | wc -l)
+		if [ "$extents" -gt 1 ] && [ -c /dev/mapper/control ]; then
+			if printf '%s\n' "$table" | run_dmsetup create stock-vendor --readonly --noudevsync 2>/dev/null; then
+				vdev=$(dm_dev_by_name stock-vendor)
+			else
+				say "warning: dmsetup failed for $want_vendor ($extents extents); falling back to first extent"
+			fi
+		elif [ "$extents" -gt 1 ]; then
+			say "warning: /dev/mapper/control unavailable for $want_vendor ($extents extents); falling back to first extent"
+		fi
+		if [ -z "$vdev" ]; then
+			v_sec=$(printf '%s\n' "$table" | head -n 1 | awk '{print $5}')
+			lo=$(losetup -f)
+			if [ -n "$lo" ] && [ -n "$v_sec" ] && losetup -r -o "$((v_sec * 512))" "$lo" "$super"; then
+				vdev=$lo
+			fi
+		fi
+		if [ -n "$vdev" ]; then
+			mount -t erofs -o ro "$vdev" "$mnt/vendor" 2>/dev/null ||
+				mount -t ext4 -o ro,noload "$vdev" "$mnt/vendor" 2>/dev/null || true
+		fi
+	fi
+fi
+
+# Beanpod TEE TAs and Goodix model weights are optional for booting: if stock
+# vendor is absent, warn and continue so the tablet boots without fingerprint.
+required="
+thh/ta/93feffccd8ca11e796c7c7a21acb4932.ta
+thh/ta/7778c03fc30c4dd0a319ea29643d4d4b.ta
+lib64/libgf_hal.so
+build.prop
+"
+
+missing=
+for f in $required; do
+	[ -e "$mnt/vendor/$f" ] || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+	say "warning: super/$want_vendor lacks$missing; fingerprint/TEE will stay disabled."
+	exit 0
+fi
+if [ -r "$dir/stock-firmware.sha256" ] && (cd "$mnt/vendor" && sha256sum -c -s "$dir/stock-firmware.sha256"); then
+	say "super/$want_vendor holds stock firmware $release."
+else
+	say "super/$want_vendor holds stock firmware other than $release, the one tested; continuing."
+fi
