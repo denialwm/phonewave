@@ -15,8 +15,11 @@ use crate::encode::{Codec, Packet};
 /// Media time units per second: the usual for video.
 pub const TIMESCALE: u32 = 90_000;
 /// A fragment ends at the first key frame after this long, or at this
-/// many times as long without one.
+/// many times as long without one. The encoder places a key frame every
+/// second's worth of frames, which a frame's rounding can put just short of
+/// a second: a key frame within this margin of it ends the fragment too.
 const FRAGMENT_US: i64 = 1_000_000;
+const FRAGMENT_MARGIN_US: i64 = 10_000;
 const TRACK: u32 = 1;
 
 /// Sample flags: a sync sample, and one that depends on others.
@@ -357,7 +360,7 @@ impl<W: Write> Writer<W> {
         }
         if let Some(first) = self.samples.first() {
             let span = packet.pts_us - first.pts_us;
-            if (packet.key && span >= FRAGMENT_US) || span >= 4 * FRAGMENT_US {
+            if (packet.key && span >= FRAGMENT_US - FRAGMENT_MARGIN_US) || span >= 4 * FRAGMENT_US {
                 self.flush(Some(packet.pts_us))?;
             }
         }
