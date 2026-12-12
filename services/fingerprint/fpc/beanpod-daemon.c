@@ -56,6 +56,7 @@
 #define TZ_VFS_RPMB_READ	0x304
 #define TZ_VFS_RPMB_WRITE	0x305
 #define TZ_VFS_RPMB_CLOSE	0x306
+#define TZ_VFS_RPMB_CMD		0x310
 
 #define RPMB_BSG_PATH		"/dev/bsg/0:0:0:49476"
 #define RPMB_MSG_WRITE_KEY	0x0001u
@@ -89,12 +90,138 @@ struct teei_vfs_cmd {
 		struct { int32_t mode; } mkdir;
 		struct { uint64_t p_dir; uint32_t read_count; } readdir;
 		struct { uint64_t p_dir; } closedir;
+		struct { int32_t fd; uint32_t req_len; uint32_t resp_len; } rpmb_cmd;
 	} args;
 };
 
 static const char *g_vendor_thh = "/run/stock-firmware/vendor/thh";
 static const char *g_data_thh = "/var/lib/beanpod-tee";
 static volatile sig_atomic_t g_stop;
+
+struct vendor_prop {
+	char key[64];
+	char val[128];
+};
+
+#define MAX_VENDOR_PROPS 32
+static struct vendor_prop g_props[MAX_VENDOR_PROPS];
+static size_t g_nprops;
+
+static void set_vendor_prop(const char *key, const char *val)
+{
+	size_t klen = strlen(key);
+	size_t vlen = strlen(val);
+
+	if (klen >= sizeof(g_props[0].key))
+		return;
+	if (vlen >= sizeof(g_props[0].val))
+		vlen = sizeof(g_props[0].val) - 1;
+	for (size_t i = 0; i < g_nprops; i++) {
+		if (!strcmp(g_props[i].key, key)) {
+			memcpy(g_props[i].val, val, vlen);
+			g_props[i].val[vlen] = '\0';
+			return;
+		}
+	}
+	if (g_nprops < MAX_VENDOR_PROPS) {
+		memcpy(g_props[g_nprops].key, key, klen + 1);
+		memcpy(g_props[g_nprops].val, val, vlen);
+		g_props[g_nprops].val[vlen] = '\0';
+		g_nprops++;
+	}
+}
+
+static const char *find_vendor_prop(const char *key)
+{
+	for (size_t i = 0; i < g_nprops; i++) {
+		if (!strcmp(g_props[i].key, key))
+			return g_props[i].val;
+	}
+	return NULL;
+}
+
+/* Soter 5.10 model control queries Android build properties over VFS to
+ * validate isee_model.json. Load the relevant ro.* properties from the
+ * stock vendor build.prop sitting beside vendor/thh (last occurrence wins). */
+static void load_vendor_props(void)
+{
+	static const char *const interesting[] = {
+		"ro.board.platform",
+		"ro.hardware",
+		"ro.product.vendor.device",
+		"ro.product.vendor.model",
+		"ro.product.vendor.brand",
+		"ro.product.vendor.name",
+		"ro.product.device",
+		"ro.product.model",
+		"ro.product.brand",
+		"ro.product.name",
+		"ro.vendor.build.version.release",
+		"ro.vendor.build.version.sdk",
+		"ro.build.version.release",
+		"ro.build.version.sdk",
+	};
+	char path[PATH_MAX];
+	const char *slash = strrchr(g_vendor_thh, '/');
+	if (!slash || slash == g_vendor_thh)
+		return;
+	size_t dir_len = (size_t)(slash - g_vendor_thh);
+	if (dir_len + sizeof("/build.prop") > sizeof(path))
+		return;
+	memcpy(path, g_vendor_thh, dir_len);
+	memcpy(path + dir_len, "/build.prop", sizeof("/build.prop"));
+
+	FILE *f = fopen(path, "re");
+	if (!f)
+		return;
+
+	char line[256];
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+			continue;
+		char *eq = strchr(line, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		char *val = eq + 1;
+		size_t vlen = strlen(val);
+		while (vlen > 0 && (val[vlen - 1] == '\n' || val[vlen - 1] == '\r'))
+			val[--vlen] = '\0';
+		for (size_t i = 0; i < sizeof(interesting) / sizeof(interesting[0]); i++) {
+			if (!strcmp(line, interesting[i])) {
+				set_vendor_prop(line, val);
+				break;
+			}
+		}
+	}
+	fclose(f);
+}
+
+static const char *lookup_prop(const char *key)
+{
+	if (!key || !*key)
+		return "";
+	const char *v = find_vendor_prop(key);
+	if (v)
+		return v;
+	if (!strcmp(key, "ro.hardware")) {
+		v = find_vendor_prop("ro.board.platform");
+		return v ? v : "mt6877";
+	}
+	if (!strcmp(key, "ro.product.device"))
+		v = find_vendor_prop("ro.product.vendor.device");
+	else if (!strcmp(key, "ro.product.model"))
+		v = find_vendor_prop("ro.product.vendor.model");
+	else if (!strcmp(key, "ro.product.brand"))
+		v = find_vendor_prop("ro.product.vendor.brand");
+	else if (!strcmp(key, "ro.product.name"))
+		v = find_vendor_prop("ro.product.vendor.name");
+	else if (!strcmp(key, "ro.build.version.release"))
+		v = find_vendor_prop("ro.vendor.build.version.release");
+	else if (!strcmp(key, "ro.build.version.sdk"))
+		v = find_vendor_prop("ro.vendor.build.version.sdk");
+	return v ? v : "";
+}
 
 static void on_signal(int sig)
 {
@@ -594,9 +721,7 @@ static int handle_vfs_request(uint8_t *buf)
 		break;
 	case TZ_VFS_GETPROP: {
 		const char *key = param_cstr(param, 256);
-		const char *val = "";
-		if (key && !strcmp(key, "ro.hardware"))
-			val = "mt6877";
+		const char *val = lookup_prop(key);
 		size_t vlen = strlen(val);
 		memcpy(param, val, vlen + 1);
 		ret = (int32_t)vlen;
@@ -661,6 +786,79 @@ static int handle_vfs_request(uint8_t *buf)
 		memset(buf, 0, 0x1000);
 		memcpy(buf, &ret, 4);
 		break;
+	case TZ_VFS_RPMB_CMD: {
+		int fd = vfs_fd_lookup(cmd.args.rpmb_cmd.fd, true);
+		uint32_t req_len = cmd.args.rpmb_cmd.req_len;
+		uint32_t out_len = cmd.args.rpmb_cmd.resp_len;
+		if (fd < 0) {
+			ret = fd;
+		} else if (req_len < 2 || req_len > param_cap || out_len > param_cap) {
+			ret = -EINVAL;
+		} else {
+			uint16_t subcmd;
+			memcpy(&subcmd, param, 2);
+			if (subcmd == 1) {
+				/* Device info query (tee_rpmb_get_max_block). */
+				if (out_len < 19) {
+					ret = -EINVAL;
+				} else {
+					uint8_t info[19] = { 0 };
+					info[16] = 0x1e;
+					info[17] = 0x01;
+					info[18] = 0x00;
+					memcpy(param, info, sizeof(info));
+					ret = 0;
+				}
+			} else if (subcmd == 0) {
+				uint16_t nblocks = 1;
+				if (req_len < 6 + 512) {
+					ret = -EINVAL;
+				} else {
+					uint16_t hdr_blk;
+					memcpy(&hdr_blk, param + 4, 2);
+					if (hdr_blk)
+						nblocks = hdr_blk;
+					uint8_t frame[512];
+					memcpy(frame, param + 6, sizeof(frame));
+					uint16_t msg_type = ((uint16_t)frame[510] << 8) | frame[511];
+					if (msg_type == RPMB_MSG_WRITE_KEY) {
+						fprintf(stderr, "beanpod-daemon: refused RPMB_CMD WRITE_KEY\n");
+						ret = -EPERM;
+					} else if (msg_type == RPMB_MSG_GET_CNT) {
+						ret = bsg_rpmb_cmd(fd, 0xb5, frame, 512);
+						if (!ret)
+							ret = bsg_rpmb_cmd(fd, 0xa2, param, 512);
+					} else if (msg_type == RPMB_MSG_READ_DATA) {
+						if ((size_t)nblocks * 512 > param_cap) {
+							ret = -EINVAL;
+						} else {
+							ret = bsg_rpmb_cmd(fd, 0xb5, frame, 512);
+							if (!ret)
+								ret = bsg_rpmb_cmd(fd, 0xa2, param,
+										   (uint32_t)nblocks * 512);
+						}
+					} else if (msg_type == RPMB_MSG_WRITE_DATA) {
+						uint8_t res_req[512] = { 0 };
+						res_req[510] = (uint8_t)(RPMB_MSG_RESULT_READ >> 8);
+						res_req[511] = (uint8_t)RPMB_MSG_RESULT_READ;
+						ret = bsg_rpmb_cmd(fd, 0xb5, frame, 512);
+						if (!ret)
+							ret = bsg_rpmb_cmd(fd, 0xb5, res_req, 512);
+						if (!ret)
+							ret = bsg_rpmb_cmd(fd, 0xa2, param, 512);
+					} else {
+						ret = -EINVAL;
+					}
+				}
+			} else {
+				ret = -EINVAL;
+			}
+		}
+		memset(buf, 0, 0x1000);
+		memcpy(buf, &ret, 4);
+		resp_len = 0xa000;
+		break;
+	}
 	default:
 		ret = -ENOSYS;
 		memset(buf, 0, 0x1000);
@@ -760,6 +958,7 @@ int main(int argc, char **argv)
 	sigdelset(&wait_mask, SIGINT);
 
 	ensure_dirs();
+	load_vendor_props();
 
 	int vfs_fd = open("/dev/beanpod_vfs", O_RDWR | O_CLOEXEC);
 	if (vfs_fd < 0) {

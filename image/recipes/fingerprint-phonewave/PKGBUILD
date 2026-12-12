@@ -157,6 +157,8 @@ build() {
     "$_src/g3s/trustonic-daemon.c" -o "$out/trustonic-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
     "$_src/fpc/fpc-worker.c" -o "$out/fpc-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
+    "$_src/gf3626/gf3626-worker.c" -o "$out/gf3626-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
@@ -191,10 +193,11 @@ build() {
   done
   "${cc[@]}" "$_src/g6/test-packets.c" -o "$tests/test-g6-packets"
   "${cc[@]}" "$_src/g3s/test-packets.c" -o "$tests/test-g3s-packets"
+  "${cc[@]}" "$_src/gf3626/test-packets.c" -o "$tests/test-gf3626-packets"
   for t in test_gatekeeper_worker test_gatekeeper_trusty; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
-  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test_gatekeeper_worker test_gatekeeper_trusty; do
+  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_gatekeeper_worker test_gatekeeper_trusty; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
 }
@@ -215,7 +218,7 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
-    uff/fpc-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
+    uff/fpc-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # Goodix's PIN provider and secure storage, which a phone turns on from its
@@ -227,8 +230,9 @@ package_fingerprint-phonewave() {
   # Trustonic TEE daemon and Goodix G3s resident session, for MediaTek Trustonic phones.
   install -Dm644 "$_src"/g3s/system/{trustonic-daemon.service,g3s-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
-  # Beanpod TEE daemon and FPC1542 resident session, for MediaTek Beanpod iSEE phones.
+  # Beanpod TEE daemon and resident sessions, for MediaTek Beanpod iSEE devices.
   install -Dm644 "$_src"/fpc/system/{beanpod-daemon.service,fpc-resident.service} \
+    "$_src/gf3626/system/gf3626-resident.service" \
     -t "$pkgdir/usr/lib/systemd/system"
   # Trusty's, Trustonic's, and Beanpod's PIN providers, turned on from the phone's tail.
   install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service} \

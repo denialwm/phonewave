@@ -1,0 +1,34 @@
+# Resident Goodix GF3626 capacitive fingerprint session on Microtrust Beanpod
+# iSEE TEE: keeps one TEE session, initialized sensor, and ML model loaded for
+# the whole boot so verify is immediate.
+[Unit]
+Description=Goodix GF3626 fingerprint session
+Requires=beanpod-daemon.service
+After=beanpod-daemon.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/run/stock-firmware/vendor/thh/ta/7778c03fc30c4dd0a319ea29643d4d4b.ta
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/gf3626-worker serve -
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/run/stock-firmware/vendor/lib64/libgf_hal.so
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
