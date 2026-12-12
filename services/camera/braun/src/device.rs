@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::camera::{Camera, Pipeline};
 use crate::media::Graph;
+use crate::timing;
 use crate::v4l2::{
     self, Buffer, ExportBuffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl,
 };
@@ -237,6 +238,17 @@ impl Device {
         }
         let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
         ioctl(&device.video, v4l2::VIDIOC_STREAMON, &mut kind)?;
+        // A driver may take on a mode's timing only once it streams: the
+        // blanking for `fps` is set again by the line time it has now.
+        if let Some(line_us) = line_time(&device.sensor, device.camera.width)
+            && (line_us / device.camera.line_us - 1.0).abs() > 1e-3
+        {
+            eprintln!(
+                "braun: {}: streaming, the line time is {line_us:.3} us, not {:.3}",
+                device.camera.id, device.camera.line_us
+            );
+            device.camera = Arc::new(timed((*device.camera).clone(), &device.sensor, fps));
+        }
         Ok(device)
     }
 
@@ -381,54 +393,55 @@ impl Device {
 /// driver does not say by its exposure range.
 const EXPOSURE_MARGIN: i64 = 8;
 
+/// The line time of the mode `sensor` is in, `width` pixels wide, from its
+/// horizontal blanking and pixel rate as they are now: both change with the
+/// mode.
+fn line_time(sensor: &File, width: u32) -> Option<f32> {
+    let hblank = v4l2::value(sensor, cid::HBLANK).ok()?;
+    let pixel_rate = v4l2::value(sensor, cid::PIXEL_RATE).ok()?;
+    timing::line_us(width, hblank, pixel_rate)
+}
+
 /// `camera`, in the mode its sensor was just set to, with that mode's
 /// timing, run at `fps` if asked and the sensor can: the frame time is the
-/// line time by the lines and the vertical blanking.
+/// line time by the lines and the vertical blanking. The line time is read
+/// first, as the blanking for `fps` and the exposure both count in lines.
 fn timed(mut camera: Camera, sensor: &File, fps: Option<u32>) -> Camera {
-    let hblank = v4l2::value(sensor, cid::HBLANK);
-    let pixel_rate = v4l2::value(sensor, cid::PIXEL_RATE);
-    if let (Ok(hblank), Ok(pixel_rate)) = (hblank, pixel_rate)
-        && pixel_rate > 0
-    {
-        camera.line_us = (camera.width as f32 + hblank as f32) / pixel_rate as f32 * 1e6;
+    match line_time(sensor, camera.width) {
+        Some(line_us) => camera.line_us = line_us,
+        None => eprintln!(
+            "braun: {}: no line time for {}x{}: {:.3} us kept",
+            camera.id, camera.width, camera.height, camera.line_us
+        ),
     }
-    if let Ok(vblank) = v4l2::range(sensor, cid::VBLANK) {
-        let wanted = match fps {
-            Some(fps) if fps > 0 => {
-                let lines = (1e6 / fps as f32 / camera.line_us).round() as i64;
-                lines - camera.height as i64
-            }
-            // The mode's own rate: what the driver starts it at.
-            _ => vblank.default,
+    if let Ok(range) = v4l2::range(sensor, cid::VBLANK) {
+        let blanking = timing::Blanking {
+            min: range.min,
+            max: range.max,
+            step: range.step,
+            default: range.default,
         };
-        let value = (wanted.clamp(vblank.min, vblank.max) - vblank.min) / vblank.step * vblank.step
-            + vblank.min;
+        let value = timing::vblank(fps, camera.line_us, camera.height, blanking);
         match v4l2::set(sensor, cid::VBLANK, value as i32) {
-            Ok(()) => {
-                let lines = camera.height as i64 + value;
-                eprintln!(
-                    "braun: {}: {}x{}, {:.2} fps (vertical blanking {value})",
-                    camera.id,
-                    camera.width,
-                    camera.height,
-                    1e6 / (lines as f32 * camera.line_us)
-                );
-                // The longest exposure is one frame, less what the sensor
-                // keeps for itself.
-                if let Ok(exposure) = v4l2::range(sensor, cid::EXPOSURE) {
-                    camera.min_lines = exposure.min.max(1) as u32;
-                    camera.max_lines = exposure
-                        .max
-                        .min(lines - EXPOSURE_MARGIN)
-                        .max(exposure.min.max(1)) as u32;
-                    camera.line_step = exposure.step.max(1) as u32;
-                }
-            }
+            Ok(()) => eprintln!(
+                "braun: {}: {}x{}, {:.3} us lines, {:.2} fps (vertical blanking {value})",
+                camera.id,
+                camera.width,
+                camera.height,
+                camera.line_us,
+                timing::fps(camera.line_us, camera.height, value)
+            ),
             Err(error) => eprintln!("braun: {}: vertical blanking: {error}", camera.id),
         }
-    } else if let Ok(exposure) = v4l2::range(sensor, cid::EXPOSURE) {
+    }
+    // The longest exposure is one frame, less what the sensor keeps for
+    // itself; the driver says so once the blanking is set.
+    if let Ok(exposure) = v4l2::range(sensor, cid::EXPOSURE) {
+        let lines = v4l2::value(sensor, cid::VBLANK).map_or(i64::MAX, |vblank| {
+            camera.height as i64 + vblank - EXPOSURE_MARGIN
+        });
         camera.min_lines = exposure.min.max(1) as u32;
-        camera.max_lines = exposure.max.max(1) as u32;
+        camera.max_lines = exposure.max.min(lines).max(exposure.min.max(1)) as u32;
         camera.line_step = exposure.step.max(1) as u32;
     }
     camera
