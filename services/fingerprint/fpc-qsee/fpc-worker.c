@@ -391,13 +391,21 @@ static int delete_template(struct fpc_tac *tac, uint32_t identifier)
 
 		for (i = 0; i < count; i++)
 			listed |= ids[i] == identifier;
+		/* Already gone (a template that was never stored, or one an
+		 * earlier delete removed): nothing left to remove. */
 		if (!listed)
-			return -1;
+			return 0;
 	}
 	if (fpc_delete(tac, identifier))
 		return -1;
 	if (fpc_list(tac, ids, FPC_TEMPLATE_LIMIT, &after) || after + 1 != count)
 		return -1;
+	/* The stored copy is what the application reloads after a reboot:
+	 * without this the deleted template comes back. */
+	if (fpc_db_store(tac, FPC_DB_PATH)) {
+		fprintf(stderr, "fpc-worker: the database store failed\n");
+		return -1;
+	}
 	return 0;
 }
 
