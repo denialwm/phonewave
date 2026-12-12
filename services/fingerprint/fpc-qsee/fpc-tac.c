@@ -48,6 +48,9 @@ int fpc_tac_command(struct fpc_tac *t, uint32_t group, uint32_t cmd,
 {
 	struct fpc_qsee_cmd c;
 
+	/* A failed call leaves a cleared reply, never stale stack bytes. */
+	if (out)
+		memset(out, 0, out_len);
 	if (in_len > FPC_QSEE_PAGE_SIZE - 12 || out_len > FPC_QSEE_PAGE_SIZE)
 		return -EINVAL;
 	fpc_tac_put(c.data, sizeof(c.data), group, cmd, in, in_len);
@@ -85,7 +88,8 @@ int fpc_sensor_init(struct fpc_tac *t)
 	int32_t status;
 	size_t i;
 
-	fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page, sizeof(page));
+	if (fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page, sizeof(page)) < 0)
+		return -EIO;
 	status = fpc_tac_ta_status(page);
 	if (status != -12)
 		return status ? -EIO : 0;
@@ -97,7 +101,9 @@ int fpc_sensor_init(struct fpc_tac *t)
 		if (fpc_reset(t, 0))
 			return -errno;
 		usleep(settle_ms[i] * 1000);
-		fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page, sizeof(page));
+		if (fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page,
+				    sizeof(page)) < 0)
+			return -EIO;
 		status = fpc_tac_ta_status(page);
 		if (status == 0)
 			return 0;

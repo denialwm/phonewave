@@ -64,8 +64,11 @@ static int path_of(struct fpc_files *f, const uint8_t *req, size_t req_len,
 			return ENAMETOOLONG;
 		parts[depth++] = token;
 	}
-	joined[0] = '\0';
-	strncat(joined, f->root, sizeof(joined) - 1);
+	i = strnlen(f->root, sizeof(f->root));
+	if (i >= sizeof(joined))
+		return ENAMETOOLONG;
+	memcpy(joined, f->root, i);
+	joined[i] = '\0';
 	for (i = 0; i < depth; i++) {
 		strncat(joined, "/", sizeof(joined) - strlen(joined) - 1);
 		strncat(joined, parts[i], sizeof(joined) - strlen(joined) - 1);
