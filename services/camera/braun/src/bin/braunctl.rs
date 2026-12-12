@@ -13,7 +13,8 @@ const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
   braunctl cameras            the cameras braun offers
   braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE       a photo, as a JPEG
+  braunctl shot ID FILE [full] a photo, as a JPEG; full: at the sensor's
+                              full resolution
   braunctl encoders           the video encoders found here
   braunctl encode FILE [hevc] a test pattern, 1080p30 for 2 s, as a raw stream
   braunctl record ID FILE [SECONDS] [hevc] [WIDTHxHEIGHT] [FPS fps] [MBIT mbit]
@@ -33,7 +34,8 @@ fn main() -> ExitCode {
         }
         ["cameras"] => cameras(),
         ["preview", id, file] => preview(id, file),
-        ["shot", id, file] => shot(id, file),
+        ["shot", id, file] => shot(id, file, false),
+        ["shot", id, file, "full"] => shot(id, file, true),
         ["encoders"] => {
             encoders();
             Ok(())
@@ -76,13 +78,16 @@ fn list() {
             if camera.mirror { ", mirrored" } else { "" }
         );
         println!(
-            "  modes {}",
+            "  modes {}{}",
             camera
                 .modes
                 .iter()
                 .map(|(width, height)| format!("{width}x{height}"))
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" "),
+            camera.full.map_or(String::new(), |(width, height)| format!(
+                ", photos in full resolution {width}x{height}"
+            ))
         );
         println!(
             "  lines of {:.3} us, {} to {} by {}",
@@ -229,8 +234,11 @@ fn preview(id: &str, file: &str) -> Result<(), String> {
     std::fs::write(file, ppm).map_err(|error| format!("{file}: {error}"))
 }
 
-fn shot(id: &str, file: &str) -> Result<(), String> {
+fn shot(id: &str, file: &str, full: bool) -> Result<(), String> {
     let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    session
+        .send(&Request::FullResolution(full), &[])
+        .map_err(|error| error.to_string())?;
     settled(&mut session, id)?;
     let jpeg = std::fs::File::create(file).map_err(|error| format!("{file}: {error}"))?;
     let started = Instant::now();
