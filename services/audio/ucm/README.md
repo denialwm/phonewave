@@ -18,6 +18,7 @@ its own.
 | `kaanapali/Xiaomi-17` | Xiaomi 17 |
 | `sm8750/OnePlus-Pad3` | OnePlus Pad 3 |
 | `mt6877_mt6359/oneplus-ivan` | OnePlus Nord CE 2 5G |
+| `mt6897_mt6368/tb373fu-audio` | Lenovo Idea Tab Pro |
 
 WirePlumber sets the phones' cards to software volume, except the Pixel 6's
 (its call volume is the AoC's)

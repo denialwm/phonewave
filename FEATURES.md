@@ -218,8 +218,8 @@ last.
 | Battery | works | 2026-12-11, devices-131, probe | mm8013 (`current_now` sign fixed to Linux `power_supply` ABI: positive charging, negative discharging) |
 | Wi-Fi | works | 2026-12-11, devices-135, user, probe | MT6637 (`mt7921-soc`) on 5 GHz (5500 MHz); connects on first attempt at boot (~24 s) and reconnects in ~0.5 s with zero `4WAY_HANDSHAKE_TIMEOUT` failures after syncing `UPDATE_STA_RECORD` (`STA_STATE_3`) on `MCU_EVENT_ACTIVATE_STA_REC` (`0x0c`) |
 | Bluetooth | works | 2026-12-11, devices-140, probe | MT6637 BGFSYS (`btmtksoc`) over consys EMI BEIF using LK-preloaded `connsys_bt_b`; autoloads at boot, discovers BLE/BR-EDR devices, and power-cycles cleanly while Wi-Fi is connected |
-| Speakers | not started | | No sound card on perpetua |
-| Microphones | not started | | |
+| Speakers | works | 2026-12-12, devices-165, user, probe | Quad JBL AW88394 smart speaker amps (`i2c6`, `0x34`-`0x37`, stock vendor `aw883xx_acf_gyt.bin` bound to `aw88395_acf.bin`) fed by MT6897 AFE `DL0` -> `ETDM_OUT4` (4-slot 32-bit 48 kHz `DSP_B` TDM with `ETDM_IN4` cowork) through the shared `alsa-ucm-phonewave` profile (`mt6897_mt6368/tb373fu-audio`); AFE and `audio` power domain suspend to `off-0` when idle |
+| Microphones | works | 2026-12-12, devices-165, probe | Dual analog MEMS mics (`AIN0` + `AIN2`, DCC bias) through MT6368 PMIC codec (`vaud18` + MT6685 `XO_BBCK5` DCXO clock) over calibrated MTKAIF P2 -> MT6897 AFE `ADDA_UL0` -> `VUL0`; independent stereo capture and full-duplex playback+capture verified through PipeWire |
 | Headphone jack | ? | | |
 | Mobile data | none | | Wi-Fi model |
 | SMS | none | | |

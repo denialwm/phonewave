@@ -135,6 +135,12 @@ if [ -n "$super" ]; then
 	fi
 fi
 
+# Bind the stock Awinic AW88394 speaker ACF tuning binary into the kernel
+# firmware path so aw88395 loads it on module probe.
+if [ -r "$mnt/vendor/firmware/aw883xx_acf_gyt.bin" ] && [ -e "$dir/firmware/aw88395_acf.bin" ]; then
+	mount --bind "$mnt/vendor/firmware/aw883xx_acf_gyt.bin" "$dir/firmware/aw88395_acf.bin" 2>/dev/null || true
+fi
+
 # Beanpod TEE TAs and Goodix model weights are optional for booting: if stock
 # vendor is absent, warn and continue so the tablet boots without fingerprint.
 required="
