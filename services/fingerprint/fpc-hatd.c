@@ -316,8 +316,7 @@ static int32_t make_hat(struct keymaster *km, int fpc, uint32_t uid_in,
 	}
 
 	struct credential c = {0};
-	c.uid = uid_in ? uid_in : 941004u;
-	c.uid = uid_in ? uid_in : 941004u;
+	c.uid = uid_in ? uid_in : 941003u;
 	struct credential stored = {0};
 	if (credential_load(&stored) || stored.uid != c.uid || !stored.handle_size)
 		status = gk_enroll(km->fd, km->app_id, &c);
@@ -395,6 +394,17 @@ int main(void)
 		fprintf(stderr, "fpc-hatd: /dev/fpc_qsee: %s\n", strerror(errno));
 		return 1;
 	}
+
+	/* The application validates every signed token against the auth-token
+	 * key, so install it once at boot: a reader operation must not depend
+	 * on a HAT request having primed it first. */
+	int32_t key_status = keymaster_handshake(&km);
+	if (!key_status)
+		key_status = install_token_key(km.fd, km.app_id, fpc);
+	if (key_status)
+		fprintf(stderr, "fpc-hatd: token key at startup: %d\n", key_status);
+	else
+		fprintf(stderr, "fpc-hatd: token key installed\n");
 
 	int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	struct sockaddr_un address = {.sun_family = AF_UNIX};

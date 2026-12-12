@@ -152,8 +152,9 @@ static int sensor_up(struct fpc_tac *tac)
 
 static int db_open(struct fpc_tac *tac, const char *storage)
 {
-	char path[PATH_MAX];
+	char path[PATH_MAX], aside[PATH_MAX + 32];
 	struct stat st;
+	int ret;
 
 	/* The application keeps its template database in its secure storage;
 	 * loading the host copy is what restores it after the trusted
@@ -161,8 +162,20 @@ static int db_open(struct fpc_tac *tac, const char *storage)
 	 * copy, ask it for a fresh empty database; a load that finds nothing
 	 * would otherwise leave it with no database at all. */
 	snprintf(path, sizeof(path), "%s%s", storage, FPC_DB_PATH);
-	if (!stat(path, &st) && S_ISREG(st.st_mode))
-		return fpc_db_load(tac, FPC_DB_PATH) ? -1 : 0;
+	if (stat(path, &st) || !S_ISREG(st.st_mode))
+		return fpc_load_empty(tac) ? -1 : 0;
+
+	ret = fpc_db_load(tac, FPC_DB_PATH);
+	if (!ret)
+		return 0;
+	if (ret < 0) {
+		/* A stored copy the application refuses must not wedge every
+		 * later operation: keep it for inspection and start over with
+		 * an empty database. */
+		snprintf(aside, sizeof(aside), "%s.unreadable.%ld", path, (long)getpid());
+		fprintf(stderr, "fpc-worker: stored database %s refused (%d), moved to %s\n",
+			path, ret, rename(path, aside) ? "(rename failed)" : aside);
+	}
 	return fpc_load_empty(tac) ? -1 : 0;
 }
 

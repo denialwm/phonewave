@@ -17,7 +17,8 @@
 #include <unistd.h>
 
 #define FPC_AUTH_SOCKET "/run/fingerprint-enroll/enroll.sock"
-#define FPC_AUTH_GROUP 941004u
+/* Denial's broker only answers requests carrying its own Gatekeeper uid. */
+#define FPC_AUTH_GROUP 941003u
 #define FPC_AUTH_TOKEN_SIZE 69u
 
 /* The including worker defines this. */
