@@ -34,9 +34,16 @@ if [[ -z $mss ]]; then
 	exit 1
 fi
 # A crash stops the modem: no restart behind dmail's back, no memory dump.
-# A crashed modem keeps its dump setting until it is stopped.
-if [[ $(<"$mss/state") == crashed ]]; then
+# A crashed modem keeps its dump setting until it is stopped. Every start
+# takes a reference, rmtfs's as well as this script's, and a stop drops one:
+# the modem stops at the last, so stop until it is offline.
+for _ in {1..4}; do
+	[[ $(<"$mss/state") == crashed ]] || break
 	echo stop > "$mss/state"
+done
+if [[ $(<"$mss/state") == crashed ]]; then
+	echo "modem-setup: the crashed modem does not stop" >&2
+	exit 1
 fi
 echo disabled > "$mss/recovery"
 echo disabled > "$mss/coredump"

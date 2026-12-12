@@ -96,8 +96,10 @@ rmtfs, read-only on the phone's own EFS partitions, and tqftpserv, and waits
 until rmtfs serves. Then it starts the modem.
 
 Modem crash: QRTR reports the services gone, also while the modem is still
-coming up. dmail runs `modem-setup` again, if there is one, and rebuilds its
-clients from step 2. Without a script, kernel recovery restarts the modem.
+coming up. With recovery off the kernel leaves a crashed modem's services
+registered, so dmail also reads the modem remoteproc's `state` every 2 s and
+takes `crashed` for the modem going away. dmail runs `modem-setup` again, if
+there is one, and rebuilds its clients from step 2. Without a script, kernel recovery restarts the modem.
 After 3 crashes in 10 minutes dmail stops restarting it and reports `failed`
 until the services come back. Coredumps stay off.
 
