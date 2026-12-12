@@ -34,5 +34,6 @@ int fpc_end(struct fpc_tac *t, uint32_t *id);
 int fpc_identify(struct fpc_tac *t, uint32_t *id);
 int fpc_list(struct fpc_tac *t, uint32_t *ids, size_t max, size_t *count);
 int fpc_delete(struct fpc_tac *t, uint32_t id);
+int fpc_set_active_set(struct fpc_tac *t, uint32_t set);
 
 #endif

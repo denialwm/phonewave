@@ -189,10 +189,26 @@ int fpc_list(struct fpc_tac *t, uint32_t *ids, size_t max, size_t *count)
 	return 0;
 }
 
+/* Biometric 8 deletes a template of the active set; 9 is not a delete,
+ * it makes its argument the active fingerprint set. */
 int fpc_delete(struct fpc_tac *t, uint32_t id)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 9, &id, sizeof(id),
+	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 8, &id, sizeof(id),
+				  page, sizeof(page));
+
+	if (ret < 0)
+		return ret;
+	return fpc_tac_ta_status(page) ? -EIO : 0;
+}
+
+/* Enrolment files a template under the active set, and list, identify
+ * and delete only see that set. It lives in the application's memory, so
+ * a reloaded application starts on its default. */
+int fpc_set_active_set(struct fpc_tac *t, uint32_t set)
+{
+	uint8_t page[FPC_QSEE_PAGE_SIZE];
+	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 9, &set, sizeof(set),
 				  page, sizeof(page));
 
 	if (ret < 0)

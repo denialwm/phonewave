@@ -35,6 +35,9 @@
 #define FPC_NODE "/dev/fpc_qsee"
 #define FPC_LISTEN_NODE "/dev/fpc_qsee_listener"
 #define FPC_STORAGE_DEFAULT "/var/lib/phonewave-fingerprint/fpc"
+/* The phone's one user: the stock HAL's active group 0 (Android user 0,
+ * whose database lives under /data/vendor_de/0). */
+#define FPC_ACTIVE_SET 0
 #define FPC_CAPTURE_TIMEOUT 15000
 #define FPC_TOUCH_TIMEOUT 120000
 #define FPC_ACTIVATE_TIMEOUT 86400000
@@ -163,11 +166,11 @@ static int db_open(struct fpc_tac *tac, const char *storage)
 	 * would otherwise leave it with no database at all. */
 	snprintf(path, sizeof(path), "%s%s", storage, FPC_DB_PATH);
 	if (stat(path, &st) || !S_ISREG(st.st_mode))
-		return fpc_load_empty(tac) ? -1 : 0;
+		return fpc_load_empty(tac) || fpc_set_active_set(tac, FPC_ACTIVE_SET) ? -1 : 0;
 
 	ret = fpc_db_load(tac, FPC_DB_PATH);
 	if (!ret)
-		return 0;
+		return fpc_set_active_set(tac, FPC_ACTIVE_SET) ? -1 : 0;
 	if (ret < 0) {
 		/* A stored copy the application refuses must not wedge every
 		 * later operation: keep it for inspection and start over with
@@ -176,7 +179,7 @@ static int db_open(struct fpc_tac *tac, const char *storage)
 		fprintf(stderr, "fpc-worker: stored database %s refused (%d), moved to %s\n",
 			path, ret, rename(path, aside) ? "(rename failed)" : aside);
 	}
-	return fpc_load_empty(tac) ? -1 : 0;
+	return fpc_load_empty(tac) || fpc_set_active_set(tac, FPC_ACTIVE_SET) ? -1 : 0;
 }
 
 
