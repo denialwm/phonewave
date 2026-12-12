@@ -48,6 +48,10 @@ const READY_WAIT: Duration = Duration::from_secs(20);
 /// This many modem crashes within `CRASH_WINDOW` and dmail gives up.
 const CRASH_LIMIT: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// Where the kernel lists remote processors, and how often dmail reads the
+/// modem's state there.
+const REMOTEPROC: &str = "/sys/class/remoteproc";
+const CRASH_POLL: Duration = Duration::from_secs(2);
 const LINK: &str = "rmnet_data0";
 const MUX_ID: u8 = 1;
 const ROUTE_METRIC: u32 = 10000;
@@ -334,6 +338,7 @@ impl Daemon<'_> {
         // Watched from here on: the modem can go away while it comes up.
         let (tx, rx) = async_channel::unbounded();
         let watch = watch_services(self.ex, lookup, found, tx.clone());
+        let crash = watch_crash(self.ex, tx.clone());
         let gone = async {
             let _ = rx.recv().await;
             Ok(false)
@@ -355,6 +360,7 @@ impl Daemon<'_> {
             forward(self.ex, m.wms.clone(), Event::Wms, tx.clone()),
             forward(self.ex, m.voice.clone(), Event::Voice, tx.clone()),
             watch,
+            crash,
         ];
         let ims_tx = tx.clone();
         let events = tx.clone();
@@ -785,6 +791,37 @@ fn watch_services(
                 }
             }
         }
+        let _ = tx.send(Event::ModemGone).await;
+    })
+}
+
+/// The remote processor named `modem` under `class`, if there is one.
+fn modem_remoteproc(class: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(class)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| std::fs::read_to_string(p.join("name")).is_ok_and(|n| n.trim() == "modem"))
+}
+
+/// Reports the modem crashing. modem-setup turns kernel recovery off, and
+/// the kernel then leaves a crashed modem's services registered: QRTR never
+/// reports them leaving, so watch_services alone would wait forever. The
+/// remoteproc's state says `crashed` instead. A modem without a remoteproc
+/// is followed through QRTR only.
+fn watch_crash(ex: &LocalExecutor<'static>, tx: Sender<Event>) -> Task<()> {
+    ex.spawn(async move {
+        let Some(rproc) = modem_remoteproc(Path::new(REMOTEPROC)) else {
+            return;
+        };
+        let state = rproc.join("state");
+        loop {
+            Timer::after(CRASH_POLL).await;
+            if std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == "crashed") {
+                break;
+            }
+        }
+        log("the modem crashed");
         let _ = tx.send(Event::ModemGone).await;
     })
 }
@@ -2192,5 +2229,20 @@ mod tests {
         assert!((to_68(Some(39)) - 1.518).abs() < 1e-3);
         assert!((to_68(Some(68)) - 1.0).abs() < 1e-9);
         assert_eq!(to_68(None), 1.0);
+    }
+
+    #[test]
+    fn finds_the_modem_remoteproc_by_name() {
+        let class = std::env::temp_dir().join(format!("dmail-rproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&class);
+        for (dir, name) in [("remoteproc0", "adsp\n"), ("remoteproc1", "modem\n")] {
+            std::fs::create_dir_all(class.join(dir)).unwrap();
+            std::fs::write(class.join(dir).join("name"), name).unwrap();
+        }
+        assert_eq!(modem_remoteproc(&class), Some(class.join("remoteproc1")));
+        std::fs::write(class.join("remoteproc1").join("name"), "cdsp\n").unwrap();
+        assert_eq!(modem_remoteproc(&class), None);
+        std::fs::remove_dir_all(&class).unwrap();
+        assert_eq!(modem_remoteproc(&class), None);
     }
 }
