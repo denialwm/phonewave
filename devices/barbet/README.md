@@ -189,12 +189,16 @@ boot image tail enables both:
   exactly once, at the answer's +0x14.
 - `fpc-hatd` answers the worker's authorization requests on
   `/run/fingerprint-enroll/enroll.sock` (the NXEA1 shape): it installs
-  the wrapped auth-token key into the trusted application, keeps one
-  synthetic Gatekeeper credential (no PIN ever crosses the socket), and
-  returns the signed 69-byte token for the worker's challenge. It talks
-  to keymaster64 through `/dev/qsee_app`, because this firmware's
-  qcomtee application loader rejects every operation and userspace
-  cannot borrow the application directly.
+  the wrapped auth-token key into the trusted application (at startup,
+  and again per request if needed), keeps one synthetic Gatekeeper
+  credential under Denial's own uid 941003 (no PIN ever crosses the
+  socket), and returns the signed 69-byte token for the worker's
+  challenge. It talks to keymaster64 through `/dev/qsee_app`, because
+  this firmware's qcomtee application loader rejects every operation and
+  userspace cannot borrow the application directly. A Denial
+  fingerprint-settings session replaces the listener with its own
+  short-lived broker on the same path, so that session authorizes with
+  the phone's real credential; `fpc-hatd` serves the other enrollments.
 
 The boot order matters: the RPMB bridge must serve before anything
 touches the Gatekeeper store, and neither daemon restarts keymaster64 -
