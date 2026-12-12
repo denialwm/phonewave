@@ -286,6 +286,7 @@ impl Daemon {
             return self.follow_iio(&iio_sensors, &mut state).await;
         }
         loop {
+            let started = Instant::now();
             let wake = future::or(
                 async { Wake::Core(Core::connect(CORE_WAIT).await) },
                 self.outside(),
@@ -293,8 +294,34 @@ impl Daemon {
             .await;
             let core = match wake {
                 Wake::Core(Ok(core)) => core,
+                Wake::Core(Err(qmi::Error::Io(ref io)))
+                    if io.raw_os_error() == Some(libc::EAFNOSUPPORT) =>
+                {
+                    return self.wait_iio_or_idle(&mut state).await;
+                }
                 Wake::Core(Err(e)) => {
                     eprintln!("steinerd: waiting for the sensor core: {e}");
+                    if let Some(remaining) = CORE_WAIT.checked_sub(started.elapsed())
+                        && !remaining.is_zero()
+                    {
+                        match future::or(
+                            async {
+                                Timer::after(remaining).await;
+                                Wake::Gone
+                            },
+                            self.outside(),
+                        )
+                        .await
+                        {
+                            Wake::Command(c) => {
+                                if let Some(ack) = state.command(c) {
+                                    let _ = ack.try_send(());
+                                }
+                            }
+                            Wake::Stop => return Ok(()),
+                            _ => {}
+                        }
+                    }
                     continue;
                 }
                 Wake::Command(c) => {
@@ -316,6 +343,44 @@ impl Daemon {
             }
             state.lost();
             self.bus.publish(&state.props);
+        }
+    }
+
+    /// On kernels without QRTR (MediaTek, etc.), briefly waits for late-probing
+    /// Linux IIO sensor modules and otherwise idles with zero timers while still
+    /// answering D-Bus requests.
+    async fn wait_iio_or_idle(&mut self, state: &mut State) -> Result<(), String> {
+        for _ in 0..SETTLE_TRIES {
+            let wait = async {
+                Timer::after(SETTLE).await;
+                Wake::Gone
+            };
+            match future::or(self.outside(), wait).await {
+                Wake::Command(c) => {
+                    if let Some(ack) = state.command(c) {
+                        let _ = ack.try_send(());
+                    }
+                }
+                Wake::Stop => return Ok(()),
+                _ => {}
+            }
+            let iio_sensors = iio::Sensors::discover();
+            if !iio_sensors.is_empty() {
+                eprintln!("steinerd: using Linux IIO backend");
+                return self.follow_iio(&iio_sensors, state).await;
+            }
+        }
+        eprintln!("steinerd: no sensor core or IIO sensors available; idling");
+        loop {
+            match self.outside().await {
+                Wake::Command(c) => {
+                    if let Some(ack) = state.command(c) {
+                        let _ = ack.try_send(());
+                    }
+                }
+                Wake::Stop => return Ok(()),
+                _ => {}
+            }
         }
     }
 
