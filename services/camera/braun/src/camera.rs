@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::media::{self, ENT_F_CAM_SENSOR, ENT_F_LENS, Entity, Graph};
 use crate::profile::{self, Calibration, GainModel};
+use crate::timing;
 use crate::v4l2::{self, cid};
 
 /// Without a sensor profile: the usual 10-bit black level, and clipping a
@@ -247,7 +248,8 @@ pub struct Camera {
     pub black: f32,
     /// A raw sample at or over this is clipped.
     pub clip: f32,
-    /// Line time in microseconds: exposure lines to time.
+    /// Line time in microseconds of the mode it streams in: exposure lines
+    /// to time. Every mode has its own; `Device::open` reads it.
     pub line_us: f32,
     pub min_lines: u32,
     pub max_lines: u32,
@@ -437,9 +439,9 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
-    if pixel_rate <= 0 {
-        return Err("no pixel rate".into());
-    }
+    // The mode the sensor is in now; `Device::open` reads it again for the
+    // mode it sets.
+    let line_us = timing::line_us(format.width, hblank, pixel_rate).ok_or("no pixel rate")?;
     let mut notes = Vec::new();
     let facing = match v4l2::value(&sensor, cid::CAMERA_ORIENTATION) {
         Ok(0) => Facing::Front,
@@ -557,7 +559,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         bayer,
         black: sensor_profile.black.unwrap_or(BLACK),
         clip: sensor_profile.white.unwrap_or(WHITE),
-        line_us: (format.width as f32 + hblank as f32) / pixel_rate as f32 * 1e6,
+        line_us,
         min_lines: exposure.min.max(1) as u32,
         max_lines: exposure.max.max(1) as u32,
         line_step: exposure.step.max(1) as u32,
