@@ -103,11 +103,25 @@ struct SubdevMbusCodeEnum {
     reserved: [u32; 6],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SubdevSelection {
+    which: u32,
+    pad: u32,
+    target: u32,
+    flags: u32,
+    rect: Rect,
+    stream: u32,
+    reserved: [u32; 7],
+}
+
 const VIDIOC_SUBDEV_ENUM_MBUS_CODE: libc::c_ulong = iowr(b'V', 2, size_of::<SubdevMbusCodeEnum>());
 const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
     iowr(b'V', 74, size_of::<SubdevFrameSizeEnum>());
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<SubdevFormat>());
 const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<SubdevFormat>());
+const VIDIOC_SUBDEV_G_SELECTION: libc::c_ulong = iowr(b'V', 61, size_of::<SubdevSelection>());
+const SEL_TGT_NATIVE_SIZE: u32 = 3;
 const SUBDEV_FORMAT_ACTIVE: u32 = 1;
 pub const FIELD_NONE: u32 = 1;
 
@@ -120,6 +134,20 @@ pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
     };
     ioctl(subdev, VIDIOC_SUBDEV_G_FMT, &mut format)?;
     Ok(format.format)
+}
+
+/// The size of the pixel array behind `pad` of a sensor, when its driver
+/// says.
+pub fn native_size(subdev: &File, pad: u32) -> Option<(u32, u32)> {
+    let mut selection = SubdevSelection {
+        which: SUBDEV_FORMAT_ACTIVE,
+        pad,
+        target: SEL_TGT_NATIVE_SIZE,
+        ..Default::default()
+    };
+    ioctl(subdev, VIDIOC_SUBDEV_G_SELECTION, &mut selection).ok()?;
+    let rect = selection.rect;
+    (rect.width > 0 && rect.height > 0).then_some((rect.width, rect.height))
 }
 
 /// The media bus codes a subdevice gives on `pad`.
@@ -553,6 +581,7 @@ pub const ENC_CMD_STOP: u32 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
 const _: () = assert!(size_of::<SubdevFrameSizeEnum>() == 64);
+const _: () = assert!(size_of::<SubdevSelection>() == 64);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
 const _: () = assert!(size_of::<ExtControl>() == 20);
 const _: () = assert!(size_of::<ExtControls>() == 32);

@@ -303,8 +303,11 @@ pub struct Camera {
     /// video may take another (`Device::open` says which).
     pub width: u32,
     pub height: u32,
-    /// The sensor's modes: the frame sizes it gives.
+    /// The sensor's modes: the frame sizes it gives, binned when it bins.
     pub modes: Vec<(u32, u32)>,
+    /// Its largest mode at one sensor pixel a pixel, when it also bins:
+    /// for photos asked in full resolution.
+    pub full: Option<(u32, u32)>,
     pub bayer: Bayer,
     /// Bits a sample: 10, or 12 in the HDR readout.
     pub bits: u32,
@@ -461,6 +464,19 @@ impl Camera {
     }
 }
 
+/// Takes the modes wider than half the `native` array out of `modes`, when
+/// binned ones stay: preview, video and photos stream binned, a quarter of
+/// the data for the same view. Gives the largest taken.
+fn unbinned(modes: &mut Vec<(u32, u32)>, native: (u32, u32)) -> Option<(u32, u32)> {
+    let binned = |&(width, _): &(u32, u32)| width <= native.0 / 2;
+    if !modes.iter().any(binned) {
+        return None;
+    }
+    let full: Vec<(u32, u32)> = modes.iter().copied().filter(|mode| !binned(mode)).collect();
+    modes.retain(binned);
+    largest(&full)
+}
+
 fn largest(modes: &[(u32, u32)]) -> Option<(u32, u32)> {
     modes
         .iter()
@@ -552,6 +568,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     if modes.is_empty() {
         modes.push((format.width, format.height));
     }
+    let full = v4l2::native_size(&sensor, 0).and_then(|native| unbinned(&mut modes, native));
     // Until a mode is set, the sensor's timing is for the one it is in.
     let (width, height) = largest(&modes).unwrap_or((format.width, format.height));
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
@@ -679,6 +696,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         width,
         height,
         modes,
+        full,
         bayer,
         bits: 10,
         black: sensor_profile.black.unwrap_or(BLACK),
@@ -843,6 +861,7 @@ pub(crate) fn tests_camera() -> Camera {
         width: 4096,
         height: 3072,
         modes: Vec::new(),
+        full: None,
         bayer: Bayer::Rggb,
         bits: 10,
         black: BLACK,
@@ -925,6 +944,23 @@ mod tests {
         assert_eq!(camera.video_mode(1920, 1080), (3280, 1856));
         camera.modes = vec![(4096, 3072)];
         assert_eq!(camera.video_mode(1920, 1080), (4096, 3072));
+    }
+
+    #[test]
+    fn full_resolution_modes_stay_out_of_streaming() {
+        let mut modes = vec![(4096, 3072), (4096, 2304), (8192, 4608), (8192, 6144)];
+        assert_eq!(
+            super::unbinned(&mut modes, (8192, 6144)),
+            Some((8192, 6144))
+        );
+        assert_eq!(modes, [(4096, 3072), (4096, 2304)]);
+        // A sensor that does not bin keeps its modes.
+        let mut modes = vec![(1920, 1080), (1280, 720)];
+        assert_eq!(super::unbinned(&mut modes, (1920, 1080)), None);
+        assert_eq!(modes, [(1920, 1080), (1280, 720)]);
+        let mut modes = vec![(3280, 2464), (3280, 1856)];
+        assert_eq!(super::unbinned(&mut modes, (6560, 4928)), None);
+        assert_eq!(modes.len(), 2);
     }
 
     #[test]
