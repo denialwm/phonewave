@@ -92,11 +92,12 @@ endpoints (AP_MODEM_RX 16, AP_MODEM_TX 2).
 
 The ADSP stays offline at boot because the kernel's `qcom,sm7250-adsp-pas`
 resource sets `.auto_boot = false` (`drivers/remoteproc/qcom_q6v5_pas.c`),
-and no unit starts it yet. It must start only after the modem has booted the
-WLAN firmware, so the order belongs to the modem service; that is
-[issue #10](https://github.com/denialwm/phonewave/issues/10). The same issue
-covers Bluetooth, which answers only after the WLAN has powered the combo
-chip.
+and it must start only after the modem has booted the WLAN firmware. dmail's
+`modem-setup` keeps that order
+([issue #10](https://github.com/denialwm/phonewave/issues/10)): it stops this
+ADSP before it starts the modem, then starts the ADSP once the WLAN firmware
+service is up, so the sensors and the sound card come up after Wi-Fi, at boot
+and after every modem restart.
 
 ## Audio
 
@@ -122,9 +123,8 @@ it; the ALSA restore units must not write a different saved route over it,
 so the tail carries a drop-in that keeps only `alsa-restore.service`'s store
 at shutdown.
 
-The ADSP is not started yet (issue #10), so this image has no `barbet` card
-until that order lands. Microphone capture also carried a DC offset in the
-bring-up.
+The `barbet` card appears once `modem-setup` has started the ADSP.
+Microphone capture also carried a DC offset in the bring-up.
 
 ## Sensors
 

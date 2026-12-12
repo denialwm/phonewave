@@ -57,12 +57,55 @@ if [[ -e /dev/qcom_rmtfs_mem1 ]]; then
 	fi
 fi
 
+# On SM7250 the modem boots the WCN3990's WLAN firmware, and only while the
+# ADSP is offline: a running ADSP kills the modem's WLAN process and no
+# wlan0 appears. The kernel leaves this ADSP offline at boot (its PAS
+# resource has no auto_boot), so it is stopped before the modem starts and
+# started once the WLAN firmware service (WLFW, QRTR service 69) is up, for
+# the audio and sensors it carries. Other ADSPs boot by themselves and are
+# left alone.
+adsp=
+for p in /sys/class/remoteproc/remoteproc*; do
+	[[ -e $p/name && $(<"$p/name") == adsp ]] || continue
+	grep -qzx qcom,sm7250-adsp-pas "$p/device/of_node/compatible" 2>/dev/null &&
+		adsp=$p
+done
+remoteproc_wait() {
+	for _ in {1..100}; do
+		[[ $(<"$1/state") == "$2" ]] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 state=$(<"$mss/state")
 case $state in
 running) ;;
-offline) echo start > "$mss/state" ;;
+offline)
+	if [[ -n $adsp && $(<"$adsp/state") == running ]]; then
+		echo stop > "$adsp/state"
+		if ! remoteproc_wait "$adsp" offline; then
+			echo "modem-setup: the ADSP does not stop" >&2
+			exit 1
+		fi
+	fi
+	echo start > "$mss/state"
+	;;
 *)
 	echo "modem-setup: the modem is $state" >&2
 	exit 1
 	;;
 esac
+
+if [[ -n $adsp && $(<"$adsp/state") == offline ]]; then
+	wlfw_up() {
+		qrtr-lookup | awk '$1 == 69 { up = 1 } END { exit !up }'
+	}
+	for _ in {1..150}; do
+		wlfw_up && break
+		sleep 0.2
+	done
+	# Without the WLAN the ADSP still starts, for audio and sensors.
+	wlfw_up || echo "modem-setup: no WLAN firmware service after 30 s" >&2
+	echo start > "$adsp/state"
+fi

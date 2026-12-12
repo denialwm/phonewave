@@ -43,6 +43,9 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
    it answers. Exit 0 means the services will appear. A failure, or no
    exit within 60 s, sets State to `failed`; its output goes to the journal.
    No script: dmail goes straight on. Aston has one, roadstr has none.
+   On SM7250 it also keeps the ADSP offline while the modem boots the
+   WCN3990's WLAN firmware and starts it once WLFW is up (Pixel 5a,
+   issue #10).
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
    WDA, Voice. Not all of them within 30 s: `failed`.
 3. DMS: operating mode online.
