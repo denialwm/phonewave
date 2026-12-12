@@ -26,6 +26,10 @@ pub enum Request {
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
+    /// Take the photos that follow at the sensor's full resolution, one
+    /// pixel a sensor pixel, when it has it: slower, and only in good light
+    /// sharper than the binned photo.
+    FullResolution(bool),
     /// Record video from the open camera into the descriptor beside this,
     /// as fragmented MP4.
     Record(Recording),
@@ -159,6 +163,10 @@ impl Request {
                 }
             }
             Request::StopRecording => out.push(8),
+            Request::FullResolution(full) => {
+                out.push(9);
+                out.push(*full as u8);
+            }
         }
         out
     }
@@ -188,6 +196,7 @@ impl Request {
                 bitrate: reader.u32()?,
             }),
             8 => Request::StopRecording,
+            9 => Request::FullResolution(reader.take::<1>()?[0] != 0),
             _ => return None,
         })
     }
@@ -554,6 +563,7 @@ mod tests {
                 bitrate: 17_000_000,
             }),
             Request::StopRecording,
+            Request::FullResolution(true),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }

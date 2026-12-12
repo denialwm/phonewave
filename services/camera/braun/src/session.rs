@@ -28,6 +28,9 @@ const AE_EVERY: usize = 3;
 /// The burst, relative to the exposure auto exposure chose: a group longer
 /// for the shadows, a shorter one, and a much shorter one for the lights.
 const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
+/// The burst at full resolution: half the frames, each four times the
+/// binned one.
+const FULL_BRACKET: [(f32, usize); 3] = [(2.0, 4), (0.25, 2), (1.0 / 16.0, 2)];
 /// The focus sweep: coarse over the whole travel, then fine around the
 /// best coarse position. The steps are for a travel of `TRAVEL` positions
 /// and scale with the lens's.
@@ -132,6 +135,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         id: SESSIONS.fetch_add(1, Ordering::Relaxed),
         socket: Arc::new(socket),
         zoom: 1.0,
+        full: false,
     };
     std::thread::Builder::new()
         .name(format!("session {}", session.id))
@@ -183,6 +187,8 @@ struct Session {
     id: u64,
     socket: Arc<OwnedFd>,
     zoom: f32,
+    /// Photos at the sensor's full resolution.
+    full: bool,
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -228,6 +234,7 @@ impl Session {
                     }
                 },
                 Request::Zoom(zoom) => self.zoom = zoom,
+                Request::FullResolution(full) => self.full = full,
                 Request::Shoot(shot, _) => tell(
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
@@ -395,6 +402,7 @@ impl Session {
                     }
                     Request::StopRecording => {}
                     Request::Zoom(zoom) => self.zoom = zoom,
+                    Request::FullResolution(full) => self.full = full,
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
                             sweep = Some(Sweep::coarse(x, y, lens));
@@ -410,8 +418,48 @@ impl Session {
                         &Reply::Failed(shot, "no photos while recording".into()),
                     ),
                     Request::Shoot(shot, size) => {
-                        self.shoot(shot, size, fds, &mut device, exposure, &rendering)
-                            .map_err(failed)?;
+                        match found.full.filter(|_| self.full) {
+                            Some(mode) => {
+                                // The sensor streams in its full resolution
+                                // mode for this photo alone.
+                                drop(gpu_session.take());
+                                drop(device);
+                                match Device::open(&found, mode, None, false) {
+                                    Ok(mut still) => {
+                                        let carried = exposure.carried(&camera, &still.camera);
+                                        still.focus(focus).map_err(failed)?;
+                                        self.shoot(
+                                            shot,
+                                            size,
+                                            fds,
+                                            &mut still,
+                                            carried,
+                                            &rendering,
+                                            &FULL_BRACKET,
+                                        )
+                                        .map_err(failed)?;
+                                    }
+                                    Err(error) => tell(
+                                        &self.socket,
+                                        &Reply::Failed(
+                                            shot,
+                                            format!(
+                                                "full resolution {}x{}: {error}",
+                                                mode.0, mode.1
+                                            ),
+                                        ),
+                                    ),
+                                }
+                                (device, gpu_session) =
+                                    open_stream(&found, found.photo_mode(), None)
+                                        .map_err(failed)?;
+                                camera = device.camera.clone();
+                                device.focus(focus).map_err(failed)?;
+                            }
+                            None => self
+                                .shoot(shot, size, fds, &mut device, exposure, &rendering, &BRACKET)
+                                .map_err(failed)?,
+                        }
                         // Back to the preview's exposure.
                         device
                             .expose(exposure.lines, exposure.gain)
@@ -546,8 +594,10 @@ impl Session {
         }
     }
 
-    /// Takes photo `shot`: keeps the raw frame if asked, takes the burst,
-    /// and develops it on a thread of its own into the client's file.
+    /// Takes photo `shot`: keeps the raw frame if asked, takes the burst
+    /// `bracket`, and develops it on a thread of its own into the client's
+    /// file.
+    #[allow(clippy::too_many_arguments)]
     fn shoot(
         &self,
         shot: u32,
@@ -556,6 +606,7 @@ impl Session {
         device: &mut Device,
         exposure: Exposure,
         rendering: &Rendering,
+        bracket: &[(f32, usize)],
     ) -> std::io::Result<()> {
         let mut files = fds.into_iter().map(File::from);
         let Some(jpeg) = files.next() else {
@@ -568,7 +619,7 @@ impl Session {
         if let (Some(raw), Some(notes)) = (files.next(), files.next()) {
             keep_raw(device, raw, notes, exposure, rendering)?;
         }
-        let groups = burst(device, exposure)?;
+        let groups = burst(device, exposure, bracket)?;
         tell(&self.socket, &Reply::Captured(shot));
         let camera = device.camera.clone();
         let stride = device.stride();
@@ -717,10 +768,14 @@ fn step_sweep(
 }
 
 /// Takes the bracketed burst around `exposure`.
-fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>> {
+fn burst(
+    device: &mut Device,
+    exposure: Exposure,
+    bracket: &[(f32, usize)],
+) -> std::io::Result<Vec<Group>> {
     let camera = device.camera.clone();
     let mut groups = Vec::new();
-    for (factor, count) in BRACKET {
+    for &(factor, count) in bracket {
         let group_exposure = Exposure::of(exposure.on_sensor(&camera) * factor, &camera);
         device.expose(group_exposure.lines, group_exposure.gain)?;
         for _ in 0..SETTLE {
