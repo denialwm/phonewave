@@ -31,6 +31,8 @@ static uint32_t put_word(uint8_t *p, uint32_t v)
 { for (unsigned i = 0; i < 4; i++) p[i] = v >> (8 * i); return 4; }
 static uint32_t put_qword(uint8_t *p, uint64_t v)
 { for (unsigned i = 0; i < 8; i++) p[i] = v >> (8 * i); return 8; }
+static uint64_t get_qword(const uint8_t *p)
+{ uint64_t v = 0; for (unsigned i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i); return v; }
 
 /* One command: write {app id + request}, read the zeroed reply. The legacy
  * replies carry {s32 status, u32 offset, u32 length} and the payload at
@@ -144,15 +146,18 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 	int32_t status = km_command(backend, request, size, reply,
 				    QSEE_APP_BUF_SIZE, &handle_size);
 	result->exchange_status = status;
-	if (!status && (!handle_size || handle_size > GATEKEEPER_HANDLE_MAX)) {
+	if (!status && (handle_size < 9 || handle_size > GATEKEEPER_HANDLE_MAX)) {
 		status = -EBADMSG;
 		result->stage = "handle size";
 	}
 	if (!status) {
 		output->uid = uid;
-		/* The legacy flow has no separate secure user id: the token's
-		 * user id is the credential's uid, so keep the two the same. */
-		output->secure_user_id = uid;
+		/* The trusted application generates the credential's secure user
+		 * id; the handle carries it right after the version byte and every
+		 * signed token repeats it. Denial's client requires the reply's sid
+		 * to equal the token's user id, so report the application's id,
+		 * not the Gatekeeper uid. */
+		output->secure_user_id = get_qword(reply + 1);
 		output->handle_size = handle_size;
 		memcpy(output->handle, reply, handle_size);
 		result->stage = "enrolled";
@@ -203,6 +208,12 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 	if (!status && token_size != GATEKEEPER_HAT_SIZE) {
 		status = -EBADMSG;
 		result->stage = "token size";
+	}
+	if (!status && get_qword(reply + 9) != credential->secure_user_id) {
+		/* The token belongs to another credential: never hand it out as
+		 * this one's proof. */
+		status = -EBADMSG;
+		result->stage = "token user";
 	}
 	if (!status) {
 		memcpy(token, reply, GATEKEEPER_HAT_SIZE);
