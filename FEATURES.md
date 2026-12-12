@@ -235,7 +235,7 @@ last.
 | Compass and gyroscope | partial | 2026-12-11, devices-140, probe | ICM-42607P gyroscope reports live via `steinerd`; no magnetometer on AP buses |
 | Fingerprint | works | 2026-12-12, devices-143, user, probe | Goodix GF3626 capacitive power-button sensor over SPI1 via Beanpod iSEE 5.10 FF-A TEE (`beanpod-daemon`, `beanpod-gatekeeper.socket`, `gf3626-resident.service`, `libfprint-phonewave` `uff` driver) with stock `super/vendor_b` TAs and `libgf_hal.so` ML weights mounted read-only in early userspace; hardware Gatekeeper PIN enroll/verify, fingerprint enrollment, and screen-off unlock verified in hand (0 IRQs/s idle) |
 | Suspend | not started | | |
-| Cooling | not started | | |
+| Cooling | works | 2026-12-12, devices-158, probe | MT6897 firmware-initialized LVTS (`lvts_mcu` + `lvts_ap`, 14 calibrated CPU/DSU/SoC thermal zones reading `30.5-33.7 C` idle) bound to `cpufreq-cpu0/4/7` and `devfreq-13000000.gpu` cooling devices (80-85 C passive, 95 C hot, 105 C critical); verified active throttling (`cdev3=4` at 89.6 C peak) and clean recovery under CPU7 load |
 | Denial | works | user | |
 | Native apps | works | | Settings, through panvk |
 | Android apps | ? | | |
