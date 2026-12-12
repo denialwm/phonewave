@@ -85,6 +85,11 @@ carries is about 28.5 MiB in 47 files. The modules and the tail
 units are added to that. The `boot_b` partition is 96 MiB (100,663,296
 bytes); `android-v2` refuses an image that does not fit.
 
+The tail turns on dmail, whose `modem-setup` starts `rmtfs` and
+`tqftpserv` and then the modem, which boots the WLAN firmware: without it
+there is no `wlan0`. `dmail/device.toml` names the IPA v4.7's data
+endpoints (AP_MODEM_RX 16, AP_MODEM_TX 2).
+
 The ADSP stays offline at boot because the kernel's `qcom,sm7250-adsp-pas`
 resource sets `.auto_boot = false` (`drivers/remoteproc/qcom_q6v5_pas.c`),
 and no unit starts it yet. It must start only after the modem has booted the
