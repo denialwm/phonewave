@@ -1,0 +1,26 @@
+# keymaster64's RPMB-backed storage on barbet: the kernel listener hands the
+# trusted application's framed requests to this proxy, which carries them to
+# the UFS RPMB well-known LUN. Without it the trusted application cannot read
+# or write its store, and every Gatekeeper operation fails.
+[Unit]
+Description=QSEE RPMB listener proxy for keymaster64
+Documentation=man:qsee-rpmbd(8)
+After=systemd-modules-load.service
+Before=fpc-hatd.service fprintd.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/modprobe qsee_rpmb
+ExecStart=/usr/lib/phonewave-fingerprint/qsee-rpmbd
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

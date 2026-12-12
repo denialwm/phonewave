@@ -145,6 +145,75 @@ commands time out and the controller dumps, taking the shared Wi-Fi with it.
 The rebind that would bring Bluetooth up after Wi-Fi is part of issue #10,
 so no device script ships here.
 
+## Fingerprint
+
+The rear reader is an FPC1020-family sensor whose SPI bus TrustZone owns.
+Linux never touches the bus: the kernel driver (linux-perpetua's
+`fpc-qsee`, PR #87) resets the module (GPIO 16), waits for its interrupt
+(GPIO 112), loads the phone's own `fpctzappfingerprint.mbn` through
+QSEECOM, and relays command frames between one worker and the trusted
+application. The worker behind fprintd (`fingerprint-phonewave`'s
+`fpc-qsee/fpc-worker`) serves the application's file-service callbacks on the
+kernel's second node and drives the biometric API. It answers both host
+services the application uses: the plain file service (listener `0xa`) and
+the GlobalPlatform secure-file service (`0x7000`, 504 KiB) through which
+the template database is stored and loaded.
+
+The boot image tail carries what the stock system used for the sensor:
+the signed `fpctzappfingerprint` split image, `fingerprint/sensor.conf`
+naming `fpc` for the helper, and Denial's `denial/fingerprint.json`. The
+fprintd drop-in allows the worker's two device nodes.
+
+For kernel testing, `boot/swap-kernel.sh` replaces the kernel inside a
+working boot image while keeping the tail byte for byte (the packer
+builds a fresh image without the tail), and re-signs the AVB hash with
+the template's parameters.
+
+To test: boot with the tail and the `fingerprint-phonewave` package, then
+`fprintd-list <user>` (discovery), `fprintd-enroll <user>` (capture
+stages; `dmesg | grep fpc` shows the application start and its build
+info), and `fprintd-verify <user>`. Enrollment (eight presses), verify,
+delete and the template database all work, and a finger enrolled from
+Denial's settings unlocks the phone after a reboot: the worker stores the
+database through the GPFS listener after every enrollment and delete, and
+reloads it each run.
+
+The application files templates under an active fingerprint set that lives
+only in its memory (biometric command 9 selects it; 8 is the delete), and
+list, identify and delete see only that set. A reloaded application starts
+on 0xffffffff, so the worker selects set 0 after every database load, as
+the stock HAL does for Android user 0. The GPFS listener also depends on
+the kernel placing its buffer at the start of its 1 MiB pool; elsewhere
+every store and load fails inside the application with -6.
+
+The trusted application commits a template only with an authorization
+token from the phone's Gatekeeper. Two root daemons provide that, and the
+boot image tail enables both:
+
+- `qsee-rpmbd` serves `/dev/qsee_rpmb`, the kernel's bridge to the QSEE
+  RPMB listener (0x2000) through which the keymaster64 trusted
+  application reaches its RPMB-backed store. The frames go to the UFS
+  RPMB well-known LUN over SG_IO. The proxy answers every request, even
+  a failed one: a request left hanging makes the secure world give up
+  and take the phone down with it. The response frames are written
+  exactly once, at the answer's +0x14.
+- `fpc-hatd` answers the worker's authorization requests on
+  `/run/fingerprint-enroll/enroll.sock` (the NXEA1 shape): it installs
+  the wrapped auth-token key into the trusted application (at startup,
+  and again per request if needed), keeps one synthetic Gatekeeper
+  credential under Denial's own uid 941003 (no PIN ever crosses the
+  socket), and returns the signed 69-byte token for the worker's
+  challenge. It talks to keymaster64 through `/dev/qsee_app`, because
+  this firmware's qcomtee application loader rejects every operation and
+  userspace cannot borrow the application directly. A Denial
+  fingerprint-settings session replaces the listener with its own
+  short-lived broker on the same path, so that session authorizes with
+  the phone's real credential; `fpc-hatd` serves the other enrollments.
+
+The boot order matters: the RPMB bridge must serve before anything
+touches the Gatekeeper store, and neither daemon restarts keymaster64 -
+the bootloader loads it, and that instance works.
+
 ## Notes
 
 - The battery gauge is voltage-derived: the percentage is an estimate, not a
