@@ -368,6 +368,9 @@ instead (Broadcom receiver, below).
   `Stop` from the last client, or the last client leaving the bus, stops the
   session and locks the engine again. A modem life that finds the engine
   unlocked with no client locks it.
+- SM7250 reports the engine lock as a bitmask in TLV 0x12 (0 none,
+  1 mobile-initiated, 2 network-initiated, 3 all) and omits the standard
+  0x10; dmail maps the mask back to a lock type.
 - Most LOC requests answer twice: a response that the request was taken,
   then an indication with the same id carrying the outcome. dmail sends those
   on a short-lived client of their own, so the session's client only carries
@@ -375,8 +378,9 @@ instead (Broadcom receiver, below).
 - Registering for events needs TLV 0x11, the client type, else
   InvalidArgument. dmail registers as 3, privileged: the RedMagic 11 Pro
   (SM8850) turns 1, the platform's framework, down with InvalidArgument; the
-  12R takes both. Starting a session with the engine locked fails with
-  GeneralError.
+  12R takes both. Barbet (SM7250) turns 3 down and takes 1, so dmail retries
+  as the framework client. Starting a session with the engine locked fails
+  with GeneralError.
 - dmail gives the engine the time when the kernel says the clock is
   synchronized, at the start and when the engine asks.
 - Predicted orbits (XTRA): Qualcomm's `xtra3grcej.bin` (GPS, GLONASS,

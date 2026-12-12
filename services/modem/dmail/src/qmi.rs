@@ -54,6 +54,9 @@ const TLV_RESULT: u8 = 0x02;
 /// QMI errors for information the modem does not have yet, such as the
 /// signal with no cell, or the operating mode right after it starts.
 pub const INFORMATION_UNAVAILABLE: u16 = 0x4a;
+/// The modem turned a request down because it did not accept an argument,
+/// such as the LOC client type.
+pub const INVALID_ARGUMENT: u16 = 0x30;
 const DEVICE_NOT_READY: u16 = 0x34;
 const UIM_UNINITIALIZED: u16 = 0x25;
 
