@@ -70,10 +70,15 @@ calibration.
 | `bdwlan-barbet.bin` | `vendor_a/firmware/`, through the vault | ath10k's `board.bin` and the generated `board-2.bin`, under `ath10k/WCN3990/hw1.0/barbet/` |
 | `rt5514p_dsp_fw{1..4}.bin` | `vendor_a/firmware/`, through the vault | the tail root, because the codec requests them by bare name |
 | `crbtfw32.tlv`, `crnv32.bin`, `crnv32u.bin` | `vendor_a/firmware/`, through the vault | `firmware/qca/` |
+| `a650_sqe.fw`, `a650_gmu.bin`, `a620_zap.mdt`, `a620_zap.b00`–`a620_zap.b02` | `vendor_a/firmware/`, through the vault | `firmware/qcom/`, the GPU's microcode and the board's zap shader |
+| `ipa_fws.mdt`, `ipa_fws.b00`–`ipa_fws.b04`, `ipa_fws.elf` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/`, which the IPA driver loads itself |
+| `firmware-5.bin` | linux-firmware's `ath10k/WCN3990/hw1.0/`, through the vault | `ath10k/WCN3990/hw1.0/` |
 
-ath10k asks for `hw1.0/barbet/<file>` first and falls back to `hw1.0/<file>`
-(`ath10k_fetch_fw_file()`), so its `firmware-5.bin` is the image's
-linux-firmware copy and the tail carries only the board data.
+The image carries no linux-firmware, so the tail holds every file the
+kernel asks for. Without the GPU's microcode and zap shader the GPU does not
+start and Denial has no screen. ath10k asks for `hw1.0/barbet/<file>` first
+and falls back to `hw1.0/<file>` (`ath10k_fetch_fw_file()`), so the board
+data sits under `barbet/` and `firmware-5.bin` beside it.
 
 The modem's `image/` folder is 99,411,980 bytes; the vendor set the tail
 carries is about 28.5 MiB in 47 files. The modules and the tail
