@@ -203,7 +203,7 @@ last.
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Boot | works | 2026-12-11, devices-131, user, probe | Shared Phonewave image on `userdata` with shared `init_boot_b` and `boot_b` (erofs tail + AVB footer via `boot/build-boot.sh`) |
-| Display | works | devices-43, user | Own mediatek-dpu, 2944x1840 at 144 Hz |
+| Display | works | 2026-12-12, devices-145, user | Own mediatek-dpu, 2944x1840 at 120 Hz (preferred) and 60 Hz (`B2=0x91, B3=0x40`, wider horizontal blanking required by the NT36532 TDDI for active stylus decoding; 144 Hz cannot carry pen frames) |
 | Brightness | works | devices-14, probe | 2x SGM37604A |
 | Wake from screen off | works | 2026-12-12, devices-143, user | Power key (MT6363 SPMI PMIC wake) and power-button fingerprint unlock |
 | GPU | works | 2026-12-11, devices-127, user, probe | Panthor (`arm/mali/arch11.8/mali_csffw.bin` in tail); panvk needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` |
@@ -239,7 +239,7 @@ last.
 | Denial | works | user | |
 | Native apps | works | | Settings, through panvk |
 | Android apps | ? | | |
-| Pen | partial | devices-43 | Registered; coordinates not transformed |
+| Pen | works | 2026-12-12, devices-145, user, probe | Novatek NT36532 (`NVTCapacitivePen`) with Lenovo Tab Pen Plus: hover, contact, transformed coordinates across all corners, 4096-level pressure (0-4095), transformed 2-axis tilt, and screen-off/wake resume verified live (`novatek,pen-enable-cmd = [7b 01]`, 120 Hz panel timing); pen's BLE shortcut button is separate from the digitizer |
 | CPU frequency | works | 2026-12-11, devices-140, probe | mediatek-cpufreq-hw; scales down to 480-600 / 400 / 400 MHz at idle (~0.2% total CPU, ~0.77 W system draw screen off) after fixing MT6363 SPMI 1,750 Hz IRQ storm, `steinerd` 468/s socket loop, and disabling unused `vaud18`/`mt6368_vaux18` rails; PSCI deep CPUidle remains unconfigured (TF-A requires vendor MCUPM/SPM LPM) |
 | Cover sensor | not started | | |
 
