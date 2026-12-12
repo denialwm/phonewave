@@ -172,9 +172,19 @@ the template's parameters.
 To test: boot with the tail and the `fingerprint-phonewave` package, then
 `fprintd-list <user>` (discovery), `fprintd-enroll <user>` (capture
 stages; `dmesg | grep fpc` shows the application start and its build
-info), and `fprintd-verify <user>`. Enrollment (eight presses), verify and
-the template database all work: the worker stores the database through the
-GPFS listener and reloads it after the trusted application restarts.
+info), and `fprintd-verify <user>`. Enrollment (eight presses), verify,
+delete and the template database all work, and a finger enrolled from
+Denial's settings unlocks the phone after a reboot: the worker stores the
+database through the GPFS listener after every enrollment and delete, and
+reloads it each run.
+
+The application files templates under an active fingerprint set that lives
+only in its memory (biometric command 9 selects it; 8 is the delete), and
+list, identify and delete see only that set. A reloaded application starts
+on 0xffffffff, so the worker selects set 0 after every database load, as
+the stock HAL does for Android user 0. The GPFS listener also depends on
+the kernel placing its buffer at the start of its 1 MiB pool; elsewhere
+every store and load fails inside the application with -6.
 
 The trusted application commits a template only with an authorization
 token from the phone's Gatekeeper. Two root daemons provide that, and the
