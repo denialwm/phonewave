@@ -148,12 +148,15 @@ name in linux-firmware, and the controller needs the set that matches this
 ROM. `build-boot.sh` takes them from the vault, which is populated from the
 phone's `vendor_a`.
 
-The controller answers only after the WLAN firmware has powered the combo
-chip, so the boot-time serdev probe fails. The kernel disables the QCA
-in-band-sleep handshake for this board; with it enabled, standard HCI
-commands time out and the controller dumps, taking the shared Wi-Fi with it.
-The rebind that would bring Bluetooth up after Wi-Fi is part of issue #10,
-so no device script ships here.
+The boot-time setup, before the root file system, finds no patch and leaves
+the controller on its ROM; bluetoothd's power-on sets it up again with the
+patch and the factory address. That setup does not wait for the modem: the
+controller keeps running while the modem boots the WLAN firmware.
+
+The controller follows the QCA in-band-sleep handshake but does not wake from
+deep sleep, so the device tree sets `qcom,no-deep-sleep`
+(denialwm/linux-perpetua#110). With deep sleep on, it stops answering
+after two seconds of idle and the next command crashes it.
 
 ## Notes
 
