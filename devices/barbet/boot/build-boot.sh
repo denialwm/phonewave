@@ -58,10 +58,21 @@ install -m644 "$VENDOR_FW"/rt5514p_dsp_fw*.bin "$FW/"
 # The WCN3990 patch and NVM.
 install -m644 "$VENDOR_FW/crbtfw32.tlv" "$VENDOR_FW/crnv32.bin" \
 	"$VENDOR_FW/crnv32u.bin" "$FW/qca/"
+# The image carries no linux-firmware, so the tail holds every file the
+# kernel asks for. The GPU's microcode and the board's zap shader: without
+# them the GPU does not start and Denial has no screen.
+mkdir -p "$FW/qcom"
+install -m644 "$VENDOR_FW/a650_sqe.fw" "$VENDOR_FW/a650_gmu.bin" \
+	"$VENDOR_FW/a620_zap.mdt" "$VENDOR_FW"/a620_zap.b0? "$FW/qcom/"
+# The IPA's GSI firmware, which the IPA driver loads itself; without it the
+# driver does not probe.
+install -m644 "$VENDOR_FW/ipa_fws.mdt" "$VENDOR_FW/ipa_fws.elf" \
+	"$VENDOR_FW"/ipa_fws.b0? "$FW/qcom/sm7250/google/barbet/"
+# ath10k's firmware, the API-5 descriptor of the firmware the modem runs.
+install -m644 "$VENDOR_FW/firmware-5.bin" "$ATH/firmware-5.bin"
 # ath10k's board file, built from the phone's own calibration, under the
 # board name the device tree sets. ath10k asks for hw1.0/barbet/<file> first
-# and falls back to hw1.0/<file>, where the image's linux-firmware copy of
-# firmware-5.bin serves.
+# and falls back to hw1.0/<file>, where firmware-5.bin is.
 python3 - "$VENDOR_FW/bdwlan-barbet.bin" "$ATH/barbet/board-2.bin" <<'PY'
 import struct
 import sys
