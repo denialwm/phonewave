@@ -4,6 +4,7 @@
 pub mod bus;
 pub mod daemon;
 pub mod frame;
+pub mod fusion;
 pub mod iio;
 pub mod orientation;
 pub mod pb;

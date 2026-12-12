@@ -13,6 +13,7 @@ use futures_lite::{StreamExt, future};
 
 use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
 use crate::frame::Frame;
+use crate::fusion::{Fusion, heading};
 use crate::iio;
 use crate::orientation::Classifier;
 use crate::pb::{self, Value};
@@ -27,6 +28,12 @@ enum Source {
     Gyro,
     /// The gyroscope's bias, which the core tracks while the phone is still.
     GyroCal,
+    /// The magnetometer, uncorrected: the phone's own magnets put hundreds
+    /// of uT on it.
+    Mag,
+    /// The magnetometer's hard-iron bias and how well the core knows it,
+    /// which the core tracks as the phone turns (a figure 8).
+    MagCal,
     /// The core's rotation vector, fused from the accelerometer, gyroscope
     /// and a magnetometer it calibrates itself.
     RotationVector,
@@ -41,10 +48,12 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 11] = [
+    const ALL: [Source; 13] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
+        Source::Mag,
+        Source::MagCal,
         Source::RotationVector,
         Source::Light,
         Source::Proximity,
@@ -72,6 +81,8 @@ impl Source {
             Source::Accel => "accel",
             Source::Gyro => "gyro",
             Source::GyroCal => "gyro_cal",
+            Source::Mag => "mag",
+            Source::MagCal => "mag_cal",
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
             Source::Proximity => "proximity",
@@ -89,7 +100,7 @@ impl Source {
         Some(match self {
             Source::Accel => usf::kind::ACCEL,
             Source::Gyro => usf::kind::GYRO,
-            Source::GyroCal => return None,
+            Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
             Source::Proximity => usf::kind::PROXIMITY,
@@ -114,6 +125,16 @@ impl Source {
         }
     }
 }
+
+/// The physical sensors the local fusion needs, where the hub has no
+/// rotation vector of its own.
+const FUSION_SOURCES: &[Source] = &[
+    Source::Accel,
+    Source::Gyro,
+    Source::GyroCal,
+    Source::Mag,
+    Source::MagCal,
+];
 
 /// The sources a claim runs. The first gives the readings and says whether
 /// the phone has the sensor; the gyroscope's calibration comes along where
@@ -175,6 +196,8 @@ struct Sensor {
     usf: Option<UsfSensor>,
     /// Its attributes came and do not say it is unavailable.
     available: bool,
+    /// The hub has answered whether it has it.
+    looked_up: bool,
     on: bool,
 }
 
@@ -212,6 +235,10 @@ enum Reading {
     Accel([f32; 3]),
     Gyro([f32; 3]),
     GyroBias([f32; 3]),
+    /// In µT, and the calibration's accuracy, 0 to 3.
+    Mag([f32; 3]),
+    /// The magnetometer's bias and how well the core knows it, 0-3.
+    MagBias([f32; 3], u8),
     /// x, y, z, w, and the heading's accuracy, 0 to 3.
     Rotation([f32; 4], u8),
     Lux(f32),
@@ -249,6 +276,19 @@ struct State {
     frame: Frame,
     /// The gyroscope's bias in rad/s, as the core last reported it.
     gyro_bias: [f32; 3],
+    /// The magnetometer's bias in µT, as `mag_cal` last reported it, and
+    /// how well the core knows it (0-3): the heading's accuracy.
+    mag_bias: [f32; 3],
+    mag_accuracy: u8,
+    /// The local rotation vector, while the compass runs where the hub has
+    /// no `rotv`. It holds the filter; the last reading of each sensor it
+    /// fuses follows.
+    fusion: Option<Fusion>,
+    fusion_accel: [f32; 3],
+    fusion_gyro: [f32; 3],
+    fusion_mag: [f32; 3],
+    /// When the filter last stepped, in ns.
+    fusion_at: Option<u64>,
     /// When each throttled value was last published, in ns.
     heading_at: Option<u64>,
     acceleration_at: Option<u64>,
@@ -688,14 +728,46 @@ impl State {
     fn lost(&mut self) {
         self.sensors.clear();
         self.step_count = None;
+        self.fusion = None;
+        self.fusion_at = None;
         self.refresh_has();
+    }
+
+    /// The sources a claim runs against this hub. The compass reads the
+    /// core's rotation vector where it has one, and runs the local fusion
+    /// over the physical sensors once the hub has said it has none; until
+    /// then it runs nothing.
+    fn sources(&self, kind: Kind) -> &'static [Source] {
+        match kind {
+            Kind::Compass if !self.has_rotation_vector() => {
+                if self.lacks_rotation_vector() {
+                    FUSION_SOURCES
+                } else {
+                    &[]
+                }
+            }
+            _ => sources(kind),
+        }
+    }
+
+    fn has_rotation_vector(&self) -> bool {
+        self.sensors
+            .get(&Source::RotationVector)
+            .is_some_and(|s| s.known())
+    }
+
+    /// The hub has answered, and has no rotation vector.
+    fn lacks_rotation_vector(&self) -> bool {
+        self.sensors
+            .get(&Source::RotationVector)
+            .is_some_and(|s| s.looked_up && !s.known())
     }
 
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
-                sources(kind).contains(&source)
+                self.sources(kind).contains(&source)
                     && self.claims.get(&kind).is_some_and(|c| !c.is_empty())
             });
             let sensor = self.sensors.entry(source).or_default();
@@ -745,6 +817,22 @@ impl State {
                 Source::Light if !sensor.on => self.props.light = -1.0,
                 _ => {}
             }
+        }
+        match (
+            !self.suspended
+                && self
+                    .claims
+                    .get(&Kind::Compass)
+                    .is_some_and(|c| !c.is_empty())
+                && self.lacks_rotation_vector(),
+            self.fusion.as_mut(),
+        ) {
+            (true, None) => self.fusion = Some(Fusion::new()),
+            (false, Some(_)) => {
+                self.fusion = None;
+                self.fusion_at = None;
+            }
+            _ => {}
         }
     }
 
@@ -799,9 +887,14 @@ impl State {
                         handle: None,
                     }),
                     available: true,
+                    looked_up: true,
                     ..Sensor::default()
                 },
             );
+        }
+        // USF lists everything at once: what it did not list it lacks.
+        for source in Source::ALL {
+            self.sensors.entry(source).or_default().looked_up = true;
         }
         self.refresh_has();
         Ok(())
@@ -848,11 +941,12 @@ impl State {
             };
             let sensor = self.sensors.entry(source).or_default();
             let uid = uids.first().copied();
-            if sensor.uid == uid {
+            if sensor.uid == uid && sensor.looked_up {
                 return;
             }
             *sensor = Sensor {
                 uid,
+                looked_up: true,
                 ..Sensor::default()
             };
             self.refresh_has();
@@ -901,6 +995,22 @@ impl State {
                 [x, y, z, ..] => Reading::GyroBias([x, y, z]),
                 _ => return,
             },
+            // sns_cal_event: the bias (1), the compensation matrix (2) and
+            // the status (3), how well the core knows the bias.
+            (Source::MagCal, msg::CALIBRATION) => {
+                let accuracy = pb::field(&e.payload, 3)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(3) as u8;
+                match floats()[..] {
+                    [x, y, z, ..] => Reading::MagBias([x, y, z], accuracy),
+                    _ => return,
+                }
+            }
+            (Source::Mag, msg::MEASUREMENT) => match floats()[..] {
+                [x, y, z, ..] => Reading::Mag([x, y, z]),
+                _ => return,
+            },
             (Source::RotationVector, msg::MEASUREMENT) => {
                 let accuracy = pb::field(&e.payload, 2)
                     .and_then(Value::as_u64)
@@ -928,6 +1038,53 @@ impl State {
         self.reading(reading, ssc_ns(e.timestamp));
     }
 
+    /// One step of the local fusion from whichever reading just came; the
+    /// filter keeps the last of each sensor between them. The magnetometer
+    /// takes no part while its calibration is unreliable. The step lands in
+    /// the heading properties, throttled as the core's rotation vector is.
+    fn fuse(
+        &mut self,
+        ns: u64,
+        accel: Option<[f32; 3]>,
+        gyro: Option<[f32; 3]>,
+        mag: Option<[f32; 3]>,
+    ) {
+        if let Some(a) = accel {
+            self.fusion_accel = a;
+        }
+        if let Some(g) = gyro {
+            self.fusion_gyro = g;
+        }
+        if let Some(m) = mag {
+            self.fusion_mag = m;
+        }
+        let dt = match self.fusion_at {
+            Some(last) => (ns.saturating_sub(last) as f64) / 1e9,
+            None => {
+                self.fusion_at = Some(ns);
+                return;
+            }
+        };
+        self.fusion_at = Some(ns);
+        let Some(fusion) = self.fusion.as_mut() else {
+            return;
+        };
+        let mag = if self.mag_accuracy > 0 {
+            self.fusion_mag
+        } else {
+            [0.0; 3]
+        };
+        fusion.update(self.fusion_gyro, self.fusion_accel, mag, dt as f32);
+        let (x, y, z, w) = fusion.quaternion();
+        let accuracy = self.mag_accuracy;
+        // The quaternion is already in the screen's frame.
+        let changed = accuracy != self.props.heading_accuracy;
+        if due(&mut self.heading_at, ns, HEADING_NS) || changed {
+            self.props.heading = (heading(x, y, z, w) * 10.0).round() / 10.0 % 360.0;
+            self.props.heading_accuracy = accuracy;
+        }
+    }
+
     /// Turns one reading, taken at `ns`, into the properties.
     fn reading(&mut self, reading: Reading, ns: u64) {
         match reading {
@@ -943,15 +1100,32 @@ impl State {
                 {
                     self.props.acceleration = (x.into(), y.into(), z.into());
                 }
+                if self.fusion.is_some() {
+                    self.fuse(ns, Some([x, y, z]), None, None);
+                }
             }
             Reading::Gyro([x, y, z]) => {
+                let [bx, by, bz] = self.gyro_bias;
+                let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
+                if self.fusion.is_some() {
+                    self.fuse(ns, None, Some([x, y, z]), None);
+                }
                 if due(&mut self.rotation_rate_at, ns, MOTION_NS) {
-                    let [bx, by, bz] = self.gyro_bias;
-                    let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
                     self.props.rotation_rate = (x.into(), y.into(), z.into());
                 }
             }
             Reading::GyroBias(bias) => self.gyro_bias = bias,
+            Reading::Mag([x, y, z]) => {
+                let [bx, by, bz] = self.mag_bias;
+                let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
+                if self.fusion.is_some() {
+                    self.fuse(ns, None, None, Some([x, y, z]));
+                }
+            }
+            Reading::MagBias(bias, accuracy) => {
+                self.mag_bias = bias;
+                self.mag_accuracy = accuracy;
+            }
             Reading::Rotation([x, y, z, w], accuracy) => {
                 let changed = accuracy != self.props.heading_accuracy;
                 if due(&mut self.heading_at, ns, HEADING_NS) || changed {
@@ -989,7 +1163,13 @@ impl State {
         self.props.has_proximity = has(Kind::Proximity);
         self.props.has_accel = has(Kind::Accel);
         self.props.has_gyro = has(Kind::Gyro);
-        self.props.has_compass = has(Kind::Compass);
+        self.props.has_compass = self
+            .sensors
+            .get(&Source::RotationVector)
+            .is_some_and(|s| s.available)
+            || (has(Kind::Accel)
+                && has(Kind::Gyro)
+                && self.sensors.get(&Source::Mag).is_some_and(|s| s.available));
         self.props.has_pressure = has(Kind::Pressure);
         self.props.has_steps = has(Kind::Steps);
         self.props.has_pickup = has(Kind::Pickup);
@@ -1009,29 +1189,9 @@ fn heading_accuracy(radians: Option<f32>) -> u8 {
     }
 }
 
-/// The heading of a rotation vector (x, y, z, w; the device's frame in the
-/// world's, east, north, up), in degrees clockwise from north: where the
-/// top edge points while the screen faces more up or down than sideways,
-/// else where the back points. Held as phones are, past 45 degrees from
-/// flat, both point the same way, so the switch does not jump.
-fn heading(x: f32, y: f32, z: f32, w: f32) -> f64 {
-    let (x, y, z, w) = (f64::from(x), f64::from(y), f64::from(z), f64::from(w));
-    // Columns of the rotation matrix: the device's y and z axes in the
-    // world's east, north and up.
-    let top = (2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z));
-    let back = (-2.0 * (x * z + y * w), -2.0 * (y * z - x * w));
-    let screen_up = 1.0 - 2.0 * (x * x + y * y);
-    let (east, north) = if screen_up.abs() >= std::f64::consts::FRAC_1_SQRT_2 {
-        top
-    } else {
-        back
-    };
-    east.atan2(north).to_degrees().rem_euclid(360.0)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::heading;
+    use crate::fusion::heading;
 
     /// A turn of `degrees` about `axis` as a rotation vector.
     fn turn(axis: [f32; 3], degrees: f32) -> (f32, f32, f32, f32) {
