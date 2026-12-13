@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
-use crate::camera::{Camera, Pipeline, SHADING_NODES, turned};
-use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X, ZONES_Y};
+use crate::camera::{Camera, Packing, SHADING_NODES, turned};
+use crate::isp::{self, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X, ZONES_Y};
 
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
 const VIDEO_WGSL: &str = include_str!("video.wgsl");
@@ -58,6 +58,16 @@ struct VideoParams {
 }
 
 const _: () = assert!(size_of::<VideoParams>() == 3696);
+
+/// The shaders' flags for how `camera`'s samples are laid out: bit 1 for
+/// MediaTek's 16-bit words, bit 3 for MIPI RAW12; neither is MIPI RAW10.
+fn packing_flags(camera: &Camera) -> u32 {
+    match camera.packing() {
+        Packing::Raw10 => 0,
+        Packing::Mtk16 => 1 << 1,
+        Packing::Raw12 => 1 << 3,
+    }
+}
 
 /// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
 fn compile_shader() -> Result<Vec<u32>, String> {
@@ -1020,13 +1030,12 @@ impl GpuSession {
 
         let cell = camera.bayer.cell();
         let black = camera.black;
-        let scale = 1.0 / (1023.0 - black);
+        let scale = camera.scale();
         let clip = camera.clip;
-        let knee = clip - CLIP_RAMP;
+        let knee = clip - camera.clip_ramp();
         let has_shading = !camera.colour.shading.is_empty();
-        let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
         let flags =
-            u32::from(camera.mirror) | (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2);
+            u32::from(camera.mirror) | packing_flags(camera) | (u32::from(has_shading) << 2);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -1472,7 +1481,6 @@ impl GpuVideo {
         }
         let cell = camera.bayer.cell();
         let black = camera.black;
-        let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
         let has_shading = !camera.colour.shading.is_empty();
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -1486,7 +1494,7 @@ impl GpuVideo {
                 target.width,
                 target.height,
                 self.raw_stride as u32,
-                (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2),
+                packing_flags(camera) | (u32::from(has_shading) << 2),
             ],
             dims1: [
                 (cells_x - target.width) / 2,
@@ -1499,9 +1507,9 @@ impl GpuVideo {
             cell_dy: cell.map(|(_, y)| y as u32),
             levels: [
                 black,
-                1.0 / (1023.0 - black),
+                camera.scale(),
                 camera.clip,
-                camera.clip - CLIP_RAMP,
+                camera.clip - camera.clip_ramp(),
             ],
             wb_dig: [rendering.wb[0], rendering.wb[1], rendering.wb[2], digital],
             ccm0: [m[0], m[1], m[2], 0.0],

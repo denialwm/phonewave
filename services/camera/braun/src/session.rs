@@ -318,17 +318,16 @@ impl Session {
                             continue;
                         };
                         // Video streams in the sensor's 16:9 mode when it has
-                        // one, at the recording's rate.
+                        // one, at the recording's rate, in its HDR readout
+                        // when it has that.
                         let (width, height) = record::wanted(&recording);
                         let fps = record::fps(&recording);
-                        let mode = found.video_mode(width, height);
-                        let total = exposure.total(&camera);
+                        let before = camera.clone();
                         drop(gpu_session.take());
                         drop(device);
-                        (device, gpu_session) =
-                            open_stream(&found, mode, Some(fps)).map_err(failed)?;
+                        (device, gpu_session) = open_video(&found, (width, height), fps)?;
                         camera = device.camera.clone();
-                        exposure = Exposure::of(total, &camera);
+                        exposure = exposure.carried(&before, &camera);
                         device
                             .expose(exposure.lines, exposure.gain)
                             .map_err(failed)?;
@@ -345,11 +344,12 @@ impl Session {
                             Ok(started) => {
                                 let (width, height) = started.size();
                                 eprintln!(
-                                    "braun: {}: recording {width}x{height} at {} fps on {}, {}",
+                                    "braun: {}: recording {width}x{height} at {} fps on {}, {}, from {}-bit raw",
                                     camera.id,
                                     started.fps,
                                     started.encoder_name(),
-                                    if started.on_gpu() { "GPU" } else { "CPU" }
+                                    if started.on_gpu() { "GPU" } else { "CPU" },
+                                    camera.bits,
                                 );
                                 for note in started.notes() {
                                     eprintln!("braun: {}: encoder: {note}", camera.id);
@@ -373,14 +373,14 @@ impl Session {
                     }
                     Request::StopRecording if recorder.is_some() => {
                         finish(&mut recorder);
-                        // Back to the photo mode.
-                        let total = exposure.total(&camera);
+                        // Back to the photo mode, in the normal readout.
+                        let before = camera.clone();
                         drop(gpu_session.take());
                         drop(device);
                         (device, gpu_session) =
                             open_stream(&found, found.photo_mode(), None).map_err(failed)?;
                         camera = device.camera.clone();
-                        exposure = Exposure::of(total, &camera);
+                        exposure = exposure.carried(&before, &camera);
                         device
                             .expose(exposure.lines, exposure.gain)
                             .map_err(failed)?;
@@ -591,6 +591,27 @@ impl Session {
     }
 }
 
+/// Opens `camera` for a recording of `size` at `fps`: in its HDR readout
+/// when it has one, else (or when that will not open) in its normal one.
+fn open_video(
+    camera: &Camera,
+    size: (u32, u32),
+    fps: u32,
+) -> Result<(Device, Option<GpuSession>), String> {
+    if let Some(hdr) = camera.in_hdr() {
+        let mode = hdr.video_mode(size.0, size.1);
+        match open_stream(&hdr, mode, Some(fps)) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => eprintln!(
+                "braun: {}: HDR {}x{}: {error}; the normal readout",
+                camera.id, mode.0, mode.1
+            ),
+        }
+    }
+    let mode = camera.video_mode(size.0, size.1);
+    open_stream(camera, mode, Some(fps)).map_err(|error| format!("{}: {error}", camera.name))
+}
+
 /// Opens `camera` streaming in `mode`, at `fps` if asked, with the GPU
 /// preview on its buffers when there is a GPU.
 fn open_stream(
@@ -711,8 +732,9 @@ fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>>
     Ok(groups)
 }
 
-/// Writes the raw frame the preview shows to `raw` (packed RAW10 as the
-/// sensor sends it) and how it was exposed and rendered to `notes`.
+/// Writes the raw frame the preview shows to `raw` (packed as the sensor
+/// sends it: `bits` says how) and how it was exposed and rendered to
+/// `notes`.
 fn keep_raw(
     device: &mut Device,
     mut raw: File,
@@ -725,13 +747,15 @@ fn keep_raw(
     let frame = device.frame()?;
     raw.write_all(frame.data)?;
     let text = format!(
-        "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
+        "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nbits {}\nblack {}\nwhite {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
         camera.name,
         camera.width,
         camera.height,
         stride,
         camera.bayer,
+        camera.bits,
         camera.black,
+        camera.clip,
         exposure.lines,
         exposure.gain,
         exposure.digital,
