@@ -584,3 +584,45 @@ last.
 | Denial | works | 2026-12-09, devices-15, user | Denial 0.6.14 + Stagecraft Vulkan / Impeller on PanVK at 120 Hz (`DENIAL_UI_CPU_MIN=1024`, panfrost GPU interaction floor active) |
 | Native apps | works | 2026-12-09, devices-12, user | Settings and GPUI apps accelerated on PanVK |
 | Android apps | partial | 2026-12-09, devices-12, probe | Droidloom services running; end-to-end app launch untested |
+
+## infiniti: OnePlus 15 (SM8850)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-13, devices-1, probe | The shared image from slot A: `boot_a` and `init_boot_a` written, the root on a `denial` partition beside Android's `userdata`; slot-success marks slot A (README: Booting) |
+| Display | works | 2026-12-13, devices-1, user | AA601, DSI command mode with DSC 1.2, at 60, 90, 120, 144 and 165 Hz; no garbage between the bootloader's logo and the first frame |
+| Brightness | works | 2026-12-13, devices-1, user | 16-bit DCS brightness |
+| Wake from screen off | works | 2026-12-13, devices-1, user | Double tap wakes it too |
+| GPU | works | 2026-12-13, devices-1, user | Adreno 840, freedreno and Turnip; Denial renders on it |
+| Touch | works | 2026-12-13, devices-1, user | Synaptics S3910 |
+| Keys | works | 2026-12-13, devices-1, user | Power, volume up and down, the Plus key (KEY_PROG1) |
+| Haptics | partial | 2026-12-13, devices-1, user | The PMIH0108 LRA works on the board kernel; waits for linux-perpetua #116 |
+| Storage | works | 2026-12-13, devices-1, probe | UFS |
+| USB device | works | 2026-12-13, devices-1, probe | SSH over USB, USB 3 |
+| USB host | works | 2026-12-13, devices-1, user | A dock with and without its own power, USB devices on it |
+| Video out (USB-C) | works | 2026-12-13, devices-1, user | DisplayPort alt mode through a dock, after replugging too |
+| Charging | partial | 2026-12-13, devices-1, user | The firmware charges over USB-PD; Linux does not report the battery or hold the charge yet (linux-perpetua #102) |
+| Battery | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #102 |
+| Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
+| Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
+| Speakers | partial | 2026-12-13, devices-1, user | Two TFA9865 with NXP's speaker protection on the ADSP work on the board kernel; wait for the audio series in linux-perpetua and the phone's audio PR |
+| Microphones | partial | 2026-12-13, devices-1, user | WCD9395, two microphones, work on the board kernel; wait for the audio series in linux-perpetua and the phone's audio PR |
+| Headphone jack | none | | |
+| Mobile data | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for the modem series in linux-perpetua and the phone's modem PR |
+| SMS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for the modem series and the phone's modem PR |
+| Calls | partial | 2026-12-13, devices-1, user | Work through dmail on the board kernel; wait for the modem series and the phone's modem PR |
+| Call audio | partial | 2026-12-13, devices-1, user | Earpiece, speaker and two microphones on the board kernel; waits for the audio and modem series and the phone's PRs |
+| VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for the modem series and the phone's modem PR |
+| GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for the modem series and the phone's modem PR |
+| NFC | not started |  | SN220T |
+| Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; wait for linux-perpetua #121 and the phone's cameras PR |
+| Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; waits for linux-perpetua #121 and the phone's cameras PR |
+| Rotation | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
+| Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |
+| Compass and gyroscope | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
+| Fingerprint | not started |  | Ultrasonic, behind TrustZone |
+| Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
+| Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. Waits for linux-perpetua #102, #116 and the board's thermal series |
+| Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
+| Native apps | works | 2026-12-13, devices-1, user |  |
+| Android apps | works | 2026-12-13, devices-1, user | Droidloom |

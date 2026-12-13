@@ -1,0 +1,14 @@
+# OnePlus 15 (CPH2747, project 24863).
+codename = "infiniti"
+model = "OnePlus 15"
+chassis = "handset"
+soc = "kaanapali"
+dtb = "qcom/kaanapali-oneplus-infiniti.dtb"
+
+[display]
+panel = "oneplus,infiniti-panel"
+resolution = [1272, 2772]
+refresh_hz = [60]
+
+[touch]
+controller = "syna,s3910"
