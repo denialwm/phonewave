@@ -584,3 +584,47 @@ last.
 | Denial | works | 2026-12-09, devices-15, user | Denial 0.6.14 + Stagecraft Vulkan / Impeller on PanVK at 120 Hz (`DENIAL_UI_CPU_MIN=1024`, panfrost GPU interaction floor active) |
 | Native apps | works | 2026-12-09, devices-12, user | Settings and GPUI apps accelerated on PanVK |
 | Android apps | partial | 2026-12-09, devices-12, probe | Droidloom services running; end-to-end app launch untested |
+
+## vili: Xiaomi 11T Pro (SM8350)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-13, devices-23, probe | Android boot header v3 (`boot`, no `init_boot`, 20 MiB erofs tail via `devices/vili/boot/build-boot.sh`); RAM-only `fastboot boot` verified, slot `_a` stock MIUI `V14.0.18.0.TKDEUXM` untouched; `nvmem-reboot-mode` reboots cleanly into fastboot |
+| Display | works | 2026-12-13, devices-10, user | CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice DSC command-mode DSI0 (460 MHz MDP clock, 116/116 frames, 0 underflows); user verified Red/Green/Blue/White test bars |
+| Brightness | works | 2026-12-13, devices-10, probe | Big-endian 12-bit DCS `0x51` backlight (`0..4095`) |
+| Wake from screen off | untested | | Panel sleep/wake verified in DRM; full userspace suspend/wake untested |
+| GPU | works | 2026-12-13, devices-11, probe | Adreno 660 (`msm` + `a660_sqe.fw`, `a660_gmu.bin`, `a660_zap.mbn`): `/dev/dri/card0` + `renderD128` probe and GPU command submission verified |
+| Touch | partial | 2026-12-13, devices-11, probe | STMicroelectronics FTS SPI (`st,fts-spi` on SPI11, chip ID `0x3640`, 16-bit coordinate format `10800x24000`, `/dev/input/event2`); live coordinate/orientation verification with screen lit pending |
+| Keys | works | 2026-12-13, devices-5, probe | Power (`pmk8350_pon` pwrkey), Volume Down (`pon_resin`), Volume Up (`gpio-keys` PM8350 GPIO 6) |
+| Haptics | not started | 2026-12-13, devices-20, probe | PM8350B uses HAP520 (`REVISION2 = 2`); `qcom-spmi-haptics` supports HAP525/HAP530 only |
+| Storage | works | 2026-12-13, devices-5, probe | 256 GB UFS (`ufshcd-qcom`) |
+| USB device | works | 2026-12-13, devices-23, probe | USB 2.0 HS gadget (SSH over ECM on `10.77.71.2`) |
+| USB host | untested | | |
+| Video out (USB-C) | none | | USB 2.0 lanes only (no QMP USB3/DP PHY wired) |
+| Charging | works | 2026-12-13, devices-6, probe | ADSP PMIC GLINK (`qcom_battmgr` with Xiaomi SM8350 property layout) + FSA4480 Type-C SBU mux (`i2c13@42`) |
+| Battery | works | 2026-12-13, devices-6, probe | 2S 5000 mAh pack (`k3s_5000mah`) via `qcom-battmgr-bat` (voltage, temperature, capacity, cycle count verified) |
+| Wi-Fi | works | 2026-12-13, devices-22, probe | WCN6855 hw1.1 (`ath11k_pci` on PCIe0 Gen2, stock `amss.bin`/`m3.bin`/`bd_k3s.elf`/`regdb.bin` in `WCN6855/hw1.1/`, trimmed WMI config for arena 5 SRAM): `wlan0` UP, 2.4 GHz and 5 GHz scan finds 11 BSSes with Bluetooth active concurrently |
+| Bluetooth | works | 2026-12-13, devices-22, probe | WCN6855 hw1.1 on UART18 (4-wire CTS/RTS/TX/RX, `qca/hpbtfw10.tlv` + `qca/hpnv10.bin`): `hci0` initializes cleanly (`BTFM.HSP.1.0.0-00928`) concurrently with Wi-Fi |
+| Speakers | partial | 2026-12-13, devices-23, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c8@40` Left, `i2c8@41` Right, shared reset GPIO 15) + `qcom,sm8250-sndcard` (`Xiaomi 11T Pro`, MultiMedia1-3 + Tertiary MI2S); UCM2 profile and playback untested |
+| Microphones | not started | | WCD938x / Bolero macros not wired yet |
+| Headphone jack | none | | USB-C audio only (FSA4480) |
+| Mobile data | untested | 2026-12-13, devices-23, probe | `mpss` (`remoteproc1`) available and `ipa` (`1e40000.ipa`) initialized; `dmail` + `rmtfs` untested |
+| SMS | untested | | |
+| Calls | untested | | |
+| Call audio | not started | | |
+| VoLTE | untested | | |
+| GNSS | not started | | |
+| NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
+| Camera | not started | | |
+| Video decode | partial | 2026-12-13, devices-23, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |
+| Rotation | untested | 2026-12-13, devices-23, probe | SLPI (`remoteproc2`) boots with `/dev/fastrpc-sdsp`; `hexagonrpcd` + `steinerd` configured in tail, untested in full image |
+| Light and proximity | untested | | Via SLPI (`hexagonrpcd` + `steinerd`) |
+| Compass and gyroscope | untested | | Via SLPI (`hexagonrpcd` + `steinerd`) |
+| Fingerprint | not started | | Side power-button sensor |
+| Suspend | untested | | |
+| Cooling | untested | | |
+| Denial | untested | | Full rootfs image not yet flashed |
+| Native apps | untested | | |
+| Android apps | untested | | |
+| Flashlight | works | 2026-12-13, devices-23, probe | PM8350C dual-tone flash controller (`white:flash` LED1+LED4, `yellow:flash` LED2) via `leds-qcom-flash`, 0 faults |
+| IR blaster | partial | 2026-12-13, devices-23, probe | `ir-spi` on SPI1 registers `/dev/lirc0` (`rc0`, raw IR transmitter); live transmission untested |

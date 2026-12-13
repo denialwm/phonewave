@@ -1,0 +1,73 @@
+# Xiaomi 11T Pro (vili)
+
+Model 2107113SG (SKU `viligl`, internal project `k3s`), Qualcomm SM8350
+(Snapdragon 888). The kernel is linux-perpetua's `vili` device
+(`arch/arm64/boot/dts/qcom/sm8350-xiaomi-vili.dts`). What works and what does
+not is in [FEATURES.md](../../FEATURES.md).
+
+## Boot chain
+
+Android 13 (MIUI 14 EEA `V14.0.18.0.TKDEUXM`) on a 5.4 kernel: `boot` (Android
+boot header version 3, kernel and generic ramdisk), `vendor_boot` (vendor
+ramdisk, device tree), `dtbo`. There is no `init_boot` partition, so the early
+userspace every phone shares rides in `boot` as its ramdisk; the bootloader
+passes it after `vendor_boot`'s ramdisk, and the kernel's FDT handoff replaces
+the stock tree (`stock-compatible = "qcom,lahaina-mtp"`, discriminated by
+`androidboot.product.hardware.sku=viligl` / `viliin` / `vilijp` / `vili`). The
+modules, firmware and `boot/tail/` follow the ramdisk, in the filesystem
+`image/boot-tail` packs.
+
+## Build
+
+The vault, `${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/vili`,
+holds what is not public:
+
+- `stock/boot.img`, the phone's own boot image, the template of the v3 header
+  and AVB footer;
+- `firmware/tail/` with `tail.sha256`: the Adreno 660 firmware (`a660_sqe.fw`,
+  `a660_gmu.bin`, `a660_zap.mbn`), IPA (`ipa_fws.mbn`), Iris VPU
+  (`vpu20_1v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`) and
+  Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`) firmware, laid out as the
+  tail's `firmware/`. The build stops without them.
+
+    boot/build-boot.sh RELEASE boot-vili.img
+
+RELEASE is a linux-perpetua-build release for `vili`. To try the image in RAM
+without writing anything to the phone:
+
+    adb reboot bootloader
+    fastboot boot boot-vili.img
+
+## Install
+
+The image goes on the `boot` partition of slot `_b` (or the active slot once
+verified) with `fastboot flash boot_b boot-vili.img`; never write `_a` (stock
+Android lives on `_a`) and never switch the active slot without checking every
+partition first (`tools/phone-slot-check`). The root and the rest follow
+`image/README.md`.
+
+Never write: slot `_a` partitions, the partition table, or `persist`,
+`modemst1`, `modemst2`, `fsg` and `fsc`, which hold the phone's calibration
+and radio data.
+
+## Notes
+
+- The ADSP, CDSP, SLPI and modem run from the phone's own `modem` partition
+  (`boot/tail/stock-firmware.conf`); the GPU zap shader, IPA and video
+  firmware sit beside them in `qcom/sm8350/xiaomi/vili`.
+- Display: CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice
+  DSC command-mode DSI0 with big-endian 12-bit DCS backlight.
+- Touch: STMicroelectronics FTS SPI (`st,fts-spi` on SPI11, 16-bit coordinate
+  format, 10800x24000 reported range).
+- Wireless: WCN6855 hw1.1 (QCA6490 rev 1.1) on PCIe0 (Gen2 max-link-speed) and
+  UART18 (4-wire CTS/RTS/TX/RX). Firmware reports an all-zero Wi-Fi MAC;
+  `radio-addr` assigns deterministic Wi-Fi and Bluetooth addresses from the SoC
+  serial number.
+- Audio: two Cirrus Logic CS35L41 Rev B2 speaker amplifiers on I2C8 with shared
+  reset GPIO on Tertiary MI2S (`qcom,sm8250-sndcard`).
+- Haptics: PM8350B carries HAP520 (`REVISION2 = 2`); `qcom-spmi-haptics`
+  currently supports HAP525/HAP530 only, so haptics remain unsupported.
+- Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
+  using Xiaomi's SM8350 property layout.
+- Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` configures
+  `hexagonrpcd` for it.

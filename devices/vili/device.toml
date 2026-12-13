@@ -1,0 +1,14 @@
+# Xiaomi 11T Pro, model 2107113SG (SKU viligl, project k3s).
+codename = "vili"
+model = "Xiaomi 11T Pro"
+chassis = "handset"
+soc = "sm8350"
+dtb = "qcom/sm8350-xiaomi-vili.dtb"
+
+[display]
+panel = "csot,nt37705-vili"
+resolution = [1080, 2400]
+refresh_hz = [120]
+
+[touch]
+controller = "st,fts-spi"
