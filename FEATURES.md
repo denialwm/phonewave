@@ -620,9 +620,9 @@ last.
 | Rotation | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
 | Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |
 | Compass and gyroscope | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
-| Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
+| Fingerprint | works | 2026-12-14, devices-4, user | Goodix GUW5228 ultrasonic under the panel, behind OPLUS UFF in QTEE (linux-perpetua #143): enrollment through fprintd and Denial's unlock with three fingers, about 1.5 s from touch to unlock; the factory calibration is read from `persist`, never written |
 | Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
-| Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
+| Cooling | works | 2026-12-14, devices-4, user | The SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors (linux-perpetua #102, #116, #145) |
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
 | Native apps | works | 2026-12-13, devices-1, user |  |
 | Android apps | works | 2026-12-13, devices-1, user | Droidloom |
