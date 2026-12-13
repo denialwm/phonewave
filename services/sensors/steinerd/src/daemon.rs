@@ -31,6 +31,10 @@ enum Source {
     /// and a magnetometer it calibrates itself.
     RotationVector,
     Light,
+    /// OnePlus's under-display colour sensor, on phones whose core has no
+    /// ambient_light: its readings carry the illuminance among the colour
+    /// channels.
+    WiseRgb,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -41,12 +45,13 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 11] = [
+    const ALL: [Source; 12] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
         Source::RotationVector,
         Source::Light,
+        Source::WiseRgb,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -74,6 +79,7 @@ impl Source {
             Source::GyroCal => "gyro_cal",
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
+            Source::WiseRgb => "wise_rgb",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -92,6 +98,7 @@ impl Source {
             Source::GyroCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
+            Source::WiseRgb => return None,
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -117,13 +124,13 @@ impl Source {
 
 /// The sources a claim runs. The first gives the readings and says whether
 /// the phone has the sensor; the gyroscope's calibration comes along where
-/// the core has one.
+/// the core has one, and wise_rgb stands in for a missing ambient_light.
 fn sources(kind: Kind) -> &'static [Source] {
     match kind {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light],
+        Kind::Light => &[Source::Light, Source::WiseRgb],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -132,6 +139,11 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::SignificantMotion => &[Source::SignificantMotion],
     }
 }
+
+/// Where wise_rgb puts the illuminance in lux among its values: 0 covered,
+/// 566 in a room, 2464 under a torch on a OnePlus 15. The first value is
+/// the colour temperature, then come the raw and scaled channels.
+const WISE_RGB_LUX: usize = 9;
 
 const NS: u64 = 1_000_000_000;
 /// The heading is published at most 20 times a second, from a rotation
@@ -698,11 +710,17 @@ impl State {
                 sources(kind).contains(&source)
                     && self.claims.get(&kind).is_some_and(|c| !c.is_empty())
             });
+            // The stand-in runs only where the core has no ambient_light.
+            let stand_in = source == Source::WiseRgb
+                && self
+                    .sensors
+                    .get(&Source::Light)
+                    .is_some_and(|s| s.available);
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
-            let want = !self.suspended && claimed && sensor.ready();
+            let want = !self.suspended && claimed && !stand_in && sensor.ready();
             if want == sensor.on {
                 continue;
             }
@@ -917,6 +935,10 @@ impl State {
                     None => return,
                 }
             }
+            (Source::WiseRgb, msg::MEASUREMENT) => match floats().get(WISE_RGB_LUX) {
+                Some(&lux) => Reading::Lux(lux),
+                None => return,
+            },
             (Source::Proximity, msg::PROXIMITY_EVENT) => {
                 match pb::field(&e.payload, 1).and_then(Value::as_u64) {
                     Some(near) => Reading::Near(near != 0),
@@ -977,12 +999,12 @@ impl State {
         }
     }
 
-    /// Whether the phone has each sensor, from its first source.
+    /// Whether the phone has each sensor, from its first source, or for
+    /// light from its stand-in.
     fn refresh_has(&mut self) {
+        let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
-            self.sensors
-                .get(&sources(kind)[0])
-                .is_some_and(|s| s.available)
+            available(sources(kind)[0]) || (kind == Kind::Light && available(Source::WiseRgb))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
