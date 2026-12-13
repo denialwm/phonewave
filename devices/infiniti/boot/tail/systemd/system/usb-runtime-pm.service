@@ -1,0 +1,11 @@
+# The DWC3 core and the QMP USB3/DP PHY forbid runtime PM until userspace
+# allows it; allowed, they suspend while no cable is attached.
+[Unit]
+Description=Let the USB controller and its PHY suspend without a cable
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/devices/platform/soc@0/a600000.usb/power/control
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for d in a600000.usb 88e8000.phy; do echo auto > /sys/devices/platform/soc@0/$d/power/control; done'
