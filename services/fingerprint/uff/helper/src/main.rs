@@ -361,6 +361,14 @@ impl Contact {
                 self.stopped = true;
                 self.lifted = true;
             }
+            // A finger that lifts once the capture began ends the contact
+            // without failing the attempt: the worker finishes its image
+            // and its sample decides, a retry when the image was too short.
+            "DFP1 lost 1" if self.state == CState::Ready && !self.stopped => {
+                self.state = CState::Finishing;
+                self.stopped = true;
+                self.lifted = true;
+            }
             "DFP1 suspended" if self.pending == Some(true) && self.state == CState::Waiting => {
                 self.pending = None;
                 self.suspended = true;
@@ -1051,8 +1059,10 @@ impl Bridge {
                 }
                 self.c.state = CState::Presenting;
                 self.contact.as_mut().unwrap().send("present")?;
+                // A finger may lift as soon as it is ready; the capture
+                // goes on and its sample decides.
                 self.wait(15, |s| {
-                    s.c.state == CState::Ready && s.n.state == NState::Prepared
+                    (s.c.state == CState::Ready || s.c.lifted) && s.n.state == NState::Prepared
                 })?;
                 (touch, Instant::now())
             };
@@ -1284,12 +1294,28 @@ mod tests {
         c.record("DFP1 down 1").unwrap();
         c.state = CState::Presenting;
         c.record("DFP1 ready 1").unwrap();
-        assert!(c.record("DFP1 lost 1").is_err());
         c.state = CState::Finishing;
         assert!(c.complete(true).is_err());
+        assert!(c.record("DFP1 lost 1").is_err());
         c.record("DFP1 stopped 1 0").unwrap();
         assert!(c.complete(false).is_err());
         c.complete(true).unwrap();
+    }
+    #[test]
+    fn a_lift_ends_the_contact_only_once_the_capture_began() {
+        let mut c = Contact::new();
+        c.record("DFP1 waiting").unwrap();
+        c.record("DFP1 down 1").unwrap();
+        c.state = CState::Presenting;
+        assert!(c.record("DFP1 lost 1").is_err());
+        let mut c = Contact::new();
+        c.record("DFP1 waiting").unwrap();
+        c.record("DFP1 down 1").unwrap();
+        c.state = CState::Presenting;
+        c.record("DFP1 ready 1").unwrap();
+        c.record("DFP1 lost 1").unwrap();
+        assert!(c.record("DFP1 stopped 1 0").is_err());
+        c.complete(false).unwrap();
     }
     fn sample() -> Native {
         let mut n = Native::new("verify", 5, false);
@@ -1414,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lift_after_the_capture_is_clean_and_before_it_fails() {
+    fn a_lift_after_the_capture_or_during_it_leaves_the_sample_to_decide() {
         let lift = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'DFP1 lost 1'\nexit 2\n";
         verify_with("lift", WORKER, lift).unwrap();
         let early = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\necho 'DFP1 lost 1'\nexit 2\n";
@@ -1422,7 +1448,7 @@ mod tests {
             "read c; [ \"$c\" = capture ] || exit 2\n",
             "read c; [ \"$c\" = capture ] || exit 2\nsleep 0.3\n",
         );
-        assert!(verify_with("early", &slow, early).is_err());
+        verify_with("early", &slow, early).unwrap();
     }
 
     #[test]
@@ -1432,10 +1458,11 @@ mod tests {
         let start = Instant::now();
         verify_with("rest", rest, HOLD).unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
-        // A finger lifted before the image fails the attempt, and rests too.
+        // A finger lifted during the capture leaves a short image: a retry,
+        // and the worker rests for it.
         let early = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\necho 'DFP1 lost 1'\nexit 2\n";
-        let lifted = "#!/bin/sh\necho 'UFW1 standby'\nread c; [ \"$c\" = activate ] || exit 2\necho 'UFW1 prepared'\nsleep 0.3\nread c; [ \"$c\" = capture ] && read c; [ \"$c\" = rest ] || exit 2\ntouch @/rested\necho 'UFW1 resting'\nsleep 3\n";
-        assert!(verify_at("lifted", lifted, early, None).is_err());
+        let lifted = "#!/bin/sh\necho 'UFW1 standby'\nread c; [ \"$c\" = activate ] || exit 2\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\nsleep 0.3\necho 'UFW1 sample 3 100 0 0'\nread c; [ \"$c\" = rest ] || exit 2\ntouch @/rested\necho 'UFW1 resting'\nsleep 3\n";
+        verify_at("lifted", lifted, early, None).unwrap();
         assert!(scratch("lifted").join("rested").exists());
         std::fs::remove_dir_all(scratch("lifted")).unwrap();
     }
