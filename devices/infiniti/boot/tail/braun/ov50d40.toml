@@ -1,0 +1,10 @@
+# The OnePlus 15's ultrawide: the QTech OV50D40 module, 16 mm equivalent
+# against the main camera's 24 mm, 116 degrees across the diagonal.
+role = "ultrawide"
+zoom = 0.6
+
+# Its JD5516W focus motor leaves the lens at rest up to about 0x140. A
+# wall at 3 m is sharp from 0x180 to 0x1c0, a can at 15 cm at the far end.
+[focus]
+travel = [0x140, 0x3ff]
+start = 0x1c0

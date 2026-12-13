@@ -56,6 +56,7 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/phone.conf` `runtime-pm-auto=` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
 | `boot/tail/phone.conf` | turns on hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
+| `boot/tail/braun/imx709.toml`, `imx906.toml`, `ov50d40.toml`, `s5kjn5.toml` | braun's calibration files: each camera's role, zoom and focus travel (see Camera) |
 
 The display and the GPU are one DRM device (the kernel no longer passes
 `msm.separate_gpu_kms`), so Denial picks the card and the render node by
@@ -81,3 +82,16 @@ hexagonrpcd and steinerd from `services/sensors` serve them;
 `super` and in `persist`. The core has no `ambient_light`: steinerd reads
 the illuminance from `wise_rgb`, which reports only while the panel is on.
 The sensor axes are the screen's, so the tail needs no `steinerd/top`.
+
+## Camera
+
+braun (services/camera/braun), in every image, finds the IMX906 main
+camera, the OV50D40 ultrawide, the S5KJN5 telephoto and the IMX709 front
+camera (linux-perpetua #121). The tail carries `braun/imx709.toml`,
+`imx906.toml`, `ov50d40.toml` and `s5kjn5.toml`: each rear camera's role,
+its zoom against the main camera (0.6x for the ultrawide's 16 mm, 3.5x for
+the telephoto), as the stock camera app shows them, and each camera's
+focus travel: the ultrawide's through its JD5516W and the front camera's
+through a part reading back 0xEB, both of which the DW9719 driver takes,
+the main camera's and the telephoto's through their DW9827C, which stock
+drives as an AK7375.

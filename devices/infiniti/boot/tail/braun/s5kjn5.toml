@@ -1,0 +1,11 @@
+# The OnePlus 15's telephoto: the Sunny S5KJN5 module, 3.5 times the main
+# camera.
+role = "telephoto"
+zoom = 3.5
+
+# Its DW9827C focus motor, driven as an AK7375, leaves the lens at rest up
+# to about 0x380. A wall at 3 m is sharp around 0x600; stock focuses near
+# things up to 0xe1c, out to the end of the travel.
+[focus]
+travel = [0x380, 0xfff]
+start = 0x600
