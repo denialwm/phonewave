@@ -109,6 +109,9 @@ struct Config {
     templates: u32,
     /// The sensor's circle for the contact children.
     area: String,
+    /// What the trusted app is told about the phone: `[TrustedApp]`'s
+    /// Project, Panel and Sensor, as UFF_TA_* for the worker.
+    trusted_app: Vec<(&'static str, String)>,
 }
 /// The groups of a key file: `[Group]` then `Key=value` lines.
 fn key_file(text: &str) -> Result<HashMap<String, HashMap<String, String>>> {
@@ -199,6 +202,27 @@ fn configuration() -> Result<Config> {
     };
     let templates = number(get("Templates")?)?;
     require((1..=20).contains(&templates), "invalid sensor Templates")?;
+    let mut trusted_app = Vec::new();
+    if let Some(ta) = groups.get("TrustedApp") {
+        for (key, env) in [
+            ("Project", "UFF_TA_PROJECT"),
+            ("Panel", "UFF_TA_PANEL"),
+            ("Sensor", "UFF_TA_SENSOR"),
+        ] {
+            let value = ta
+                .get(key)
+                .ok_or_else(|| format!("missing trusted app {key}"))?;
+            require(
+                !value.is_empty()
+                    && value.len() < 32
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid trusted app configuration",
+            )?;
+            trusted_app.push((env, value.clone()));
+        }
+    }
     Ok(Config {
         worker: program(&format!("{}-worker", get("Worker")?))?,
         firmware,
@@ -207,13 +231,14 @@ fn configuration() -> Result<Config> {
         warm: matches!(sensor.get("Warm").map(String::as_str), Some("true")),
         templates,
         area,
+        trusted_app,
     })
 }
 /// The sensor's circle on the panel, from Denial's profile, as the contact
 /// children read it: "panel_width panel_height left top size".
 fn contact_area(profile: &Path) -> Result<String> {
-    let v: Value = serde_json::from_slice(&protected(profile, 8192)?)
-        .map_err(|_| "invalid sensor profile")?;
+    let v: Value =
+        serde_json::from_slice(&protected(profile, 8192)?).map_err(|_| "invalid sensor profile")?;
     let field = |key: &str| v[key].as_u64().ok_or("invalid sensor area");
     let size = field("width")?;
     require(field("height")? == size, "sensor area is not square")?;
@@ -518,8 +543,7 @@ impl Native {
                     // A sensor that names a new print only when it stores it,
                     // after the finish, reports the final sample with id 0.
                     require(
-                        code == s.code
-                            && (id == s.id || (self.operation == "enroll" && s.id == 0)),
+                        code == s.code && (id == s.id || (self.operation == "enroll" && s.id == 0)),
                         "result differs from its sample",
                     )?;
                     if self.operation == "enroll" {
@@ -758,6 +782,7 @@ impl Bridge {
             }
         }
         let mut c = Command::new(&self.config.worker);
+        c.envs(self.config.trusted_app.iter().map(|(k, v)| (*k, v)));
         c.arg(&self.operation);
         match &self.config.firmware {
             Some(fw) => {
@@ -990,7 +1015,11 @@ impl Bridge {
                 })?;
                 // A warm worker keeps the sensor initialized and asleep
                 // until the touch; another waits with it off.
-                emit(if self.config.warm { "power 2" } else { "power 0" })?;
+                emit(if self.config.warm {
+                    "power 2"
+                } else {
+                    "power 0"
+                })?;
             }
             let (touch, ready) = if sensor_contact {
                 if self.operation == "verify" {
@@ -1308,7 +1337,8 @@ mod tests {
         assert!(n.record("UFF1 result 0 123").is_err());
     }
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fingerprint-bridge-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fingerprint-bridge-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1354,6 +1384,7 @@ mod tests {
                 warm: warm_sensor,
                 templates: 5,
                 area: "1264 2780 535 1928 195".into(),
+                trusted_app: Vec::new(),
             },
             operation,
             None,
@@ -1433,7 +1464,9 @@ mod tests {
     #[test]
     fn an_enrollment_may_name_its_print_only_when_storing_it() {
         let contact = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'DFP1 stopped 1 0'\n";
-        let worker = |id: u32| format!("#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 sample 0 0 {id} 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n");
+        let worker = |id: u32| {
+            format!("#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 sample 0 0 {id} 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n")
+        };
         let assigned = run_at("assigned", "enroll", false, &worker(0), contact, None);
         let changed = run_at("changed", "enroll", false, &worker(78), contact, None);
         for name in ["assigned", "changed"] {
@@ -1445,7 +1478,8 @@ mod tests {
 
     #[test]
     fn the_sensor_description_is_a_key_file() {
-        let groups = key_file("# c\n[Sensor]\nId=a-b\nTemplates = 5\n\n[Calibration]\nFiles=x;y\n").unwrap();
+        let groups =
+            key_file("# c\n[Sensor]\nId=a-b\nTemplates = 5\n\n[Calibration]\nFiles=x;y\n").unwrap();
         assert_eq!(groups["Sensor"]["Templates"], "5");
         assert_eq!(groups["Calibration"]["Files"], "x;y");
         assert!(key_file("Id=outside\n").is_err());
@@ -1511,6 +1545,7 @@ mod tests {
                     warm: false,
                     templates: 5,
                     area: String::new(),
+                    trusted_app: Vec::new(),
                 },
                 op,
                 None,

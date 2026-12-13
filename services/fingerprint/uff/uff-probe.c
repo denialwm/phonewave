@@ -149,15 +149,31 @@ static int uff_command(struct qcomtee_object *root, struct qcomtee_object *app,
     qcomtee_memory_object_release(memory);
     return ret;
 }
+/* The phone's project, panel and sensor as its TA knows them, from the
+ * helper (the tail's [TrustedApp]); the 12R's when unset. */
+static int ta_string(char *field,const char *name,const char *fallback)
+{
+    const char *value=getenv(name);
+    if (!value) value=fallback;
+    size_t n=strlen(value);
+    if (!n || n>=32) return -1;
+    for (size_t i=0;i<n;i++)
+        if (!((value[i]>='A' && value[i]<='Z') || (value[i]>='a' && value[i]<='z') ||
+              (value[i]>='0' && value[i]<='9') || value[i]=='_')) return -1;
+    memcpy(field,value,n+1);
+    return 0;
+}
 static int inspect_config(struct qcomtee_object *root,struct qcomtee_object *app)
 {
     uint32_t config[0xb0/4]={2,2100};
     /* Factory FingerprintTaConfig::init, exact project/panel/sensor metadata.
      * This sets volatile TA configuration; no template/storage commands run.
      */
-    memcpy((char *)config+0x30,"23861",6);
-    memcpy((char *)config+0x50,"BOE",4);
-    memcpy((char *)config+0x70,"G_OPTICAL_G7s_uff",17);
+    if (ta_string((char *)config+0x30,"UFF_TA_PROJECT","23861") ||
+        ta_string((char *)config+0x50,"UFF_TA_PANEL","BOE") ||
+        ta_string((char *)config+0x70,"UFF_TA_SENSOR","G_OPTICAL_G7s_uff")) {
+        fputs("Invalid TA configuration\n",stderr);return -1;
+    }
     memcpy((char *)config+0x90,"unlocked",9);
     if (uff_command(root,app,config,sizeof(config))) return -1;
     const uint32_t keys[]={10,11,12,13,14,15,16,0x14,0x15,0x16,0x17};
