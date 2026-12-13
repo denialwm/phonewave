@@ -1,0 +1,8 @@
+# The OnePlus 15's front camera: the Qtech IMX709 module.
+
+# Its focus motor, an unnamed part the DW9719 driver takes, moves the lens
+# over all of its travel. A room is sharp around 0x200, a hand at 25 cm
+# around 0x280; stock keeps within 0x1c9 to 0x285 and parks at 0x200.
+[focus]
+travel = [0x1c0, 0x2c0]
+start = 0x200

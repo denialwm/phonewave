@@ -659,7 +659,7 @@ last.
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | NFC | not started |  | SN220T |
-| Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
+| Camera | partial | 2026-12-14, devices-4, user | braun finds all four: IMX906 main, OV50D40 ultrawide (0.6x), S5KJN5 telephoto (3.5x), IMX709 front; preview and photo on each on the shared image, focus through each motor (linux-perpetua #121; the ultrawide's and the front's motor supply in #139); video on the board kernel; colour not checked against a chart |
 | Video decode | works | 2026-12-14, devices-4, probe | Iris with the phone's own `vpu40_2v.mbn` from the tail: H.264 frame for frame as the software decoder; HEVC, VP9 and encoding checked on the board kernel |
 | Rotation | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
 | Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |

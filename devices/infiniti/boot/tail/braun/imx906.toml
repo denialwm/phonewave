@@ -1,0 +1,8 @@
+# The OnePlus 15's main camera: the Sunny IMX906 module, 24 mm equivalent.
+role = "main"
+
+# Its DW9827C focus motor, driven as an AK7375, leaves the lens at rest up
+# to about 0x100. A wall at 3 m is sharp around 0x200.
+[focus]
+travel = [0x100, 0xfff]
+start = 0x200
