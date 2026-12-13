@@ -1,8 +1,8 @@
 //! A camera routed to memory and streaming, through qcom-camss: the sensor's
 //! CSIPHY to CSID 0 to the first raw dump interface of VFE 0, so one camera
 //! streams at a time. Nothing on the way processes the frames: they arrive
-//! as the sensor's packed 10-bit Bayer samples, and everything after that is
-//! braun's (`isp`, `photo`).
+//! as the sensor's packed 10- or 12-bit Bayer samples, and everything after
+//! that is braun's (`isp`, `photo`).
 
 use std::fs::File;
 use std::io;
@@ -92,7 +92,7 @@ impl Device {
                 pad,
                 camera.width,
                 camera.height,
-                camera.bayer.mbus_code(),
+                camera.bayer.mbus_code(camera.bits),
             )
         };
         let sensor = graph.node(&camera.entity)?;
@@ -123,10 +123,13 @@ impl Device {
                 format(&rdi, 1)?;
                 (
                     graph.node(VIDEO)?,
-                    camera.bayer.fourcc(),
-                    camera.width as usize * 5 / 4,
+                    camera.bayer.fourcc(camera.bits),
+                    camera.width as usize * camera.bits as usize / 8,
                     0,
                 )
+            }
+            Pipeline::MtkSeninf { .. } if camera.bits != 10 => {
+                return Err(io::Error::other("CAMSV is read at 10 bits only"));
             }
             Pipeline::MtkSeninf { camsv, video } => {
                 graph.link(&camera.entity, 0, &camera.phy, 0, true)?;

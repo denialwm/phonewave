@@ -46,7 +46,26 @@ max_gain = 16
 ```
 
 `analogue_gain` is gain = (m0 × code + c0) / (m1 × code + c1), as SMIA
-sensors describe it. A calibration file:
+sensors describe it.
+
+A sensor with a second, 12-bit readout that merges a high and a low
+conversion gain (dual conversion gain) declares it, and braun records video
+in it whenever the sensor lists its code in a 16:9 size; photos, and the
+preview outside a recording, keep the 10-bit readout:
+
+```toml
+[hdr]
+code = 0x3012        # its media bus code, a 12-bit Bayer one
+black = 64           # in its own codes
+white = 3900         # a sample at or over this is clipped
+min_gain = 4         # the least analogue gain the readout takes
+sensitivity = 1.0    # codes over black against the 10-bit readout's (1 if left out)
+```
+
+Each readout's frames are read by its own black and white level, so the
+same light is four times darker against the 12-bit full scale: auto
+exposure gives it about four times the exposure, and keeps the analogue
+gain at `min_gain` or more. Only Qualcomm CAMSS takes the 12-bit readout. A calibration file:
 
 ```toml
 role = "main"            # main, ultrawide, telephoto or auxiliary
@@ -137,7 +156,7 @@ about 2.5 s after the shutter on the 12R and 1.9 s on the RedMagic 11 Pro.
 
 A shot can also keep the raw frame the preview showed at the shutter, for
 tuning: packed RAW10 as the sensor sends it, and notes with the sensor,
-size, stride, Bayer order, black level, exposure, white balance gains,
+size, stride, Bayer order, bits, black and white level, exposure, white balance gains,
 colour temperature and matrix.
 
 ## Build and install

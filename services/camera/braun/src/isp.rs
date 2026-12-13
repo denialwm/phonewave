@@ -7,9 +7,7 @@
 //! temperature the matrix is chosen by. Lens shading is undone first, by
 //! the stock tuning's gain maps.
 
-use crate::camera::{
-    Camera, Colour, Pipeline, SHADING_COLUMNS, SHADING_NODES, SHADING_ROWS, place, turned,
-};
+use crate::camera::{Camera, Colour, SHADING_COLUMNS, SHADING_NODES, SHADING_ROWS, place, turned};
 
 /// Linear luminance auto exposure aims the mean at.
 const TARGET_MEAN: f32 = 0.18;
@@ -34,7 +32,8 @@ const SHOWN_CT: f32 = 5500.0;
 const KEEP_WARM: f32 = 0.4;
 /// White balance follows its estimate this much each frame, in log space.
 const AWB_SPEED: f32 = 0.25;
-/// Raw codes below clipping over which a cell goes to white.
+/// Raw 10-bit codes below clipping over which a cell goes to white
+/// (`Camera::clip_ramp` at other bits).
 pub const CLIP_RAMP: f32 = 120.0;
 /// A clipping cell is a light source, and goes to white, as its colour
 /// nears grey: its weakest channel over its strongest, from the first to
@@ -74,14 +73,16 @@ impl Exposure {
     }
 
     /// The longest time first, then analogue gain, then digital gain, for
-    /// `total` microseconds x gain.
+    /// `total` microseconds x gain. Analogue gain stays at least the
+    /// camera's least: time gives way to it.
     pub fn of(total: f32, camera: &Camera) -> Self {
+        let least = camera.min_gain.clamp(1.0, camera.max_gain.max(1.0));
         let longest = camera.max_lines as f32 * camera.line_us;
-        let time = total.clamp(camera.min_lines as f32 * camera.line_us, longest);
+        let time = (total / least).clamp(camera.min_lines as f32 * camera.line_us, longest);
         let step = camera.line_step;
         let lines = ((time / camera.line_us) as u32 / step * step)
             .clamp(camera.min_lines, camera.max_lines);
-        let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
+        let gain = (total / (lines as f32 * camera.line_us)).clamp(least, camera.max_gain);
         // The gain the sensor will really apply.
         let gain = camera.applied_gain(gain);
         let digital = (total / (lines as f32 * camera.line_us * gain)).clamp(1.0, MAX_DIGITAL);
@@ -90,6 +91,12 @@ impl Exposure {
             gain,
             digital,
         }
+    }
+
+    /// The exposure on `to` that shows as `self` did on `from`: the same
+    /// light, though the two read it out at other levels.
+    pub fn carried(&self, from: &Camera, to: &Camera) -> Self {
+        Self::of(self.total(from) * from.response() / to.response(), to)
     }
 }
 
@@ -421,25 +428,26 @@ pub fn preview(
     let (out_width, out_height) = turned(width, height, camera.rotation);
     let cell = camera.bayer.cell();
     let black = camera.black;
-    let scale = 1.0 / (1023.0 - black);
+    let scale = camera.scale();
     let hist_scale = scale * 255.0;
     let clip = camera.clip;
-    let knee = clip - CLIP_RAMP;
-    let inv_clip_ramp = 1.0 / CLIP_RAMP;
+    let knee = clip - camera.clip_ramp();
+    let inv_clip_ramp = 1.0 / camera.clip_ramp();
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
     let has_shading = !camera.colour.shading.is_empty();
-    let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+    let packing = camera.packing();
     let zone_of_x: Vec<usize> = (0..width).map(|x| x * ZONES_X / width).collect();
 
     // When lens shading is flat (untuned), precompute black subtraction,
-    // scaling, white balance, and digital-gain lift for every 10-bit code so
-    // the inner pixel loop does zero float divisions.
-    let mut lut_r = [0f32; 1024];
-    let mut lut_g = [0f32; 2047];
-    let mut lut_b = [0f32; 1024];
-    let mut hist_bin = [0u8; 1024];
-    for code in 0..1024usize {
+    // scaling, white balance, and digital-gain lift for every code so the
+    // inner pixel loop does zero float divisions.
+    let codes = camera.full() as usize + 1;
+    let mut lut_r = vec![0f32; codes];
+    let mut lut_g = vec![0f32; 2 * codes - 1];
+    let mut lut_b = vec![0f32; codes];
+    let mut hist_bin = vec![0u8; codes];
+    for code in 0..codes {
         let norm = ((code as f32 - black).max(0.0)) * scale;
         lut_r[code] = lift(norm * wr, digital);
         lut_b[code] = lift(norm * wb, digital);
@@ -459,16 +467,16 @@ pub fn preview(
     let strip_rows = (out_height / 12).clamp(32, 96);
     let mut bgra = vec![255u8; out_width * out_height * 4];
     let queue = std::sync::Mutex::new(bgra.chunks_mut(strip_rows * out_width * 4).enumerate());
-    let black_u16 = black.round().clamp(0.0, 1023.0) as u16;
+    let black_u16 = black.round().clamp(0.0, camera.full()) as u16;
     let partials: Vec<_> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let queue = &queue;
             let zone_of_x = &zone_of_x;
-            let lut_r = &lut_r;
-            let lut_g = &lut_g;
-            let lut_b = &lut_b;
-            let hist_bin = &hist_bin;
+            let lut_r = &lut_r[..];
+            let lut_g = &lut_g[..];
+            let lut_b = &lut_b[..];
+            let hist_bin = &hist_bin[..];
             handles.push(scope.spawn(move || {
                 const TILE: usize = 8;
                 let mut zones = vec![[0f64; 3]; ZONES_X * ZONES_Y];
@@ -523,25 +531,8 @@ pub fn preview(
                             for x in x_start..x_end {
                                 let cell_x = first_x + x * step;
                                 let left = cell_x * 2;
-                                let raw: [u16; 4] = if is_mtk {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let off = (left + dx) * 2;
-                                        let row = rows[dy];
-                                        (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
-                                            .min(1023)
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
-                                } else {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let px = left + dx;
-                                        let row = rows[dy];
-                                        let group = (px >> 2) * 5;
-                                        let sub = px & 3;
-                                        let low = (row[group + 4] >> (sub * 2)) & 3;
-                                        ((row[group + sub] as u16) << 2) | low as u16
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
-                                };
+                                let raw: [u16; 4] =
+                                    cell.map(|(dx, dy)| packing.sample(rows[dy], left + dx));
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                                 let mut rgb = if let Some(shader) = &shader {
                                     let [sr, sg, sb] = shader.at(cell_x);
@@ -726,12 +717,13 @@ pub fn video(
     let (first_x, first_y) = ((cells_x - width) / 2, (cells_y - height) / 2);
     let cell = camera.bayer.cell();
     let black = camera.black;
-    let scale = 1.0 / (1023.0 - black);
-    let knee = camera.clip - CLIP_RAMP;
+    let scale = camera.scale();
+    let clip_ramp = camera.clip_ramp();
+    let knee = camera.clip - clip_ramp;
     let knee_u16 = knee as u16;
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
-    let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+    let packing = camera.packing();
     let has_shading = !camera.colour.shading.is_empty();
     let workers = std::thread::available_parallelism()
         .map_or(1, |count| count.get())
@@ -764,17 +756,7 @@ pub fn video(
                             let cell_x = first_x + x;
                             let left = cell_x * 2;
                             let sample = |(dx, dy): (usize, usize)| -> u16 {
-                                let row = raw_rows[dy];
-                                if is_mtk {
-                                    let off = (left + dx) * 2;
-                                    (u16::from_le_bytes([row[off], row[off + 1]]) >> 4).min(1023)
-                                } else {
-                                    let px = left + dx;
-                                    let group = (px >> 2) * 5;
-                                    let sub = px & 3;
-                                    ((row[group + sub] as u16) << 2)
-                                        | ((row[group + 4] >> (sub * 2)) & 3) as u16
-                                }
+                                packing.sample(raw_rows[dy], left + dx)
                             };
                             let raw = cell.map(sample);
                             let [sr, sg, sb] = shader.as_ref().map_or([1.0; 3], |s| s.at(cell_x));
@@ -788,7 +770,7 @@ pub fn video(
                             ];
                             let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                             if brightest > knee_u16 {
-                                let clipping = ((brightest as f32 - knee) / CLIP_RAMP).min(1.0);
+                                let clipping = ((brightest as f32 - knee) / clip_ramp).min(1.0);
                                 let clipped = [
                                     raw[0] >= knee_u16,
                                     raw[1] >= knee_u16 || raw[2] >= knee_u16,
@@ -1051,7 +1033,42 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
 
 #[cfg(test)]
 mod tests {
-    use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+    use super::{Exposure, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+    use crate::camera::tests_camera;
+    use crate::profile::GainModel;
+
+    #[test]
+    fn hdr_exposure_keeps_its_least_gain_and_takes_four_times_the_light() {
+        let mut camera = tests_camera();
+        camera.gain = Some(GainModel {
+            m0: 0.0,
+            c0: 16384.0,
+            m1: -1.0,
+            c1: 16384.0,
+        });
+        camera.gain_codes = 0..=15360;
+        camera.max_gain = 16.0;
+        camera.black = 64.0;
+        // A bright scene: the shortest exposures, at 1x on the 10-bit readout.
+        let bright = Exposure::of(500.0, &camera);
+        assert_eq!(bright.gain, 1.0);
+        let mut hdr = camera.clone();
+        (hdr.bits, hdr.black, hdr.clip, hdr.min_gain) = (12, 64.0, 3900.0, 1.3333);
+        for total in [10.0, 500.0, 5000.0, 29_000.0] {
+            let exposure = Exposure::of(total, &hdr);
+            assert!(exposure.gain >= 1.333, "{total}: {exposure:?}");
+            assert!(hdr.gain_code(exposure.gain).unwrap() >= 4096);
+        }
+        // The same light shows as it did: about 4.2x the exposure.
+        let carried = bright.carried(&camera, &hdr);
+        let ratio = carried.total(&hdr) / bright.total(&camera);
+        assert!((ratio - 4031.0 / 959.0).abs() < 0.05, "{ratio}");
+        let back = carried.carried(&hdr, &camera);
+        assert!((back.total(&camera) / bright.total(&camera) - 1.0).abs() < 0.02);
+        // Light past the frame's time is taken by gain, to the most.
+        let dark = Exposure::of(1e9, &hdr);
+        assert_eq!((dark.lines, dark.gain), (hdr.max_lines, 16.0));
+    }
 
     #[test]
     fn curve_goes_through_its_points() {

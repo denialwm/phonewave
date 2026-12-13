@@ -26,7 +26,8 @@ const MTK_SENINF: &str = "mtk-seninf";
 /// How raw frames are routed and laid out in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pipeline {
-    /// Qualcomm CAMSS: packed MIPI RAW10 (5 bytes per 4 pixels).
+    /// Qualcomm CAMSS: the sensor's samples as MIPI packs them (RAW10: 5
+    /// bytes per 4 pixels; RAW12: 3 bytes per 2).
     QcomCamss,
     /// MediaTek ISP 6s: unpacked 10-bit left-aligned in 16-bit LE (`S*14`, `>> 4`).
     MtkSeninf { camsv: String, video: String },
@@ -71,6 +72,37 @@ impl Role {
     }
 }
 
+/// How a raw frame's samples are laid out in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Packing {
+    /// MIPI RAW10: 4 pixels' high 8 bits, then a byte of their low 2 bits.
+    Raw10,
+    /// MIPI RAW12: 2 pixels' high 8 bits, then a byte of their low 4 bits.
+    Raw12,
+    /// 10 bits left-aligned in 14, in 16-bit little-endian words.
+    Mtk16,
+}
+
+impl Packing {
+    /// Sample `x` of `row`.
+    #[inline]
+    pub fn sample(self, row: &[u8], x: usize) -> u16 {
+        match self {
+            Packing::Raw10 => {
+                let group = x / 4 * 5;
+                let low = (row[group + 4] >> (2 * (x % 4))) & 3;
+                (row[group + x % 4] as u16) << 2 | low as u16
+            }
+            Packing::Raw12 => {
+                let group = x / 2 * 3;
+                let low = (row[group + 2] >> (4 * (x % 2))) & 15;
+                (row[group + x % 2] as u16) << 4 | low as u16
+            }
+            Packing::Mtk16 => (u16::from_le_bytes([row[2 * x], row[2 * x + 1]]) >> 4).min(1023),
+        }
+    }
+}
+
 /// The colour filter layout of the sensor's 2x2 cells.
 #[derive(Clone, Copy, Debug)]
 pub enum Bayer {
@@ -81,33 +113,46 @@ pub enum Bayer {
 }
 
 impl Bayer {
-    /// The 10-bit Bayer media bus codes.
-    fn from_code(code: u32) -> Option<Self> {
+    /// The layout and bits of the 10- and 12-bit Bayer media bus codes.
+    pub fn from_code(code: u32) -> Option<(Self, u32)> {
         match code {
-            0x3007 => Some(Bayer::Bggr),
-            0x300e => Some(Bayer::Gbrg),
-            0x300a => Some(Bayer::Grbg),
-            0x300f => Some(Bayer::Rggb),
+            0x3007 => Some((Bayer::Bggr, 10)),
+            0x300e => Some((Bayer::Gbrg, 10)),
+            0x300a => Some((Bayer::Grbg, 10)),
+            0x300f => Some((Bayer::Rggb, 10)),
+            0x3008 => Some((Bayer::Bggr, 12)),
+            0x3010 => Some((Bayer::Gbrg, 12)),
+            0x3011 => Some((Bayer::Grbg, 12)),
+            0x3012 => Some((Bayer::Rggb, 12)),
             _ => None,
         }
     }
 
-    pub fn mbus_code(self) -> u32 {
-        match self {
-            Bayer::Bggr => 0x3007,
-            Bayer::Gbrg => 0x300e,
-            Bayer::Grbg => 0x300a,
-            Bayer::Rggb => 0x300f,
+    /// The media bus code of this layout at `bits` (10 or 12).
+    pub fn mbus_code(self, bits: u32) -> u32 {
+        match (self, bits) {
+            (Bayer::Bggr, 12) => 0x3008,
+            (Bayer::Gbrg, 12) => 0x3010,
+            (Bayer::Grbg, 12) => 0x3011,
+            (Bayer::Rggb, 12) => 0x3012,
+            (Bayer::Bggr, _) => 0x3007,
+            (Bayer::Gbrg, _) => 0x300e,
+            (Bayer::Grbg, _) => 0x300a,
+            (Bayer::Rggb, _) => 0x300f,
         }
     }
 
-    /// The packed 10-bit pixel format Qualcomm CAMSS writes.
-    pub fn fourcc(self) -> u32 {
-        let code = match self {
-            Bayer::Bggr => *b"pBAA",
-            Bayer::Gbrg => *b"pGAA",
-            Bayer::Grbg => *b"pgAA",
-            Bayer::Rggb => *b"pRAA",
+    /// The MIPI packed pixel format Qualcomm CAMSS writes at `bits`.
+    pub fn fourcc(self, bits: u32) -> u32 {
+        let code = match (self, bits) {
+            (Bayer::Bggr, 12) => *b"pBCC",
+            (Bayer::Gbrg, 12) => *b"pGCC",
+            (Bayer::Grbg, 12) => *b"pgCC",
+            (Bayer::Rggb, 12) => *b"pRCC",
+            (Bayer::Bggr, _) => *b"pBAA",
+            (Bayer::Gbrg, _) => *b"pGAA",
+            (Bayer::Grbg, _) => *b"pgAA",
+            (Bayer::Rggb, _) => *b"pRAA",
         };
         u32::from_le_bytes(code)
     }
@@ -206,6 +251,23 @@ impl Colour {
     }
 }
 
+/// A second readout of the sensor, in a media bus code of its own, that
+/// merges a high and a low conversion gain into one frame of more bits:
+/// four times the headroom of the normal readout, used for video.
+#[derive(Clone, Debug)]
+pub struct Hdr {
+    pub bayer: Bayer,
+    pub bits: u32,
+    /// Its 16:9 frame sizes.
+    pub modes: Vec<(u32, u32)>,
+    pub black: f32,
+    pub clip: f32,
+    /// Below this analogue gain the sensor stops merging.
+    pub min_gain: f32,
+    /// Codes over black the same light gives, against the normal readout's.
+    pub sensitivity: f32,
+}
+
 /// A focus motor.
 #[derive(Clone)]
 pub struct Lens {
@@ -244,10 +306,15 @@ pub struct Camera {
     /// The sensor's modes: the frame sizes it gives.
     pub modes: Vec<(u32, u32)>,
     pub bayer: Bayer,
-    /// In 10-bit codes.
+    /// Bits a sample: 10, or 12 in the HDR readout.
+    pub bits: u32,
+    /// In the readout's codes.
     pub black: f32,
     /// A raw sample at or over this is clipped.
     pub clip: f32,
+    /// Codes over black the same light gives, against the sensor's normal
+    /// readout: 1 there.
+    pub sensitivity: f32,
     /// Line time in microseconds of the mode it streams in: exposure lines
     /// to time. Every mode has its own; `Device::open` reads it.
     pub line_us: f32,
@@ -261,6 +328,11 @@ pub struct Camera {
     pub gain_codes: RangeInclusive<u32>,
     /// The most analogue gain auto exposure uses.
     pub max_gain: f32,
+    /// The least: 1, or what the HDR readout needs to merge.
+    pub min_gain: f32,
+    /// The HDR readout, when the sensor profile declares one and the
+    /// sensor gives it in 16:9; none in that readout itself.
+    pub hdr: Option<Hdr>,
     /// Clockwise turn that puts the image upright on the phone held
     /// upright.
     pub rotation: u32,
@@ -276,13 +348,21 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// The gain code for `gain`, within the sensor's range; none when the
-    /// gain is not known.
+    /// The gain code for `gain`, within the sensor's range and at least
+    /// `min_gain`; none when the gain is not known.
     pub fn gain_code(&self, gain: f32) -> Option<u32> {
+        let (start, end) = (*self.gain_codes.start(), *self.gain_codes.end());
         self.gain.map(|model| {
-            model
-                .code(gain)
-                .clamp(*self.gain_codes.start(), *self.gain_codes.end())
+            let code = model.code(gain.max(self.min_gain)).clamp(start, end);
+            if model.gain(code) >= self.min_gain {
+                return code;
+            }
+            // Rounded under the least gain: the next code that is not.
+            [code.saturating_add(1), code.saturating_sub(1)]
+                .into_iter()
+                .map(|next| next.clamp(start, end))
+                .find(|&next| model.gain(next) >= self.min_gain)
+                .unwrap_or(code)
         })
     }
 
@@ -294,21 +374,57 @@ impl Camera {
         }
     }
 
-    /// The 10-bit sample at `x` of a raw frame row.
+    /// How its frames' samples are laid out.
+    pub fn packing(&self) -> Packing {
+        match (&self.pipeline, self.bits) {
+            (Pipeline::MtkSeninf { .. }, _) => Packing::Mtk16,
+            (Pipeline::QcomCamss, 12) => Packing::Raw12,
+            (Pipeline::QcomCamss, _) => Packing::Raw10,
+        }
+    }
+
+    /// The largest code a sample has: 1023 at 10 bits.
+    pub fn full(&self) -> f32 {
+        ((1u32 << self.bits) - 1) as f32
+    }
+
+    /// Raw codes to light: over black, 1 at full scale.
+    pub fn scale(&self) -> f32 {
+        1.0 / (self.full() - self.black)
+    }
+
+    /// The light the same exposure shows as, against the sensor's normal
+    /// readout: an exposure carried from one readout to the other is
+    /// divided by it.
+    pub fn response(&self) -> f32 {
+        self.sensitivity * self.scale() * (1023.0 - BLACK)
+    }
+
+    /// Codes below clipping over which a cell goes to white: `CLIP_RAMP`
+    /// at 10 bits, as wide in light at more.
+    pub fn clip_ramp(&self) -> f32 {
+        crate::isp::CLIP_RAMP * self.full() / 1023.0
+    }
+
+    /// The sample at `x` of a raw frame row, in the readout's codes.
     #[inline]
     pub fn sample(&self, row: &[u8], x: usize) -> f32 {
-        match self.pipeline {
-            Pipeline::QcomCamss => {
-                let group = x / 4 * 5;
-                let low = (row[group + 4] >> (2 * (x % 4))) & 3;
-                ((row[group + x % 4] as u32) << 2 | low as u32) as f32
-            }
-            Pipeline::MtkSeninf { .. } => {
-                let lo = row[2 * x] as u16;
-                let hi = row[2 * x + 1] as u16;
-                (((hi << 8) | lo) >> 4) as f32
-            }
-        }
+        self.packing().sample(row, x) as f32
+    }
+
+    /// This camera in its HDR readout, when it has one.
+    pub fn in_hdr(&self) -> Option<Camera> {
+        let hdr = self.hdr.clone()?;
+        let mut camera = self.clone();
+        camera.bayer = hdr.bayer;
+        camera.bits = hdr.bits;
+        camera.modes = hdr.modes;
+        camera.black = hdr.black;
+        camera.clip = hdr.clip;
+        camera.sensitivity = hdr.sensitivity;
+        camera.min_gain = hdr.min_gain.min(camera.max_gain);
+        camera.hdr = None;
+        Some(camera)
     }
 
     /// The mode for photos: the largest.
@@ -325,7 +441,7 @@ impl Camera {
             .modes
             .iter()
             .copied()
-            .filter(|&(w, h)| (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.03)
+            .filter(|&(w, h)| wide(w, h))
             .collect();
         let enough: Vec<(u32, u32)> = wide
             .iter()
@@ -428,9 +544,11 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let node = entity.node.as_deref().ok_or("no device node")?;
     let sensor = v4l2::open(node).map_err(error("opening"))?;
     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
+    // A sensor left in a 12-bit readout has its 10-bit one too.
     let bayer = Bayer::from_code(format.code)
+        .map(|(bayer, _)| bayer)
         .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
-    let mut modes = v4l2::frame_sizes(&sensor, 0, format.code);
+    let mut modes = v4l2::frame_sizes(&sensor, 0, bayer.mbus_code(10));
     if modes.is_empty() {
         modes.push((format.width, format.height));
     }
@@ -503,6 +621,11 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         None => 1.0,
     };
 
+    let hdr = sensor_profile
+        .hdr
+        .as_ref()
+        .and_then(|profile| hdr(&sensor, profile, graph.driver == CAMSS, &mut notes));
+
     let lens = graph
         .ancillaries_of(entity)
         .into_iter()
@@ -557,8 +680,10 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         height,
         modes,
         bayer,
+        bits: 10,
         black: sensor_profile.black.unwrap_or(BLACK),
         clip: sensor_profile.white.unwrap_or(WHITE),
+        sensitivity: 1.0,
         line_us,
         min_lines: exposure.min.max(1) as u32,
         max_lines: exposure.max.max(1) as u32,
@@ -566,6 +691,8 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         gain,
         gain_codes,
         max_gain,
+        min_gain: 1.0,
+        hdr,
         rotation: clockwise(rotation as u32),
         mirror: facing == Facing::Front,
         lens,
@@ -573,6 +700,53 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         tuned: false,
         notes,
     })
+}
+
+/// The HDR readout `profile` declares, if the sensor gives its code in a
+/// 16:9 size and the pipeline can take it: CAMSS writes 12-bit as it
+/// comes, MediaTek's CAMSV path is braun's at 10 bits only.
+fn hdr(
+    sensor: &std::fs::File,
+    profile: &profile::HdrProfile,
+    camss: bool,
+    notes: &mut Vec<String>,
+) -> Option<Hdr> {
+    let code = profile.code;
+    let Some((bayer, bits)) = Bayer::from_code(code).filter(|&(_, bits)| bits == 12) else {
+        notes.push(format!("hdr: 0x{code:04x} is not 12-bit Bayer: no HDR"));
+        return None;
+    };
+    if !camss {
+        notes.push("hdr: not on this pipeline".into());
+        return None;
+    }
+    let codes = v4l2::mbus_codes(sensor, 0);
+    if !codes.is_empty() && !codes.contains(&code) {
+        notes.push(format!("hdr: the sensor does not give 0x{code:04x}"));
+        return None;
+    }
+    let modes: Vec<(u32, u32)> = v4l2::frame_sizes(sensor, 0, code)
+        .into_iter()
+        .filter(|&(width, height)| wide(width, height))
+        .collect();
+    if modes.is_empty() {
+        notes.push(format!("hdr: no 16:9 size in 0x{code:04x}"));
+        return None;
+    }
+    Some(Hdr {
+        bayer,
+        bits,
+        modes,
+        black: profile.black,
+        clip: profile.white,
+        min_gain: profile.min_gain.unwrap_or(1.0).max(1.0),
+        sensitivity: profile.sensitivity.unwrap_or(1.0),
+    })
+}
+
+/// A 16:9 frame size.
+fn wide(width: u32, height: u32) -> bool {
+    (width as f32 / height as f32 - 16.0 / 9.0).abs() < 0.03
 }
 
 /// The kernel's rotation is the counter-clockwise correction.
@@ -654,7 +828,7 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
 }
 
 #[cfg(test)]
-fn tests_camera() -> Camera {
+pub(crate) fn tests_camera() -> Camera {
     Camera {
         id: "test".into(),
         model: "test".into(),
@@ -670,8 +844,10 @@ fn tests_camera() -> Camera {
         height: 3072,
         modes: Vec::new(),
         bayer: Bayer::Rggb,
+        bits: 10,
         black: BLACK,
         clip: WHITE,
+        sensitivity: 1.0,
         line_us: 10.0,
         min_lines: 1,
         max_lines: 3000,
@@ -679,6 +855,8 @@ fn tests_camera() -> Camera {
         gain: None,
         gain_codes: 0..=0,
         max_gain: 1.0,
+        min_gain: 1.0,
+        hdr: None,
         rotation: 0,
         mirror: false,
         lens: None,
@@ -688,9 +866,33 @@ fn tests_camera() -> Camera {
     }
 }
 
+/// `samples` as MIPI packs them at `bits` (10 or 12), for tests.
+#[cfg(test)]
+pub(crate) fn pack(samples: &[u16], bits: u32) -> Vec<u8> {
+    let mut row = Vec::new();
+    if bits == 12 {
+        for pair in samples.chunks(2) {
+            let (p0, p1) = (pair[0], pair.get(1).copied().unwrap_or(0));
+            row.extend([(p0 >> 4) as u8, (p1 >> 4) as u8]);
+            row.push((p0 & 15) as u8 | ((p1 & 15) as u8) << 4);
+        }
+    } else {
+        for quad in samples.chunks(4) {
+            let mut low = 0u8;
+            for (index, &sample) in quad.iter().enumerate() {
+                row.push((sample >> 2) as u8);
+                low |= ((sample & 3) as u8) << (2 * index);
+            }
+            row.extend(std::iter::repeat_n(0, 4 - quad.len()));
+            row.push(low);
+        }
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GainModel, clockwise};
+    use super::{Bayer, GainModel, Packing, clockwise, pack};
 
     #[test]
     fn gain_models() {
@@ -723,6 +925,87 @@ mod tests {
         assert_eq!(camera.video_mode(1920, 1080), (3280, 1856));
         camera.modes = vec![(4096, 3072)];
         assert_eq!(camera.video_mode(1920, 1080), (4096, 3072));
+    }
+
+    #[test]
+    fn raw12_unpacks_as_camss_writes_it() {
+        // P0 = (b0 << 4) | (b2 & 15), P1 = (b1 << 4) | (b2 >> 4).
+        let row = [0xab, 0xcd, 0x21, 0x04, 0xf3, 0x0f];
+        assert_eq!(Packing::Raw12.sample(&row, 0), 0xab1);
+        assert_eq!(Packing::Raw12.sample(&row, 1), 0xcd2);
+        assert_eq!(Packing::Raw12.sample(&row, 2), 0x04f);
+        assert_eq!(Packing::Raw12.sample(&row, 3), 0xf30);
+        let samples: Vec<u16> = (0..4096).map(|x| (x * 7919 % 4096) as u16).collect();
+        let row = pack(&samples, 12);
+        assert_eq!(row.len(), 6144);
+        for (x, &sample) in samples.iter().enumerate() {
+            assert_eq!(Packing::Raw12.sample(&row, x), sample, "{x}");
+        }
+    }
+
+    #[test]
+    fn raw10_unpacks_as_before() {
+        let samples: Vec<u16> = (0..4096).map(|x| (x * 7919 % 1024) as u16).collect();
+        let row = pack(&samples, 10);
+        assert_eq!(row.len(), 5120);
+        for (x, &sample) in samples.iter().enumerate() {
+            assert_eq!(Packing::Raw10.sample(&row, x), sample, "{x}");
+        }
+        let words = [0x3ff0u16, 0x0400, 0xfff0];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert_eq!(Packing::Mtk16.sample(&bytes, 0), 1023);
+        assert_eq!(Packing::Mtk16.sample(&bytes, 1), 64);
+        assert_eq!(Packing::Mtk16.sample(&bytes, 2), 1023);
+    }
+
+    #[test]
+    fn bayer_codes_by_bits() {
+        for code in [
+            0x3007, 0x300e, 0x300a, 0x300f, 0x3008, 0x3010, 0x3011, 0x3012,
+        ] {
+            let (bayer, bits) = Bayer::from_code(code).unwrap();
+            assert_eq!(bayer.mbus_code(bits), code);
+        }
+        assert_eq!(Bayer::Rggb.fourcc(12), u32::from_le_bytes(*b"pRCC"));
+        assert_eq!(Bayer::Bggr.fourcc(10), u32::from_le_bytes(*b"pBAA"));
+        assert!(Bayer::from_code(0x300b).is_none());
+    }
+
+    #[test]
+    fn hdr_readout_keeps_its_least_gain() {
+        let mut camera = super::tests_camera();
+        camera.gain = Some(GainModel {
+            m0: 0.0,
+            c0: 16384.0,
+            m1: -1.0,
+            c1: 16384.0,
+        });
+        camera.gain_codes = 0..=15360;
+        camera.max_gain = 16.0;
+        camera.modes = vec![(4096, 3072), (4096, 2304)];
+        assert_eq!(camera.gain_code(1.0), Some(0));
+        camera.hdr = Some(super::Hdr {
+            bayer: Bayer::Rggb,
+            bits: 12,
+            modes: vec![(4096, 2304)],
+            black: 64.0,
+            clip: 3900.0,
+            min_gain: 1.33,
+            sensitivity: 1.0,
+        });
+        let hdr = camera.in_hdr().unwrap();
+        assert_eq!(
+            (hdr.bits, hdr.packing(), hdr.full()),
+            (12, Packing::Raw12, 4095.0)
+        );
+        assert_eq!(hdr.video_mode(1920, 1080), (4096, 2304));
+        for gain in [0.5, 1.0, 1.2, 1.33, 1.3301] {
+            let code = hdr.gain_code(gain).unwrap();
+            assert!(code >= 4065, "{gain}: {code}");
+            assert!(hdr.applied_gain(gain) >= 1.33);
+        }
+        assert_eq!(hdr.gain_code(16.0), Some(15360));
+        assert!((hdr.clip_ramp() / hdr.full() - camera.clip_ramp() / camera.full()).abs() < 1e-6);
     }
 
     #[test]

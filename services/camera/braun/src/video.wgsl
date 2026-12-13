@@ -1,5 +1,5 @@
-// Vulkan compute video ISP for braun: the middle of a raw 10-bit Bayer
-// frame, one 2x2 cell a pixel, in the preview's colour (lens shading, white
+// Vulkan compute video ISP for braun: the middle of a raw Bayer frame
+// (MIPI RAW10 or RAW12, or MediaTek 16-bit words), one 2x2 cell a pixel, in the preview's colour (lens shading, white
 // balance, digital gain lift, clipped-light rolloff, CCM + look, tone LUT),
 // written as NV12 (BT.709, limited range) straight into the encoder's input
 // buffer. Unturned: the file says how to show it.
@@ -8,7 +8,7 @@
 
 struct Params {
     // [out_width, out_height, raw_stride, flags]
-    // flags: bit 1 = is_mtk, bit 2 = has_shading
+    // flags: bit 1 = is_mtk, bit 2 = has_shading, bit 3 = is_raw12
     dims0: vec4<u32>,
     // [first_x, first_y, cells_x, cells_y]
     dims1: vec4<u32>,
@@ -17,7 +17,8 @@ struct Params {
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
     cell_dy: vec4<u32>,
-    // [black, scale, clip, knee]
+    // [black, scale, clip, knee] in the frame's codes; clip - knee is the
+    // ramp over which a clipping cell goes to white.
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
@@ -35,7 +36,6 @@ struct Params {
 
 const SHADING_COLS: u32 = 17u;
 const SHADING_ROWS: u32 = 13u;
-const CLIP_RAMP: f32 = 120.0;
 const NEUTRAL_FROM: f32 = 0.2;
 const NEUTRAL_TO: f32 = 0.4;
 const TONE_RANGE: f32 = 4.0;
@@ -54,16 +54,27 @@ fn read_sample_qcom(row_off: u32, x: u32) -> f32 {
     return f32((hi << 2u) | lo);
 }
 
+fn read_sample_raw12(row_off: u32, x: u32) -> f32 {
+    let group = row_off + (x >> 1u) * 3u;
+    let sub = x & 1u;
+    let hi = read_byte(group + sub);
+    let lo = (read_byte(group + 2u) >> (sub * 4u)) & 15u;
+    return f32((hi << 4u) | lo);
+}
+
 fn read_sample_mtk(row_off: u32, x: u32) -> f32 {
     let word = raw_words[(row_off + x * 2u) >> 2u];
     let half = (word >> ((x & 1u) * 16u)) & 0xffffu;
     return f32(min(half >> 4u, 1023u));
 }
 
-fn sample(row0: u32, row1: u32, left: u32, dx: u32, dy: u32, is_mtk: bool) -> f32 {
+fn sample(row0: u32, row1: u32, left: u32, dx: u32, dy: u32, flags: u32) -> f32 {
     let row = select(row0, row1, dy != 0u);
-    if is_mtk {
+    if (flags & 2u) != 0u {
         return read_sample_mtk(row, left + dx);
+    }
+    if (flags & 8u) != 0u {
+        return read_sample_raw12(row, left + dx);
     }
     return read_sample_qcom(row, left + dx);
 }
@@ -105,19 +116,19 @@ fn tone_lookup(v: f32) -> u32 {
 fn cell_rgb(cell_x: u32, cell_y: u32) -> vec3<i32> {
     let stride = params.dims0.z;
     let flags = params.dims0.w;
-    let is_mtk = (flags & 2u) != 0u;
     let has_shading = (flags & 4u) != 0u;
     let left = cell_x * 2u;
     let row0 = cell_y * 2u * stride;
     let row1 = row0 + stride;
-    let r0 = sample(row0, row1, left, params.cell_dx.x, params.cell_dy.x, is_mtk);
-    let g1 = sample(row0, row1, left, params.cell_dx.y, params.cell_dy.y, is_mtk);
-    let g2 = sample(row0, row1, left, params.cell_dx.z, params.cell_dy.z, is_mtk);
-    let b0 = sample(row0, row1, left, params.cell_dx.w, params.cell_dy.w, is_mtk);
+    let r0 = sample(row0, row1, left, params.cell_dx.x, params.cell_dy.x, flags);
+    let g1 = sample(row0, row1, left, params.cell_dx.y, params.cell_dy.y, flags);
+    let g2 = sample(row0, row1, left, params.cell_dx.z, params.cell_dy.z, flags);
+    let b0 = sample(row0, row1, left, params.cell_dx.w, params.cell_dy.w, flags);
     let brightest = max(max(r0, g1), max(g2, b0));
 
     let black = params.levels.x;
     let scale = params.levels.y;
+    let clip = params.levels.z;
     let knee = params.levels.w;
     var shade = vec3<f32>(1.0);
     if has_shading {
@@ -129,7 +140,7 @@ fn cell_rgb(cell_x: u32, cell_y: u32) -> vec3<i32> {
     var rgb = lift_rgb(vec3<f32>(r, g, b) * params.wb_dig.xyz, params.wb_dig.w);
 
     if brightest > knee {
-        let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
+        let clipping = clamp((brightest - knee) / (clip - knee), 0.0, 1.0);
         let cr = r0 >= knee;
         let cg = g1 >= knee || g2 >= knee;
         let cb = b0 >= knee;

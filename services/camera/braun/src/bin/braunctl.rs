@@ -89,6 +89,20 @@ fn list() {
             camera.line_us, camera.min_lines, camera.max_lines, camera.line_step
         );
         println!("  black {}, clipped from {}", camera.black, camera.clip);
+        if let Some(hdr) = &camera.hdr {
+            println!(
+                "  video in {}-bit HDR {}: black {}, clipped from {}, gain from {}x",
+                hdr.bits,
+                hdr.modes
+                    .iter()
+                    .map(|(width, height)| format!("{width}x{height}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                hdr.black,
+                hdr.clip,
+                hdr.min_gain
+            );
+        }
         match camera.gain {
             Some(model) => println!(
                 "  gain codes {}..={} ({}x to {}x), auto exposure to {}x",

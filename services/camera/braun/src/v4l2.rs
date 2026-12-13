@@ -91,6 +91,19 @@ struct SubdevFrameSizeEnum {
     reserved: [u32; 7],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SubdevMbusCodeEnum {
+    pad: u32,
+    index: u32,
+    code: u32,
+    which: u32,
+    flags: u32,
+    stream: u32,
+    reserved: [u32; 6],
+}
+
+const VIDIOC_SUBDEV_ENUM_MBUS_CODE: libc::c_ulong = iowr(b'V', 2, size_of::<SubdevMbusCodeEnum>());
 const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
     iowr(b'V', 74, size_of::<SubdevFrameSizeEnum>());
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<SubdevFormat>());
@@ -107,6 +120,26 @@ pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
     };
     ioctl(subdev, VIDIOC_SUBDEV_G_FMT, &mut format)?;
     Ok(format.format)
+}
+
+/// The media bus codes a subdevice gives on `pad`.
+pub fn mbus_codes(subdev: &File, pad: u32) -> Vec<u32> {
+    let mut codes = Vec::new();
+    for index in 0..64 {
+        let mut code = SubdevMbusCodeEnum {
+            pad,
+            index,
+            which: SUBDEV_FORMAT_ACTIVE,
+            ..Default::default()
+        };
+        if ioctl(subdev, VIDIOC_SUBDEV_ENUM_MBUS_CODE, &mut code).is_err() {
+            break;
+        }
+        if !codes.contains(&code.code) {
+            codes.push(code.code);
+        }
+    }
+    codes
 }
 
 /// The frame sizes a subdevice gives in `code` on `pad`: its modes.
