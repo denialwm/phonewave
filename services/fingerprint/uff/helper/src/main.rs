@@ -114,6 +114,9 @@ struct Config {
     project: Option<String>,
     /// The sensor's circle for the contact children.
     area: String,
+    /// What the trusted app is told about the phone: `[TrustedApp]`'s
+    /// Project, Panel and Sensor, as UFF_TA_* for the worker.
+    trusted_app: Vec<(&'static str, String)>,
 }
 /// The groups of a key file: `[Group]` then `Key=value` lines.
 fn key_file(text: &str) -> Result<HashMap<String, HashMap<String, String>>> {
@@ -214,6 +217,27 @@ fn configuration() -> Result<Config> {
     )?;
     let templates = number(get("Templates")?)?;
     require((1..=20).contains(&templates), "invalid sensor Templates")?;
+    let mut trusted_app = Vec::new();
+    if let Some(ta) = groups.get("TrustedApp") {
+        for (key, env) in [
+            ("Project", "UFF_TA_PROJECT"),
+            ("Panel", "UFF_TA_PANEL"),
+            ("Sensor", "UFF_TA_SENSOR"),
+        ] {
+            let value = ta
+                .get(key)
+                .ok_or_else(|| format!("missing trusted app {key}"))?;
+            require(
+                !value.is_empty()
+                    && value.len() < 32
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid trusted app configuration",
+            )?;
+            trusted_app.push((env, value.clone()));
+        }
+    }
     Ok(Config {
         worker: program(&format!("{}-worker", get("Worker")?))?,
         firmware,
@@ -223,6 +247,7 @@ fn configuration() -> Result<Config> {
         templates,
         project,
         area,
+        trusted_app,
     })
 }
 /// The sensor's circle on the panel, from Denial's profile, as the contact
@@ -776,6 +801,7 @@ impl Bridge {
         if let Some(project) = &self.config.project {
             c.arg(format!("--project={project}"));
         }
+        c.envs(self.config.trusted_app.iter().map(|(k, v)| (*k, v)));
         c.arg(&self.operation);
         match &self.config.firmware {
             Some(fw) => {
@@ -1375,6 +1401,7 @@ mod tests {
                 templates: 5,
                 project: None,
                 area: "1264 2780 535 1928 195".into(),
+                trusted_app: Vec::new(),
             },
             operation,
             None,
@@ -1536,6 +1563,7 @@ mod tests {
                     templates: 5,
                     project: None,
                     area: String::new(),
+                    trusted_app: Vec::new(),
                 },
                 op,
                 None,

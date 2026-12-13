@@ -9,7 +9,7 @@ int main(void)
     assert(geteuid()==0);
     char directory[]="/var/lib/phonewave-fingerprint/storage-test-XXXXXX";
     assert(mkdtemp(directory));
-    struct uff_storage s={.directory=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC)};
+    struct uff_storage s={.directory=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC),.calibration=-1};
     assert(s.directory>=0);
     for (size_t i=0;i<8;i++) s.files[i]=-1;
     const char *name="gf_cali_persist.so.normal";
@@ -114,6 +114,37 @@ int main(void)
     assert(!unlinkat(s.directory,"uff-template-125",0));
     explicit_bzero(gp,GPFILE_SERVICE_BUF_LEN);free(gp);
     puts("GP storage read/write/backup/rename/remove, bounds and namespace confinement: PASS");
+    /* The OnePlus 15's TA cache: exact names only, under its own prefix. */
+    assert(!gp_name("/data/vendor/persist/data/sys_cached_params_0.so",mapped) && !strcmp(mapped,"cache-sys_cached_params_0.so"));
+    assert(!gp_name("/data/vendor/persist/data/cali_0_3.so",mapped) && !strcmp(mapped,"cache-cali_0_3.so"));
+    assert(gp_name("/data/vendor/persist/data/cali_data_0.so.normal",mapped)<0);
+    assert(gp_name("/data/vendor/persist/data/../cali_4.so",mapped)<0);
+    assert(gp_name("/data/vendor/persist/data/cali_5.so",mapped)<0);
+    /* Its factory calibration: served only read only, only from the copy. */
+    char calibration[]="/var/lib/phonewave-fingerprint/storage-cal-XXXXXX";
+    assert(mkdtemp(calibration));
+    s.calibration=open(calibration,O_RDONLY|O_DIRECTORY|O_CLOEXEC);assert(s.calibration>=0);
+    fd=openat(s.calibration,"gf_otp.so.normal",O_CREAT|O_WRONLY|O_CLOEXEC,0400);
+    assert(fd>=0 && write(fd,"otp",3)==3);close(fd);
+    tz_file_open_req_t c={.flags=O_RDONLY};
+    strcpy(c.pathname,"/mnt/vendor/persist/data/gf_otp.so.normal");
+    handle=storage_open(&s,&c);assert(handle>=100);
+    char otp[4]={0};assert(read(storage_fd(&s,handle),otp,3)==3 && !strcmp(otp,"otp"));
+    close(s.files[handle-100]);s.files[handle-100]=-1;
+    const int writes[]={O_RDWR,O_WRONLY,O_RDWR|O_CREAT,O_WRONLY|O_TRUNC};
+    for (size_t i=0;i<sizeof(writes)/sizeof(writes[0]);i++) {
+        c.flags=writes[i];assert(storage_open(&s,&c)<0 && errno==EACCES);
+    }
+    c.flags=O_RDONLY;strcpy(c.pathname,"/mnt/vendor/persist/data/cali_data_0.so.normal");
+    assert(storage_open(&s,&c)<0 && errno==ENOENT);
+    strcpy(c.pathname,"/mnt/vendor/persist/data/gf_otp.so");
+    assert(storage_open(&s,&c)<0 && errno==EACCES);
+    assert(fstatat(s.directory,"gf_otp.so.normal",&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT);
+    assert(!unlinkat(s.calibration,"gf_otp.so.normal",0));
+    close(s.calibration);s.calibration=-1;assert(!rmdir(calibration));
+    strcpy(c.pathname,"/mnt/vendor/persist/data/gf_otp.so.normal");
+    assert(storage_open(&s,&c)<0 && errno==EACCES);
+    puts("Read-only calibration copy and TA cache names: PASS");
     close(s.directory);assert(!rmdir(directory));
     puts("Storage confinement: PASS (paths, handles, flags, modes, hardlinks, symlinks, size limit, FIFO, pre-truncation checks)");
     return 0;

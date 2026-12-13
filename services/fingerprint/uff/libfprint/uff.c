@@ -119,6 +119,8 @@ static const FpIdEntry id_table[] = {
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "oplus-uff-fp", .platform_compatible = "oneplus,aston-fingerprint" },
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
+    .platform_driver = "oplus-uff-fp", .platform_compatible = "oneplus,infiniti-fingerprint" },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "goodix,gum5228" },
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "jiiov,jv0307" },
