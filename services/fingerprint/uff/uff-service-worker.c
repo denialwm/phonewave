@@ -255,8 +255,9 @@ int main(int argc,char **argv)
     if (!deleting && !strcmp(argv[1],"delete")) return 2;
     struct stat st;
     int firmware=open(argv[2],O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    /* The signed uff_gx of the 12R and of the OnePlus 15, assembled. */
     if (firmware<0 || fstat(firmware,&st) || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
-        (st.st_mode&022) || st.st_size!=14426200) {if(firmware>=0)close(firmware);return 2;}
+        (st.st_mode&022) || (st.st_size!=14426200 && st.st_size!=15695960)) {if(firmware>=0)close(firmware);return 2;}
     close(firmware);
     int records=fcntl(STDOUT_FILENO,F_DUPFD_CLOEXEC,4);
     if (records<0 || dup2(STDERR_FILENO,STDOUT_FILENO)<0) return 2;
