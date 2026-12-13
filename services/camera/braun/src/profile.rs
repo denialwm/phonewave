@@ -30,6 +30,27 @@ pub struct SensorProfile {
     pub analogue_gain: Option<GainModel>,
     /// The most analogue gain auto exposure uses.
     pub max_gain: Option<f32>,
+    /// A readout with more headroom, for video.
+    pub hdr: Option<HdrProfile>,
+}
+
+/// A second readout in a media bus code of its own, of more bits, whose
+/// frames merge a high and a low conversion gain (dual conversion gain):
+/// braun records video in it when the sensor gives it in 16:9. Its levels
+/// are in its own codes; the same gain code means the same gain.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HdrProfile {
+    /// Its media bus code: a 12-bit Bayer one.
+    pub code: u32,
+    pub black: f32,
+    /// A raw sample at or over this is clipped.
+    pub white: f32,
+    /// Below this analogue gain the sensor stops merging; 1 when not given.
+    pub min_gain: Option<f32>,
+    /// The codes over black the same light gives, against the 10-bit
+    /// readout's; 1 when not given.
+    pub sensitivity: Option<f32>,
 }
 
 /// gain = (m0 x code + c0) / (m1 x code + c1), as SMIA sensors describe it:
