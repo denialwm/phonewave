@@ -1,0 +1,31 @@
+# QSEECOM protected-file (GPFS 0x7000) and RPMB (0x2000) listener callbacks
+# over /dev/qseecom_app for Qualcomm devices whose preloaded keymaster64 uses
+# legacy QSEECOM listeners. Keeps protected files where stock keeps them under
+# persist's data/ and commits authenticated RPMB writes (key programming is
+# always refused).
+[Unit]
+Description=QSEECOM protected-file storage and RPMB callbacks
+Requires=run-goodix-persist.mount
+After=run-goodix-persist.mount
+Before=fprintd.service
+ConditionPathExists=/dev/qseecom_app
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+ExecStart=/usr/lib/phonewave-fingerprint/qseecom-secure-storage
+StateDirectory=qseecom-secure-storage
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=15
+TimeoutStopSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=-/run/goodix/persist/data
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

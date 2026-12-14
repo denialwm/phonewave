@@ -1,0 +1,35 @@
+# Resident FPC1542 fingerprint session on Qualcomm QTEE: keeps fpccet loaded,
+# hardware auth token key initialized from keymaster64, and template DB loaded
+# so verify is immediate and the sensor sleeps between requests.
+[Unit]
+Description=FPC1542 QTEE fingerprint session
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/dev/qseecom_app
+ConditionPathExists=/usr/lib/modules/%v/firmware/fpc/fpccet.elf
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/fpc-qtee-worker serve /usr/lib/modules/%v/firmware/fpc/fpccet.elf
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target

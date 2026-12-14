@@ -1,0 +1,22 @@
+[Unit]
+Description=One QSEECOM Gatekeeper PIN request
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/lib/phonewave-fingerprint/qseecom-gatekeeper-worker
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=35
+RuntimeMaxSec=35
+LimitCORE=0
+LimitMEMLOCK=1M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+# The enrolled PIN's secure ID and handle; removing it allows a new PIN.
+StateDirectory=qseecom-gatekeeper
+StateDirectoryMode=0700
