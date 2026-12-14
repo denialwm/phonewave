@@ -65,9 +65,10 @@ and radio data.
   serial number.
 - Audio: two Cirrus Logic CS35L41 Rev B2 speaker amplifiers on I2C8 with shared
   reset GPIO on Tertiary MI2S (`qcom,sm8250-sndcard`).
-- Haptics: PM8350B carries HAP520 (`REVISION2 = 2`); `qcom-spmi-haptics`
-  currently supports HAP525/HAP530 only, so haptics remain unsupported.
+- Haptics: PM8350B HAP520_HV LRA (`qcom,pm8350b-haptics`, `qcom-spmi-haptics`)
+  through `hapticd`.
 - Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
   using Xiaomi's SM8350 property layout.
 - Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` configures
-  `hexagonrpcd` for it.
+  `hexagonrpcd` and `hexagonrpcd/socinfo/` for it (`lsm6dso` accel/gyro,
+  `ak0991x` magnetometer, `tcs3701` ambient light, `bosch_bmp285` barometer).
