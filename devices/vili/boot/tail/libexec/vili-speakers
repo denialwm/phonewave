@@ -1,0 +1,109 @@
+#!/bin/bash
+# Run both CS35L41 amplifiers as stock does: Cirrus's speaker protection on
+# each amplifier's DSP, given this phone's factory calibration from persist,
+# at stock's levels. The top amplifier (Left, 0x40, stock RCV) drives the
+# earpiece/top speaker and plays slot 0 (left channel); the bottom amplifier
+# (Right, 0x41) drives the bottom speaker and plays slot 1 (right channel).
+# Both amplifiers stay muted unless both read their calibration back; only then
+# does /run/vili-speakers/ready tell the UCM profile to offer the speakers.
+set -eu
+card=Pro
+persist=/run/goodix/persist/audio
+ready=/run/vili-speakers/ready
+c() { amixer -q -c "$card" cset name="$1" "$2"; }
+g() { amixer -c "$card" cget name="$1" | sed -n 's/^  : values=//p'; }
+# A firmware control's four bytes, as amixer prints them.
+be() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(( ($1 >> 24) & 255 )) \
+	$(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 )); }
+mute() {
+	for a in "Left " "Right "; do
+		c "${a}Digital PCM Volume" 0 || true
+	done
+}
+fail() {
+	mute
+	echo "$1" >&2
+	exit 1
+}
+# Parse "status = 1, Impedance = 6.55, cal_r = 9163, ambient = 30, checksum = 9164"
+read_cal() {
+	local f=$1
+	[[ -r "$f" ]] || fail "no factory calibration at $f"
+	awk -F'[,=]' '
+		{
+			for (i = 1; i < NF; i += 2) {
+				gsub(/[ \t\r\n]/, "", $i)
+				gsub(/[ \t\r\n]/, "", $(i+1))
+				v[$i] = $(i+1)
+			}
+		}
+		END {
+			printf "%s %s %s %s\n", v["cal_r"], v["status"], v["checksum"], v["ambient"]
+		}
+	' "$f"
+}
+
+rm -f "$ready"
+# Upstream cs35l41 starts on the ASP, past the DSP, unmuted.
+mute
+# Whatever stops the script before the end leaves them muted.
+trap '[[ -e $ready ]] || mute' EXIT
+
+# Xiaomi's stock HAL stores the top/RCV amp (0x40, Left) calibration in
+# cs35l41_cal_right.txt and the bottom amp (0x41, Right) in cs35l41_cal.txt.
+read -r l_r l_st l_ck l_amb <<<"$(read_cal "$persist/cs35l41_cal_right.txt")"
+read -r r_r r_st r_ck r_amb <<<"$(read_cal "$persist/cs35l41_cal.txt")"
+
+for a in "Left " "Right "; do
+	c "${a}DSP1 Preload Switch" 0
+	c "${a}DSP1 Firmware" Protection
+	c "${a}DSP1 Preload Switch" 1
+done
+
+# wm_adsp adds the firmware's controls once it has parsed it.
+for a in "Left " "Right "; do
+	for _ in $(seq 40); do
+		amixer -c "$card" cget name="${a}DSP1 Protection cd CAL_R" >/dev/null 2>&1 && continue 2
+		sleep 0.25
+	done
+	fail "${a}amplifier: no speaker protection controls"
+done
+
+apply_amp() {
+	local a=$1 r=$2 st=$3 ck=$4 amb=$5
+	[[ "$r" =~ ^[0-9]+$ && "$st" =~ ^[0-9]+$ && "$ck" =~ ^[0-9]+$ && "$amb" =~ ^[0-9]+$ ]] ||
+		fail "${a}amplifier: malformed calibration ($r $st $ck $amb)"
+	(( st == 1 && r > 0 && amb > 0 && amb < 100 && ck == r + st )) ||
+		fail "${a}amplifier: invalid factory calibration ($r $st $ck $amb)"
+	c "${a}DSP1 Protection cd CAL_R" "$(be "$r")"
+	c "${a}DSP1 Protection cd CAL_STATUS" "$(be "$st")"
+	c "${a}DSP1 Protection cd CAL_CHECKSUM" "$(be "$ck")"
+	c "${a}DSP1 Protection cd CAL_AMBIENT" "$(be "$amb")"
+	[[ $(g "${a}DSP1 Protection cd CAL_R") == "$(be "$r")" &&
+	   $(g "${a}DSP1 Protection cd CAL_STATUS") == "$(be "$st")" &&
+	   $(g "${a}DSP1 Protection cd CAL_CHECKSUM") == "$(be "$ck")" ]] ||
+		fail "${a}amplifier did not take its calibration"
+	c "${a}DSP RX1 Source" ASPRX1
+	c "${a}DSP RX2 Source" ASPRX1
+	c "${a}PCM Source" DSP
+	[[ $(g "${a}PCM Source") == 1 ]] || fail "${a}amplifier is not on its DSP"
+	c "${a}DRE Switch" 1
+	c "${a}PCM Soft Ramp" 4ms
+	# Stock speaker gain (18 = 18.5 dB, matching the tuning) and 0 dB digital (817).
+	c "${a}Analog PCM Volume" 18
+	c "${a}Digital PCM Volume" 817
+}
+
+apply_amp "Left " "$l_r" "$l_st" "$l_ck" "$l_amb"
+apply_amp "Right " "$r_r" "$r_st" "$r_ck" "$r_amb"
+
+mkdir -p "${ready%/*}"
+touch "$ready"
+echo "speaker protection on, calibration CAL_R left $l_r, right $r_r"
+
+# The card comes about when the session does: a WirePlumber that read the
+# UCM profile before the speakers were ready offers no speakers, and does not
+# read it again by itself.
+for u in $(loginctl list-users --no-legend | awk '{print $2}'); do
+	systemctl --user -M "$u@" try-restart wireplumber.service || true
+done

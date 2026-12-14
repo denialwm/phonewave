@@ -27,9 +27,12 @@ holds what is not public:
 - `firmware/tail/` with `tail.sha256`: the Adreno 660 firmware (`a660_sqe.fw`,
   `a660_gmu.bin`, `a660_zap.mbn`), IPA (`ipa_fws.mbn`), Iris VPU
   (`vpu20_1v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`),
-  Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`), and FPC1542 fingerprint TA
-  (`fpc/fpccet.elf`), laid out as the tail's `firmware/`. The build stops
-  without them.
+  Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`), FPC1542 fingerprint TA
+  (`fpc/fpccet.elf`), and Cirrus Logic CS35L41 Rev B2 Halo DSP protection
+  firmware and tunings (`cirrus/cs35l41-dsp1-spk-prot-vili.wmfw`,
+  `cirrus/cs35l41-dsp1-spk-prot-vili-left.bin`,
+  `cirrus/cs35l41-dsp1-spk-prot-vili-right.bin`), laid out as the tail's
+  `firmware/`. The build stops without them.
 
     boot/build-boot.sh RELEASE boot-vili.img
 
@@ -67,9 +70,13 @@ and radio data.
 - Audio: WCD938x codec over Bolero v2.1 (`rxmacro`/`txmacro`/`vamacro` and
   SoundWire v1.6.0 `swr1`/`swr2` with `qcom,qcm6490-lpassaudiocc` CGCR resets)
   for the built-in microphones (`AMIC1` primary bottom mic, `AMIC5` top mic,
-  `AMIC4` back mic) through `alsa-ucm-phonewave` (`sm8250/Xiaomi 11T Pro`), plus
-  two Cirrus Logic CS35L41 Rev B2 speaker amplifiers on I2C8 with shared reset
-  GPIO on Tertiary MI2S (`qcom,sm8250-sndcard`).
+  `AMIC4` back mic), plus two Cirrus Logic CS35L41 Rev B2 speaker amplifiers
+  on I2C8 with shared reset GPIO 15 over `TERTIARY_TDM_RX_0` (48 kHz 24-bit in
+  32-bit slots, 8 slots at 12.288 MHz) via `qcom,sm8250-sndcard`. On boot
+  `vili-speakers.service` loads the stock Halo DSP protection firmware with
+  factory speaker calibration from `persist` and gates `/run/vili-speakers/ready`
+  for `alsa-ucm-phonewave` (`sm8250/Xiaomi 11T Pro`, stereo `Speaker` and
+  `Earpiece` profiles).
 - Modem: Qualcomm X60 (`mpss`, `rmtfs_mem` 4 MiB aligned in `0x0..0xdfffffff`)
   and IPA v4.9 (`boot/tail/dmail/device.toml`: embedded iface 1, `rx = 2`,
   `tx = 20`) managed by `dmail`.
