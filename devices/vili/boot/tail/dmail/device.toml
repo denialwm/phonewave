@@ -1,8 +1,7 @@
-# dmail needs a [data] section to start. These IPA endpoint values are
-# placeholders from SM8550 and untested for mobile data on vili.
+# SM8350 IPA v4.9 endpoints (AP to modem 2, modem to AP 20).
 [data]
 ipa_netdev = "rmnet_ipa0"
-dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 24 }
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 20 }
 qmap = "v5"
 dl_datagrams = 16
 dl_datagram_size = 8192

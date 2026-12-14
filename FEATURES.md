@@ -606,14 +606,14 @@ last.
 | Wi-Fi | works | 2026-12-14, devices-24, user | WCN6855 hw1.1 (`ath11k_pci` on PCIe0 Gen2, stock `amss.bin`/`m3.bin`/`bd_k3s.elf`/`regdb.bin` in `WCN6855/hw1.1/`, trimmed WMI config for arena 5 SRAM): `wlp1s0` auto-connects with deterministic `radio-addr` MAC, DHCP and internet working |
 | Bluetooth | works | 2026-12-14, devices-24, probe | WCN6855 hw1.1 on UART18 (4-wire CTS/RTS/TX/RX, `qca/hpbtfw10.tlv` + `qca/hpnv10.bin`): `hci0` UP with deterministic `radio-addr` public address concurrently with Wi-Fi |
 | Speakers | partial | 2026-12-14, devices-24, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c8@40` Left, `i2c8@41` Right, shared reset GPIO 15) + `qcom,sm8250-sndcard` (`Xiaomi 11T Pro`, MultiMedia1-3 + Tertiary MI2S); needs ALSA UCM2 profile and CS35L41 sysclk/routing |
-| Microphones | not started | | WCD938x / Bolero macros not wired yet |
+| Microphones | works | 2026-12-14, devices-31, probe | WCD938x over Bolero v2.1 (`rxmacro`/`txmacro`/`vamacro`, SoundWire v1.6.0 `swr1`/`swr2` with `qcom,qcm6490-lpassaudiocc` CGCR reset, `qcom,tx-port-mapping = <2 2 3 4>`) and `alsa-ucm-phonewave` UCM2 profile (`sm8250/Xiaomi 11T Pro`); `Mic1` (`AMIC1` bottom primary mic) and `Mic2` (`AMIC5` top mic) capture cleanly through PipeWire in `S16_LE` (`AMIC4` back mic also verified via ALSA); awaiting in-hand voice check |
 | Headphone jack | none | | USB-C audio only (FSA4480) |
-| Mobile data | broken | 2026-12-14, devices-24, probe | `rmtfs_mem` raised to 3 MiB (`rmtfs` happy) and `ipa` initialized, but `mpss` (`remoteproc1`) crashes during boot (`EX:kernel:0x0:fs:0x1ae:BADVA=0xa0100200`) |
-| SMS | untested | | Blocked on `mpss` crash |
-| Calls | untested | | Blocked on `mpss` crash |
+| Mobile data | partial | 2026-12-14, devices-31, probe | Modem (`mpss` / `remoteproc1`) boots and stays online (`rmtfs_mem` aligned to 4 MiB in `0x0..0xdfffffff`), `dmailctl status` reports `modem: online`, both IMEIs valid, RF signal 54%, and SM8350 IPA v4.9 endpoints (`rx = 2`, `tx = 20`) configured in `dmail/device.toml`; no SIM inserted yet |
+| SMS | untested | | Modem online in `dmail`; awaits SIM test |
+| Calls | untested | | Modem online in `dmail`; awaits SIM test |
 | Call audio | not started | | |
-| VoLTE | untested | | |
-| GNSS | not started | | Blocked on `mpss` crash |
+| VoLTE | untested | | Modem IMS/QMI services live; awaits SIM test |
+| GNSS | untested | | Modem QMI Location service live (`qrtr-lookup`); field fix untested |
 | NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
 | Camera | not started | | Sensors identified (`S5KHM2` main, `IMX355` ultrawide, `S5K5E9` telemacro, `IMX471` front) |
 | Video decode | partial | 2026-12-14, devices-24, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |

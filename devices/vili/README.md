@@ -63,8 +63,15 @@ and radio data.
   UART18 (4-wire CTS/RTS/TX/RX). Firmware reports an all-zero Wi-Fi MAC;
   `radio-addr` assigns deterministic Wi-Fi and Bluetooth addresses from the SoC
   serial number.
-- Audio: two Cirrus Logic CS35L41 Rev B2 speaker amplifiers on I2C8 with shared
-  reset GPIO on Tertiary MI2S (`qcom,sm8250-sndcard`).
+- Audio: WCD938x codec over Bolero v2.1 (`rxmacro`/`txmacro`/`vamacro` and
+  SoundWire v1.6.0 `swr1`/`swr2` with `qcom,qcm6490-lpassaudiocc` CGCR resets)
+  for the built-in microphones (`AMIC1` primary bottom mic, `AMIC5` top mic,
+  `AMIC4` back mic) through `alsa-ucm-phonewave` (`sm8250/Xiaomi 11T Pro`), plus
+  two Cirrus Logic CS35L41 Rev B2 speaker amplifiers on I2C8 with shared reset
+  GPIO on Tertiary MI2S (`qcom,sm8250-sndcard`).
+- Modem: Qualcomm X60 (`mpss`, `rmtfs_mem` 4 MiB aligned in `0x0..0xdfffffff`)
+  and IPA v4.9 (`boot/tail/dmail/device.toml`: embedded iface 1, `rx = 2`,
+  `tx = 20`) managed by `dmail`.
 - Haptics: PM8350B HAP520_HV LRA (`qcom,pm8350b-haptics`, `qcom-spmi-haptics`)
   through `hapticd`.
 - Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
