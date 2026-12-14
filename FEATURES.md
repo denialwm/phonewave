@@ -610,9 +610,9 @@ last.
 | Headphone jack | none | | USB-C audio only (FSA4480) |
 | Mobile data | works | 2026-12-14, devices-31, probe | 5G on Iliad (`222-50`, APN `iliad`, signal 76%), `rmtfs_mem` aligned to 4 MiB in `0x0..0xdfffffff`, SM8350 IPA v4.9 endpoints (`rx = 2`, `tx = 20`) in `dmail/device.toml`; `rmnet_data0` (`10.159.160.101/30`, carrier DNS `83.158.240.241`) pings `1.1.1.1` (0% loss, ~61 ms) and completes HTTPS requests over the cellular bearer alone |
 | SMS | works | 2026-12-14, devices-31, probe | Send and receive verified end-to-end via `dmail` (`dmailctl sms send self` + `dmailctl sms listen`) on Iliad |
-| Calls | untested | | Modem online in `dmail`; awaits SIM test |
-| Call audio | not started | | |
-| VoLTE | works | 2026-12-14, devices-49, probe | `dmail` registers IMS on Iliad 5G (`org.dmail.Modem1.Ims = "registered"`) via `[ims]` in `boot/tail/dmail/device.toml` with mobile data up beside it; voice call not tried yet |
+| Calls | works | 2026-12-14, devices-51, user | VoLTE calls over `dmail` on Iliad 5G: incoming and active call lifecycle with `callaudio` switching cleanly between `HiFi` and `Voice Call` |
+| Call audio | works | 2026-12-14, devices-51, user | Two-way speech verified on live VoLTE call via QDSP6 APR `q6voice` (`VoiceMMode1`, `TERTIARY_TDM_RX_0` 24-bit stereo + `TX_CODEC_DMA_TX_3` 16-bit mono `DEC0`, MVM dual-control, CVS TX mute, CVP RX MFC volume) and `alsa-ucm-phonewave` `Voice Call` (`Earpiece`, `Speaker`, `Mic`); `vili-speakers` restarts `callaudio.service` once Halo DSP protection is ready |
+| VoLTE | works | 2026-12-14, devices-51, user | `dmail` registers IMS on Iliad 5G (`org.dmail.Modem1.Ims = "registered"`) via `[ims]` in `boot/tail/dmail/device.toml` with mobile data up beside it; two-way voice calls verified |
 | GNSS | untested | | Modem QMI Location service live (`qrtr-lookup`); field fix untested |
 | NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
 | Camera | works | 2026-12-14, devices-43, user | All four cameras and both focus actuators through SM8350 CAMCC/CAMSS/CCI, PM8008 (`pm8008i@8`), `braun`, and Denial Camera app (untuned): 1x main `s5khm2` (4000x3000 9-in-1 binned over 3-trio C-PHY on `csiphy2`, `dw9800v` focus), 0.6x ultrawide `imx355` (3280x2464 D-PHY on `csiphy1`), 2x telemacro `s5k5e9` (2592x1944 2-lane D-PHY on `csiphy0`, `dw9800v` focus), and front `ov16a1q` (2304x1728 binned D-PHY on `csiphy3`); orientation, colors, switching, and autofocus verified |
