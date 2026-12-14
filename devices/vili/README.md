@@ -116,3 +116,5 @@ and radio data.
   and all CPUs + `gpu` from 52 C, `xo-thermal` throttles all CPUs + `gpu` from
   78 C (critical 90 C), and `pm8350-thermal` throttles `cpu4..7` + `gpu` from
   95 C.
+- IR blaster: `ir-spi` on SPI1 (`984000.spi`, `gpio8..11` `qup1`, 19.2 MHz max,
+  active-high MOSI, no separate regulator) exposing `/dev/lirc0` (`rc0`).
