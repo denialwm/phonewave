@@ -87,6 +87,7 @@ and radio data.
   `HEVC`).
 - Haptics: PM8350B HAP520_HV LRA (`qcom,pm8350b-haptics`, `qcom-spmi-haptics`)
   through `hapticd`.
+- NFC: NXP SN110T NCI 2.0 (`nxp-nci_i2c` on I2C15 at `0x28`, `nfc0`).
 - Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
   using Xiaomi's SM8350 property layout.
 - Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` configures
