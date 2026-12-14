@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Native /dev/tee0 listener adapter. Four exact Goodix cache filenames are
- * redirected into a private Linux directory. No firmware path is opened.
+/* Native /dev/tee0 listener adapter. Exact Goodix cache filenames are
+ * redirected into a private Linux directory; the factory calibration a TA
+ * reads itself is served read only from the imported copy. No firmware path
+ * is opened.
  * Only bounded path metadata is logged, never contents.
  * Wire definitions: Qualcomm minkipc listenercbo and libfsservice headers.
  */
@@ -25,7 +27,7 @@ struct uff_storage {
     struct qcomtee_object *registration;
     struct uff_listener *listeners[2];
     pthread_t worker;
-    int started,initialized,directory,files[8],last_errno;
+    int started,initialized,directory,calibration,files[8],last_errno;
 };
 static int tee_call(int fd,unsigned long op,...)
 {
@@ -100,6 +102,17 @@ static const char *storage_name(const char *path)
     if (!gp_name(path,native_name)) return native_name;
     errno=EACCES;return NULL;
 }
+/* Factory calibration that the OnePlus 15's TA reads from persist itself.
+ * It is opened only from the read-only copy that calibration imported. */
+static const char *calibration_name(const char *path)
+{
+    static const char *const names[]={"cali_data_0.so.normal","cali_data_0.so.bak.normal","gf_otp.so.normal"};
+    const char prefix[]="/mnt/vendor/persist/data/";
+    if (!memchr(path,0,256) || strncmp(path,prefix,sizeof(prefix)-1)) return NULL;
+    for (size_t i=0;i<sizeof(names)/sizeof(names[0]);i++)
+        if (!strcmp(path+sizeof(prefix)-1,names[i])) return names[i];
+    return NULL;
+}
 static int storage_check_file(int fd,struct stat *st)
 {
     if (fstat(fd,st)) return -1;
@@ -116,8 +129,23 @@ static int storage_fd(struct uff_storage *s,int handle)
     }
     return s->files[handle-100];
 }
+static int storage_open_calibration(struct uff_storage *s,const char *name,int flags)
+{
+    if (flags!=O_RDONLY || s->calibration<0) {errno=EACCES;return -1;}
+    int slot;
+    for (slot=0;slot<8 && s->files[slot]>=0;slot++);
+    if (slot==8) {errno=EMFILE;return -1;}
+    int fd=openat(s->calibration,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    struct stat st;
+    if (fd<0) return -1;
+    if (storage_check_file(fd,&st)) {int saved=errno;close(fd);errno=saved;return -1;}
+    printf("Calibration open %s\n",name);
+    s->files[slot]=fd;return slot+100;
+}
 static int storage_open(struct uff_storage *s,const tz_file_open_req_t *r)
 {
+    const char *calibration=calibration_name(r->pathname);
+    if (calibration) return storage_open_calibration(s,calibration,r->flags);
     const char *name=storage_name(r->pathname);
     if (name && !strncmp(name,"uff-template-",13) && r->flags!=O_RDONLY) {errno=EACCES;return -1;}
     if (!name) return -1;
@@ -167,9 +195,11 @@ static int storage_fs(struct uff_listener *l)
         tz_file_lstat_rsp_t *out=memory;
         result_offset=offsetof(tz_file_lstat_rsp_t,ret);
         storage_log_path(l->id,command,r->path);
-        const char *name=storage_name(r->path);
+        const char *calibration=calibration_name(r->path);
+        const char *name=calibration?calibration:storage_name(r->path);
         if (!name) break;
-        int fd=openat(s->directory,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+        if (calibration && s->calibration<0) {errno=ENOENT;break;}
+        int fd=openat(calibration?s->calibration:s->directory,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
         if (fd<0) break;
         struct stat st;ret=storage_check_file(fd,&st);
         if (!ret) storage_stat(&out->buf,&st);
@@ -329,18 +359,22 @@ static void storage_stop(struct uff_storage *s)
     }
     for (size_t i=0;i<8;i++) if (s->files[i]>=0) {close(s->files[i]);s->files[i]=-1;}
     if (s->directory>=0) {close(s->directory);s->directory=-1;}
+    if (s->calibration>=0) {close(s->calibration);s->calibration=-1;}
     s->initialized=0;
 }
 static int storage_start(struct uff_storage *s,struct qcomtee_object *root,
                          struct qcomtee_object *env)
 {
-    s->initialized=1;s->directory=-1;
+    s->initialized=1;s->directory=-1;s->calibration=-1;
     for (size_t i=0;i<8;i++) s->files[i]=-1;
     const char *path="/var/lib/phonewave-fingerprint/secure-cache";
     if (mkdir(path,0700) && errno!=EEXIST) goto fail;
     s->directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     struct stat st;
     if (s->directory<0 || fstat(s->directory,&st) || st.st_uid!=0 || (st.st_mode&077)) goto fail;
+    /* Present only on a phone whose tail names calibration files. */
+    s->calibration=open("/var/lib/phonewave-fingerprint/calibration",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (s->calibration>=0 && (fstat(s->calibration,&st) || st.st_uid!=0 || (st.st_mode&077))) goto fail;
     uint32_t uid=87;
     struct qcomtee_param args[]={input(&uid,4),object_out()};
     if (invoke(env,"open IRegisterListenerCBO",0,args,2)) goto fail;
