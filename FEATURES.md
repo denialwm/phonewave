@@ -612,11 +612,11 @@ last.
 | SMS | works | 2026-12-14, devices-31, probe | Send and receive verified end-to-end via `dmail` (`dmailctl sms send self` + `dmailctl sms listen`) on Iliad |
 | Calls | untested | | Modem online in `dmail`; awaits SIM test |
 | Call audio | not started | | |
-| VoLTE | untested | | Modem IMS/QMI services live; awaits SIM test |
+| VoLTE | works | 2026-12-14, devices-49, probe | `dmail` registers IMS on Iliad 5G (`org.dmail.Modem1.Ims = "registered"`) via `[ims]` in `boot/tail/dmail/device.toml` with mobile data up beside it; voice call not tried yet |
 | GNSS | untested | | Modem QMI Location service live (`qrtr-lookup`); field fix untested |
 | NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
 | Camera | works | 2026-12-14, devices-43, user | All four cameras and both focus actuators through SM8350 CAMCC/CAMSS/CCI, PM8008 (`pm8008i@8`), `braun`, and Denial Camera app (untuned): 1x main `s5khm2` (4000x3000 9-in-1 binned over 3-trio C-PHY on `csiphy2`, `dw9800v` focus), 0.6x ultrawide `imx355` (3280x2464 D-PHY on `csiphy1`), 2x telemacro `s5k5e9` (2592x1944 2-lane D-PHY on `csiphy0`, `dw9800v` focus), and front `ov16a1q` (2304x1728 binned D-PHY on `csiphy3`); orientation, colors, switching, and autofocus verified |
-| Video decode | partial | 2026-12-14, devices-24, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |
+| Video decode | works | 2026-12-14, devices-49, probe | `qcom-iris` (`aa00000.video-codec`) with stock 4-pipe `vpu20_4v.mbn` in the tail: H.264, HEVC, and VP9 at 1080p, HEVC at 4K, and 10-bit HEVC at 1080p decode bit-exact against software through FFmpeg `v4l2m2m` (1.1x to 3.3x real time); idle runtime PM suspends cleanly after 3 s and resumes without errors (`h264_v4l2m2m` encoder on `/dev/video1` resets the device) |
 | Rotation | works | 2026-12-14, devices-26, user | SLPI (`fastrpc-sdsp`) through `hexagonrpcd` + `steinerd`: `lsm6dso` accelerometer live (needs `fdt-handoff` `keep-bootargs = "androidboot.slot_suffix="`, `fastrpc` `client_id >= 1000`, and `boot/tail/hexagonrpcd/socinfo/`); SLPI registry load takes ~70 s on boot because read-only `hexagonrpcd` retries `temp.json` writes |
 | Light and proximity | partial | 2026-12-14, devices-26, user | `ams AG tcs3701` ambient light live in `steinerd` and Sensors app; no hardware proximity sensor (stock uses ultrasonic virtual proximity) |
 | Compass and gyroscope | works | 2026-12-14, devices-26, user | `lsm6dso` gyroscope, `ak0991x` magnetometer, `bosch_bmp285` barometer, gravity, rotation vector and step detect live on SLPI |
@@ -625,6 +625,6 @@ last.
 | Cooling | untested | | |
 | Denial | works | 2026-12-14, devices-24, user | Denial OS Setup and shell running at 120 Hz on Adreno 660 |
 | Native apps | works | 2026-12-14, devices-24, user | |
-| Android apps | partial | 2026-12-14, devices-24, probe | `phonewave-droidloom.service` configured Droidloom for native Adreno 660 Mesa/Turnip; end-to-end app launch untested |
+| Android apps | works | 2026-12-14, devices-49, user | Droidloom running with native Adreno 660 Mesa/Turnip acceleration |
 | Flashlight | works | 2026-12-13, devices-23, probe | PM8350C dual-tone flash controller (`white:flash` LED1+LED4, `yellow:flash` LED2) via `leds-qcom-flash`, 0 faults |
 | IR blaster | partial | 2026-12-13, devices-23, probe | `ir-spi` on SPI1 registers `/dev/lirc0` (`rc0`, raw IR transmitter); live transmission untested |

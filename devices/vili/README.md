@@ -26,7 +26,7 @@ holds what is not public:
   and AVB footer;
 - `firmware/tail/` with `tail.sha256`: the Adreno 660 firmware (`a660_sqe.fw`,
   `a660_gmu.bin`, `a660_zap.mbn`), IPA (`ipa_fws.mbn`), Iris VPU
-  (`vpu20_1v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`),
+  (`vpu20_4v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`),
   Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`), FPC1542 fingerprint TA
   (`fpc/fpccet.elf`), and Cirrus Logic CS35L41 Rev B2 Halo DSP protection
   firmware and tunings (`cirrus/cs35l41-dsp1-spk-prot-vili.wmfw`,
@@ -79,7 +79,10 @@ and radio data.
   `Earpiece` profiles).
 - Modem: Qualcomm X60 (`mpss`, `rmtfs_mem` 4 MiB aligned in `0x0..0xdfffffff`)
   and IPA v4.9 (`boot/tail/dmail/device.toml`: embedded iface 1, `rx = 2`,
-  `tx = 20`) managed by `dmail`.
+  `tx = 20`, plus `[ims]` stock properties for VoLTE) managed by `dmail`.
+- Video decode: `qcom-iris` (`aa00000.video-codec`) with the stock 4-pipe
+  `vpu20_4v.mbn` firmware (`H.264`, `HEVC`, `VP9`, including 4K and 10-bit
+  `HEVC`).
 - Haptics: PM8350B HAP520_HV LRA (`qcom,pm8350b-haptics`, `qcom-spmi-haptics`)
   through `hapticd`.
 - Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
