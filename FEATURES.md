@@ -608,7 +608,7 @@ last.
 | Speakers | partial | 2026-12-14, devices-24, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c8@40` Left, `i2c8@41` Right, shared reset GPIO 15) + `qcom,sm8250-sndcard` (`Xiaomi 11T Pro`, MultiMedia1-3 + Tertiary MI2S); needs ALSA UCM2 profile and CS35L41 sysclk/routing |
 | Microphones | works | 2026-12-14, devices-31, probe | WCD938x over Bolero v2.1 (`rxmacro`/`txmacro`/`vamacro`, SoundWire v1.6.0 `swr1`/`swr2` with `qcom,qcm6490-lpassaudiocc` CGCR reset, `qcom,tx-port-mapping = <2 2 3 4>`) and `alsa-ucm-phonewave` UCM2 profile (`sm8250/Xiaomi 11T Pro`); `Mic1` (`AMIC1` bottom primary mic) and `Mic2` (`AMIC5` top mic) capture cleanly through PipeWire in `S16_LE` (`AMIC4` back mic also verified via ALSA); awaiting in-hand voice check |
 | Headphone jack | none | | USB-C audio only (FSA4480) |
-| Mobile data | partial | 2026-12-14, devices-31, probe | Modem (`mpss` / `remoteproc1`) boots and stays online (`rmtfs_mem` aligned to 4 MiB in `0x0..0xdfffffff`), `dmailctl status` reports `modem: online`, both IMEIs valid, RF signal 54%, and SM8350 IPA v4.9 endpoints (`rx = 2`, `tx = 20`) configured in `dmail/device.toml`; no SIM inserted yet |
+| Mobile data | works | 2026-12-14, devices-31, probe | 5G on Iliad (`222-50`, APN `iliad`, signal 76%), `rmtfs_mem` aligned to 4 MiB in `0x0..0xdfffffff`, SM8350 IPA v4.9 endpoints (`rx = 2`, `tx = 20`) in `dmail/device.toml`; `rmnet_data0` (`10.159.160.101/30`, carrier DNS `83.158.240.241`) pings `1.1.1.1` (0% loss, ~61 ms) and completes HTTPS requests over the cellular bearer alone |
 | SMS | untested | | Modem online in `dmail`; awaits SIM test |
 | Calls | untested | | Modem online in `dmail`; awaits SIM test |
 | Call audio | not started | | |
