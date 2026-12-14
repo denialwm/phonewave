@@ -596,7 +596,7 @@ last.
 | GPU | works | 2026-12-14, devices-24, user | Adreno 660 (`msm` + `a660_sqe.fw`, `a660_gmu.bin`, `a660_zap.mbn`): Denial and Droidloom native Mesa/Turnip acceleration on `/dev/dri/card0` + `renderD128` |
 | Touch | works | 2026-12-14, devices-24, user | STMicroelectronics FTS SPI SALIXP (`st,fts-spi` on SPI11, chip ID `0x3640`, 16-bit `10800x24000`, multi-touch scan mode `0x00 0x01`); accurate across Denial Setup and shell |
 | Keys | works | 2026-12-14, devices-24, user | Power (`pmk8350_pon` pwrkey), Volume Down (`pon_resin`), Volume Up (`gpio-keys` PM8350 GPIO 6) |
-| Haptics | works | 2026-12-14, devices-26, probe | PM8350B HAP520_HV (`REVISION2 = 2`, 640-byte FIFO, `qcom-spmi-haptics` at 1.65 V / 5880 us LRA period) through `hapticd` (`builtin evdev intensity=true`, 0 faults) |
+| Haptics | works | 2026-12-14, devices-26, user | PM8350B HAP520_HV (`REVISION2 = 2`, 640-byte FIFO, `qcom-spmi-haptics` at 1.65 V / 5880 us LRA period) through `hapticd` (`builtin evdev intensity=true`, 0 faults) |
 | Storage | works | 2026-12-14, devices-24, probe | 256 GB UFS (`ufshcd-qcom`), root expanded to 218 GB |
 | USB device | works | 2026-12-14, devices-24, probe | USB 2.0 HS gadget (SSH over ECM on `10.77.71.2`, rescue FunctionFS fastboot) |
 | USB host | untested | | |
@@ -617,9 +617,9 @@ last.
 | NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
 | Camera | not started | | Sensors identified (`S5KHM2` main, `IMX355` ultrawide, `S5K5E9` telemacro, `IMX471` front) |
 | Video decode | partial | 2026-12-14, devices-24, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |
-| Rotation | works | 2026-12-14, devices-26, probe | SLPI (`fastrpc-sdsp`) through `hexagonrpcd` + `steinerd`: `lsm6dso` accelerometer live (needs `fdt-handoff` `keep-bootargs = "androidboot.slot_suffix="`, `fastrpc` `client_id >= 1000`, and `boot/tail/hexagonrpcd/socinfo/`); SLPI registry load takes ~70 s on boot because read-only `hexagonrpcd` retries `temp.json` writes |
-| Light and proximity | partial | 2026-12-14, devices-26, probe | `ams AG tcs3701` ambient light live in `steinerd`; no hardware proximity sensor (stock uses ultrasonic virtual proximity) |
-| Compass and gyroscope | works | 2026-12-14, devices-26, probe | `lsm6dso` gyroscope, `ak0991x` magnetometer, `bosch_bmp285` barometer, gravity, rotation vector and step detect live on SLPI |
+| Rotation | works | 2026-12-14, devices-26, user | SLPI (`fastrpc-sdsp`) through `hexagonrpcd` + `steinerd`: `lsm6dso` accelerometer live (needs `fdt-handoff` `keep-bootargs = "androidboot.slot_suffix="`, `fastrpc` `client_id >= 1000`, and `boot/tail/hexagonrpcd/socinfo/`); SLPI registry load takes ~70 s on boot because read-only `hexagonrpcd` retries `temp.json` writes |
+| Light and proximity | partial | 2026-12-14, devices-26, user | `ams AG tcs3701` ambient light live in `steinerd` and Sensors app; no hardware proximity sensor (stock uses ultrasonic virtual proximity) |
+| Compass and gyroscope | works | 2026-12-14, devices-26, user | `lsm6dso` gyroscope, `ak0991x` magnetometer, `bosch_bmp285` barometer, gravity, rotation vector and step detect live on SLPI |
 | Fingerprint | not started | | Side power-button capacitive sensor (stock DT has `goodix,fingerprint` / `fpc,fpc1020` on GPIO 38 IRQ / GPIO 39 reset) |
 | Suspend | untested | | |
 | Cooling | untested | | |
