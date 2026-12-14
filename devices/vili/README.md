@@ -26,9 +26,10 @@ holds what is not public:
   and AVB footer;
 - `firmware/tail/` with `tail.sha256`: the Adreno 660 firmware (`a660_sqe.fw`,
   `a660_gmu.bin`, `a660_zap.mbn`), IPA (`ipa_fws.mbn`), Iris VPU
-  (`vpu20_1v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`) and
-  Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`) firmware, laid out as the
-  tail's `firmware/`. The build stops without them.
+  (`vpu20_1v.mbn`), WCN6855 hw1.1 Wi-Fi (`ath11k/WCN6855/hw1.1/*`),
+  Bluetooth (`qca/hpbtfw10.tlv`, `qca/hpnv10.bin`), and FPC1542 fingerprint TA
+  (`fpc/fpccet.elf`), laid out as the tail's `firmware/`. The build stops
+  without them.
 
     boot/build-boot.sh RELEASE boot-vili.img
 
@@ -79,3 +80,8 @@ and radio data.
 - Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` configures
   `hexagonrpcd` and `hexagonrpcd/socinfo/` for it (`lsm6dso` accel/gyro,
   `ak0991x` magnetometer, `tcs3701` ambient light, `bosch_bmp285` barometer).
+- Fingerprint and hardware Gatekeeper: side power-button FPC1542 capacitive
+  sensor (`fpc,fpc1542`, `/dev/tee_fp`) driven by `fpc-qtee-resident.service`
+  and `fpc/fpccet.elf` over QTEE (`Contact=sensor`), paired with `keymaster64`
+  hardware Gatekeeper over `/dev/qseecom_app` (`qseecom-secure-storage.service`
+  and `qseecom-gatekeeper.socket`).

@@ -620,7 +620,7 @@ last.
 | Rotation | works | 2026-12-14, devices-26, user | SLPI (`fastrpc-sdsp`) through `hexagonrpcd` + `steinerd`: `lsm6dso` accelerometer live (needs `fdt-handoff` `keep-bootargs = "androidboot.slot_suffix="`, `fastrpc` `client_id >= 1000`, and `boot/tail/hexagonrpcd/socinfo/`); SLPI registry load takes ~70 s on boot because read-only `hexagonrpcd` retries `temp.json` writes |
 | Light and proximity | partial | 2026-12-14, devices-26, user | `ams AG tcs3701` ambient light live in `steinerd` and Sensors app; no hardware proximity sensor (stock uses ultrasonic virtual proximity) |
 | Compass and gyroscope | works | 2026-12-14, devices-26, user | `lsm6dso` gyroscope, `ak0991x` magnetometer, `bosch_bmp285` barometer, gravity, rotation vector and step detect live on SLPI |
-| Fingerprint | not started | | Side power-button capacitive sensor (stock DT has `goodix,fingerprint` / `fpc,fpc1020` on GPIO 38 IRQ / GPIO 39 reset) |
+| Fingerprint | works | 2026-12-14, devices-36, user | Side power-button FPC1542 capacitive sensor (`fpc,fpc1542`, IRQ GPIO 38, reset GPIO 39, `/dev/tee_fp`) via QTEE (`fpccet.elf`, `fpc-qtee-resident.service`, `Contact=sensor`) and hardware Gatekeeper (`keymaster64` over `/dev/qseecom_app`, `qseecom-secure-storage.service`, `qseecom-gatekeeper.socket`); PIN enrollment, fingerprint enrollment, lock-screen unlock (~125-219 ms), and wrong-finger rejection verified |
 | Suspend | untested | | |
 | Cooling | untested | | |
 | Denial | works | 2026-12-14, devices-24, user | Denial OS Setup and shell running at 120 Hz on Adreno 660 |
