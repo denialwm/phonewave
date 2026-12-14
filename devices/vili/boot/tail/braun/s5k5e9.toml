@@ -1,0 +1,4 @@
+# The 11T Pro's telemacro: the Sunny S5K5E9YX04 5 MP module (50 mm equivalent)
+# with a DW9800V focus actuator.
+role = "telephoto"
+zoom = 2.0
