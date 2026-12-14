@@ -596,7 +596,7 @@ last.
 | GPU | works | 2026-12-13, devices-1, user | Adreno 840, freedreno and Turnip; Denial renders on it |
 | Touch | works | 2026-12-13, devices-1, user | Synaptics S3910 |
 | Keys | works | 2026-12-13, devices-1, user | Power, volume up and down, the Plus key (KEY_PROG1) |
-| Haptics | partial | 2026-12-13, devices-1, user | The PMIH0108 LRA works on the board kernel; the kernel side is in linux-perpetua (#116), hapticd waits for the phone's haptics PR |
+| Haptics | works | 2026-12-14, devices-4, user | The PMIH0108 LRA through the haptics module (`qcom-spmi-haptics`, linux-perpetua #116); hapticd finds it as the built-in actuator |
 | Storage | works | 2026-12-13, devices-1, probe | UFS |
 | USB device | works | 2026-12-13, devices-1, probe | SSH over USB, USB 3 |
 | USB host | works | 2026-12-13, devices-1, user | A dock with and without its own power, USB devices on it |
@@ -626,3 +626,4 @@ last.
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
 | Native apps | works | 2026-12-13, devices-1, user |  |
 | Android apps | works | 2026-12-13, devices-1, user | Droidloom |
+| NPU (CDSP) | works | 2026-12-14, devices-4, probe | The kernel boots the CDSP with the ADSP from the stock `modem_a` (`cdsp.mdt`, linux-perpetua #116); cdsprpcd attaches with the stock shells from `dsp_a`. Upstream FastRPC's calculator, hap_example and multithreading tests passed on an unsigned process on the board kernel |
