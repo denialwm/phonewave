@@ -592,7 +592,7 @@ last.
 | Boot | works | 2026-12-14, devices-24, user | Android boot header v3 (`boot_b`, no `init_boot`, 20 MiB erofs tail via `devices/vili/boot/build-boot.sh`); full Phonewave root on `userdata` (expanded to 218 GB), stock firmware `V14.0.18.0.TKDEUXM` verified from `modem_b`; `reboot bootloader` reboots cleanly via `nvmem-reboot-mode` |
 | Display | works | 2026-12-14, devices-24, user | CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice DSC command-mode DSI0 (460 MHz MDP clock, 0 underflows); Denial runs at 120 Hz |
 | Brightness | works | 2026-12-14, devices-24, user | Big-endian 12-bit DCS `0x51` backlight (`0..4095`) |
-| Wake from screen off | works | 2026-12-14, devices-24, user | Power key toggles KMS DPMS cleanly and wakes the 120 Hz panel |
+| Wake from screen off | works | 2026-12-14, devices-52, user | Power key and double tap to wake (`stfts-spi` DRM panel follower enters low-power double-tap gesture mode on screen off and reports `KEY_WAKEUP` on `stfts_spi Gesture`) |
 | GPU | works | 2026-12-14, devices-24, user | Adreno 660 (`msm` + `a660_sqe.fw`, `a660_gmu.bin`, `a660_zap.mbn`): Denial and Droidloom native Mesa/Turnip acceleration on `/dev/dri/card0` + `renderD128` |
 | Touch | works | 2026-12-14, devices-24, user | STMicroelectronics FTS SPI SALIXP (`st,fts-spi` on SPI11, chip ID `0x3640`, 16-bit `10800x24000`, multi-touch scan mode `0x00 0x01`); accurate across Denial Setup and shell |
 | Keys | works | 2026-12-14, devices-24, user | Power (`pmk8350_pon` pwrkey), Volume Down (`pon_resin`), Volume Up (`gpio-keys` PM8350 GPIO 6) |

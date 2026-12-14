@@ -62,7 +62,8 @@ and radio data.
 - Display: CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice
   DSC command-mode DSI0 with big-endian 12-bit DCS backlight.
 - Touch: STMicroelectronics FTS SPI (`st,fts-spi` on SPI11, 16-bit coordinate
-  format, 10800x24000 reported range).
+  format, 10800x24000 reported range) linked to the display panel for low-power
+  double tap to wake (`KEY_WAKEUP` on `stfts_spi Gesture`).
 - Wireless: WCN6855 hw1.1 (QCA6490 rev 1.1) on PCIe0 (Gen2 max-link-speed) and
   UART18 (4-wire CTS/RTS/TX/RX). Firmware reports an all-zero Wi-Fi MAC;
   `radio-addr` assigns deterministic Wi-Fi and Bluetooth addresses from the SoC
