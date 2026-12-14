@@ -109,3 +109,10 @@ and radio data.
   CS35L41 IRQ pull-ups (`gpio44`/`gpio79`); DDR (`0xd4`), ADSP, SLPI island,
   CDSP, and modem all sleep cleanly across RTC-woken `s2idle` cycles (`cxsd`
   and `aosd` remain 0).
+- Cooling: SM8350 TSENS CPU/GPU cooling (`cpufreq-cpu0/4/7` from 90 C,
+  `devfreq-3d00000.gpu` from 85 C) plus `pmk8350_vadc` and `pmk8350_adc_tm`
+  wiring all 8 stock board thermistors and 3 PMIC die-temp channels (`pm8350`,
+  `pm8350b`, `pmr735a`); `quiet-thermal` throttles `cpu4..7` + `gpu` from 47 C
+  and all CPUs + `gpu` from 52 C, `xo-thermal` throttles all CPUs + `gpu` from
+  78 C (critical 90 C), and `pm8350-thermal` throttles `cpu4..7` + `gpu` from
+  95 C.
