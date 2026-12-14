@@ -589,42 +589,42 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-13, devices-23, probe | Android boot header v3 (`boot`, no `init_boot`, 20 MiB erofs tail via `devices/vili/boot/build-boot.sh`); RAM-only `fastboot boot` verified, slot `_a` stock MIUI `V14.0.18.0.TKDEUXM` untouched; `nvmem-reboot-mode` reboots cleanly into fastboot |
-| Display | works | 2026-12-13, devices-10, user | CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice DSC command-mode DSI0 (460 MHz MDP clock, 116/116 frames, 0 underflows); user verified Red/Green/Blue/White test bars |
-| Brightness | works | 2026-12-13, devices-10, probe | Big-endian 12-bit DCS `0x51` backlight (`0..4095`) |
-| Wake from screen off | untested | | Panel sleep/wake verified in DRM; full userspace suspend/wake untested |
-| GPU | works | 2026-12-13, devices-11, probe | Adreno 660 (`msm` + `a660_sqe.fw`, `a660_gmu.bin`, `a660_zap.mbn`): `/dev/dri/card0` + `renderD128` probe and GPU command submission verified |
-| Touch | partial | 2026-12-13, devices-11, probe | STMicroelectronics FTS SPI (`st,fts-spi` on SPI11, chip ID `0x3640`, 16-bit coordinate format `10800x24000`, `/dev/input/event2`); live coordinate/orientation verification with screen lit pending |
-| Keys | works | 2026-12-13, devices-5, probe | Power (`pmk8350_pon` pwrkey), Volume Down (`pon_resin`), Volume Up (`gpio-keys` PM8350 GPIO 6) |
+| Boot | works | 2026-12-14, devices-24, user | Android boot header v3 (`boot_b`, no `init_boot`, 20 MiB erofs tail via `devices/vili/boot/build-boot.sh`); full Phonewave root on `userdata` (expanded to 218 GB), stock firmware `V14.0.18.0.TKDEUXM` verified from `modem_b`; `reboot bootloader` reboots cleanly via `nvmem-reboot-mode` |
+| Display | works | 2026-12-14, devices-24, user | CSOT 1080x2400 120 Hz AMOLED (`csot,nt37705-vili`) over single-slice DSC command-mode DSI0 (460 MHz MDP clock, 0 underflows); Denial runs at 120 Hz |
+| Brightness | works | 2026-12-14, devices-24, user | Big-endian 12-bit DCS `0x51` backlight (`0..4095`) |
+| Wake from screen off | works | 2026-12-14, devices-24, user | Power key toggles KMS DPMS cleanly and wakes the 120 Hz panel |
+| GPU | works | 2026-12-14, devices-24, user | Adreno 660 (`msm` + `a660_sqe.fw`, `a660_gmu.bin`, `a660_zap.mbn`): Denial and Droidloom native Mesa/Turnip acceleration on `/dev/dri/card0` + `renderD128` |
+| Touch | works | 2026-12-14, devices-24, user | STMicroelectronics FTS SPI SALIXP (`st,fts-spi` on SPI11, chip ID `0x3640`, 16-bit `10800x24000`, multi-touch scan mode `0x00 0x01`); accurate across Denial Setup and shell |
+| Keys | works | 2026-12-14, devices-24, user | Power (`pmk8350_pon` pwrkey), Volume Down (`pon_resin`), Volume Up (`gpio-keys` PM8350 GPIO 6) |
 | Haptics | not started | 2026-12-13, devices-20, probe | PM8350B uses HAP520 (`REVISION2 = 2`); `qcom-spmi-haptics` supports HAP525/HAP530 only |
-| Storage | works | 2026-12-13, devices-5, probe | 256 GB UFS (`ufshcd-qcom`) |
-| USB device | works | 2026-12-13, devices-23, probe | USB 2.0 HS gadget (SSH over ECM on `10.77.71.2`) |
+| Storage | works | 2026-12-14, devices-24, probe | 256 GB UFS (`ufshcd-qcom`), root expanded to 218 GB |
+| USB device | works | 2026-12-14, devices-24, probe | USB 2.0 HS gadget (SSH over ECM on `10.77.71.2`, rescue FunctionFS fastboot) |
 | USB host | untested | | |
 | Video out (USB-C) | none | | USB 2.0 lanes only (no QMP USB3/DP PHY wired) |
-| Charging | works | 2026-12-13, devices-6, probe | ADSP PMIC GLINK (`qcom_battmgr` with Xiaomi SM8350 property layout) + FSA4480 Type-C SBU mux (`i2c13@42`) |
-| Battery | works | 2026-12-13, devices-6, probe | 2S 5000 mAh pack (`k3s_5000mah`) via `qcom-battmgr-bat` (voltage, temperature, capacity, cycle count verified) |
-| Wi-Fi | works | 2026-12-13, devices-22, probe | WCN6855 hw1.1 (`ath11k_pci` on PCIe0 Gen2, stock `amss.bin`/`m3.bin`/`bd_k3s.elf`/`regdb.bin` in `WCN6855/hw1.1/`, trimmed WMI config for arena 5 SRAM): `wlan0` UP, 2.4 GHz and 5 GHz scan finds 11 BSSes with Bluetooth active concurrently |
-| Bluetooth | works | 2026-12-13, devices-22, probe | WCN6855 hw1.1 on UART18 (4-wire CTS/RTS/TX/RX, `qca/hpbtfw10.tlv` + `qca/hpnv10.bin`): `hci0` initializes cleanly (`BTFM.HSP.1.0.0-00928`) concurrently with Wi-Fi |
-| Speakers | partial | 2026-12-13, devices-23, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c8@40` Left, `i2c8@41` Right, shared reset GPIO 15) + `qcom,sm8250-sndcard` (`Xiaomi 11T Pro`, MultiMedia1-3 + Tertiary MI2S); UCM2 profile and playback untested |
+| Charging | works | 2026-12-14, devices-24, probe | ADSP PMIC GLINK (`qcom_battmgr` with Xiaomi SM8350 property layout) + FSA4480 Type-C SBU mux (`i2c13@42`) |
+| Battery | works | 2026-12-14, devices-24, probe | 2S 5000 mAh pack (`k3s_5000mah`) via `qcom-battmgr-bat` (voltage, current, temperature, capacity, cycle count verified) |
+| Wi-Fi | works | 2026-12-14, devices-24, user | WCN6855 hw1.1 (`ath11k_pci` on PCIe0 Gen2, stock `amss.bin`/`m3.bin`/`bd_k3s.elf`/`regdb.bin` in `WCN6855/hw1.1/`, trimmed WMI config for arena 5 SRAM): `wlp1s0` auto-connects with deterministic `radio-addr` MAC, DHCP and internet working |
+| Bluetooth | works | 2026-12-14, devices-24, probe | WCN6855 hw1.1 on UART18 (4-wire CTS/RTS/TX/RX, `qca/hpbtfw10.tlv` + `qca/hpnv10.bin`): `hci0` UP with deterministic `radio-addr` public address concurrently with Wi-Fi |
+| Speakers | partial | 2026-12-14, devices-24, probe | Dual Cirrus Logic CS35L41 Rev B2 (`i2c8@40` Left, `i2c8@41` Right, shared reset GPIO 15) + `qcom,sm8250-sndcard` (`Xiaomi 11T Pro`, MultiMedia1-3 + Tertiary MI2S); needs ALSA UCM2 profile and CS35L41 sysclk/routing |
 | Microphones | not started | | WCD938x / Bolero macros not wired yet |
 | Headphone jack | none | | USB-C audio only (FSA4480) |
-| Mobile data | untested | 2026-12-13, devices-23, probe | `mpss` (`remoteproc1`) available and `ipa` (`1e40000.ipa`) initialized; `dmail` + `rmtfs` untested |
-| SMS | untested | | |
-| Calls | untested | | |
+| Mobile data | broken | 2026-12-14, devices-24, probe | `rmtfs_mem` raised to 3 MiB (`rmtfs` happy) and `ipa` initialized, but `mpss` (`remoteproc1`) crashes during boot (`EX:kernel:0x0:fs:0x1ae:BADVA=0xa0100200`) |
+| SMS | untested | | Blocked on `mpss` crash |
+| Calls | untested | | Blocked on `mpss` crash |
 | Call audio | not started | | |
 | VoLTE | untested | | |
-| GNSS | not started | | |
+| GNSS | not started | | Blocked on `mpss` crash |
 | NFC | partial | 2026-12-13, devices-23, probe | NXP NCI (`nxp-nci_i2c` at `i2c15@28`, `nfc0` probes); tag read untested |
-| Camera | not started | | |
-| Video decode | partial | 2026-12-13, devices-23, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |
-| Rotation | untested | 2026-12-13, devices-23, probe | SLPI (`remoteproc2`) boots with `/dev/fastrpc-sdsp`; `hexagonrpcd` + `steinerd` configured in tail, untested in full image |
-| Light and proximity | untested | | Via SLPI (`hexagonrpcd` + `steinerd`) |
-| Compass and gyroscope | untested | | Via SLPI (`hexagonrpcd` + `steinerd`) |
-| Fingerprint | not started | | Side power-button sensor |
+| Camera | not started | | Sensors identified (`S5KHM2` main, `IMX355` ultrawide, `S5K5E9` telemacro, `IMX471` front) |
+| Video decode | partial | 2026-12-14, devices-24, probe | `qcom-iris` (`aa00000.video-codec`) with `vpu20_1v.mbn` registers `/dev/video0` and `/dev/video1`; decode stream untested |
+| Rotation | broken | 2026-12-14, devices-24, probe | SLPI (`remoteproc2`) runs with `/dev/fastrpc-sdsp`, but `hexagonrpcd-stock-sensors.service` fails because `androidboot.slot_suffix` is not in `/proc/cmdline` |
+| Light and proximity | broken | 2026-12-14, devices-24, probe | Same `hexagonrpcd-stock-sensors` slot_suffix blocker |
+| Compass and gyroscope | broken | 2026-12-14, devices-24, probe | Same `hexagonrpcd-stock-sensors` slot_suffix blocker |
+| Fingerprint | not started | | Side power-button capacitive sensor (stock DT has `goodix,fingerprint` / `fpc,fpc1020` on GPIO 38 IRQ / GPIO 39 reset) |
 | Suspend | untested | | |
 | Cooling | untested | | |
-| Denial | untested | | Full rootfs image not yet flashed |
-| Native apps | untested | | |
-| Android apps | untested | | |
+| Denial | works | 2026-12-14, devices-24, user | Denial OS Setup and shell running at 120 Hz on Adreno 660 |
+| Native apps | works | 2026-12-14, devices-24, user | |
+| Android apps | partial | 2026-12-14, devices-24, probe | `phonewave-droidloom.service` configured Droidloom for native Adreno 660 Mesa/Turnip; end-to-end app launch untested |
 | Flashlight | works | 2026-12-13, devices-23, probe | PM8350C dual-tone flash controller (`white:flash` LED1+LED4, `yellow:flash` LED2) via `leds-qcom-flash`, 0 faults |
 | IR blaster | partial | 2026-12-13, devices-23, probe | `ir-spi` on SPI1 registers `/dev/lirc0` (`rc0`, raw IR transmitter); live transmission untested |
