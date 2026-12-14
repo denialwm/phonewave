@@ -12,3 +12,7 @@ refresh_hz = [60]
 
 [touch]
 controller = "syna,s3910"
+
+[haptics]
+actuator = "PMIH0108 LRA"
+input_name = "qcom-spmi-haptics"
