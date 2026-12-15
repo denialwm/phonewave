@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# How much one app pays per frame while it scrolls: swipes written to the
+# phone's touchscreen, then the app's CPU time and, on Adreno, its GPU time.
+#
+#   phone-scroll-bench HOST PROCESS [SECONDS] [up|left]
+#
+# PROCESS is the app's process name (as pgrep -x sees it, at most 15
+# characters). The app must be open on screen at a list that scrolls, and the
+# screen on: swipes don't wake it. The swipes go up and back down the middle
+# of the screen (left: across it, for a sideways shelf) every 0.35 s for
+# SECONDS (default 8).
+#
+# Reported: frames drawn per second; the process's CPU time per frame and
+# in all (every thread, from /proc/PID/stat); on Adreno, the GPU time of each
+# of its frames from the kernel's msm_gpu_submit_retired trace (median, p90,
+# max), where a frame is a submit of at least 0.1 ms. At 120 Hz a frame has
+# 8.3 ms. The phone needs python3, for the input ioctls.
+set -euo pipefail
+host=${1:?usage: phone-scroll-bench HOST PROCESS [SECONDS] [up|left]}
+process=${2:?usage: phone-scroll-bench HOST PROCESS [SECONDS] [up|left]}
+seconds=${3:-8}
+direction=${4:-up}
+[[ $seconds =~ ^[0-9]+$ ]] || { echo "SECONDS is a whole number" >&2; exit 2; }
+[[ $direction == up || $direction == left ]] || { echo "direction is up or left" >&2; exit 2; }
+
+ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" sh -s -- "$process" "$seconds" "$direction" <<'REMOTE'
+set -eu
+command -v python3 >/dev/null || { echo "python3 is not installed on the phone" >&2; exit 1; }
+for power in /sys/class/backlight/*/bl_power; do
+  [ "$(cat "$power")" = 0 ] || { echo "the screen is off: turn it on and open the app" >&2; exit 1; }
+done
+# The SSH user may not be root; the input node and the trace need it.
+as_root=""
+[ "$(id -u)" = 0 ] || as_root="sudo -n"
+pid=$(pgrep -x "$1" | head -1) || true
+[ -n "$pid" ] || { echo "no process called $1" >&2; exit 1; }
+$as_root python3 - "$pid" "$2" "$3" <<'PY'
+import fcntl, glob, os, struct, sys, time
+
+pid, seconds, direction = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+ABS_X, ABS_Y, SLOT, TRACKING = 0x35, 0x36, 0x2F, 0x39
+EV_SYN, EV_KEY, EV_ABS, BTN_TOUCH = 0, 1, 3, 0x14A
+INPUT_PROP_DIRECT = 1
+
+def ioc(nr, size):
+    return (2 << 30) | (size << 16) | (ord("E") << 8) | nr
+
+def touchscreen():
+    """The first input device with direct touch and multitouch positions."""
+    for node in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fd = os.open(node, os.O_RDWR)
+        except OSError:
+            continue
+        props = bytearray(8)
+        absbits = bytearray(8)
+        try:
+            fcntl.ioctl(fd, ioc(0x09, len(props)), props)
+            fcntl.ioctl(fd, ioc(0x20 + EV_ABS, len(absbits)), absbits)
+        except OSError:
+            os.close(fd)
+            continue
+        has = lambda bits, n: bits[n // 8] >> (n % 8) & 1
+        if has(props, INPUT_PROP_DIRECT) and has(absbits, ABS_X) and has(absbits, ABS_Y):
+            return node, fd
+        os.close(fd)
+    sys.exit("no touchscreen found")
+
+node, fd = touchscreen()
+
+def maximum(code):
+    info = bytearray(24)
+    fcntl.ioctl(fd, ioc(0x40 + code, 24), info)
+    return struct.unpack("6i", info)[2]
+
+width, height = maximum(ABS_X), maximum(ABS_Y)
+
+def event(kind, code, value):
+    # The kernel stamps injected events itself: the time is left zero.
+    os.write(fd, struct.pack("llHHi", 0, 0, kind, code, value))
+
+tracking = 7000
+
+def swipe(start, end, millis=180, step=8):
+    global tracking
+    tracking += 1
+    steps = max(2, millis // step)
+    event(EV_ABS, SLOT, 0)
+    event(EV_ABS, TRACKING, tracking)
+    event(EV_KEY, BTN_TOUCH, 1)
+    for i in range(steps + 1):
+        x = start[0] + (end[0] - start[0]) * i / steps
+        y = start[1] + (end[1] - start[1]) * i / steps
+        event(EV_ABS, ABS_X, int(x))
+        event(EV_ABS, ABS_Y, int(y))
+        event(EV_SYN, 0, 0)
+        time.sleep(step / 1000)
+    event(EV_ABS, TRACKING, -1)
+    event(EV_KEY, BTN_TOUCH, 0)
+    event(EV_SYN, 0, 0)
+
+if direction == "up":
+    a, b = (width / 2, height * 0.8), (width / 2, height * 0.25)
+else:
+    a, b = (width * 0.85, height / 2), (width * 0.15, height / 2)
+
+trace = "/sys/kernel/tracing"
+retired = f"{trace}/events/drm_msm_gpu/msm_gpu_submit_retired/enable"
+gpu_trace = os.path.exists(retired)
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+def cpu_ticks():
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+if gpu_trace:
+    write(f"{trace}/trace", "")
+    write(retired, "1")
+ticks, start = cpu_ticks(), time.monotonic()
+try:
+    while time.monotonic() - start < seconds:
+        swipe(a, b)
+        time.sleep(0.35)
+        swipe(b, a)
+        time.sleep(0.35)
+finally:
+    wall = time.monotonic() - start
+    ticks = cpu_ticks() - ticks
+    if gpu_trace:
+        write(retired, "0")
+
+hz = os.sysconf("SC_CLK_TCK")
+cpu_ms = ticks * 1000 / hz
+print(f"touchscreen {node}, {wall:.1f} s of swipes")
+if not gpu_trace:
+    print("GPU: no msm_gpu_submit_retired trace on this phone")
+    print(f"CPU: {cpu_ms / wall / 10:.0f}% of one core")
+    sys.exit(0)
+frames = []
+with open(f"{trace}/trace") as f:
+    for line in f:
+        if "msm_gpu_submit_retired" not in line:
+            continue
+        fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+        if int(fields.get("pid", -1)) != pid:
+            continue
+        ms = int(fields["elapsed"]) / 1e6
+        if ms >= 0.1:
+            frames.append(ms)
+frames.sort()
+count = len(frames)
+print(f"frames: {count} ({count / wall:.0f} a second)")
+print(f"CPU: {cpu_ms / max(count, 1):.1f} ms a frame, {cpu_ms / wall / 10:.0f}% of one core")
+if frames:
+    print(
+        f"GPU: {frames[count // 2]:.2f} ms a frame median, "
+        f"p90 {frames[int(count * 0.9)]:.2f}, max {frames[-1]:.2f}"
+    )
+PY
+REMOTE
