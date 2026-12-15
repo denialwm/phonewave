@@ -1,0 +1,70 @@
+# neard, the NFC daemon, for the phones that have an NFC controller.
+# Build: image/pack neard
+#
+# Built with meson from a commit of upstream's master: the 0.20 tag predates
+# the meson build and two years of fixes, and no repository has neard for
+# aarch64. With nfctool, for reading a tag or the kernel's NFC netlink by
+# hand. No secure element support (seeld) yet.
+#
+# The daemon turns an adapter on and keeps its tags, but polls only when a
+# client asks for it through org.neard.Adapter.StartPollLoop: the field is
+# off until then. A device turns neard.service on from its boot image's tail.
+pkgname=neard
+pkgdesc="Near Field Communication daemon"
+_commit=2493ac74dda7e2eba007c9a97c1a6110838d747a
+# The release, then the date of the commit.
+pkgver=0.20.r20261209
+pkgrel=1
+arch=(aarch64)
+url="https://github.com/linux-nfc/neard"
+license=(GPL-2.0-only)
+options=(!strip !debug !lto)
+depends=(glibc glib2 dbus libnl)
+backup=(etc/neard/main.conf)
+source=("neard-$_commit.tar.gz::https://github.com/linux-nfc/neard/archive/$_commit.tar.gz")
+sha256sums=('c7684d53e361c5b2a5676a67af826590763dedd41f8d47ccc35353c9611933cb')
+. "$startdir/../../cross.sh"
+
+prepare() {
+  cat > cross.ini <<EOT
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+ar = 'aarch64-linux-gnu-ar'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+
+[built-in options]
+c_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
+c_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOT
+}
+
+build() {
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS LDFLAGS
+  rm -rf build
+  meson setup build neard-$_commit --cross-file cross.ini \
+    --prefix=/usr --sysconfdir=/etc --libexecdir=lib --buildtype=release \
+    -Dsystemd=enabled -Dtools=true -Dese=false
+  meson compile -C build -j "$(($(nproc) - 2))"
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  # The daemon's D-Bus policy belongs in /usr/share, as Arch puts every
+  # package's; /etc/dbus-1 is for the administrator's.
+  install -Dm644 "$pkgdir"/etc/dbus-1/system.d/org.neard.conf \
+    "$pkgdir"/usr/share/dbus-1/system.d/org.neard.conf
+  rm -r "$pkgdir"/etc/dbus-1
+  aarch64-linux-gnu-strip "$pkgdir"/usr/lib/nfc/neard "$pkgdir"/usr/bin/{nfctool,nciattach}
+  install -Dm644 neard-$_commit/COPYING "$pkgdir"/usr/share/licenses/neard/COPYING
+}

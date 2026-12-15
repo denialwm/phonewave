@@ -33,6 +33,8 @@ denial-app-sensors
 slot-success
 ufs-boot-lpm
 phonewave-gatekeeper
+# NFC; a phone with an NFC controller turns neard.service on from its tail.
+neard
 # fprintd's library with the uff driver, in place of Arch's, and the phone
 # sensors' programs; a phone's tail names its sensor.
 libfprint-phonewave
