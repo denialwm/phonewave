@@ -19,10 +19,11 @@ pkgbase=mesa-denial
 pkgname=(mesa-denial vulkan-freedreno-denial vulkan-panfrost-denial vulkan-mesa-implicit-layers-denial)
 _commit=98a55f454dff645be1c88284634126a2c17fd416
 _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
+          turnip-linear-storage-images-and-wave64-compute-on-the-Adreno-722.patch
           panfrost-add-the-Mali-G78.patch
           panvk-add-Valhall-v9-JM-support.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-pkgrel=3
+pkgrel=5
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)

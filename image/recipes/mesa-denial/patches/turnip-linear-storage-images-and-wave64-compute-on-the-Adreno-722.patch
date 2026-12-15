@@ -1,0 +1,85 @@
+From: Doctor Logix <doctor.logix@gmail.com>
+Subject: turnip: linear storage images and wave64 compute on the Adreno 722
+
+Two A722 faults together drew GPUI's compute backdrop blur as hard-edged
+rectangles over icons.
+
+Compute stores to a tiled storage image use a different bank swizzle on
+the A722 than the texture unit, the blitter and the render backend read
+it with: at a pitch such as 1024 bytes, rows 16-31 of every 32 land 512
+bytes away, as if the SP took the highest bank bit as 14 while the rest of
+the GPU takes 15. A shader that writes each texel's own coordinates shows
+it exactly. Storage images are now linear on the A722; linear images have
+no bank swizzle. UBWC on storage images was a red herring: turning it off
+made the images linear too.
+
+Compute workgroups that run as one doubled (128 thread) wave and share
+memory across a barrier now and then come out wrong as whole workgroups:
+GPUI's 16x8 Gaussian pass failed in 13 of 24 runs. Compiled as two wave64s
+(IR3_SHADER_DEBUG=thread64) it failed in none. Compute shaders on the A722
+no longer double their threadsize unless the API asks for it; fragment
+shaders still do.
+
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -110,6 +110,17 @@
+ 
+       /* Whether the CP has the BV pipe used for concurrent binning (a7xx+). */
+       bool has_bv;
++
++      /* Compute stores to a tiled storage image land with a different bank
++       * swizzle than every other unit reads it with (a722).
++       */
++      bool linear_storage_images;
++
++      /* Compute workgroups that run as one doubled (128 thread) wave and
++       * share memory across a barrier come out wrong now and then (a722).
++       */
++      bool broken_cs_double_threadsize;
++
+       bool has_z24uint_s8uint;
+ 
+       /* on a650, vertex shader <-> tess control io uses LDL/STL */
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1122,7 +1122,8 @@
+         GPUId(chip_id=0xffff43020100, name="Adreno (TM) 722"),
+     ], A6xxGPUInfo(
+         CHIP.A7XX,
+-        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
++        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False, linear_storage_images = True,
++                                       broken_cs_double_threadsize = True)],
+         num_ccu = 2,
+         tile_align_w = 64,
+         tile_align_h = 16,
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -577,6 +577,16 @@
+                                                TILE6_LINEAR, false) != WZYX)
+       force_linear_tile = true;
+ 
++   /* On the A722 compute stores to a tiled storage image use a different
++    * bank swizzle than the texture unit, the blitter and the render backend:
++    * at a pitch such as 1024 bytes, rows 16-31 of every 32 land 512 bytes
++    * away. Linear images have no bank swizzle.
++    */
++   if (device->physical_device->info->props.linear_storage_images &&
++       (pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
++       !vk_format_is_depth_or_stencil(image->vk.format))
++      force_linear_tile = true;
++
+    /* Some kind of HW limitation. */
+    if (pCreateInfo->usage &
+           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR &&
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -204,6 +204,9 @@
+       return true;
+    if (ir3_shader_debug & IR3_DBG_THREAD64)
+       return false;
++   if (mesa_shader_stage_is_compute(v->type) &&
++       compiler->info->props.broken_cs_double_threadsize)
++      return false;
+ 
+    /* We can't support more than compiler->max_branchstack diverging threads
+     * in a wave. Thus, doubling the threadsize is only possible if we don't

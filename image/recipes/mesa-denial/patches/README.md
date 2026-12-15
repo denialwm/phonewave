@@ -10,6 +10,18 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   preemption ran without its CCU setup for GMEM: CCU write faults at IOVA 0x0
   to 0x1240 and corrupted tiles in GPUI apps. Main at 98a55f45 still
   glitches on the Edge 70 without it (2026-11-04).
+- `turnip-linear-storage-images-and-wave64-compute-on-the-Adreno-722.patch`:
+  two A722 faults that drew GPUI's compute backdrop blur as hard-edged
+  rectangles. Compute stores to a tiled storage image use another bank
+  swizzle than the texture unit, blitter and render backend read with
+  (rows 16-31 of every 32 land 512 bytes away at a 1024-byte pitch), so
+  storage images are linear on the A722. And compute workgroups that run
+  as one 128-thread wave and share memory across a barrier now and then
+  come out wrong whole, so compute shaders stay wave64 there unless the API
+  asks; fragment shaders still double. Test without a build:
+  `FD_DEV_FEATURES=supports_uav_ubwc=0` hides the first (UBWC off makes
+  storage images linear) and `IR3_SHADER_DEBUG=thread64` the second
+  (2026-12-15).
 - `panfrost-add-the-Mali-G78.patch`: the Pixel 6's GPU (product ID 0x9202)
   is not in panfrost's model table at 98a55f45, which has its smaller
   sibling, the G68. One entry with the G68's values.
