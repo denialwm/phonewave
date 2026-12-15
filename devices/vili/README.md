@@ -77,8 +77,12 @@ and radio data.
   `vili-speakers.service` loads the stock Halo DSP protection firmware with
   factory speaker calibration from `persist` and gates `/run/vili-speakers/ready`
   for `alsa-ucm-phonewave` (`sm8250/Xiaomi 11T Pro`, stereo `Speaker` and
-  `Earpiece` profiles plus `Voice Call` over QDSP6 APR `q6voice` `VoiceMMode1`
-  with mono `AMIC1` uplink and `callaudio.service` restarted once ready).
+  `Earpiece` profiles plus `Voice Call` over the QDSP6 voice services: the
+  `VoiceMMode1` front end, PCM 3, which callaudio holds prepared for the call
+  (`CallPCM`), routed to `TERTIARY_TDM_RX_0` and from `TX_CODEC_DMA_TX_3`
+  (`AMIC1`), with `VoiceMMode1 Playback Volume` and `Capture Switch`; needs
+  linux-perpetua's `q6voice` with those controls, and `callaudio.service` is
+  restarted once the speakers are ready).
 - Modem: Qualcomm X60 (`mpss`, `rmtfs_mem` 4 MiB aligned in `0x0..0xdfffffff`)
   and IPA v4.9 (`boot/tail/dmail/device.toml`: embedded iface 1, `rx = 2`,
   `tx = 20`, plus `[ims]` stock properties for VoLTE) managed by `dmail`.
