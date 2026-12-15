@@ -27,6 +27,9 @@ enum a2_stat {
 	A2_STAT_TIMER,
 	A2_STAT_WAKE_LEASE,
 	A2_STAT_MOVE,		/* frame jobs moved to a faster cluster */
+	A2_STAT_SKIPPED,	/* frames whose root next woke a beat or more late */
+	A2_STAT_ADOPT,		/* roots that took a shorter period */
+	A2_STAT_REPROBE,	/* checks for a shorter period by a locked root */
 	A2_NR_STATS,
 };
 

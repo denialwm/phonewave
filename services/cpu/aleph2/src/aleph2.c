@@ -49,6 +49,7 @@ static long crossover = -1;	/* -x: from this speed on, the fastest cluster first
 struct a2_dbg {
 	__u64 hot_ns, run_ns, big_ns, period;
 	__u32 acap, need, max_req, frames, root, med;
+	__u32 skipped;
 	__u8 live;
 };
 
@@ -73,7 +74,7 @@ static void dump_dbg(struct aleph2 *skel)
 		for (int j = i; j > 0 && v[order[j]].hot_ns > v[order[j - 1]].hot_ns; j--) {
 			int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
 		}
-	printf("--- hot (request > 450) ms, run ms, max request, frame: period ms, frames, need, ceiling\n");
+	printf("--- hot (request > 450) ms, run ms, max request, frame: period ms, frames, skipped beats, need, ceiling\n");
 	for (int i = 0; i < n && i < 25; i++) {
 		struct a2_dbg *d = &v[order[i]];
 		char comm[32] = "?", path[64];
@@ -87,9 +88,9 @@ static void dump_dbg(struct aleph2 *skel)
 		}
 		if (!d->run_ns && !d->frames)
 			continue;
-		printf("%7u %-16s hot %6.0f run %6.0f big %6.0f max %4u live %u root %7u | per %5.2f fr %5u need %4u cap %4u med %4u\n",
+		printf("%7u %-16s hot %6.0f run %6.0f big %6.0f max %4u live %u root %7u | per %5.2f fr %5u skip %4u need %4u cap %4u med %4u\n",
 		       keys[order[i]], comm, d->hot_ns / 1e6, d->run_ns / 1e6, d->big_ns / 1e6, d->max_req, d->live, d->root,
-		       d->period / 1e6, d->frames, d->need, d->acap, d->med);
+		       d->period / 1e6, d->frames, d->skipped, d->need, d->acap, d->med);
 	}
 	fflush(stdout);
 	for (int i = 0; i < n; i++)
@@ -223,6 +224,7 @@ static const char help_fmt[] =
 "  -F            No frames: only the utilization and run rules set the clock\n"
 "  -C            No clock control: every CPU stays at full scale\n"
 "  -Q            Disable the adaptive idle wake-latency request\n"
+"  -u            Place tasks without their utilization clamps (sched_setattr uclamp)\n"
 "  -B            Waiting tasks do not send the clock to full speed (default)\n"
 "  -R            The run rule leaves frame members alone (default)\n"
 "  -T            Plan frames for the last 8 paths, not the worst of 256 (default)\n"
@@ -643,6 +645,9 @@ static const char *stat_names[A2_NR_STATS] = {
 	[A2_STAT_TIMER] = "timer_wakes",
 	[A2_STAT_WAKE_LEASE] = "wake_votes",
 	[A2_STAT_MOVE] = "moves",
+	[A2_STAT_SKIPPED] = "skipped",
+	[A2_STAT_ADOPT] = "adopt",
+	[A2_STAT_REPROBE] = "reprobe",
 };
 
 static u64 mono_ns(void)
@@ -736,7 +741,7 @@ int main(int argc, char **argv)
 {
 	struct aleph2 *skel;
 	struct bpf_link *link;
-	bool timer_probe = true, with_qos = true, print = false, no_frames = false, no_clock = false;
+	bool timer_probe = true, with_qos = true, print = false, no_frames = false, no_clock = false, no_uclamp = false;
 	/*
 	 * The defaults are the clocks tuned against stock Android in Endfield
 	 * (2026-12-02): main cluster about 1.58 GHz, mostly low, prime cores
@@ -755,7 +760,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, sig_handler);
 	signal(SIGTERM, sig_handler);
 
-	while ((opt = getopt(argc, argv, "s:D:K:FCMPQBRTAUOL3fe:c:x:m:k:a:pvh")) != -1) {
+	while ((opt = getopt(argc, argv, "s:D:K:FCMPQBRTAUOL3fue:c:x:m:k:a:pvh")) != -1) {
 		switch (opt) {
 		case 's':
 			stats_secs = atoi(optarg);
@@ -781,6 +786,9 @@ int main(int argc, char **argv)
 			break;
 		case 'Q':
 			with_qos = false;
+			break;
+		case 'u':
+			no_uclamp = true;
 			break;
 		case 'M':
 			no_move = true;
@@ -878,6 +886,7 @@ restart:
 	}
 	skel->rodata->no_frames = no_frames;
 	skel->rodata->no_clock = no_clock;
+	skel->rodata->no_uclamp = no_uclamp;
 	skel->rodata->no_move = no_move;
 	skel->rodata->no_prearm = no_prearm;
 	skel->rodata->no_backlog = no_backlog;

@@ -18,6 +18,7 @@ aleph2 -s 5               # attach and print approximate event counts
 aleph2 -F                 # disable frame pacing
 aleph2 -C                 # leave the kernel's full-scale clock targets in place
 aleph2 -Q                 # disable the adaptive idle-exit latency request
+aleph2 -u                 # place tasks without their utilization clamps (sched_setattr uclamp)
 aleph2 -P                 # the waker does not set the woken task's clock
 aleph2 -m 8 -k 32         # plan margin and largest tail reserve, in 1/256 (the defaults)
 aleph2 -3                 # turn 3's rules, before the tuning against stock Android
@@ -29,11 +30,13 @@ aleph2 -a 1.7             # power curve exponent, instead of the energy model's
 
 A root learns its period from external wakes between 2 and 50 ms apart. A recent wake of a thread in its process allows acquisition after two consistent intervals. A solitary thread needs ten. An established period can survive missed beats. A monotonic timer wake with at most 1 ms slack supplies the intended start time when the optional `hrtimer_wakeup` probe is available.
 
-A root whose frames take longer than its real period skips beats and looks like a root with twice the period, and a plan made for that period keeps it there. So the first six frames after acquisition run flat out: if the period was a skipped one, the root now wakes on the real grid and the samples say so.
+A root whose frames take longer than its real period skips beats and looks like a root with twice the period, and a plan made for that period keeps it there. So the first six frames after acquisition run flat out: if the period was a skipped one, the root now wakes on the real grid. A regular root that wakes at 1/2, 1/3 or 1/4 of its period (once while it runs flat out, otherwise twice in a row) takes that period: the samples of the real grid used to count as bad ones and threw the root back to irregular, where the slow clock skipped beats again. A root locked on a period also runs two frames flat out every 128 frames, twice as long after every check that found nothing, up to 4096, so a root that locked onto a skipped period later gets out too.
+
+A root that goes idle, as an app does between two scrolls, keeps its period and its path history for up to 30 s: a wake more than four beats after the last one is a pause, not skipped beats, however short. The first wake after it is planned as a frame at once, and the next wake confirms the period or ends it.
 
 Each running member accumulates elapsed CPU time multiplied by the current frequency and capacity scales (service). A wake within the process carries the frame identity and the service along that path. At a join the receiver keeps the longer path. A member going to sleep reports path length and finish time to the root.
 
-Every member has its own deadline. The root's is the next beat less a margin (48/256 of the period). A thread woken into the frame gets its waker's deadline less one and a half times the waker's tail: the service the waker did, in past frames, after it was last woken by a thread it had started.
+Every member has its own deadline. The root's is the next beat less the margin (`-m`). A thread woken into the frame gets its waker's deadline less one and a half times the waker's tail: the service the waker did, in past frames, after it was last woken by a thread it had started.
 
 ## The clock inside a frame: PACE
 
@@ -65,6 +68,10 @@ frames' longest paths, smoothed over about two seconds, and names the `-K`
 threads with the most (two by default): a thread joins at 5 % and leaves
 below 1 %. Those start on the fastest cluster, where the rest of the frame
 waits for them; every other frame job starts on the main cluster.
+
+## Utilization clamps
+
+Tasks get utilization clamps with `sched_setattr()`. Denial puts a floor on the focused application's main and frame threads (above the little cores' capacity while the user touches the screen) and caps applications that lost focus to the little cores; Android's performance hints arrive the same way. The kernel applies them to the clock itself: sched_ext is uclamp-enabled, and schedutil clamps aleph2's target with the runqueue's floor and cap. aleph2 uses them where the kernel cannot, to place tasks: the cap always, the floor only while no frame plan is live for the thread (a live plan knows the deadline, and the floor covers the moments it does not, such as a touch's first frames).
 
 ## Interactive wakeups
 

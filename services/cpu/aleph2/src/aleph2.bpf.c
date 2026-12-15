@@ -68,9 +68,12 @@ const volatile u64 period_min_ns = 2000000;
 const volatile u64 period_max_ns = 50000000;
 const volatile bool no_frames;
 const volatile bool no_clock;			/* leave the clock at full scale */
+const volatile bool no_uclamp;			/* ignore sched_setattr utilization clamps */
 
 /* util half-life: 2^23 ns = 8.4 ms */
 #define UTIL_HL_SHIFT	23
+/* how long a root keeps its period through an idle gap */
+#define A2_DORMANT_NS	30000000000ULL
 
 u64 stats[A2_NR_STATS];
 u64 last_latency_vote;	/* CLOCK_MONOTONIC, shared with the loader */
@@ -147,6 +150,12 @@ struct task_ctx {
 	u8 f_live;
 	u8 regular;
 	u8 wake_done;
+	u16 reprobe_in;		/* frames until it checks for a shorter period */
+	u16 reprobe_every;
+	u8 short_n;		/* wakes in a row at a fraction of its period */
+	u8 dormant;		/* took its period back after an idle gap, unconfirmed */
+	u16 umin;		/* utilization clamps it was given (sched_setattr) */
+	u16 umax;
 };
 
 struct {
@@ -168,6 +177,7 @@ struct a2_dbg {
 	u32 frames;
 	u32 root;
 	u32 med;
+	u32 skipped;	/* frames followed by a skipped beat */
 	u8 live;
 };
 const volatile bool dbg;
@@ -246,6 +256,47 @@ static __noinline s32 cluster_of(s32 cpu)
 static __always_inline struct task_ctx *task_ctx_of(struct task_struct *p)
 {
 	return bpf_task_storage_get(&task_ctxs, p, 0, 0);
+}
+
+/*
+ * The utilization clamps the task was given with sched_setattr(). Denial
+ * floors the focused application's frame threads (above the little cores
+ * while the user touches the screen) and caps applications that lost focus;
+ * Android's performance hints arrive the same way. The kernel already
+ * applies them to the clock: sched_ext is uclamp-enabled and schedutil
+ * clamps our cpuperf target with the runqueue's clamps. What it cannot do
+ * is place the task, so they count here only for placement. Kernels without
+ * uclamp: none.
+ */
+static __always_inline void uclamp_read(struct task_struct *p, struct task_ctx *t)
+{
+	struct uclamp_se *lo, *hi;
+
+	if (no_uclamp || !bpf_core_field_exists(p->uclamp_req)) {
+		t->umin = 0;
+		t->umax = A2_ONE;
+		return;
+	}
+	lo = &p->uclamp_req[UCLAMP_MIN];
+	hi = &p->uclamp_req[UCLAMP_MAX];
+
+	t->umin = BPF_CORE_READ_BITFIELD(lo, value);
+	t->umax = BPF_CORE_READ_BITFIELD(hi, value);
+}
+
+/*
+ * The clamps applied to the speed a task is placed by: the floor only while
+ * no frame plan is live (a live plan knows the deadline; the floor is for
+ * the moments it does not, such as the first frames of a touch), the cap
+ * always.
+ */
+static __always_inline u32 uclamp_apply(struct task_ctx *t, u32 s)
+{
+	if (!t->f_live && t->umin > s)
+		s = t->umin;
+	if (t->umax && s > t->umax)
+		s = t->umax;
+	return s;
 }
 
 /* x * 2^(-dt / half-life) */
@@ -612,16 +663,23 @@ static __noinline void crit_credit(s32 end, s32 tgid, u64 f_start)
 	}
 }
 
-/* The root's frame is over: its path is the longest any member reported. */
-static __always_inline void root_close_frame(struct task_struct *p, struct task_ctx *t)
+/*
+ * The root's frame is over: its path is the longest any member reported.
+ * @beats: how many of its periods passed before it woke again, 0 when it
+ * was not an integer number.
+ */
+static __always_inline void root_close_frame(struct task_struct *p, struct task_ctx *t, u32 beats)
 {
 	u64 path = READ_ONCE(t->root_path) - t->root_start;
 	u64 finish = READ_ONCE(t->root_finish);
+	u64 budget = t->period - (t->period * margin_256 >> 8);
 
 	if (time_after(t->last_sleep, finish))
 		finish = t->last_sleep;
-	if (finish - t->root_start > t->period - (t->period * margin_256 >> 8))
+	if (finish - t->root_start > budget)
 		stat_inc(A2_STAT_FRAMES_LATE);
+	if (beats >= 2)
+		stat_inc(A2_STAT_SKIPPED);
 	/*
 	 * The ceiling tracks the 98th percentile of the speed this root's frames
 	 * needed: the critical path's work (at full capacity) over the time the
@@ -630,7 +688,6 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 	 * a frame held up by the GPU raises nothing. acap_q is in sixteenths.
 	 */
 	{
-		u64 budget = t->period - (t->period * margin_256 >> 8);
 		/*
 		 * The longer of the path's work and its wall time: a path that
 		 * waits on the GPU in the middle has less time for its CPU part.
@@ -648,6 +705,8 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 				d->acap = t->acap;
 				d->need = need > 0xffffffff ? 0xffffffff : need;
 				d->frames++;
+				if (beats >= 2)
+					d->skipped++;
 			}
 		}
 	}
@@ -667,39 +726,97 @@ static __always_inline void root_close_frame(struct task_struct *p, struct task_
 }
 
 /*
+ * A regular root woke at @since, about 1/k of its period. A root whose frames
+ * take longer than its real period skips beats and looks like one with k
+ * times the period; once its frames are fast enough it wakes on the real
+ * grid. Take that period: with the longer one every frame would be planned
+ * slow enough to skip again. Returns k, or 0.
+ */
+static __always_inline u32 period_fraction(struct task_ctx *t, u64 since, bool fanout)
+{
+	u64 k, d;
+	s64 e;
+
+	if (!t->regular || !t->period || since < period_min_ns ||
+	    since > t->period - (t->period >> 2))
+		return 0;
+	k = (t->period + since / 2) / since;
+	if (k < 2 || k > 4)
+		return 0;
+	e = (s64)(since * k) - (s64)t->period;
+	d = e < 0 ? -e : e;
+	return d <= t->period / (fanout ? 5 : 10) ? k : 0;
+}
+
+/*
  * The root of a frame wakes for the next one: remember what the last frame
  * came to, then learn the period.
  */
 static __always_inline void root_new_frame(struct task_struct *p, struct task_ctx *t, u64 now)
 {
 	u64 since = now - t->root_start;
+	bool fanout = t->last_fanout >= t->root_start;
 
-	if (t->root_start && since < 4 * period_max_ns) {
+	if (t->root_start && t->regular && t->period && !t->dormant &&
+	    since > 4 * t->period + t->period / 2 && since < A2_DORMANT_NS) {
+		/*
+		 * Back after an idle gap, as an app is between two scrolls, or
+		 * after one very long frame: more than four beats is no skipped
+		 * beat but a pause, however short. The first frame is planned
+		 * with the period it had, and the next wake confirms it or ends
+		 * it.
+		 */
+		if (t->f_live && t->f_root == p->pid)
+			root_close_frame(p, t, 0);
+		t->dormant = 1;
+		t->bad_periods = 0;
+		t->short_n = 0;
+	} else if (t->root_start && since < 4 * period_max_ns) {
 		u64 sample = since;
-		bool fanout = t->last_fanout >= t->root_start;
-
-		if (t->regular && t->period && t->f_live && t->f_root == p->pid)
-			root_close_frame(p, t);
+		u32 beats = 1, k;
 
 		/* Acquire from consecutive intervals. Only a locked clock can
 		 * interpret a near-integer multiple as a skipped beat. */
 		if (t->regular && t->period && sample > t->period + t->period / 2) {
-			u64 beats = (sample + t->period / 2) / t->period;
-
+			beats = (sample + t->period / 2) / t->period;
 			if (beats <= 4)
 				sample /= beats;
+			else
+				beats = 0;
 		}
+		if (t->regular && t->period && t->f_live && t->f_root == p->pid)
+			root_close_frame(p, t, beats);
+
+		k = period_fraction(t, since, fanout);
+		if (k) {
+			/* one such wake may be an outside one; two in a row, or
+			 * one while it runs flat out to find out, are not */
+			if (t->probe || ++t->short_n >= 2) {
+				t->period = since;
+				t->short_n = 0;
+				t->bad_periods = 0;
+				t->dormant = 0;
+				t->reprobe_in = 0;
+				t->reprobe_every = 128;
+				stat_inc(A2_STAT_ADOPT);
+			}
+			goto frame;
+		}
+		t->short_n = 0;
+
 		s64 error = (s64)sample - (s64)t->period;
 		u64 distance = error < 0 ? -error : error;
 
 		if (t->period && distance <= t->period / (fanout ? 5 : 10)) {
 			t->period += error / 8;
 			t->bad_periods = 0;
+			t->dormant = 0;
 			if (t->nr_samples < 1000)
 				t->nr_samples++;
-		} else if (!t->regular || ++t->bad_periods >= (fanout ? 3 : 1)) {
+		} else if (!t->regular || ++t->bad_periods >= (fanout && !t->dormant ? 3 : 1)) {
 			t->regular = 0;
 			t->bad_periods = 0;
+			t->dormant = 0;
 			t->period = since;
 			t->nr_samples = 0;
 		}
@@ -707,6 +824,8 @@ static __always_inline void root_new_frame(struct task_struct *p, struct task_ct
 		t->nr_samples = 0;
 		t->period = 0;
 		t->regular = 0;
+		t->dormant = 0;
+		t->short_n = 0;
 		pace_reset(t);
 	}
 	if (!t->regular && t->period >= period_min_ns && t->period <= period_max_ns) {
@@ -721,9 +840,25 @@ static __always_inline void root_new_frame(struct task_struct *p, struct task_ct
 			 * the real grid, and the samples say so.
 			 */
 			t->probe = 6;
+			t->reprobe_in = 0;
+			t->reprobe_every = 128;
 			if (t->f_root != p->pid)
 				pace_reset(t);
 		}
+	}
+frame:
+	/*
+	 * A root locked on a period runs two frames flat out now and then, to
+	 * see whether it was skipping beats after all: every 128 frames, twice
+	 * as long after every check that found nothing, up to 4096.
+	 */
+	if (t->regular && !t->probe && !t->dormant && t->period >= 2 * period_min_ns &&
+	    ++t->reprobe_in >= t->reprobe_every) {
+		t->reprobe_in = 0;
+		if (t->reprobe_every < 4096)
+			t->reprobe_every <<= 1;
+		t->probe = 2;
+		stat_inc(A2_STAT_REPROBE);
 	}
 	t->f_work = 0;
 	t->tail_mark = 0;
@@ -803,6 +938,7 @@ static __always_inline void task_wake(struct task_struct *p, struct task_ctx *t,
 	bool from_timer = false;
 
 	t->sleep_gap = gap;
+	uclamp_read(p, t);
 
 	t->wake_ts = now;
 	t->delivery_late = 0;
@@ -1018,7 +1154,7 @@ static __always_inline u32 placement_speed(struct task_ctx *t, u64 now)
 	}
 	if (learned_place && t->f_live && t->nmed > speed)
 		speed = t->nmed < frame_ceiling(t) ? t->nmed : frame_ceiling(t);
-	return speed;
+	return uclamp_apply(t, speed);
 }
 
 /* Is a CPU of a cluster faster than @cap idle, one @p may use? */
@@ -1247,6 +1383,7 @@ void BPF_STRUCT_OPS(aleph2_running, struct task_struct *p)
 		return;
 	now = bpf_ktime_get_ns();
 	util_update(t, now, 0);
+	uclamp_read(p, t);
 	t->run_start = now;
 	if (t->wake_ts && t->short_wakes >= 3) {
 		if (t->delivery_late + now - t->wake_ts > A2_WAKE_BUDGET_US * 1000ULL)
@@ -1393,6 +1530,7 @@ s32 BPF_STRUCT_OPS(aleph2_init_task, struct task_struct *p, struct scx_init_task
 	/* nothing is known about a new task: start it in the middle, not at the bottom */
 	t->util_est = new_task_util;
 	t->u_ts = bpf_ktime_get_ns();
+	t->umax = A2_ONE;
 	return 0;
 }
 
