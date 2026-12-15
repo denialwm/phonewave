@@ -19,6 +19,13 @@ Volume and mute are the controls the verb names as `PlaybackVolume` and
 `CaptureSwitch`. The audio server never sees call speech, so it cannot apply
 them itself.
 
+The verb may name a `CallPCM`: a PCM that moves no data, whose call runs
+while it is prepared in both directions, as the Qualcomm QDSP6 voice front
+ends' (`VoiceMMode1`). callaudio opens it for playback and capture, prepares
+both and never starts them, from the switch to the voice profile until it
+switches back. Its devices then name the card's ordinary PCMs, so a ringtone
+or a sound still plays during the call.
+
 A device may name a `HoldCapturePCM`: a capture PCM that moves no data to
 the host but has to run while the call is on that device. callaudio starts
 it, never reads it, and closes it when the call leaves the device. Only the

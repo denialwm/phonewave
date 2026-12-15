@@ -31,6 +31,8 @@ unsafe extern "C" {
     ) -> c_int;
     fn callaudio_pcm_hold(name: *const c_char, handle: *mut *mut c_void) -> c_int;
     fn callaudio_pcm_release(handle: *mut c_void);
+    fn callaudio_call_hold(name: *const c_char, handle: *mut *mut c_void) -> c_int;
+    fn callaudio_call_release(handle: *mut c_void);
     fn callaudio_cards_watch() -> c_int;
     fn callaudio_cards_wait(fd: c_int) -> c_int;
     fn callaudio_pw_profile(
@@ -162,6 +164,29 @@ impl Drop for Hold {
 // The PCM handle is only used to close it, from whichever thread drops it.
 unsafe impl Send for Hold {}
 unsafe impl Sync for Hold {}
+
+/// A voice PCM held prepared in both directions, moving no data, until
+/// dropped: the call runs while it is held.
+pub struct CallHold(*mut c_void);
+
+impl CallHold {
+    pub fn new(pcm: &str) -> io::Result<Self> {
+        let pcm = c(pcm)?;
+        let mut handle = std::ptr::null_mut();
+        check(unsafe { callaudio_call_hold(pcm.as_ptr(), &mut handle) })?;
+        Ok(CallHold(handle))
+    }
+}
+
+impl Drop for CallHold {
+    fn drop(&mut self) {
+        unsafe { callaudio_call_release(self.0) }
+    }
+}
+
+// As Hold: the handle is only used to close it.
+unsafe impl Send for CallHold {}
+unsafe impl Sync for CallHold {}
 
 /// Puts the card's PipeWire device on `profile` for now, without making it
 /// the stored choice. Returns the profile it had.

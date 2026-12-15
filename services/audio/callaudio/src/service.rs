@@ -13,6 +13,9 @@ const SPEAKER: &str = "Speaker";
 /// A device's capture PCM that must run, unread, while the call is on it.
 const HOLD: &str = "HoldCapturePCM";
 
+/// The verb's voice PCM, held prepared in both directions for the whole call.
+const CALL_PCM: &str = "CallPCM";
+
 /// The verb's profile: named for it, or for it and a combination of its
 /// devices, "Voice Call (Earpiece, Mic)", when some conflict.
 fn is_voice_profile(name: &str) -> bool {
@@ -28,6 +31,8 @@ pub struct CallAudio {
     speaker: bool,
     /// The loudspeaker's `HoldCapturePCM`, while the call is on it.
     hold: Option<native::Hold>,
+    /// The verb's `CallPCM`, while call audio runs.
+    call: Option<native::CallHold>,
 }
 
 impl CallAudio {
@@ -37,6 +42,7 @@ impl CallAudio {
             previous: None,
             speaker: false,
             hold: None,
+            call: None,
         }
     }
 
@@ -54,6 +60,7 @@ impl CallAudio {
                         self.card.index
                     );
                     self.previous = Some(previous);
+                    self.call = self.hold_call();
                     true
                 }
                 Err(e) => {
@@ -65,6 +72,7 @@ impl CallAudio {
                 // The next call starts on the earpiece.
                 self.speaker = false;
                 self.hold = None;
+                self.call = None;
                 // The next recording starts with the microphone on.
                 if !self.card.mute.is_empty()
                     && let Err(e) = native::set(self.card.index, &self.card.mute, 1)
@@ -84,6 +92,38 @@ impl CallAudio {
             (_, previous) => {
                 self.previous = previous;
                 false
+            }
+        }
+    }
+
+    /// Prepares the verb's `CallPCM`, if it names one. The kernel starts the
+    /// call once it is prepared and routed; the profile's routes may come a
+    /// moment after the switch, so it is tried a few times.
+    fn hold_call(&self) -> Option<native::CallHold> {
+        let pcm = match native::device_value(self.card.index, VERB, "", CALL_PCM) {
+            Ok(pcm) if !pcm.is_empty() => pcm,
+            Ok(_) => return None,
+            Err(e) => {
+                eprintln!("cannot read {VERB}'s {CALL_PCM}: {e}");
+                return None;
+            }
+        };
+        let mut tries = 5;
+        loop {
+            match native::CallHold::new(&pcm) {
+                Ok(call) => {
+                    eprintln!("holding {pcm} for the call");
+                    return Some(call);
+                }
+                Err(e) if tries > 1 => {
+                    tries -= 1;
+                    eprintln!("cannot hold {pcm} yet: {e}");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => {
+                    eprintln!("cannot hold {pcm}: {e}");
+                    return None;
+                }
             }
         }
     }

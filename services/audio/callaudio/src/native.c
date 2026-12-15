@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 /*
  * What callaudio needs from alsa-lib and libpipewire: the controls a UCM verb
- * names, reading and writing one control, holding a PCM a device names, and
- * a PipeWire card's profile.
+ * names, reading and writing one control, holding the PCMs a verb or device
+ * names, and a PipeWire card's profile.
  * Each call opens what it uses and closes it again: calls start and end
  * rarely, and nothing stale survives an audio server restart.
  */
@@ -122,13 +122,14 @@ int callaudio_ucm_device_value(int card, const char *verb, const char *device,
  * speaker amplifiers' feedback into the echo canceller). It never wakes the
  * reader, so it never overruns. *handle is for callaudio_pcm_release.
  */
-int callaudio_pcm_hold(const char *name, void **handle)
+/* Opens PCM `name` in `stream` in its first configuration, which prepares it. */
+static int pcm_prepare(const char *name, snd_pcm_stream_t stream, snd_pcm_t **out)
 {
 	snd_pcm_hw_params_t *hw;
 	snd_pcm_t *pcm;
 	int ret;
 
-	ret = snd_pcm_open(&pcm, name, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+	ret = snd_pcm_open(&pcm, name, stream, SND_PCM_NONBLOCK);
 	if (ret < 0)
 		return ret;
 	snd_pcm_hw_params_alloca(&hw);
@@ -138,7 +139,24 @@ int callaudio_pcm_hold(const char *name, void **handle)
 	    (ret = snd_pcm_hw_params_set_channels_first(pcm, hw, &(unsigned int){ 0 })) < 0 ||
 	    (ret = snd_pcm_hw_params_set_rate_first(pcm, hw, &(unsigned int){ 0 }, NULL)) < 0 ||
 	    (ret = snd_pcm_hw_params(pcm, hw)) < 0 ||
-	    (ret = snd_pcm_start(pcm)) < 0) {
+	    (ret = snd_pcm_prepare(pcm)) < 0) {
+		snd_pcm_close(pcm);
+		return ret;
+	}
+	*out = pcm;
+	return 0;
+}
+
+int callaudio_pcm_hold(const char *name, void **handle)
+{
+	snd_pcm_t *pcm;
+	int ret;
+
+	ret = pcm_prepare(name, SND_PCM_STREAM_CAPTURE, &pcm);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_start(pcm);
+	if (ret < 0) {
 		snd_pcm_close(pcm);
 		return ret;
 	}
@@ -149,6 +167,44 @@ int callaudio_pcm_hold(const char *name, void **handle)
 void callaudio_pcm_release(void *handle)
 {
 	snd_pcm_close(handle);
+}
+
+/*
+ * Opens PCM `name` for playback and capture and leaves both prepared, never
+ * started: a voice PCM that moves no data, whose call runs while both its
+ * directions are prepared (the Qualcomm QDSP6 voice front ends). *handle is
+ * for callaudio_call_release.
+ */
+int callaudio_call_hold(const char *name, void **handle)
+{
+	snd_pcm_t **pcm = calloc(2, sizeof(*pcm));
+	int ret;
+
+	if (!pcm)
+		return -ENOMEM;
+	ret = pcm_prepare(name, SND_PCM_STREAM_PLAYBACK, &pcm[0]);
+	if (ret < 0) {
+		free(pcm);
+		return ret;
+	}
+	ret = pcm_prepare(name, SND_PCM_STREAM_CAPTURE, &pcm[1]);
+	if (ret < 0) {
+		snd_pcm_close(pcm[0]);
+		free(pcm);
+		return ret;
+	}
+	*handle = pcm;
+	return 0;
+}
+
+void callaudio_call_release(void *handle)
+{
+	snd_pcm_t **pcm = handle;
+
+	/* Capture first: the call stops as the first direction goes */
+	snd_pcm_close(pcm[1]);
+	snd_pcm_close(pcm[0]);
+	free(pcm);
 }
 
 /*
