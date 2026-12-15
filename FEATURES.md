@@ -463,7 +463,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | partial | 2026-12-02, 7.3.0+, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`. Ran with the root on `system_b` in super |
+| Boot | works | 2026-12-05, perpetua aa414231401d, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`; with the shared init_boot it reaches the install screen in 11 s |
 | Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
 | Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
 | Wake from screen off | works | 2026-12-03, 7.3.0+, user | Power key |
