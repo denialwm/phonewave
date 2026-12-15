@@ -1,0 +1,15 @@
+# Phonewave's phonewave-pushd (services/push/pushd) for the phones. Build: image/pack phonewave-pushd
+pkgname=phonewave-pushd
+pkgdesc='UnifiedPush v2 session D-Bus distributor for Phonewave'
+license=(MIT)
+_src=$startdir/../../../services/push/pushd
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs dbus ca-certificates)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}

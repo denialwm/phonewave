@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.unifiedpush.Distributor.phonewave
+Exec=/usr/bin/phonewave-pushd
+SystemdService=phonewave-pushd.service

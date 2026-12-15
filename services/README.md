@@ -19,6 +19,7 @@ tests, packaging and README.
 | [`wallpaper/wallpaper-depth`](wallpaper/wallpaper-depth) | Cuts the wallpaper's subject out so the lock screen clock sits behind it | any with Vulkan |
 | [`wallpaper/video-wallpaper`](wallpaper/video-wallpaper) | Plays a video as the home and lock screen wallpaper, decoded in hardware | any with a V4L2 decoder |
 | [`weather/weatherd`](weather/weatherd) | Session D-Bus weather provider (`org.denialwm.Weather1`) backed by Open-Meteo and GeoClue2 | any |
+| [`push/pushd`](push/pushd) | UnifiedPush v2 session D-Bus distributor (`org.unifiedpush.Distributor2`, `org.denialwm.Push1`) backed by Mozilla Autopush and ntfy | any |
 | [`screen/screen-record`](screen/screen-record) | Records the screen; Denial's shade starts and stops it | any with GBM and EGL |
 | [`power/battery-stats`](power/battery-stats) | Books where the battery goes, per screen state, hour and build | any with a battery |
 | [`fingerprint/jiiov`](fingerprint/jiiov) | JIIOV JV0307 optical fingerprint | `roadstr` |

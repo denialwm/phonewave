@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.denialwm.Push
+Exec=/usr/bin/phonewave-pushd
+SystemdService=phonewave-pushd.service

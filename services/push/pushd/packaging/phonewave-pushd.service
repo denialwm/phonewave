@@ -1,0 +1,13 @@
+[Unit]
+Description=UnifiedPush v2 distributor for Phonewave
+After=network-online.target
+
+[Service]
+Type=dbus
+BusName=org.unifiedpush.Distributor.phonewave
+ExecStart=/usr/bin/phonewave-pushd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
