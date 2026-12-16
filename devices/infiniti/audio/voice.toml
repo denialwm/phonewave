@@ -1,0 +1,47 @@
+# The OnePlus 15's voice call profile, qcom/kaanapali/OnePlus-15-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side
+# settings it adds. The kernel's q6apm voice session runs the result.
+
+# In the vault: the stock odm partition's calibration
+acdb = "infiniti/reference/stock-audio/odm/etc/acdbdata/acdb_cal.acdb"
+firmware = "qcom/kaanapali/OnePlus-15-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "PRIMARY_MI2S_RX"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET, the earpiece
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# The earpiece is the top TFA9865 (0x34), which stock switches to its
+# receiver profile; UCM sets the amplifiers. Stock's handset graph has no
+# speaker protection modules. Media format converters set to what the
+# endpoint plays: the call is copied to both slots of the link the
+# amplifiers share, as for media.
+converters = [0x465b, 0x41dd]
+# Primary MI2S: 48 kHz, 32 bit, two slots, as the kernel's backend link runs
+# it for media. LPAIF, primary interface, data line SD1, word select from the
+# DSP.
+endpoint = 0x4023
+format = [48000, 32, 2]
+i2s = [0, 0, 2, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC, as stock pairs with the earpiece
+  [0xAD000000, 0xAD000009],  # DEVICEPP_TX: VOICE_FLUENCE_ENDFIRE, stock's choice in a call
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# TX_CODEC_DMA_TX_3, the WCD9395 microphones: LPAIF_RXTX, TX3. Rate and
+# width as the backend link; channels read from decimator 0 upwards.
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]
+# Two microphones for Endfire, decimators 0 and 1 (AMIC1, AMIC5); the ACDB
+# gives one. Stock records three, but three ADCs on at once garble here.
+channels = 2
