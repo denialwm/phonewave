@@ -19,6 +19,7 @@ its firmware/, with `SHA256SUMS`:
 | --- | --- |
 | `qcom/gen80200_sqe.fw`, `qcom/gen80200_gmu.bin`, `qcom/gen80200_aqe.fw` | GPU microcode, as linux-firmware names it |
 | `qcom/kaanapali/OnePlus/Infiniti/gen80200_zap.mbn` | `vendor` (in super) `firmware/gen80200_zap.mbn`, signed for OnePlus |
+| `qcom/kaanapali/oneplus/infiniti-vendor/vpu40_2v.mbn` | `vendor` (in super) `firmware/vpu40_2v.mbn`, the video codec's, signed for OnePlus: another phone's file of that name does not load here. The name is the one the device tree gives (linux-perpetua #121) |
 | `ath12k/WCN7860/hw2.0/` | `modem` partition `image/peach/`, at the names ath12k asks for |
 | `qca/brhbtfw20.tlv`, `qca/brhbtnv20.bin` | `bluetooth` partition: the Brahma patch and NVM the device tree names. The patch must be the `.tlv`: a patch named in the device tree is sent as TLV, and the `.mbn` beside it is an ELF |
 

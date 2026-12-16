@@ -29,16 +29,17 @@ T=$(mktemp -d)
 trap 'rm -rf $T' EXIT
 mkdir $T/device
 cp -a $HERE/tail/. $T/device/
-# The GPU microcode and the board's zap shader (vendor's, in super, where no
-# early mount reaches), the Wi-Fi firmware and board data (the modem
-# partition's image/peach/, at the names ath12k asks for) and the Bluetooth
-# patch and NVM (the bluetooth partition's brhbtfw20.tlv and brhbtnv20.bin,
-# the names the device tree gives), laid out as the tail's firmware/. The
-# ADSP, CDSP, modem and IPA firmware come from the phone's own modem
-# partition (tail/stock-firmware.conf).
+# The GPU microcode, the board's zap shader and the video codec's firmware
+# (vendor's, in super, where no early mount reaches), the Wi-Fi firmware and
+# board data (the modem partition's image/peach/, at the names ath12k asks
+# for) and the Bluetooth patch and NVM (the bluetooth partition's
+# brhbtfw20.tlv and brhbtnv20.bin, the names the device tree gives), laid
+# out as the tail's firmware/. The ADSP, CDSP, modem and IPA firmware come
+# from the phone's own modem partition (tail/stock-firmware.conf).
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir -p $T/device/firmware
-(cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/OnePlus/Infiniti ath12k qca -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+(cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/OnePlus/Infiniti \
+	qcom/kaanapali/oneplus/infiniti-vendor ath12k qca -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot
