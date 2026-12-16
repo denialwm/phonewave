@@ -28,7 +28,8 @@ clock forward. If the RTC restarted (a flat battery), RTC plus offset lands
 behind the clock, and `restore` leaves the clock for NTP to correct.
 
 The offset lives in `/var/lib/rtc-offset/offset`, in seconds. The RTC is
-`/sys/class/rtc/rtc0`; set `RTC_OFFSET_DEVICE` in a unit drop-in for another.
+`/sys/class/rtc/rtc0`; `rtc-offset --rtc NAME` names another (a unit drop-in
+replaces `ExecStart=` and `ExecStop=`).
 
 ## Install
 

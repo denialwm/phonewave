@@ -23,12 +23,13 @@ device instead, compressed with zstd, typically to a third of its size.
 It does nothing when a zram swap is already on. `zram-swap stop` turns the
 zram swaps off and resets their devices; the VM tuning stays until reboot.
 
-Settings, in a drop-in for `zram-swap.service`:
+Options of `zram-swap start` (a drop-in for `zram-swap.service` replaces
+its `ExecStart=` to set them):
 
-| Variable | Default | Meaning |
+| Option | Default | Meaning |
 |---|---|---|
-| `ZRAM_SWAP_PERCENT` | 50 | Device size as a share of memory, 1 to 200 |
-| `ZRAM_SWAP_ALGORITHM` | zstd | Compression algorithm, if the kernel has it |
+| `--percent N` | 50 | Device size as a share of memory, 1 to 200 |
+| `--algorithm NAME` | zstd | Compression algorithm, if the kernel has it |
 
 The kernel needs `CONFIG_ZRAM` (a module is fine) and, for zstd,
 `CONFIG_ZRAM_BACKEND_ZSTD`.

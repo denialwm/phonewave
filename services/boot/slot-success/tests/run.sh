@@ -47,12 +47,12 @@ FAKE
 chmod +x "$work/bin/sfdisk" "$work/bin/lsblk" "$work/bin/systemctl" "$work/bin/sleep" "$work/qbootctl"
 
 export PATH="$work/bin:$PATH"
-export SLOT_SUCCESS_CONF="$work/slot-success.conf"
-export SLOT_SUCCESS_QBOOTCTL="$work/qbootctl"
-export SLOT_SUCCESS_BOOTCONFIG="$work/bootconfig"
-export SLOT_SUCCESS_CMDLINE="$work/cmdline"
-export SLOT_SUCCESS_UPTIME="$work/uptime"
-export SLOT_SUCCESS_PARTLABELS="$work/by-partlabel"
+# The root slot-success reads, pointing at the files above.
+mkdir -p "$work/root/etc" "$work/root/usr/lib/slot-success" "$work/root/proc" "$work/root/dev/disk"
+ln -s "$work/slot-success.conf" "$work/root/etc/slot-success.conf"
+ln -s "$work/qbootctl" "$work/root/usr/lib/slot-success/qbootctl"
+for file in bootconfig cmdline uptime; do ln -s "$work/$file" "$work/root/proc/$file"; done
+ln -s "$work/by-partlabel" "$work/root/dev/disk/by-partlabel"
 export FAKE_STATE=running FAKE_ACTIVE="denial.service sshd.service"
 
 printf 'units=denial.service sshd.service\nsettle=60\n' >"$work/slot-success.conf"
@@ -73,7 +73,7 @@ check() {
 # run CMD: sets $out to its output and $status to its exit code.
 run() {
     rm -f "$work/qbootctl-args" "$work/slept"
-    if out=$("$root/slot-success" "$1" 2>&1); then status=0; else status=$?; fi
+    if out=$("$root/slot-success" --root "$work/root" "$1" 2>&1); then status=0; else status=$?; fi
 }
 called() {
     if [ -f "$work/qbootctl-args" ]; then cat "$work/qbootctl-args"; else echo none; fi

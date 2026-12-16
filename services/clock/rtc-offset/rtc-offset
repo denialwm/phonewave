@@ -2,11 +2,31 @@
 # Keep the system clock across reboots on a device whose real-time clock keeps
 # counting but cannot be set from Linux. The clock is the RTC count plus an
 # offset saved while the system clock was synchronized.
+#
+# rtc-offset [--root DIR] [--rtc NAME] restore|save
+#
+# --rtc names the RTC (rtc0 when not given); --root reads /sys and /run
+# under DIR, for the tests.
 set -eu
 
-device=${RTC_OFFSET_DEVICE:-/sys/class/rtc/rtc0}
+usage() {
+    echo "usage: rtc-offset [--root DIR] [--rtc NAME] restore|save" >&2
+    exit 2
+}
+
+root=
+rtc=rtc0
+while [ $# -gt 1 ]; do
+    case $1 in
+    --root) root=$2 ;;
+    --rtc) rtc=$2 ;;
+    *) usage ;;
+    esac
+    shift 2
+done
+device=$root/sys/class/rtc/$rtc
 state=${STATE_DIRECTORY:-/var/lib/rtc-offset}
-synchronized=${RTC_OFFSET_SYNCHRONIZED:-/run/systemd/timesync/synchronized}
+synchronized=$root/run/systemd/timesync/synchronized
 
 rtc_seconds() {
     cat "$device/since_epoch"
@@ -53,8 +73,5 @@ save() {
 case ${1-} in
 restore) restore ;;
 save) save ;;
-*)
-    echo "usage: rtc-offset restore|save" >&2
-    exit 2
-    ;;
+*) usage ;;
 esac

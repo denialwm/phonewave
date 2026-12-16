@@ -5,7 +5,8 @@ set -eu
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export RADIO_ADDR_SERIAL_FILE="$work/serial"
+mkdir -p "$work/sys/devices/soc0" "$work/proc"
+ln -s sys/devices/soc0/serial_number "$work/serial"
 
 failures=0
 check() {
@@ -21,7 +22,7 @@ digest() {
     printf '%s\000%s' "$1" "$2" | sha256sum | cut -c1-12 | sed 's/../&:/g; s/:$//'
 }
 address() {
-    "$root/radio-addr" print | sed -n "s/^$1 //p"
+    "$root/radio-addr" --root "$work" print | sed -n "s/^$1 //p"
 }
 
 # The last one fills more than one SHA-256 block.
@@ -43,22 +44,21 @@ check "bluetooth, reserved LAP" "$(address bluetooth)" "96:f9:f0:9f:8b:12"
 
 # The same serial without its newline gives the same addresses.
 printf '1234567890' >"$work/serial"
-plain=$("$root/radio-addr" print)
+plain=$("$root/radio-addr" --root "$work" print)
 printf '1234567890\n' >"$work/serial"
-check "serial newline" "$("$root/radio-addr" print)" "$plain"
+check "serial newline" "$("$root/radio-addr" --root "$work" print)" "$plain"
 
 : >"$work/serial"
-if "$root/radio-addr" print >/dev/null 2>&1; then
+if "$root/radio-addr" --root "$work" print >/dev/null 2>&1; then
     check "empty serial fails" ok fails
 else
     check "empty serial fails" fails fails
 fi
 
 # Fallback to androidboot.serialno= when the sysfs serial file is missing.
-printf 'console=tty0 androidboot.serialno=6LKF89NFKBTKNNPB gpt=1\n' >"$work/cmdline"
-RADIO_ADDR_SERIAL_FILE="$work/missing" RADIO_ADDR_CMDLINE_FILE="$work/cmdline" \
-    check "cmdline serialno fallback" \
-    "$(RADIO_ADDR_SERIAL_FILE="$work/missing" RADIO_ADDR_CMDLINE_FILE="$work/cmdline" address bluetooth)" \
+printf 'console=tty0 androidboot.serialno=6LKF89NFKBTKNNPB gpt=1\n' >"$work/proc/cmdline"
+rm "$work/sys/devices/soc0/serial_number"
+check "cmdline serialno fallback" "$(address bluetooth)" \
     "$(digest "radio-addr bluetooth" "6LKF89NFKBTKNNPB")"
 
 [ "$failures" -eq 0 ]

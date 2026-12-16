@@ -7,12 +7,21 @@
 # phones they are in the devinfo partition, which mark changes one bit of.
 set -eu
 
-conf=${SLOT_SUCCESS_CONF:-/etc/slot-success.conf}
-qbootctl=${SLOT_SUCCESS_QBOOTCTL:-/usr/lib/slot-success/qbootctl}
-bootconfig=${SLOT_SUCCESS_BOOTCONFIG:-/proc/bootconfig}
-cmdline=${SLOT_SUCCESS_CMDLINE:-/proc/cmdline}
-uptime=${SLOT_SUCCESS_UPTIME:-/proc/uptime}
-partlabels=${SLOT_SUCCESS_PARTLABELS:-/dev/disk/by-partlabel}
+#
+# slot-success [--root DIR] status|mark|running
+# --root reads every file under DIR; the tests use it.
+
+root=
+if [ "${1-}" = --root ] && [ $# -ge 2 ]; then
+    root=$2
+    shift 2
+fi
+conf=$root/etc/slot-success.conf
+qbootctl=$root/usr/lib/slot-success/qbootctl
+bootconfig=$root/proc/bootconfig
+cmdline=$root/proc/cmdline
+uptime=$root/proc/uptime
+partlabels=$root/dev/disk/by-partlabel
 # How long mark waits for systemd to finish starting, after the settle time.
 startup_limit=300
 
@@ -242,7 +251,7 @@ running)
     echo "$slot"
     ;;
 *)
-    echo "usage: slot-success status|mark|running" >&2
+    echo "usage: slot-success [--root DIR] status|mark|running" >&2
     exit 2
     ;;
 esac

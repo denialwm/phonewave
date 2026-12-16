@@ -2,13 +2,29 @@
 # Compressed swap in RAM. "start" sets up one zram device sized from the
 # installed memory, with the VM tuning that suits swap in RAM; "stop" takes
 # it down again.
+#
+# zram-swap [--root DIR] start [--percent N] [--algorithm NAME]
+# zram-swap [--root DIR] stop
+#
+# --root reads /sys, /proc and /dev under DIR; the tests use it.
 set -eu
 
-percent=${ZRAM_SWAP_PERCENT:-50}
-algorithm=${ZRAM_SWAP_ALGORITHM:-zstd}
-sys=${ZRAM_SWAP_SYSFS:-/sys}
-proc=${ZRAM_SWAP_PROC:-/proc}
-dev=${ZRAM_SWAP_DEV:-/dev}
+usage() {
+    echo "usage: zram-swap [--root DIR] start [--percent N] [--algorithm NAME] | stop" >&2
+    exit 2
+}
+
+percent=50
+algorithm=zstd
+root=
+if [ "${1-}" = --root ]; then
+    [ $# -ge 2 ] || usage
+    root=$2
+    shift 2
+fi
+sys=$root/sys
+proc=$root/proc
+dev=$root/dev
 
 # zram swap devices in use, one per line.
 active() {
@@ -35,12 +51,12 @@ start() {
     fi
     case $percent in
     '' | *[!0-9]*)
-        echo "ZRAM_SWAP_PERCENT must be a whole number, not '$percent'." >&2
+        echo "--percent must be a whole number, not '$percent'." >&2
         exit 1
         ;;
     esac
     if [ "$percent" -lt 1 ] || [ "$percent" -gt 200 ]; then
-        echo "ZRAM_SWAP_PERCENT must be between 1 and 200, not $percent." >&2
+        echo "--percent must be between 1 and 200, not $percent." >&2
         exit 1
     fi
     name=$(free_device)
@@ -75,11 +91,24 @@ stop() {
     done
 }
 
-case ${1-} in
-start) start ;;
-stop) stop ;;
-*)
-    echo "usage: zram-swap start|stop" >&2
-    exit 2
+command=${1-}
+[ $# -gt 0 ] && shift
+case $command in
+start)
+    while [ $# -gt 0 ]; do
+        [ $# -ge 2 ] || usage
+        case $1 in
+        --percent) percent=$2 ;;
+        --algorithm) algorithm=$2 ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    start
     ;;
+stop)
+    [ $# -eq 0 ] || usage
+    stop
+    ;;
+*) usage ;;
 esac

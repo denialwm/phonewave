@@ -24,10 +24,14 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <limits.h>
 #include <unistd.h>
 
 #define SERIAL_FILE "/sys/devices/soc0/serial_number"
 #define CMDLINE_FILE "/proc/cmdline"
+
+/* --root DIR: the files above are read under DIR, for the tests. */
+static const char *root = "";
 
 /* SHA-256, FIPS 180-4. */
 static const uint32_t sha256_k[64] = {
@@ -100,11 +104,13 @@ static void sha256(const uint8_t *data, size_t length, uint8_t digest[32])
  */
 static int read_cmdline_serial(char *serial, size_t size)
 {
-	const char *path = getenv("RADIO_ADDR_CMDLINE_FILE") ?: CMDLINE_FILE;
-	char line[4096];
-	FILE *file = fopen(path, "r");
+	char path[PATH_MAX], line[4096];
+	FILE *file;
 	char *p;
 	size_t len;
+
+	snprintf(path, sizeof(path), "%s%s", root, CMDLINE_FILE);
+	file = fopen(path, "r");
 
 	if (!file)
 		return -1;
@@ -127,14 +133,13 @@ static int read_cmdline_serial(char *serial, size_t size)
 /* The serial, without the newline sysfs ends it with. */
 static int read_serial(char *serial, size_t size)
 {
-	const char *override = getenv("RADIO_ADDR_SERIAL_FILE");
-	const char *path = override ?: SERIAL_FILE;
-	FILE *file = fopen(path, "r");
+	char path[PATH_MAX];
+	FILE *file;
 	size_t length;
 
-	if (!file && errno == ENOENT &&
-	    (!override || getenv("RADIO_ADDR_CMDLINE_FILE")) &&
-	    !read_cmdline_serial(serial, size))
+	snprintf(path, sizeof(path), "%s%s", root, SERIAL_FILE);
+	file = fopen(path, "r");
+	if (!file && errno == ENOENT && !read_cmdline_serial(serial, size))
 		return 0;
 	if (!file || !fgets(serial, size, file)) {
 		fprintf(stderr, "radio-addr: %s: %s\n", path,
@@ -400,6 +405,11 @@ int main(int argc, char **argv)
 {
 	uint8_t address[6];
 
+	if (argc >= 3 && !strcmp(argv[1], "--root")) {
+		root = argv[2];
+		argc -= 2;
+		argv += 2;
+	}
 	if (argc == 3 && !strcmp(argv[1], "wifi"))
 		return set_wifi(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "bluetooth"))
@@ -413,6 +423,6 @@ int main(int argc, char **argv)
 		print_address("bluetooth", address);
 		return 0;
 	}
-	fputs("usage: radio-addr wifi IFNAME | radio-addr bluetooth | radio-addr print\n", stderr);
+	fputs("usage: radio-addr [--root DIR] wifi IFNAME | bluetooth | print\n", stderr);
 	return 2;
 }

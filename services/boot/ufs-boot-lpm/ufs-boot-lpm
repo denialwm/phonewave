@@ -8,10 +8,18 @@
 # release: writes the saved values back.
 #
 # The attributes are the kernel's (ufshcd); a host without one is skipped.
+#
+# ufs-boot-lpm [--root DIR] hold|release
+# --root reads /sys and /run under DIR; the tests use it.
 set -eu
 
-sysfs=${UFS_BOOT_LPM_SYSFS:-/sys}
-state=${UFS_BOOT_LPM_STATE:-/run/ufs-boot-lpm}
+root=
+if [ "${1-}" = --root ] && [ $# -ge 2 ]; then
+    root=$2
+    shift 2
+fi
+sysfs=$root/sys
+state=$root/run/ufs-boot-lpm
 attrs="clkscale_enable clkgate_enable auto_hibern8"
 
 # The UFS hosts: the platform devices with the ufshcd attributes.
@@ -57,7 +65,7 @@ case ${1:-} in
 hold) hold ;;
 release) release ;;
 *)
-    echo "usage: ufs-boot-lpm hold|release" >&2
+    echo "usage: ufs-boot-lpm [--root DIR] hold|release" >&2
     exit 2
     ;;
 esac

@@ -74,7 +74,7 @@ This is a system-wide idle latency budget. On the test phone the individual CPU 
 
 ## Phone measurements
 
-Build `tools/a2load.c` with `gcc -O2 -pthread a2load.c -o a2load`. The generator offers fork–join frames, random heavy frames, single-job spikes, background bursts, hogs and an interactive sleeper. Use `-R` with `-f` for a separate vsync producer. Set `A2PROFILE=1` to print the ordinary, single-spike, heavy and combined frame distributions.
+Build `tools/a2load.c` with `gcc -O2 -pthread a2load.c -o a2load`. The generator offers fork–join frames, random heavy frames, single-job spikes, background bursts, hogs and an interactive sleeper. Use `-R` with `-f` for a separate vsync producer. `-P` prints the ordinary, single-spike, heavy and combined frame distributions, `-D` every frame time.
 
 | Tool | Measurement |
 |---|---|

@@ -5,7 +5,9 @@ set -eu
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/rtc" "$work/bin" "$work/state"
+mkdir -p "$work/root/sys/class/rtc/rtc0" "$work/root/run/systemd/timesync" "$work/bin" "$work/state"
+ln -s root/sys/class/rtc/rtc0 "$work/rtc"
+ln -s root/run/systemd/timesync/synchronized "$work/synchronized"
 
 # date +%s answers $FAKE_NOW, date -u -s @N records N; anything else is real.
 real_date=$(command -v date)
@@ -18,9 +20,7 @@ EOF
 chmod +x "$work/bin/date"
 
 export PATH="$work/bin:$PATH"
-export RTC_OFFSET_DEVICE="$work/rtc"
 export STATE_DIRECTORY="$work/state"
-export RTC_OFFSET_SYNCHRONIZED="$work/synchronized"
 
 failures=0
 check() {
@@ -33,7 +33,7 @@ check() {
 }
 run() {
     rm -f "$work/set"
-    "$root/rtc-offset" "$@" >/dev/null
+    "$root/rtc-offset" --root "$work/root" "$@" >/dev/null
 }
 set_value() {
     if [ -f "$work/set" ]; then cat "$work/set"; else echo none; fi

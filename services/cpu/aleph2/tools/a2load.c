@@ -29,7 +29,7 @@
 #include <unistd.h>
 
 static int secs = 20, fps, workers = 3, job_units = 400, render_units = 150, vary = 30;
-static int heavy_pct, spike_pct, bg_threads, hogs, interactive, relay;
+static int heavy_pct, spike_pct, bg_threads, hogs, interactive, relay, profile, dump;
 static atomic_int stop;
 static atomic_ullong units_done;
 
@@ -248,7 +248,7 @@ int main(int argc, char **argv)
 	uint64_t t0;
 	double el;
 
-	while ((opt = getopt(argc, argv, "t:f:w:j:r:V:H:S:b:g:iR")) != -1) {
+	while ((opt = getopt(argc, argv, "t:f:w:j:r:V:H:S:b:g:iRPD")) != -1) {
 		switch (opt) {
 		case 't': secs = atoi(optarg); break;
 		case 'f': fps = atoi(optarg); break;
@@ -262,6 +262,8 @@ int main(int argc, char **argv)
 		case 'g': hogs = atoi(optarg); break;
 		case 'R': relay = 1; break;
 		case 'i': interactive = 1; break;
+		case 'P': profile = 1; break;
+		case 'D': dump = 1; break;
 		default: return 1;
 		}
 	}
@@ -288,7 +290,7 @@ int main(int argc, char **argv)
 		pthread_join(th[i], NULL);
 	el = (now_ns() - t0) / 1e9;
 
-	if (fps && getenv("A2PROFILE")) {
+	if (fps && profile) {
 		uint64_t *v = calloc(nr_frames + 1, sizeof(*v));
 
 		if (!v)
@@ -307,7 +309,7 @@ int main(int argc, char **argv)
 		}
 		free(v);
 	}
-	if (fps && getenv("A2DUMP")) {
+	if (fps && dump) {
 		for (i = 0; i < nr_frames; i++)
 			fprintf(stderr, "%.1f%c", frame_ns[i] / 1e6, i % 20 == 19 ? '\n' : ' ');
 		fprintf(stderr, "\n");

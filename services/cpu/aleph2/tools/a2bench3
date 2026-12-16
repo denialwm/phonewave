@@ -13,5 +13,5 @@ H) a="-f 60 -w 3 -j 400 -g 8 -i";;
 L) a="-b 3 -i";;
 R) a="-R -f 90 -w 3 -j 750 -r 220 -V 25 -S 10 -b 2 -i";;
 esac
-echo -n "$s: "; A2PROFILE=1 ./a2measure ./a2energy ./a2load3 -t $T $a 2>&1 | tr '\n' ' '; echo
+echo -n "$s: "; ./a2measure ./a2energy ./a2load3 -P -t $T $a 2>&1 | tr '\n' ' '; echo
 done
