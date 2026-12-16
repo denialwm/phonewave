@@ -74,8 +74,10 @@ and radio data.
   `AMIC4` back mic), plus two Cirrus Logic CS35L41 Rev B2 speaker amplifiers
   on I2C8 with shared reset GPIO 15 over `TERTIARY_TDM_RX_0` (48 kHz 24-bit in
   32-bit slots, 8 slots at 12.288 MHz) via `qcom,sm8250-sndcard`. On boot
-  `vili-speakers.service` loads the stock Halo DSP protection firmware with
-  factory speaker calibration from `persist` and gates `/run/vili-speakers/ready`
+  `cs35l41-protection@controlC0` (`services/audio/cs35l41-protection`, set by
+  the tail's `cs35l41-protection.conf`) loads the stock Halo DSP protection
+  firmware with factory speaker calibration from `persist` and gates
+  `/run/vili-speakers/ready`
   for `alsa-ucm-phonewave` (`sm8250/Xiaomi 11T Pro`, stereo `Speaker` and
   `Earpiece` profiles plus `Voice Call` over the QDSP6 voice services: the
   `VoiceMMode1` front end, PCM 3, which callaudio holds prepared for the call
