@@ -14,7 +14,7 @@ needs it running from boot on every phone whose sensors live on the ADSP.
 | `0003-rpcd-Open-the-non-secure-node-when-the-secure-one-is-missing.patch` | The kernel gives a DSP one FastRPC node: `/dev/fastrpc-adsp` where the device tree marks the ADSP's domain non-secure, as SM8550's does, else `/dev/fastrpc-adsp-secure`. Asked for the secure node where it is missing, hexagonrpcd opens the other, so the unit is the same on every phone. |
 | `0004-rpcd-Answer-a-call-it-cannot-take-with-its-error.patch` | Motorola's ADSP opens an apps-side `sns_registry` interface, which Android serves from a vendor library, and calls the handle even when the open fails. Upstream ends the listener, and hexagonrpcd with it, on any call it cannot take, so the sensors never came up. The call gets its error, and hexagonrpcd keeps serving. |
 | `0005-hexagonfs-refuse-fd-numbers-that-alias-an-assigned-descriptor.patch` | A path walk can land back on a descriptor that already has an fd number (a trailing `..` at the session root, or a `..` out of a session dirfd). It was handed a second fd number, so closing one number freed the descriptor under the other and the next open read freed memory. The walk is refused with `-EBADF`, and `openat()` no longer aliases its out-parameter. Pixel 5a's sensor process hit this within seconds of attaching. |
-| `0006-apps_std-hand-back-defined-handles-never-close-the-root-fd.patch` | `opendir` and `fopen_with_env` returned failure without writing the out-parameter, leaving stale RPC-buffer contents (zero on a session's first request). The ADSP closes the handle unconditionally, so a failed open became `close(0)` — fd 0 is the session root — and every later open walked into freed memory. Failure paths write an invalid handle, and the closers refuse fd 0. |
+| `0006-apps_std-hand-back-defined-handles-never-close-the-root-fd.patch` | `opendir` and `fopen_with_env` returned failure without writing the out-parameter, leaving stale RPC-buffer contents (zero on a session's first request). The ADSP closes the handle unconditionally, so a failed open became `close(0)` (fd 0 is the session root), and every later open walked into freed memory. Failure paths write an invalid handle, and the closers refuse fd 0. |
 | `0007-hexagonrpcd-serve-factory_data-to-the-sensor-PD.patch` | The sensor process reads its per-device factory calibration from `/mnt/vendor/persist/sensors/registry/factory_data` (proximity, ambient light and pressure, written at the factory). The served tree had no mapping for it, so the sensors came up uncalibrated. It is mapped beside the registry entries. |
 
 ## On the phones
@@ -31,6 +31,15 @@ inside super, and persist (`sensors/registry/registry` and
 `sensors/registry/factory_data`, where it has one), read where it is already
 mounted, as under the fingerprint secure storage. The files are the phone's
 own and never enter this repo. The ADSP reads them only when it starts.
+
+Then `stock-sensors` waits, up to 30 s, for the FastRPC node of the DSP that
+runs the sensors: the SLPI's where the phone has one, else the ADSP's,
+secure or not. The kernel makes the node only once that DSP is up, which on
+some phones comes after this step (the Pixel 5a's ADSP starts after the
+modem), and hexagonrpcd's sandbox takes `/dev` as it is when the unit
+starts: a node made later stays out of its reach until it restarts. So no
+phone orders hexagonrpcd on its node in its tail. With no node after 30 s
+`stock-sensors` goes on, and hexagonrpcd's restarts find it.
 
 The tail can say more about the phone, under `hexagonrpcd/`:
 

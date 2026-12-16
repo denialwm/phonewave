@@ -1,5 +1,6 @@
-# The ADSP's FastRPC nodes as systemd devices, so a phone can start
-# hexagonrpcd after its node exists: the unit's DeviceAllow= and BindPaths=
-# take the node as it is when the unit starts, and a node that comes later
-# is refused (EPERM) inside the unit.
+# The ADSP's FastRPC nodes as systemd devices, so a unit that opens one can
+# start after it exists: DeviceAllow= and BindPaths= take the node as it is
+# when the unit starts, and a node that comes later is refused (EPERM)
+# inside the unit. hexagonrpcd itself needs no ordering: stock-sensors waits
+# for its node.
 SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp-secure|fastrpc-adsp", TAG+="systemd"

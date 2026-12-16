@@ -23,6 +23,13 @@ copies what the ADSP's sensor drivers read into DIR:
     odm/sensor/config     odm's etc/sensor/config, where the phone has one
     dsp                   empty
 
+Then it waits, up to NODE_WAIT seconds, for the FastRPC node of the DSP that
+runs the sensors: the SLPI's where the phone has one, else the ADSP's. The
+kernel makes the node only once the DSP is up, and hexagonrpcd's sandbox
+takes /dev as it is when the unit starts, so a node made later stays out of
+reach until hexagonrpcd restarts. With no node by then it goes on, and
+hexagonrpcd's restarts find it.
+
 The tail is the filesystem the boot image mounts at /usr/lib/modules/RELEASE:
 a phone that compiles its own registry says so in
 hexagonrpcd/registry.conf (platform=... and soc_id=...), and the platform
@@ -38,10 +45,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 SUPER = "/dev/disk/by-partlabel/super"
 PERSIST = "/dev/disk/by-partlabel/persist"
 TAIL = os.path.join("/usr/lib/modules", os.uname().release)
+REMOTEPROC = "/sys/class/remoteproc"
+NODE_WAIT = 30
 SSCREGISTRYGEN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
 			      "sscregistrygen")
 
@@ -230,18 +240,47 @@ def stage(out, slot, note=""):
     return True
 
 
+def sensor_nodes():
+    """The FastRPC nodes hexagonrpcd may open: the SLPI's where the phone has
+    one, else the ADSP's; secure, or not where the device tree marks the
+    domain non-secure."""
+    try:
+        names = {open(os.path.join(REMOTEPROC, entry, "name")).read().strip()
+                 for entry in os.listdir(REMOTEPROC)}
+    except OSError:
+        names = set()
+    dsp = "sdsp" if "slpi" in names else "adsp"
+    return [f"/dev/fastrpc-{dsp}-secure", f"/dev/fastrpc-{dsp}"]
+
+
+def wait_for_node():
+    nodes = sensor_nodes()
+    deadline = time.monotonic() + NODE_WAIT
+    waited = False
+    while not any(os.path.exists(node) for node in nodes):
+        if time.monotonic() >= deadline:
+            print(f"stock-sensors: no {nodes[1]} after {NODE_WAIT} s;"
+                  " hexagonrpcd retries")
+            return
+        waited = True
+        time.sleep(0.05)
+    if waited:
+        print(f"stock-sensors: {next(n for n in nodes if os.path.exists(n))}"
+              " is up")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: stock-sensors DIR")
     booted = booted_slot()
     other = {"_a": "_b", "_b": "_a"}.get(booted)
-    if stage(sys.argv[1], booted):
-        return
     # The stock system may live in the other slot than the one Linux booted
     # from: a phone installed on the active slot, with Android kept in the other.
-    if other and stage(sys.argv[1], other, f" (the other slot: vendor{booted} has none)"):
-        return
-    sys.exit(f"stock-sensors: no vendor with etc/sensors/config in super (slot{booted or ' unknown'})")
+    if not (stage(sys.argv[1], booted)
+            or (other and stage(sys.argv[1], other,
+                                f" (the other slot: vendor{booted} has none)"))):
+        sys.exit(f"stock-sensors: no vendor with etc/sensors/config in super (slot{booted or ' unknown'})")
+    wait_for_node()
 
 
 if __name__ == "__main__":
