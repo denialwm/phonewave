@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Phone (2)'s boot image: the kernel, the early userspace, then the
 # filesystem image/boot-tail packs with the kernel's modules, the firmware
-# that overrides linux-firmware's and tail/. The phone has no init_boot
+# the image does not carry and tail/. The phone has no init_boot
 # partition, so the ramdisk image/init-boot packs rides in boot, behind the
 # kernel. devices/boot/android-gki in linux-perpetua writes the image from the
 # phone's own boot image; no device access.

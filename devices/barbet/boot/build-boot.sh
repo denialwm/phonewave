@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the Pixel 5a's own build of linux-perpetua and its boot image: the
 # kernel, then the filesystem image/boot-tail packs with its modules, the
-# firmware that overrides linux-firmware's and tail/. The boot userspace is
+# firmware the image does not carry and tail/. The boot userspace is
 # the legacy-lz4 ramdisk image/init-boot writes for a phone that keeps it in
 # boot; no device access.
 # Usage: build-boot.sh N [--name NAME] [BUILD-OPTIONS...]

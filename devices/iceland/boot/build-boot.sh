@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Build the Pad 4's own build of linux-perpetua and its boot image: the
 # kernel, then the filesystem image/boot-tail packs with its modules, the
-# firmware that overrides linux-firmware's and tail/. The boot userspace is
+# firmware the image does not carry and tail/. The boot userspace is
 # the init_boot image of image/init-boot; no device access.
 # Usage: build-boot.sh N [--name NAME] [BUILD-OPTIONS...]
 #   (release <version>-devicesN-iceland, built unless it exists; writes the

@@ -159,8 +159,9 @@ needs the new version stops `pacman -Syu`.
 
 `boot.img` holds the kernel and, at the page after it (after the ramdisk,
 on a phone with no `init_boot`), a read-only erofs
-filesystem that `boot-tail` packs: the kernel's modules, the firmware that
-overrides linux-firmware's, the units that belong to the kernel, such as
+filesystem that `boot-tail` packs: the kernel's modules, every firmware file
+the phone needs beyond its own partitions (the image carries no
+linux-firmware: it serves phones of every vendor), the units that belong to the kernel, such as
 workarounds for its open issues, the services its hardware has, turned on by
 links in `systemd/system/<target>.wants/`, and what services read about the
 hardware, such as dmail's `dmail/device.toml`. The bootloader loads only the kernel the

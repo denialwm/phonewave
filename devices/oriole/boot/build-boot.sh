@@ -1,8 +1,8 @@
 #!/bin/zsh
 # Build the Pixel 6's own build of linux-perpetua and its boot image: the
 # kernel, the early userspace as its ramdisk, then the filesystem
-# image/boot-tail packs with its modules, the firmware that overrides
-# linux-firmware's and tail/. The Pixel 6 has no init_boot partition, so the
+# image/boot-tail packs with its modules, the firmware the image
+# does not carry and tail/. The Pixel 6 has no init_boot partition, so the
 # ramdisk is the one of an init_boot image of image/init-boot, the one
 # image/build wrote beside the image the phone runs; no device access.
 # Usage: build-boot.sh N INIT_BOOT [--name NAME] [BUILD-OPTIONS...]
