@@ -7,9 +7,9 @@ it the tail; init_boot_b the init_boot every phone shares (`image/init-boot`).
 The root is the image every phone shares (`image/`), on `denial` where the
 phone has one, else on `userdata`. The ADSP, CDSP, modem, IPA, GPU zap shader
 and video firmware come from the phone's own `modem_b`
-(`image/stock-firmware`). The GPU microcode is modem_b's too, but at the
-name the kernel asks for, so the tail carries it: the image has no
-linux-firmware.
+(`image/stock-firmware`). The image has no linux-firmware: the tail
+carries the GPU microcode (modem_b's, at the name the kernel asks for) and
+linux-firmware's generic WCN7850 Wi-Fi and Bluetooth files.
 `ssh rtwo` reaches the phone as root over USB at 10.77.71.2.
 
 The phone has no `denial` partition: the image goes on `userdata`, which
@@ -18,8 +18,8 @@ starts as if new.
 
 Private inputs live in the vault, `${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/rtwo`:
 stock/boot.img, boot_b as shipped (W1TRS36H.56-13-1-4), the boot header and
-AVB template; firmware/ the GPU microcode (a740_sqe.fw, gmu_gen70200.bin) from modem_b's
-image/ folder; backups/ the modem
+AVB template; firmware/tail/ the tail's firmware with its SHA256SUMS (README.txt there
+says where each file comes from); backups/ the modem
 EFS (fsg, modemst1, modemst2, fsc) and super's first blocks.
 
 ## Packing
@@ -27,7 +27,7 @@ EFS (fsg, modemst1, modemst2, fsc) and super's first blocks.
 `boot/build-boot.sh RELEASE OUTPUT` packs a linux-perpetua-build release for
 rtwo into a boot image: the kernel, then its modules, the speakers' audio
 topology (`audio/topology/Motorola-Edge40Pro.m4`, at
-`qcom/sm8550/Motorola-Edge40Pro-tplg.bin`), the GPU microcode and `boot/tail/`, as the
+`qcom/sm8550/Motorola-Edge40Pro-tplg.bin`), the vault's firmware and `boot/tail/`, as the
 filesystem `image/boot-tail` packs. The stock boot.img is checked against its
 sha256 before anything is built. `boot/tail/stock-firmware.conf` and `.sha256`
 name the stock firmware the kernel was tested with; the tail turns on
