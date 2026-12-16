@@ -272,7 +272,9 @@ impl Gpu {
             let (tone_buffer, tone_memory) = tone_buf.into_unmapped(&device);
 
             Ok(Self {
-                _entry: entry,
+                // Keep the loader in the outer scope too. On an early error
+                // the closure is dropped before we call vkDestroyInstance.
+                _entry: entry.clone(),
                 instance: instance.clone(),
                 device,
                 queue: Mutex::new(queue),
