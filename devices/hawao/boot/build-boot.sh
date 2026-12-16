@@ -1,28 +1,27 @@
 #!/bin/zsh
-# Build the Moto G42's linux-perpetua from a local tree and its boot images:
+# Build the Moto G42's boot images from a linux-perpetua-build release:
 # boot, the kernel, then the filesystem image/boot-tail packs with its
 # modules, the firmware that overrides linux-firmware's and tail/; and
 # vendor_boot, the early userspace as its ramdisk. The Moto G42 has no
 # init_boot partition, so the ramdisk is the one of an init_boot image of
 # image/init-boot, the one a release ships beside its userdata.img; no
 # device access.
-# Usage: build-boot.sh INIT_BOOT [--name NAME]
-#   (writes the vault's boot/boot-NAME.img and boot/vendor_boot-NAME.img,
-#   NAME defaulting to the date and time; a name is used once)
-#
-# PHONEWAVE_KERNEL is the linux-perpetua tree (default: linux-perpetua beside
-# this repository), PERPETUA_OUT its build folder (default: build-hawao beside
-# the tree), PHONEWAVE_VAULT the vault that holds hawao/.
+# Usage: build-boot.sh N INIT_BOOT [--name NAME] [BUILD-OPTIONS...]
+#   (release <version>-devicesN-hawao, built unless it exists; writes the
+#   vault's boot/boot-NAME.img and boot/vendor_boot-NAME.img, NAME
+#   defaulting to N; a name is used once)
 set -eu -o pipefail
-INIT_BOOT=${1:?usage: build-boot.sh INIT_BOOT [--name NAME]}
+N=${1:?usage: build-boot.sh N INIT_BOOT [--name NAME]}
+INIT_BOOT=${2:?usage: build-boot.sh N INIT_BOOT [--name NAME]}
 INIT_BOOT=${INIT_BOOT:A}
-shift
-NAME=$(date +%Y%m%d-%H%M)
+shift 2
+NAME=$N
 [[ ${1:-} == --name ]] && { NAME=${2:?name}; shift 2 }
 HERE=${0:A:h}
 ROOT=${HERE:h:h:h}
-K=${PHONEWAVE_KERNEL:-${ROOT:h}/linux-perpetua}
-O=${PERPETUA_OUT:-${K:h}/build-hawao}
+P=${PERPETUA_BUILD:-/mnt/development/denial-os/linux-perpetua-build}
+K=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}
+OUT=$P/releases/devices-$N-hawao
 V=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/hawao
 # The 96 MiB boot_a the phone booted, read back (header version 3, no
 # ramdisk), with an unsigned AVB footer: the template of the header and
@@ -39,25 +38,13 @@ for tool in avbtool mkbootimg unpack_bootimg mkfs.erofs; do
 	command -v $tool > /dev/null || { echo "$tool is missing" >&2; exit 1 }
 done
 
-# The kernel: the device's configuration (devices/hawao) and the tree's
-# build, with the built-in Moto G42 tree the FDT handoff boots.
-make_k() { make -C $K ARCH=arm64 LLVM=1 O=$O "$@" }
-(cd $K && ARCH=arm64 LLVM=1 devices/config hawao $O > /dev/null)
-make_k -j$(nproc) Image modules dtbs > $O/build-boot.log 2>&1 ||
-	{ tail -20 $O/build-boot.log >&2; exit 1 }
-REL=$(make_k -s kernelrelease)
+[[ -e $OUT/manifest.json ]] || $P/tools/devices-build hawao $N "$@"
+grep -qx 'CONFIG_BUILTIN_DTB_NAME="qcom/sm6225-motorola-hawao"' $OUT/artifacts/kernel.config ||
+	{ echo "$OUT is not a hawao release" >&2; exit 1 }
+REL=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' $OUT/manifest.json)
 
 T=$(mktemp -d)
 trap 'rm -rf $T' EXIT
-# A release folder as image/boot-tail takes it.
-R=$T/release
-mkdir -p $R/artifacts $R/modules-root
-make_k -s INSTALL_MOD_PATH=$R/modules-root INSTALL_MOD_STRIP=1 modules_install > /dev/null
-cp $O/arch/arm64/boot/Image $R/artifacts/Image
-cp $O/.config $R/artifacts/kernel.config
-cp $O/System.map $R/artifacts/System.map
-python3 -c 'import json, sys; json.dump({"release": sys.argv[2]}, open(sys.argv[1], "w"))' $R/manifest.json $REL
-
 unpack_bootimg --boot_img $INIT_BOOT --out $T/init_boot > /dev/null
 [[ -s $T/init_boot/ramdisk ]] || { echo "$INIT_BOOT holds no ramdisk" >&2; exit 1 }
 mkdir $T/device
@@ -69,7 +56,7 @@ cp -a $HERE/tail/. $T/device/
 # images stay in the modem partition: tail/stock-firmware.conf binds them.
 mkdir $T/device/firmware
 (cd $V/firmware/tail && find . -type f ! -name SHA256SUMS -print0 | cpio -0 -pdm --quiet $T/device/firmware)
-$ROOT/image/boot-tail $R $T/device $T/tail.erofs
+$ROOT/image/boot-tail $OUT $T/device $T/tail.erofs
 
 # The early userspace goes in vendor_boot, as on the phones launched with
 # Android 12 and a version 3 header: the vendor_boot_a read back from the
@@ -94,9 +81,10 @@ mkdir -p $V/boot
 cd $V/boot
 # The kernel as the template's, uncompressed, then the tail, in the page
 # after it, where image/initramfs/init looks for it.
-$K/devices/boot/android-gki boot $TEMPLATE $R/artifacts/Image $T/boot.img \
+[[ -e kernel-Image-$N ]] || cp $OUT/artifacts/Image kernel-Image-$N
+cmp -s kernel-Image-$N $OUT/artifacts/Image || { echo "kernel-Image-$N differs from release $N" >&2; exit 1 }
+$K/devices/boot/android-gki boot $TEMPLATE kernel-Image-$N $T/boot.img \
 	--tail $T/tail.erofs > /dev/null
-cp $R/artifacts/Image kernel-Image-$NAME
 mv $T/boot.img boot-$NAME.img
 mv $T/vendor_boot.img vendor_boot-$NAME.img
 sha256sum boot-$NAME.img vendor_boot-$NAME.img >> SHA256SUMS
