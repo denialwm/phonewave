@@ -28,9 +28,16 @@ trap 'rm -rf "$work"' EXIT
 device=$work/device
 mkdir "$device"
 cp -a "$here/tail/." "$device/"
-# The GPU's microcode is linux-firmware's (modem_b's a740_sqe.fw and
-# gmu_gen70200.bin are the same bytes); the zap shader comes from modem_b
-# through stock-firmware.conf. Nothing here overrides linux-firmware.
+# The GPU's microcode, a740_sqe.fw and gmu_gen70200.bin from modem_b's image
+# folder in the vault (the same bytes as linux-firmware's): the image carries
+# no linux-firmware, and without them the GPU does not start and neither does
+# Denial. Checked against the tested release's hashes. The zap shader comes
+# from modem_b through stock-firmware.conf.
+for f in a740_sqe.fw gmu_gen70200.bin; do
+  grep -x "[0-9a-f]\{64\}  $f" "$here/tail/stock-firmware.sha256" |
+    sed "s|  $f\$|  $vault/firmware/$f|" | sha256sum -c --quiet
+  install -Dm644 -t "$device/firmware/qcom" "$vault/firmware/$f"
+done
 #
 # The speakers' topology, built from ../audio/topology/Motorola-Edge40Pro.m4
 # with the audioreach-topology macros beside it, at the name the sound card

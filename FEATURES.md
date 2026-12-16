@@ -467,7 +467,7 @@ last.
 | Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
 | Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
 | Wake from screen off | works | 2026-12-03, 7.3.0+, user | Power key |
-| GPU | works | 2026-12-02, 7.3.0+, user | Adreno 740 with the image's mesa-denial; linux-firmware's microcode, the zap shader from `modem_b` |
+| GPU | works | 2026-12-02, 7.3.0+, user | Adreno 740 with the image's mesa-denial; `modem_b`'s microcode in the boot tail (the image has no linux-firmware), the zap shader from `modem_b` |
 | Touch | works | 2026-12-03, perpetua 3b15d65f3c04, user | Goodix GT9916 |
 | Keys | works | 2026-12-02, 7.3.0+, user | |
 | Haptics | works | 2026-12-02, 7.3.0+, user | PM8550B LRA, hapticd |
