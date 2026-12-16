@@ -15,6 +15,7 @@ its own.
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
+| `kaanapali/OnePlus-15` | OnePlus 15 |
 | `kaanapali/OnePlus-Pad4` | OnePlus Pad 4 |
 | `kaanapali/Xiaomi-17` | Xiaomi 17 |
 | `sm8750/OnePlus-Pad3` | OnePlus Pad 3 |
