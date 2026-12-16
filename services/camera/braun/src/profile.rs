@@ -30,6 +30,10 @@ pub struct SensorProfile {
     pub analogue_gain: Option<GainModel>,
     /// The most analogue gain auto exposure uses.
     pub max_gain: Option<f32>,
+    /// A mode the sensor reads out every pixel in, for photos asked in full
+    /// resolution only, as a quad Bayer sensor's remosaic: streaming keeps
+    /// to the binned modes.
+    pub full_resolution: Option<[u32; 2]>,
     /// A readout with more headroom, for video.
     pub hdr: Option<HdrProfile>,
 }

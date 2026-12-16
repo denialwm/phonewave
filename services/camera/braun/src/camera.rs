@@ -299,14 +299,15 @@ pub struct Camera {
     /// The zoom at which the main camera shows what this one does; 1 for
     /// the main camera, none when the device does not say.
     pub zoom: Option<f32>,
-    /// The mode it streams in: photos and the preview take the largest,
-    /// video may take another (`Device::open` says which).
+    /// The mode it streams in: photos and the preview take the one the
+    /// sensor was in, video may take another (`Device::open` says which).
     pub width: u32,
     pub height: u32,
-    /// The sensor's modes: the frame sizes it gives, binned when it bins.
+    /// The sensor's modes it may stream in: the frame sizes it gives,
+    /// without `full`.
     pub modes: Vec<(u32, u32)>,
-    /// Its largest mode at one sensor pixel a pixel, when it also bins:
-    /// for photos asked in full resolution.
+    /// The mode its sensor profile names for photos in full resolution,
+    /// when the sensor gives it.
     pub full: Option<(u32, u32)>,
     pub bayer: Bayer,
     /// Bits a sample: 10, or 12 in the HDR readout.
@@ -430,28 +431,30 @@ impl Camera {
         Some(camera)
     }
 
-    /// The mode for photos: the largest.
+    /// The mode for photos and the preview: the one the sensor was in when
+    /// braun found it.
     pub fn photo_mode(&self) -> (u32, u32) {
-        largest(&self.modes).unwrap_or((self.width, self.height))
+        (self.width, self.height)
     }
 
-    /// The mode to record `width` x `height` from, one cell a pixel: the
-    /// largest 16:9 mode with the cells for it; without one, a 16:9 mode as
-    /// wide as the photo mode (it sees as much, and reads out faster);
-    /// else the photo mode, whose middle is cropped to 16:9.
+    /// The mode to record `width` x `height` from, one cell a pixel, no
+    /// larger than the photo mode: the largest 16:9 mode with the cells for
+    /// it; without one, a 16:9 mode as wide as the photo mode (it sees as
+    /// much, and reads out faster); else the photo mode, whose middle is
+    /// cropped to 16:9.
     pub fn video_mode(&self, width: u32, height: u32) -> (u32, u32) {
+        let photo = self.photo_mode();
         let wide: Vec<(u32, u32)> = self
             .modes
             .iter()
             .copied()
-            .filter(|&(w, h)| wide(w, h))
+            .filter(|&(w, h)| wide(w, h) && w <= photo.0 && h <= photo.1)
             .collect();
         let enough: Vec<(u32, u32)> = wide
             .iter()
             .copied()
             .filter(|&(w, h)| w / 2 >= width && h / 2 >= height)
             .collect();
-        let photo = self.photo_mode();
         largest(&enough)
             .or_else(|| largest(&wide).filter(|&(w, _)| w >= photo.0))
             .unwrap_or(photo)
@@ -464,17 +467,31 @@ impl Camera {
     }
 }
 
-/// Takes the modes wider than half the `native` array out of `modes`, when
-/// binned ones stay: preview, video and photos stream binned, a quarter of
-/// the data for the same view. Gives the largest taken.
-fn unbinned(modes: &mut Vec<(u32, u32)>, native: (u32, u32)) -> Option<(u32, u32)> {
-    let binned = |&(width, _): &(u32, u32)| width <= native.0 / 2;
-    if !modes.iter().any(binned) {
+/// Takes the full resolution mode a sensor profile names out of `modes`,
+/// with every mode as wide or wider (its 16:9 crop): the preview, video and
+/// photos keep to the rest. None, and `modes` as they were, when the profile names
+/// none, the sensor does not give it, or nothing would be left.
+fn full_resolution(
+    modes: &mut Vec<(u32, u32)>,
+    named: Option<[u32; 2]>,
+    notes: &mut Vec<String>,
+) -> Option<(u32, u32)> {
+    let [width, height] = named?;
+    if !modes.contains(&(width, height)) {
+        notes.push(format!(
+            "full resolution {width}x{height}: the sensor does not give it"
+        ));
         return None;
     }
-    let full: Vec<(u32, u32)> = modes.iter().copied().filter(|mode| !binned(mode)).collect();
-    modes.retain(binned);
-    largest(&full)
+    let streamed = |&(w, _): &(u32, u32)| w < width;
+    if !modes.iter().any(streamed) {
+        notes.push(format!(
+            "full resolution {width}x{height}: no smaller mode to stream in"
+        ));
+        return None;
+    }
+    modes.retain(streamed);
+    Some((width, height))
 }
 
 fn largest(modes: &[(u32, u32)]) -> Option<(u32, u32)> {
@@ -565,12 +582,9 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         .map(|(bayer, _)| bayer)
         .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
     let mut modes = v4l2::frame_sizes(&sensor, 0, bayer.mbus_code(10));
-    if modes.is_empty() {
+    if !modes.contains(&(format.width, format.height)) {
         modes.push((format.width, format.height));
     }
-    let full = v4l2::native_size(&sensor, 0).and_then(|native| unbinned(&mut modes, native));
-    // Until a mode is set, the sensor's timing is for the one it is in.
-    let (width, height) = largest(&modes).unwrap_or((format.width, format.height));
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
@@ -642,6 +656,16 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         .hdr
         .as_ref()
         .and_then(|profile| hdr(&sensor, profile, graph.driver == CAMSS, &mut notes));
+    // Photos and the preview stream in the mode the sensor is in, as its
+    // driver chose it; a full resolution mode the profile names is left for
+    // photos asked in it, and the sensor starts in the largest other mode
+    // if it was in that one.
+    let full = full_resolution(&mut modes, sensor_profile.full_resolution, &mut notes);
+    let (width, height) = if full == Some((format.width, format.height)) {
+        largest(&modes).unwrap_or((format.width, format.height))
+    } else {
+        (format.width, format.height)
+    };
 
     let lens = graph
         .ancillaries_of(entity)
@@ -940,27 +964,86 @@ mod tests {
         camera.modes = vec![(4096, 3072), (4096, 2304), (3840, 2160), (2048, 1152)];
         assert_eq!(camera.photo_mode(), (4096, 3072));
         assert_eq!(camera.video_mode(1920, 1080), (4096, 2304));
+        (camera.width, camera.height) = (3280, 2464);
         camera.modes = vec![(3280, 2464), (3280, 1856), (3136, 1760), (1632, 1224)];
         assert_eq!(camera.video_mode(1920, 1080), (3280, 1856));
+        (camera.width, camera.height) = (4096, 3072);
         camera.modes = vec![(4096, 3072)];
         assert_eq!(camera.video_mode(1920, 1080), (4096, 3072));
     }
 
+    /// The sensors on phones braun already ran on, without
+    /// `full_resolution` in their profiles: the mode they are in stays
+    /// the photo and preview mode, and video takes nothing larger.
+    #[test]
+    fn modes_without_full_resolution_stay() {
+        let mut notes = Vec::new();
+        // roadstr: s5kgnj and s5kjn1 start binned and list their remosaic.
+        for (start, all) in [
+            ((4096, 3072), vec![(4096, 3072), (8192, 6144)]),
+            ((4080, 3072), vec![(4080, 3072), (8160, 6144)]),
+            // aston and vili: imx355 starts at 3280x2464, bins to 1640.
+            (
+                (3280, 2464),
+                vec![
+                    (3280, 2464),
+                    (3268, 2448),
+                    (3264, 2448),
+                    (1940, 1096),
+                    (1936, 1096),
+                    (1924, 1080),
+                    (1920, 1080),
+                    (1640, 1232),
+                    (1640, 922),
+                    (1300, 736),
+                ],
+            ),
+        ] {
+            let mut modes = all.clone();
+            assert_eq!(super::full_resolution(&mut modes, None, &mut notes), None);
+            assert_eq!(modes, all);
+            let mut camera = super::tests_camera();
+            (camera.width, camera.height) = start;
+            camera.modes = modes;
+            assert_eq!(camera.photo_mode(), start);
+            let video = camera.video_mode(1920, 1080);
+            assert!(video.0 <= start.0 && video.1 <= start.1, "{video:?}");
+        }
+        assert!(notes.is_empty());
+    }
+
     #[test]
     fn full_resolution_modes_stay_out_of_streaming() {
-        let mut modes = vec![(4096, 3072), (4096, 2304), (8192, 4608), (8192, 6144)];
+        let mut notes = Vec::new();
+        let mut modes = vec![
+            (4096, 3072),
+            (4096, 2304),
+            (3840, 2160),
+            (2048, 1152),
+            (8192, 4608),
+            (8192, 6144),
+        ];
         assert_eq!(
-            super::unbinned(&mut modes, (8192, 6144)),
+            super::full_resolution(&mut modes, Some([8192, 6144]), &mut notes),
             Some((8192, 6144))
         );
-        assert_eq!(modes, [(4096, 3072), (4096, 2304)]);
-        // A sensor that does not bin keeps its modes.
-        let mut modes = vec![(1920, 1080), (1280, 720)];
-        assert_eq!(super::unbinned(&mut modes, (1920, 1080)), None);
-        assert_eq!(modes, [(1920, 1080), (1280, 720)]);
-        let mut modes = vec![(3280, 2464), (3280, 1856)];
-        assert_eq!(super::unbinned(&mut modes, (6560, 4928)), None);
-        assert_eq!(modes.len(), 2);
+        assert_eq!(
+            modes,
+            [(4096, 3072), (4096, 2304), (3840, 2160), (2048, 1152)]
+        );
+        // A mode the sensor does not give, or the only one, is not taken.
+        let mut modes = vec![(4096, 3072), (2048, 1152)];
+        assert_eq!(
+            super::full_resolution(&mut modes, Some([8192, 6144]), &mut notes),
+            None
+        );
+        let mut modes = vec![(8192, 6144)];
+        assert_eq!(
+            super::full_resolution(&mut modes, Some([8192, 6144]), &mut notes),
+            None
+        );
+        assert_eq!(modes, [(8192, 6144)]);
+        assert_eq!(notes.len(), 2);
     }
 
     #[test]
