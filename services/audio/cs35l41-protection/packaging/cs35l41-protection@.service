@@ -1,0 +1,14 @@
+# Speaker protection on the CS35L41 amplifiers of a sound card, as it comes
+# (70-cs35l41-protection.rules), on a phone whose boot image's tail has a
+# cs35l41-protection.conf; the program leaves any other card alone.
+[Unit]
+Description=CS35L41 speaker protection on %i
+ConditionPathExists=/usr/lib/modules/%v/cs35l41-protection.conf
+BindsTo=dev-snd-%i.device
+After=dev-snd-%i.device alsa-restore.service run-persist.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/cs35l41-protection/cs35l41-protection %i
+ExecStopPost=/usr/lib/cs35l41-protection/cs35l41-protection --stop

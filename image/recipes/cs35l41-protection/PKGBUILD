@@ -1,0 +1,13 @@
+# Phonewave's cs35l41-protection (services/audio/cs35l41-protection) for the
+# phones. Build: image/pack cs35l41-protection
+pkgname=cs35l41-protection
+pkgdesc='Speaker protection on CS35L41 amplifiers, with the factory calibration'
+license=(MIT)
+_src=$startdir/../../../services/audio/cs35l41-protection
+. "$startdir/../recipe.sh"
+depends=(alsa-utils bash)
+arch=(any)
+
+package() {
+  make -C "$_src" install DESTDIR="$pkgdir"
+}

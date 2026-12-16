@@ -39,14 +39,14 @@ which it needs to fit in boot_b.
 ## Sensors
 
 The sensors hang off the always-on compute (AoC), which runs Google's USF
-sensor framework. The tail's `aoc.service` starts the AoC once its
-remoteproc driver is up; steinerd (`services/sensors/steinerd`) then loads
+sensor framework. The tail's `phone.conf` names it in
+`remoteproc-start=`, and phonewave-system starts it once its remoteproc
+driver is up; steinerd (`services/sensors/steinerd`) then loads
 the sensor registry into it, `steinerd/usf/registry`: the stock vendor
 scripts from the tail and the phone's factory calibration from persist,
 and offers the accelerometer, gyroscope, compass, light, proximity,
 barometer, step counter, and the pickup, double-twist and significant-motion
-events on D-Bus. The tail's `steinerd.service.d/usf.conf` lets steinerd open the
-AoC's device and orders it after persist.
+events on D-Bus.
 
 Packaging a kernel release N: `boot/build-boot.sh N INIT_BOOT [--name
 NAME]` builds it through linux-perpetua-build unless the release exists,
@@ -71,13 +71,14 @@ The amplifiers run stock's speaker protection on their DSPs: the tail's
 firmware/cirrus/ holds the stock vendor image's protection firmware and its
 top and bottom tunings, under the names upstream cs35l41 asks for (the
 vault's firmware/tail/cirrus/). Upstream cs35l41 would otherwise play past
-the DSP at 0 dB, so the tail's `oriole-speakers.service` sets them up as
-the sound card comes (`libexec/oriole-speakers`): it mutes both, loads the
+the DSP at 0 dB, so cs35l41-protection (services/audio/cs35l41-protection)
+sets them up as the sound card comes, from the tail's
+`cs35l41-protection.conf`: it mutes both, loads the
 protection firmware, hands each amplifier its factory calibration from
 persist's `audio/speaker.cal` and turns them up to stock's levels only when
 both read it back. Only then does it create `/run/oriole-speakers/ready`,
 which the UCM profile needs before it offers the speakers, and restart a
-WirePlumber that read the profile before. A failure leaves the speakers
+WirePlumber or callaudio that read the profile before. A failure leaves the speakers
 muted and unoffered, and says why in the unit's log.
 
 The microphones record as stock records them: through the AoC's spatial
@@ -147,7 +148,8 @@ the firmware leaves SAE to wpa_supplicant.
 ## USB
 
 dwc3 keeps the USB controller powered until userspace allows runtime PM.
-The tail's `usb-runtime-pm.service` allows it, so the controller suspends
+The tail's `phone.conf` names it in `runtime-pm-auto=`, and
+phonewave-system allows it at boot, so the controller suspends
 5 s after the cable is gone.
 
 ## Trusty
@@ -176,8 +178,10 @@ A Samsung Shannon 5123 on PCIe, with its control on SPI: linux-perpetua's
 shannon driver boots it when `modem-setup` asks (a devlink reload), and
 dmail drives it over SIT (`dmail/device.toml`). Nothing private ships: the
 kernel loads the CP's files through the tail's `firmware/google/gs101-modem/`
-links into the phone's own partitions, which `oriole-modem-partitions`
-sets read-only and mounts under `/run/oriole` before dmail starts:
+links into the phone's own partitions, which the early userspace mounts
+read-only under `/run/stock-firmware` (`boot/tail/stock-firmware.conf`,
+`image/stock-firmware`). dmail's `modem-setup` waits for the modem's
+control on SPI and mounts persist before it boots the CP:
 
 | File | From |
 | --- | --- |
@@ -190,7 +194,7 @@ The CP always boots with the stock NV. While it runs, it saves its NV and
 its efs files over its RFS port: `rfsd` (services/modem/rfsd) serves them
 from `/var/lib/rfsd`, and reads its carrier configurations from the modem
 partition. udev starts `rfsd@wwan0rfs0` when the port appears; the tail's
-`rfsd@.service.d/oriole.conf` says where the partitions are. Android keeps
+`rfsd.conf` says where the partitions are. Android keeps
 the partitions as it left them.
 
 ## GNSS

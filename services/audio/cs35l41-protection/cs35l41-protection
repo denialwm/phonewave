@@ -1,0 +1,175 @@
+#!/bin/bash
+# Runs a phone's CS35L41 speaker amplifiers as stock does: Cirrus's speaker
+# protection on each amplifier's DSP, given the phone's factory calibration,
+# at stock's levels. Upstream cs35l41 would otherwise play past the DSP,
+# unmuted. The amplifiers stay muted unless every one reads its calibration
+# back; only then does the ready file tell the UCM profile to offer the
+# speakers.
+#
+#   cs35l41-protection [--root DIR] controlCN
+# runs for the sound card whose control device that is, when it is the card
+# the boot tail's cs35l41-protection.conf names; any other card is left
+# alone. The conf, a bash file:
+#   card          the card's id (/proc/asound/cardN/id)
+#   ready         the file the UCM profile waits for
+#   amplifiers    the amplifiers' control prefixes, as an array
+#   calibration   how the factory calibration is kept:
+#     xiaomi      one text file per amplifier, "status = 1, ..., cal_r = N,
+#                 ambient = N, checksum = N", as Xiaomi's stock HAL writes it
+#     pixel       one file of six u32 per amplifier, in order: CAL_R,
+#                 CAL_STATUS, CAL_CHECKSUM, CAL_AMBIENT, analog gain,
+#                 digital volume
+#   calibration_files  the files, as an array (one per amplifier for xiaomi)
+#   analog, digital    the levels, where the calibration has none
+#   analog_max, digital_max  the highest levels the calibration may ask for
+#   dre, soft_ramp     DRE Switch and PCM Soft Ramp, where stock sets them
+#   cs35l41-protection [--root DIR] --stop
+# removes the ready file.
+set -eu
+usage() { echo "usage: cs35l41-protection [--root DIR] controlCN | --stop" >&2; exit 2; }
+root=
+if [[ ${1-} == --root ]]; then
+	[[ $# -ge 2 ]] || usage
+	root=$2
+	shift 2
+fi
+[[ $# == 1 ]] || usage
+conf=$root/usr/lib/modules/$(uname -r)/cs35l41-protection.conf
+[[ -r $conf ]] || exit 0
+card= ready= calibration= analog= digital= analog_max= digital_max= dre= soft_ramp=
+amplifiers=() calibration_files=()
+# shellcheck source=/dev/null
+. "$conf"
+ready=$root$ready
+if [[ $1 == --stop ]]; then
+	rm -f "$ready"
+	exit 0
+fi
+[[ $1 =~ ^controlC([0-9]+)$ ]] || usage
+[[ $(cat "$root/proc/asound/card${BASH_REMATCH[1]}/id" 2>/dev/null) == "$card" ]] || exit 0
+
+c() { amixer -q -c "$card" cset name="$1" "$2"; }
+g() { amixer -c "$card" cget name="$1" | sed -n 's/^  : values=//p'; }
+# A firmware control's four bytes, as amixer prints them.
+be() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(( ($1 >> 24) & 255 )) \
+	$(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 )); }
+name() { local n=${1% }; echo "amplifier ${n:-without a prefix}"; }
+mute() {
+	for a in "${amplifiers[@]}"; do
+		c "${a}Digital PCM Volume" 0 || true
+	done
+}
+fail() {
+	mute
+	echo "$1" >&2
+	exit 1
+}
+
+rm -f "$ready"
+mute
+# Whatever stops it before the end leaves them muted.
+trap '[[ -e $ready ]] || mute' EXIT
+
+# The calibration lives on persist.
+systemctl start run-persist.mount 2>/dev/null || true
+
+# Each amplifier's CAL_R, CAL_STATUS, CAL_CHECKSUM, CAL_AMBIENT, analog gain
+# and digital volume, checked as stock checks them.
+cal=()
+case $calibration in
+xiaomi)
+	(( ${#calibration_files[@]} == ${#amplifiers[@]} )) ||
+		fail "$conf: one calibration file per amplifier"
+	for i in "${!amplifiers[@]}"; do
+		f=$root${calibration_files[i]}
+		[[ -r $f ]] || fail "no factory calibration at $f"
+		read -r r st ck amb < <(awk -F'[,=]' '
+			{
+				for (i = 1; i < NF; i += 2) {
+					gsub(/[ \t\r\n]/, "", $i)
+					gsub(/[ \t\r\n]/, "", $(i + 1))
+					v[$i] = $(i + 1)
+				}
+			}
+			END { printf "%s %s %s %s\n", v["cal_r"], v["status"], v["checksum"], v["ambient"] }
+		' "$f")
+		a=${amplifiers[i]}
+		[[ $r =~ ^[0-9]+$ && $st =~ ^[0-9]+$ && $ck =~ ^[0-9]+$ && $amb =~ ^[0-9]+$ ]] ||
+			fail "$(name "$a"): malformed calibration ($r $st $ck $amb)"
+		(( st == 1 && r > 0 && amb > 0 && amb < 100 && ck == r + st )) ||
+			fail "$(name "$a"): invalid factory calibration ($r $st $ck $amb)"
+		cal+=("$r" "$st" "$ck" "$amb" "$analog" "$digital")
+	done
+	;;
+pixel)
+	f=$root${calibration_files[0]}
+	[[ -r $f ]] || fail "no factory calibration at $f"
+	read -ra v <<<"$(od -An -tu4 -v "$f" | tr "\n" " ")"
+	(( ${#v[@]} == 6 * ${#amplifiers[@]} )) ||
+		fail "$f is not ${#amplifiers[@]} amplifiers' calibration"
+	for i in "${!amplifiers[@]}"; do
+		(( v[6 * i + 1] == 1 )) || fail "$(name "${amplifiers[i]}"): no factory calibration"
+	done
+	cal=("${v[@]}")
+	;;
+*)
+	fail "$conf: calibration $calibration is neither xiaomi nor pixel"
+	;;
+esac
+for i in "${!amplifiers[@]}"; do
+	gain=${cal[6 * i + 4]} vol=${cal[6 * i + 5]}
+	[[ $gain =~ ^[0-9]+$ && $vol =~ ^[0-9]+$ ]] ||
+		fail "$(name "${amplifiers[i]}"): no levels"
+	(( (analog_max == 0 || gain <= analog_max) && (digital_max == 0 || vol <= digital_max) )) ||
+		fail "$(name "${amplifiers[i]}"): levels $gain $vol out of range"
+done
+
+for a in "${amplifiers[@]}"; do
+	c "${a}DSP1 Preload Switch" 0
+	c "${a}DSP1 Firmware" Protection
+	c "${a}DSP1 Preload Switch" 1
+done
+# wm_adsp adds the firmware's controls once it has parsed it.
+for a in "${amplifiers[@]}"; do
+	for _ in $(seq 40); do
+		amixer -c "$card" cget name="${a}DSP1 Protection cd CAL_R" >/dev/null 2>&1 && continue 2
+		sleep 0.25
+	done
+	fail "$(name "$a"): no speaker protection controls"
+done
+
+for i in "${!amplifiers[@]}"; do
+	a=${amplifiers[i]}
+	r=${cal[6 * i]} st=${cal[6 * i + 1]} ck=${cal[6 * i + 2]} amb=${cal[6 * i + 3]}
+	c "${a}DSP1 Protection cd CAL_R" "$(be "$r")"
+	c "${a}DSP1 Protection cd CAL_STATUS" "$(be "$st")"
+	c "${a}DSP1 Protection cd CAL_CHECKSUM" "$(be "$ck")"
+	c "${a}DSP1 Protection cd CAL_AMBIENT" "$(be "$amb")"
+	[[ $(g "${a}DSP1 Protection cd CAL_R") == "$(be "$r")" &&
+	   $(g "${a}DSP1 Protection cd CAL_STATUS") == "$(be "$st")" &&
+	   $(g "${a}DSP1 Protection cd CAL_CHECKSUM") == "$(be "$ck")" ]] ||
+		fail "$(name "$a") did not take its calibration"
+	c "${a}DSP RX1 Source" ASPRX1
+	c "${a}DSP RX2 Source" ASPRX1
+	c "${a}PCM Source" DSP
+	[[ $(g "${a}PCM Source") == 1 ]] || fail "$(name "$a") is not on its DSP"
+	[[ -z $dre ]] || c "${a}DRE Switch" "$dre"
+	[[ -z $soft_ramp ]] || c "${a}PCM Soft Ramp" "$soft_ramp"
+	c "${a}Analog PCM Volume" "${cal[6 * i + 4]}"
+	c "${a}Digital PCM Volume" "${cal[6 * i + 5]}"
+done
+
+mkdir -p "${ready%/*}"
+touch "$ready"
+r=
+for i in "${!amplifiers[@]}"; do
+	r="$r ${cal[6 * i]}"
+done
+echo "speaker protection on, calibration CAL_R$r"
+
+# The card comes about when the session does: a WirePlumber or callaudio
+# that read the UCM profile before the speakers were ready offers no
+# speakers, and does not read it again by itself.
+for u in $(loginctl list-users --no-legend | awk '{print $2}'); do
+	systemctl --user -M "$u@" try-restart wireplumber.service callaudio.service || true
+done

@@ -1,0 +1,3 @@
+# Each sound card's control device starts cs35l41-protection@, which sets
+# up the card the boot tail names and nothing else.
+SUBSYSTEM=="sound", KERNEL=="controlC*", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="cs35l41-protection@%k.service"

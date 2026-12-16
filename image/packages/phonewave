@@ -10,6 +10,8 @@ radio-addr
 accessory-pair
 stylus-link
 alsa-ucm-phonewave
+# Speaker protection; it sets up the card a phone's tail names.
+cs35l41-protection
 callaudio
 calls-manager
 qrtr
