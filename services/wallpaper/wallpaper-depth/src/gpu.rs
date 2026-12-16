@@ -44,17 +44,17 @@ pub fn odd_pitch(width: u32, format: TexFormat) -> u32 {
 
 impl Gpu {
     /// The first Vulkan GPU, or the one whose name contains
-    /// `WALLPAPER_DEPTH_GPU`.
+    /// `--gpu`.
     pub fn new() -> Result<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let want = std::env::var("WALLPAPER_DEPTH_GPU").ok();
+        let want = crate::opts::get().gpu.as_ref();
         let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
             .into_iter()
             .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-            .find(|a| want.as_ref().is_none_or(|w| a.get_info().name.contains(w.as_str())))
+            .find(|a| want.is_none_or(|w| a.get_info().name.contains(w.as_str())))
             .context("no Vulkan GPU")?;
         let limits = adapter.limits();
         let features = adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP);
@@ -101,15 +101,15 @@ impl Gpu {
         (self.name.contains("Adreno") || self.name.contains("Turnip")).then_some(1 << 32)
     }
 
-    /// Planning options for this device. WALLPAPER_DEPTH_TEX picks the GEMM
+    /// Planning options for this device. --tex picks the GEMM
     /// operand textures: f16 (default), f32, or off for the buffer kernels.
     pub fn options(&self) -> Result<crate::plan::Options> {
         use crate::tex::TexFormat;
-        let tex = match std::env::var("WALLPAPER_DEPTH_TEX").as_deref() {
-            Err(_) | Ok("f16") => Some(TexFormat::F16),
-            Ok("f32") => Some(TexFormat::F32),
-            Ok("off") => None,
-            Ok(other) => bail!("WALLPAPER_DEPTH_TEX={other}: use f16, f32 or off"),
+        let tex = match crate::opts::get().tex.as_deref() {
+            None | Some("f16") => Some(TexFormat::F16),
+            Some("f32") => Some(TexFormat::F32),
+            Some("off") => None,
+            Some(other) => bail!("--tex {other}: use f16, f32 or off"),
         };
         let tex = match tex {
             Some(f) if self.stores(f)? == Stores::Wrong => None,
@@ -120,7 +120,7 @@ impl Gpu {
             tex,
             max_tex_dim: self.limits.max_texture_dimension_2d,
             max_tex_layers: self.limits.max_texture_array_layers,
-            fuse: std::env::var_os("WALLPAPER_DEPTH_NO_LAZY").is_none(),
+            fuse: !crate::opts::get().no_lazy,
         })
     }
 
@@ -515,7 +515,7 @@ impl<'a> Runner<'a> {
                 .filter(|&t| program.textures[t].init.is_none() && tfirst[t] != usize::MAX)
                 .map(|t| (tfirst[t], tlast[t], program.textures[t].desc.bytes())),
         );
-        if std::env::var_os("WALLPAPER_DEPTH_VERBOSE").is_some() {
+        if crate::opts::get().verbose {
             let tex_bytes: u64 = tex_descs.iter().zip(&tex_init).filter(|(_, i)| i.is_none()).map(|(d, _)| d.bytes()).sum();
             eprintln!(
                 "scratch buffers {:.1} MB (peak live {:.1} MB), textures {:.1} MB (peak live {:.1} MB)",
@@ -669,12 +669,12 @@ impl<'a> Runner<'a> {
 
     /// Times every dispatch and returns (label, seconds) pairs. With GPU
     /// timestamps the run keeps its batches and the times are the GPU's own;
-    /// without them, or under WALLPAPER_DEPTH_TRACE, every dispatch is its
+    /// without them, or under --trace, every dispatch is its
     /// own submission and the times include the round trip.
     pub fn profile(&self, input: &Tensor) -> Result<Vec<(String, f64)>> {
         self.upload_input(input)?;
         self.gpu.wait()?;
-        let trace = std::env::var_os("WALLPAPER_DEPTH_TRACE").is_some();
+        let trace = crate::opts::get().trace;
         if !trace && self.gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return self.profile_timestamps();
         }
@@ -811,7 +811,7 @@ impl<'a> Runner<'a> {
                     None => Ok(None),
                     Some(Val::Const(t)) => Ok(Some((**t).clone())),
                     Some(Val::Gpu(v)) => self.download(v).map(Some),
-                    Some(Val::Lazy(_) | Val::Rows(_) | Val::Cat(_)) => bail!("node checks need WALLPAPER_DEPTH_NO_LAZY"),
+                    Some(Val::Lazy(_) | Val::Rows(_) | Val::Cat(_)) => bail!("node checks need --no-lazy"),
                 })
                 .collect::<Result<_>>()?;
             let refs: Vec<Option<&Tensor>> = ins.iter().map(Option::as_ref).collect();
@@ -820,7 +820,7 @@ impl<'a> Runner<'a> {
                 let got = match got {
                     Val::Gpu(v) => self.download(v)?,
                     Val::Const(t) => (**t).clone(),
-                    Val::Lazy(_) | Val::Rows(_) | Val::Cat(_) => bail!("node checks need WALLPAPER_DEPTH_NO_LAZY"),
+                    Val::Lazy(_) | Val::Rows(_) | Val::Cat(_) => bail!("node checks need --no-lazy"),
                 };
                 let (err, scale) = compare(&got, want)?;
                 let rel = err / scale.max(1.0);

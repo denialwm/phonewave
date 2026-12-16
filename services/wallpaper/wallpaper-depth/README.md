@@ -27,7 +27,10 @@ The PNGs and the sidecar are replaced atomically, the sidecar last, so a reader
 never pairs a new mask with an old sidecar.
 
 The models come from `share/wallpaper-depth/models` in the prefix the binary is
-installed in; `WALLPAPER_DEPTH_MODELS` overrides that. For development:
+installed in; `--models DIR` before the command overrides that. The other
+options before the command (`--gpu`, `--tex`, `--no-fuse`, `--no-lazy`,
+`--verbose`, `--trace`, `--profile-top`, `--dump`) are in `src/opts.rs`. For
+development:
 
 | Command | Does |
 |---|---|

@@ -9,6 +9,7 @@ mod fuse;
 mod gpu;
 mod kernels;
 mod onnx;
+mod opts;
 mod pipeline;
 mod plan;
 mod probe;
@@ -24,7 +25,8 @@ use anyhow::{Context, Result, bail, ensure};
 fn main() -> Result<()> {
     run_in_background();
     pin_to_fast_cores();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    opts::parse(&mut args)?;
     match args.get(1).map(String::as_str) {
         Some("check") if args.len() >= 5 => check(&args[2], &args[3], &args[4], args.get(5).map(String::as_str)),
         Some("graph") if args.len() >= 4 => graph(&args[2], &args[3]),
@@ -85,10 +87,10 @@ fn pin_to_fast_cores() {
 }
 
 /// Loads a model and applies the graph rewrites, unless
-/// WALLPAPER_DEPTH_NO_FUSE is set.
+/// --no-fuse.
 fn load(path: &str) -> Result<onnx::Model> {
     let mut model = onnx::load(Path::new(path))?;
-    if std::env::var_os("WALLPAPER_DEPTH_NO_FUSE").is_none() {
+    if !opts::get().no_fuse {
         let before = model.nodes.len();
         let n = fuse::deform_convs(&mut model)?;
         if n > 0 {
@@ -126,7 +128,7 @@ fn profile(model: &str, input: &str) -> Result<()> {
     let gpu = gpu::Gpu::new()?;
     let program = plan::plan(model, &x.shape, &gpu.options()?)?;
     let runner = gpu::Runner::new(&gpu, &program)?;
-    if std::env::var_os("WALLPAPER_DEPTH_TRACE").is_none() {
+    if !opts::get().trace {
         runner.run(&x)?;
     }
     let times = runner.profile(&x)?;
@@ -156,7 +158,7 @@ fn profile(model: &str, input: &str) -> Result<()> {
     }
     let mut slow: Vec<_> = by_node.into_iter().collect();
     slow.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
-    let top = std::env::var("WALLPAPER_DEPTH_PROFILE_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let top = opts::get().profile_top.unwrap_or(30);
     for (label, (s, n, w)) in slow.iter().take(top) {
         println!("{:>9.2} ms {:>4}x {} {label}", s * 1e3, n, rate(*s, *w));
     }
@@ -206,12 +208,12 @@ fn check(model: &str, input: &str, reference: &str, nodes: Option<&str>) -> Resu
     Ok(())
 }
 
-/// Where the models live: WALLPAPER_DEPTH_MODELS, else
+/// Where the models live: --models, else
 /// `share/wallpaper-depth/models` in the prefix the executable is installed
 /// in.
 fn models_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("WALLPAPER_DEPTH_MODELS") {
-        return Ok(dir.into());
+    if let Some(dir) = &opts::get().models {
+        return Ok(dir.clone());
     }
     let exe = std::env::current_exe()?;
     let prefix = exe.parent().and_then(Path::parent).context("executable has no prefix")?;
@@ -245,7 +247,7 @@ fn infer(
     let planned = started.elapsed();
     let runner = gpu::Runner::new(gpu, &program)?;
     let ready = started.elapsed();
-    if std::env::var_os("WALLPAPER_DEPTH_VERBOSE").is_some() {
+    if opts::get().verbose {
         eprintln!("load {loaded:.2?}, plan {:.2?}, runner {:.2?}", planned - loaded, ready - planned);
     }
     let input = input.recv().context("no model input")?;
@@ -288,8 +290,7 @@ fn mask(wallpaper: &str) -> Result<()> {
         let depth_in = pipeline::model_input(rgb, w, h, dw, dh, pipeline::Filter::Bicubic);
         let subject_in = pipeline::model_input(rgb, w, h, 1024, 1024, pipeline::Filter::Bilinear);
         let prepare = t.elapsed();
-        if let Some(dir) = std::env::var_os("WALLPAPER_DEPTH_DUMP") {
-            let dir = Path::new(&dir);
+        if let Some(dir) = &opts::get().dump {
             std::fs::write(dir.join("rgb.raw"), rgb)?;
             tensor::write_npy(&dir.join("subject_in.npy"), &subject_in)?;
             tensor::write_npy(&dir.join("depth_in.npy"), &depth_in)?;
@@ -302,8 +303,8 @@ fn mask(wallpaper: &str) -> Result<()> {
     })?;
     let (logits, subject_plan, subject_gpu) = subject;
     let (depth, depth_plan, depth_gpu) = depth;
-    if let Some(dir) = std::env::var_os("WALLPAPER_DEPTH_DUMP") {
-        tensor::write_npy(&Path::new(&dir).join("logits.npy"), &logits)?;
+    if let Some(dir) = &opts::get().dump {
+        tensor::write_npy(&dir.join("logits.npy"), &logits)?;
     }
 
     let t = Instant::now();

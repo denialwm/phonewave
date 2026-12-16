@@ -143,7 +143,7 @@ pub fn plan(model: Model, input_shape: &[usize], opts: &Options) -> Result<Progr
     let input = p.alloc(input_shape, DType::F32);
     values.insert(inputs[0].clone(), Val::Gpu(input.clone()));
     let mut steps = Vec::new();
-    let verbose = std::env::var_os("WALLPAPER_DEPTH_VERBOSE").is_some();
+    let verbose = crate::opts::get().verbose;
     let mut costs: HashMap<String, std::time::Duration> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let started = std::time::Instant::now();
