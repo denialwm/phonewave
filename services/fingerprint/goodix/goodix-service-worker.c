@@ -29,6 +29,11 @@ static void resident_notify(const char *message);
 static void worker_heartbeat(void) {if (resident_active) resident_notify("WATCHDOG=1");}
 static void stop_worker(int signal_number) { (void)signal_number; worker_stopping=1; }
 
+/* From the options (worker_options). */
+static const char *worker_project;
+static int worker_hat_fd=-1;
+static bool worker_own_gpfs;
+
 struct worker_device {
     struct qcomtee_object *root,*env,*loader,*app,*primary;
     struct goodix_storage storage;
@@ -215,10 +220,8 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (d->control<0 || fstat(d->control,&node) || !S_ISCHR(node.st_mode) || node.st_uid ||
         (node.st_mode&077) || ioctl(d->control,TEE_FP_IOC_GET_STATE,&state) || state.version!=1 || state.powered)
         return -EACCES;
-    const char *calibration=getenv("GOODIX_CALIBRATION_DIR"),*store=getenv("GOODIX_STORE_DIR");
-    if (!calibration) calibration="/var/lib/phonewave-fingerprint/calibration";
-    if (!store) store="/var/lib/phonewave-fingerprint/templates";
-    if (storage_start(&d->storage,d->root,d->env,calibration,store)) return -EIO;
+    if (storage_start(&d->storage,d->root,d->env,"/var/lib/phonewave-fingerprint/calibration",
+                      "/var/lib/phonewave-fingerprint/templates",worker_own_gpfs)) return -EIO;
     storage_ready=milliseconds();
     if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_SIZE,d->root,&d->primary)) return -ENOMEM;
     memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
@@ -334,16 +337,11 @@ static int worker_rest(struct worker_device *d,FILE *records)
 static int worker_run(const char *firmware,const char *operation,uint32_t identifier,FILE *records)
 {
     bool verify=!strcmp(operation,"verify"),enroll=!strcmp(operation,"enroll");
-    struct worker_device d={.control=-1,.hat_fd=-1,.rest_listener=-1};
-    const char *hat_fd=getenv("GOODIX_HAT_FD");
-    if (hat_fd) {
-        char *end;errno=0;long fd=strtol(hat_fd,&end,10);
-        if (errno || *end || fd<3 || fd>INT_MAX || fcntl(fd,F_GETFD)<0) return 2;
-        d.hat_fd=(int)fd;
-    }
+    struct worker_device d={.control=-1,.hat_fd=worker_hat_fd,.rest_listener=-1};
     d.operation=(struct goodix_worker){.context=&d,.exchange=worker_exchange,
-        .control=worker_control,.hat=worker_hat,.contact=worker_contact,.records=records};
-    if ((enroll || !strcmp(operation,"check-enroll")) && !hat_fd && authorization_available())
+        .control=worker_control,.hat=worker_hat,.contact=worker_contact,.records=records,
+        .project=worker_project};
+    if ((enroll || !strcmp(operation,"check-enroll")) && worker_hat_fd<0 && authorization_available())
         d.operation.authorize=worker_authorize;
     int status=worker_preload(&d,firmware);
     /* Verification brings the sensor up and selects the templates while
@@ -385,8 +383,32 @@ static int worker_run(const char *firmware,const char *operation,uint32_t identi
 
 #include "goodix-resident.h"
 
+/* Options before the operation:
+ *   --project=NAME  the phone's project name (sensor.conf's Project=)
+ *   --hat-fd=N      read an enrollment's auth token from descriptor N
+ *                   instead of asking the helper for it
+ *   --own-gpfs      serve the trusted app's GP files here; by default the
+ *                   shared credential storage service (goodix-secure-storage)
+ *                   serves them, so Gatekeeper can run during enrollment. */
+static int worker_options(int *argc,char ***argv)
+{
+    while (*argc>1 && !strncmp((*argv)[1],"--",2)) {
+        const char *option=(*argv)[1];
+        if (!strncmp(option,"--project=",10)) worker_project=option+10;
+        else if (!strncmp(option,"--hat-fd=",9)) {
+            char *end;errno=0;long fd=strtol(option+9,&end,10);
+            if (errno || *end || fd<3 || fd>INT_MAX || fcntl(fd,F_GETFD)<0) return -1;
+            worker_hat_fd=(int)fd;
+        } else if (!strcmp(option,"--own-gpfs")) worker_own_gpfs=true;
+        else return -1;
+        (*argv)[1]=(*argv)[0];(*argv)++;(*argc)--;
+    }
+    return 0;
+}
+
 int main(int argc,char **argv)
 {
+    if (worker_options(&argc,&argv)) return 2;
     bool deleting=argc==4 && !strcmp(argv[1],"delete"),serving=argc==3 && !strcmp(argv[1],"serve");
     if (geteuid()!=0 || (argc!=3 && !deleting)) return 2;
     const char *operation=argv[1];
@@ -415,7 +437,7 @@ int main(int argc,char **argv)
     sigaction(SIGTERM,&stop,NULL);sigaction(SIGINT,&stop,NULL);sigaction(SIGHUP,&stop,NULL);
     int status;
     if (serving) status=resident_serve(argv[2]);
-    else if (getenv("GOODIX_RESIDENT")) status=resident_client(argc,argv,records);
+    else if (resident_running()) status=resident_client(argc,argv,records);
     else if (!strcmp(operation,"probe") || !strcmp(operation,"open")) {
         status=worker_passive();
         if (!status && (fprintf(records,"UFF1 result 0 0\n")<0 || fflush(records))) status=1;

@@ -178,10 +178,6 @@ static int read_input(int index) {
             double queued_ms=(received.tv_sec-events[i].time.tv_sec)*1000.0+
                 received.tv_nsec/1000000.0-events[i].time.tv_usec/1000.0;
             fprintf(stderr,"UFF timing evdev_queue_ms=%.3f\n",queued_ms);
-            if (!getenv("UFF_DEFER_PRESENT")) {
-                denial_fingerprint_session_v1_present(session,1,buffer,x,y,width,height);
-                presented=true;
-            }
             puts("DFP1 down 1");
         } else if (transition==2) cancel_contact();
     }
@@ -193,14 +189,14 @@ static int read_input(int index) {
  * Never retain an active illuminated acquisition across system sleep. */
 static bool suspended;
 static int control_command(const char *command, bool *finish_requested, bool *present_requested) {
-    if (!strcmp(command, "suspend") && getenv("UFF_SUSPEND_PROTOCOL")) {
+    if (!strcmp(command, "suspend")) {
         if (active || lost || stopped || finishing) puts("DFP1 suspend-busy");
         else if (!suspended) { suspended = true; puts("DFP1 suspended"); }
         else return -1;
     } else if (!strcmp(command, "resume") && suspended) {
         suspended = false;
         puts("DFP1 resumed");
-    } else if (!strcmp(command, "present") && getenv("UFF_DEFER_PRESENT")) {
+    } else if (!strcmp(command, "present")) {
         *present_requested = true;
     } else if (!strcmp(command, "finish")) {
         *finish_requested = true;
@@ -208,7 +204,11 @@ static int control_command(const char *command, bool *finish_requested, bool *pr
     return 0;
 }
 
-int main(void) {
+/* presentation AREA PROFILE LIGHTING DENIAL_PID DENIAL_UID: the sensor's
+ * area (uff_contact_area_parse), Denial's fingerprint profile, the lighting
+ * device, and the Denial process the root helper chose, whose Wayland
+ * socket XDG_RUNTIME_DIR and WAYLAND_DISPLAY name. */
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {.sa_handler = signal_stop};
     sigemptyset(&sa.sa_mask);
@@ -216,25 +216,25 @@ int main(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    if (geteuid() != 0) return 2;
+    if (geteuid() != 0 || argc != 6) return 2;
     /* The root helper names the sensor's Denial profile and its lighting
      * device, both from the phone's boot image tail. */
-    const char *sensor=getenv("UFF_PRESENTATION"),*lighting=getenv("UFF_ILLUMINATION");
-    if (!sensor || !*sensor || !lighting || strncmp(lighting,"/dev/",5)) return 2;
+    const char *sensor=argv[2],*lighting=argv[3];
+    if (!*sensor || strncmp(lighting,"/dev/",5)) return 2;
     // No contact exists during setup. Bound synchronous registry/import
     // roundtrips even if the compositor has stopped dispatching clients.
-    if (uff_contact_area_from_env(&contact_area)) return 2;
+    if (uff_contact_area_parse(argv[1],&contact_area)) return 2;
     alarm(5);
     display = wl_display_connect(NULL);
     if (!display) { perror("fingerprint Wayland connect"); return 2; }
     /* Connect only to the exact system-managed Denial process selected by
      * the root helper, even if another process replaces its socket pathname.
      */
-    const char *expected_pid=getenv("UFF_DENIAL_PID");char *end=NULL;
-    unsigned long pid=expected_pid?strtoul(expected_pid,&end,10):0;
+    char *end=NULL;
+    unsigned long pid=strtoul(argv[4],&end,10);
     if (!pid || pid>INT32_MAX || !end || *end) goto fail;
-    const char *expected_uid=getenv("UFF_DENIAL_UID");end=NULL;
-    unsigned long uid=expected_uid?strtoul(expected_uid,&end,10):0;
+    end=NULL;
+    unsigned long uid=strtoul(argv[5],&end,10);
     struct ucred peer;socklen_t peer_size=sizeof(peer);
     if (!uid || uid>=UINT32_MAX || !end || *end ||
         getsockopt(wl_display_get_fd(display),SOL_SOCKET,SO_PEERCRED,&peer,&peer_size) ||

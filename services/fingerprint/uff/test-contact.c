@@ -18,6 +18,12 @@ static void finger(struct uff_contact *c,int slot,int id,int x,int y)
 }
 int main(void)
 {
+    struct uff_contact_area parsed;
+    assert(!uff_contact_area_parse("1264 2780 535 1928 195",&parsed) && parsed.panel_width==1264 &&
+           parsed.panel_height==2780 && parsed.left==535 && parsed.top==1928 && parsed.size==195);
+    assert(uff_contact_area_parse("1264 2780 535 1928",&parsed));
+    assert(uff_contact_area_parse("1264 2780 1200 1928 195",&parsed));
+    assert(uff_contact_area_parse("1264 2780 535 1928 195 x",&parsed));
     struct uff_contact c;uff_contact_init(&c,&UFF_CONTACT_ASTON);
     finger(&c,0,1,6320,20250);assert(frame(&c)==1);assert(frame(&c)==0);
     assert(!event(&c,EV_ABS,ABS_MT_POSITION_X,0));assert(frame(&c)==2);

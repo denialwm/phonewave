@@ -269,7 +269,7 @@ int main(int argc,char **argv)
         int status=uff_run_device("--standby",argv[2],uff_resident_serve,NULL);
         fclose(output);return status;
     }
-    if (getenv("UFF_RESIDENT")) {
+    if (uff_resident_running()) {
         int status=uff_resident_client(argc,argv,output);
         if (fclose(output)) status=1;
         return status;

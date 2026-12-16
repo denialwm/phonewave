@@ -6,6 +6,7 @@
  * is opened, and only path metadata is logged, never contents.
  * Wire definitions: Qualcomm minkipc libfsservice headers.
  */
+#include <stdbool.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -372,7 +373,7 @@ static int storage_open_dir(const char *path,int create)
     return fd;
 }
 static int storage_start(struct goodix_storage *s,struct qcomtee_object *root,struct qcomtee_object *env,
-                         const char *calibration,const char *store)
+                         const char *calibration,const char *store,bool own_gpfs)
 {
     s->initialized=1;s->calibration=s->store=-1;
     for (int i=0;i<8;i++) s->files[i]=-1;
@@ -392,10 +393,9 @@ static int storage_start(struct goodix_storage *s,struct qcomtee_object *root,st
     if (err) {errno=err;perror("storage thread");goto fail;}
     s->started=1;
     for (int i=0;i<2;i++) {
-        /* Device deployment delegates GPFS to the shared credential storage
-         * service so a Gatekeeper call can run during Goodix enrollment. */
-        const char *external=getenv("GOODIX_EXTERNAL_GPFS");
-        if(i==1 && external && !strcmp(external,"1")) continue;
+        /* GPFS is the shared credential storage service's unless the caller
+         * serves it, so a Gatekeeper call can run during Goodix enrollment. */
+        if (i==1 && !own_gpfs) continue;
         struct goodix_listener *l=calloc(1,sizeof(*l));
         if (!l) goto fail;
         l->storage=s;l->id=i?GPFILE_SERVICE_ID:FILE_SERVICE_ID;l->size=i?GPFILE_SERVICE_BUF_LEN:FILE_SERVICE_BUF_LEN;

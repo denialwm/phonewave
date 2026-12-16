@@ -165,6 +165,13 @@ static int uff_resident_serve(struct qcomtee_object *root,struct qcomtee_object 
     uff_heartbeat=NULL;
     return ret;
 }
+/* A resident session serves this sensor when its socket exists: a request
+ * goes to it, as g3s-worker's do. */
+static bool uff_resident_running(void)
+{
+    struct stat node;
+    return !lstat(UFF_RESIDENT_SOCKET,&node) && S_ISSOCK(node.st_mode);
+}
 static int uff_resident_client(int argc,char **argv,FILE *records)
 {
     if (device_identity()) return 1;

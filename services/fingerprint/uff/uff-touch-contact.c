@@ -68,7 +68,8 @@ static int control_command(const char *command)
     return 0;
 }
 
-int main(void)
+/* touch AREA: AREA as uff_contact_area_parse reads it. */
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {.sa_handler = signal_stop};
@@ -77,7 +78,7 @@ int main(void)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    if (geteuid() != 0) return 2;
+    if (geteuid() != 0 || argc != 2 || uff_contact_area_parse(argv[1], &area)) return 2;
     int touch = uff_contact_open(&contact, &area);
     if (touch < 0) { fputs("DFP1 unavailable\n", stderr); return 2; }
     puts("DFP1 waiting");

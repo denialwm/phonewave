@@ -75,11 +75,10 @@ static int uff_contact_event(struct uff_contact *c,const struct input_event *e)
     }
     c->armed=false;return 0;
 }
-/* The root helper says where the sensor sits, from Denial's profile:
- * UFF_CONTACT_AREA="panel_width panel_height left top size". */
-static inline int uff_contact_area_from_env(struct uff_contact_area *a)
+/* The root helper says where the sensor sits, from Denial's profile, as the
+ * contact child's first argument: "panel_width panel_height left top size". */
+static inline int uff_contact_area_parse(const char *text,struct uff_contact_area *a)
 {
-    const char *text=getenv("UFF_CONTACT_AREA");
     char extra;
     if (!text || sscanf(text,"%d %d %d %d %d %c",&a->panel_width,&a->panel_height,
                         &a->left,&a->top,&a->size,&extra)!=5) return -1;
@@ -92,7 +91,6 @@ static inline int uff_contact_area_from_env(struct uff_contact_area *a)
  * lift before it counts. Returns its descriptor, or -1. */
 static inline int uff_contact_open(struct uff_contact *c,struct uff_contact_area *a)
 {
-    if (uff_contact_area_from_env(a)) return -1;
     DIR *directory=opendir("/dev/input");
     if (!directory) return -1;
     int found=-1;

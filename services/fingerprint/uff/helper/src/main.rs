@@ -107,6 +107,9 @@ struct Config {
     /// miss for the next attempt.
     warm: bool,
     templates: u32,
+    /// The phone's project name for the trusted app (Project=), passed to
+    /// the worker as --project=.
+    project: Option<String>,
     /// The sensor's circle for the contact children.
     area: String,
 }
@@ -197,6 +200,16 @@ fn configuration() -> Result<Config> {
             contact_area(Path::new(PROFILE))?,
         )
     };
+    let project = sensor.get("Project").cloned();
+    require(
+        project.as_ref().is_none_or(|p| {
+            !p.is_empty()
+                && p.len() <= 31
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }),
+        "invalid sensor Project",
+    )?;
     let templates = number(get("Templates")?)?;
     require((1..=20).contains(&templates), "invalid sensor Templates")?;
     Ok(Config {
@@ -206,14 +219,15 @@ fn configuration() -> Result<Config> {
         presentation,
         warm: matches!(sensor.get("Warm").map(String::as_str), Some("true")),
         templates,
+        project,
         area,
     })
 }
 /// The sensor's circle on the panel, from Denial's profile, as the contact
 /// children read it: "panel_width panel_height left top size".
 fn contact_area(profile: &Path) -> Result<String> {
-    let v: Value = serde_json::from_slice(&protected(profile, 8192)?)
-        .map_err(|_| "invalid sensor profile")?;
+    let v: Value =
+        serde_json::from_slice(&protected(profile, 8192)?).map_err(|_| "invalid sensor profile")?;
     let field = |key: &str| v[key].as_u64().ok_or("invalid sensor area");
     let size = field("width")?;
     require(field("height")? == size, "sensor area is not square")?;
@@ -518,8 +532,7 @@ impl Native {
                     // A sensor that names a new print only when it stores it,
                     // after the finish, reports the final sample with id 0.
                     require(
-                        code == s.code
-                            && (id == s.id || (self.operation == "enroll" && s.id == 0)),
+                        code == s.code && (id == s.id || (self.operation == "enroll" && s.id == 0)),
                         "result differs from its sample",
                     )?;
                     if self.operation == "enroll" {
@@ -758,6 +771,9 @@ impl Bridge {
             }
         }
         let mut c = Command::new(&self.config.worker);
+        if let Some(project) = &self.config.project {
+            c.arg(format!("--project={project}"));
+        }
         c.arg(&self.operation);
         match &self.config.firmware {
             Some(fw) => {
@@ -780,17 +796,14 @@ impl Bridge {
         let mut c = Command::new(contact_bin);
         c.env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("UFF_SUSPEND_PROTOCOL", "1")
-            .env("UFF_CONTACT_AREA", &self.config.area);
+            .arg(&self.config.area);
         if let Some((profile, lighting)) = &self.config.presentation {
             let (pid, uid, runtime, display) = compositor()?;
             c.env("XDG_RUNTIME_DIR", runtime)
                 .env("WAYLAND_DISPLAY", display)
-                .env("UFF_DENIAL_PID", pid.to_string())
-                .env("UFF_DENIAL_UID", uid.to_string())
-                .env("UFF_DEFER_PRESENT", "1")
-                .env("UFF_PRESENTATION", profile)
-                .env("UFF_ILLUMINATION", lighting);
+                .args([profile, lighting])
+                .arg(pid.to_string())
+                .arg(uid.to_string());
         }
         self.contact = Some(Process::spawn(c)?);
         self.c = Contact::new();
@@ -990,7 +1003,11 @@ impl Bridge {
                 })?;
                 // A warm worker keeps the sensor initialized and asleep
                 // until the touch; another waits with it off.
-                emit(if self.config.warm { "power 2" } else { "power 0" })?;
+                emit(if self.config.warm {
+                    "power 2"
+                } else {
+                    "power 0"
+                })?;
             }
             let (touch, ready) = if sensor_contact {
                 if self.operation == "verify" {
@@ -1308,7 +1325,8 @@ mod tests {
         assert!(n.record("UFF1 result 0 123").is_err());
     }
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fingerprint-bridge-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fingerprint-bridge-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1353,6 +1371,7 @@ mod tests {
                 presentation: None,
                 warm: warm_sensor,
                 templates: 5,
+                project: None,
                 area: "1264 2780 535 1928 195".into(),
             },
             operation,
@@ -1433,7 +1452,9 @@ mod tests {
     #[test]
     fn an_enrollment_may_name_its_print_only_when_storing_it() {
         let contact = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'DFP1 stopped 1 0'\n";
-        let worker = |id: u32| format!("#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 sample 0 0 {id} 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n");
+        let worker = |id: u32| {
+            format!("#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 sample 0 0 {id} 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n")
+        };
         let assigned = run_at("assigned", "enroll", false, &worker(0), contact, None);
         let changed = run_at("changed", "enroll", false, &worker(78), contact, None);
         for name in ["assigned", "changed"] {
@@ -1445,7 +1466,8 @@ mod tests {
 
     #[test]
     fn the_sensor_description_is_a_key_file() {
-        let groups = key_file("# c\n[Sensor]\nId=a-b\nTemplates = 5\n\n[Calibration]\nFiles=x;y\n").unwrap();
+        let groups =
+            key_file("# c\n[Sensor]\nId=a-b\nTemplates = 5\n\n[Calibration]\nFiles=x;y\n").unwrap();
         assert_eq!(groups["Sensor"]["Templates"], "5");
         assert_eq!(groups["Calibration"]["Files"], "x;y");
         assert!(key_file("Id=outside\n").is_err());
@@ -1510,6 +1532,7 @@ mod tests {
                     presentation: None,
                     warm: false,
                     templates: 5,
+                    project: None,
                     area: String::new(),
                 },
                 op,

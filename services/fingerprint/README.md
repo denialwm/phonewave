@@ -29,7 +29,8 @@ calibration import and fprintd's drop-in.
 - **Worker** (`uff-worker`, `goodix-worker`, `jiiov-worker`, `g6-worker`):
   loads the vendor's signed trusted app unchanged through qcomtee and serves
   its file callbacks, or, for Trusty, opens the app that `trusty-apploader`
-  loaded at boot. Calibration stays read-only.
+  loaded at boot. Calibration stays read-only. Where a resident session of the
+  worker runs, its socket exists and a request goes to it.
 - **Contact**: `presentation` asks Denial, through `denial-fingerprint-v1`,
   to light the sensor area while a finger is down, with the screen on or
   off; `touch` waits for the touchscreen to report a finger on the mark and
@@ -39,7 +40,8 @@ calibration import and fprintd's drop-in.
 
 A phone's boot image tail says what is its own: `fingerprint/sensor.conf`
 (the sensor's id and name, worker, signed app, contact and calibration
-files), the signed app under `firmware/`, and Denial's
+files, and `Project=` where the trusted app wants the phone's project
+name, passed to the worker as `--project=`), the signed app under `firmware/`, and Denial's
 `denial/fingerprint.json` (the mark, and for an optical sensor the panel and
 its lighting). On a phone whose tail names no sensor the driver finds no
 device and nothing of this runs.

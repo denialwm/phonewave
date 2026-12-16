@@ -111,7 +111,7 @@ static int authorize(void *opaque,uint64_t challenge,uint8_t token[69])
 static bool contact(void *opaque) {return ((struct fake *)opaque)->touch;}
 static struct goodix_worker worker(struct fake *f,FILE *records)
 {
-    return (struct goodix_worker){.context=f,.exchange=exchange,.control=control,.hat=hat,.records=records,.slide_enroll=true};
+    return (struct goodix_worker){.context=f,.exchange=exchange,.control=control,.hat=hat,.records=records,.project="NX809J",.slide_enroll=true};
 }
 int main(void)
 {

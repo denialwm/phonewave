@@ -100,11 +100,18 @@ static int resident_serve(const char *firmware)
     return ret;
 }
 
+/* A resident session serves the sensor when its socket exists. */
+static bool resident_running(void)
+{
+    struct stat node;
+    return !lstat(GOODIX_SOCKET,&node) && S_ISSOCK(node.st_mode);
+}
+
 static int resident_client(int argc,char **argv,FILE *records)
 {
     /* Descriptor passing is deliberately not implicit. For resident enroll,
      * send hat\n and the 69 opaque bytes over the private control stream. */
-    if (getenv("GOODIX_HAT_FD")) {
+    if (worker_hat_fd>=0) {
         fputs("Resident enrollment uses the private hat control message\n",stderr);return 2;
     }
     struct stat directory,node,self,server;

@@ -109,7 +109,8 @@ int goodix_worker_prepare(struct goodix_worker *w)
     if (!ret) ret = send_packet(w, detect, sizeof(detect));
     if (!ret && !(detect[8] | detect[9] | detect[10] | detect[11])) ret = -ENODEV;
     uint32_t full[72] = {0, 1002, 2};
-    memcpy((uint8_t *)full + 0xc8, "NX809J", sizeof("NX809J"));
+    if (!w->project || strlen(w->project) > 31) return -EINVAL;
+    memcpy((uint8_t *)full + 0xc8, w->project, strlen(w->project) + 1);
     if (!ret) ret = send_packet(w, full, sizeof(full));
     if (!ret) {
         w->ui_ready_required = ((uint8_t *)full)[0x67] != 0;

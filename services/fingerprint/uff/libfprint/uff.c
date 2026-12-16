@@ -548,7 +548,6 @@ start (FpDevice *dev)
   self->prints = g_ptr_array_new_with_free_func (g_object_unref);
   g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new (
     G_SUBPROCESS_FLAGS_STDOUT_PIPE);
-  g_subprocess_launcher_setenv (launcher, "UFF_SUSPEND_PROTOCOL", "1", TRUE);
   g_subprocess_launcher_set_child_setup (launcher, helper_setup, NULL, NULL);
   self->control = open_control (launcher, &error);
   if (self->control)

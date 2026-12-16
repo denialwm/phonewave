@@ -20,6 +20,9 @@ struct goodix_worker {
      * taken under a finger. */
     bool (*contact)(void *);
     FILE *records;
+    /* The phone's project name, which the trusted app's full
+     * initialisation carries (sensor.conf's Project=, at most 31 bytes). */
+    const char *project;
     uint32_t ids[GOODIX_MAX_PRINTS], count, identifier, code, total;
     uint32_t attempt;
     uint8_t calibration_state;
