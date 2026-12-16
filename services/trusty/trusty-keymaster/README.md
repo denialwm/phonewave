@@ -22,10 +22,16 @@ each boot, after `trusty-storage`. Running it again agrees the same key.
 
 ## The phone's versions
 
-The unit takes the three numbers from `KEYMASTER_OS_VERSION`,
-`KEYMASTER_OS_PATCHLEVEL` and `KEYMASTER_VENDOR_PATCHLEVEL`, which the
-phone's tail sets in `trusty-keymaster.service.d/`; without them the unit
-fails. Keys are bound to them: they may only ever rise, or every key made
+Run without arguments, as the unit runs it, `trusty-keymaster` reads the
+three numbers from the phone's tail, `trusty-keymaster.conf`:
+
+```
+os_version=160000
+os_patchlevel=202604
+vendor_patchlevel=20260405
+```
+
+Without the file the unit fails. Keys are bound to them: they may only ever rise, or every key made
 before stops working. A phone takes them from the stock build it was
 installed from.
 

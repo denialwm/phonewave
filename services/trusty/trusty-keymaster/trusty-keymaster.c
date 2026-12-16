@@ -11,9 +11,11 @@
  *   Gatekeeper and the other trusted apps take the agreed key from
  *   Keymaster; without it they cannot sign or check auth tokens.
  *
- * trusty-keymaster OS_VERSION OS_PATCHLEVEL VENDOR_PATCHLEVEL, e.g. 160000
- * 202604 20260405. Keys are bound to these: keep them, or raise them only.
- * Nothing here is kept in Trusty; it is needed once each boot. */
+ * trusty-keymaster [OS_VERSION OS_PATCHLEVEL VENDOR_PATCHLEVEL], e.g. 160000
+ * 202604 20260405. Without them, the phone's boot image tail names them in
+ * trusty-keymaster.conf (os_version=, os_patchlevel=, vendor_patchlevel=).
+ * Keys are bound to these: keep them, or raise them only. Nothing here is
+ * kept in Trusty; it is needed once each boot. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include "keymaster-proto.h"
@@ -111,6 +114,60 @@ static int number(const char *s, uint32_t *v)
     return 0;
 }
 
+/* The three numbers from the tail's trusty-keymaster.conf: key=value lines,
+ * # comments. */
+static int read_conf(uint32_t *os_version, uint32_t *os_patchlevel,
+                     uint32_t *vendor_patchlevel)
+{
+    struct utsname u;
+    char path[512], line[256];
+    unsigned found = 0;
+    FILE *f;
+
+    if (uname(&u))
+        return -errno;
+    snprintf(path, sizeof(path), "/usr/lib/modules/%s/trusty-keymaster.conf", u.release);
+    f = fopen(path, "re");
+    if (!f) {
+        fprintf(stderr, "%s: %m\n", path);
+        return -ENOENT;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char *key = line, *value, *end;
+
+        line[strcspn(line, "#\n")] = 0;
+        key += strspn(key, " \t");
+        if (!*key)
+            continue;
+        value = strchr(key, '=');
+        if (!value)
+            goto bad;
+        for (end = value; end > key && strchr(" \t", end[-1]); end--)
+            ;
+        *end = 0;
+        value++;
+        value += strspn(value, " \t");
+        value[strcspn(value, " \t")] = 0;
+        if (!strcmp(key, "os_version") && !number(value, os_version))
+            found |= 1;
+        else if (!strcmp(key, "os_patchlevel") && !number(value, os_patchlevel))
+            found |= 2;
+        else if (!strcmp(key, "vendor_patchlevel") && !number(value, vendor_patchlevel))
+            found |= 4;
+        else
+            goto bad;
+    }
+    fclose(f);
+    if (found == 7)
+        return 0;
+    fprintf(stderr, "%s: needs os_version, os_patchlevel and vendor_patchlevel\n", path);
+    return -EINVAL;
+bad:
+    fclose(f);
+    fprintf(stderr, "%s: not understood: %s\n", path, line);
+    return -EINVAL;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t body[KM_MAX_MESSAGE], reply[KM_MAX_REPLY];
@@ -120,9 +177,12 @@ int main(int argc, char **argv)
     size_t size, reply_size;
     int fd, ret;
 
-    if (argc != 4 || number(argv[1], &os_version) ||
-        number(argv[2], &os_patchlevel) || number(argv[3], &vendor_patchlevel)) {
-        fprintf(stderr, "usage: trusty-keymaster OS_VERSION OS_PATCHLEVEL VENDOR_PATCHLEVEL\n");
+    if (argc == 1) {
+        if (read_conf(&os_version, &os_patchlevel, &vendor_patchlevel))
+            return 2;
+    } else if (argc != 4 || number(argv[1], &os_version) ||
+               number(argv[2], &os_patchlevel) || number(argv[3], &vendor_patchlevel)) {
+        fprintf(stderr, "usage: trusty-keymaster [OS_VERSION OS_PATCHLEVEL VENDOR_PATCHLEVEL]\n");
         return 2;
     }
 

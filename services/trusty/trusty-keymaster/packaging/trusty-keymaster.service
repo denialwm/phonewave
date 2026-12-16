@@ -8,9 +8,8 @@ After=trusty-storage.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# The phone sets these in a drop-in: the versions keys are bound to. They
-# may only ever rise, or keys made before stop working.
-ExecStart=/usr/bin/trusty-keymaster ${KEYMASTER_OS_VERSION} ${KEYMASTER_OS_PATCHLEVEL} ${KEYMASTER_VENDOR_PATCHLEVEL}
+# The versions keys are bound to come from the tail's trusty-keymaster.conf.
+ExecStart=/usr/bin/trusty-keymaster
 ProtectSystem=strict
 ProtectHome=yes
 PrivateNetwork=yes
