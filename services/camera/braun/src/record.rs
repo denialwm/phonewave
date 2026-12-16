@@ -23,7 +23,9 @@ const HEIGHT: u32 = 1080;
 const FPS: u32 = 30;
 
 enum Message {
-    Packet(Packet, Vec<Vec<u8>>),
+    /// The encoder's parameter sets, once it has given them all.
+    Headers(Vec<Vec<u8>>),
+    Packet(Packet),
     Stop,
 }
 
@@ -66,6 +68,8 @@ pub struct Recorder {
     gpu: Option<GpuVideo>,
     /// The encoder buffer the GPU is writing, and its frame's time.
     pending: Option<(usize, i64)>,
+    /// The parameter sets went to the writer.
+    headers_sent: bool,
 }
 
 /// The camera's side of a GPU recording: its GPU, its buffers' DMA-BUFs
@@ -162,6 +166,7 @@ impl Recorder {
             sequence: None,
             gpu,
             pending: None,
+            headers_sent: false,
         })
     }
 
@@ -255,11 +260,17 @@ impl Recorder {
     }
 
     fn send(&mut self, packets: Vec<Packet>) -> io::Result<()> {
-        for packet in packets {
-            let headers = self.encoder.headers().to_vec();
+        let stopped = |_| io::Error::other("the MP4 writer stopped");
+        // The encoder gives its parameter sets with or before the first
+        // key frame, and keeps the first of each.
+        if !self.headers_sent && !packets.is_empty() && !self.encoder.headers().is_empty() {
             self.sender
-                .send(Message::Packet(packet, headers))
-                .map_err(|_| io::Error::other("the MP4 writer stopped"))?;
+                .send(Message::Headers(self.encoder.headers().to_vec()))
+                .map_err(stopped)?;
+            self.headers_sent = true;
+        }
+        for packet in packets {
+            self.sender.send(Message::Packet(packet)).map_err(stopped)?;
         }
         Ok(())
     }
@@ -305,8 +316,13 @@ fn write(
     track: Track,
 ) -> io::Result<(u64, u64)> {
     let mut writer = mp4::Writer::new(out, track);
-    while let Ok(Message::Packet(packet, headers)) = receiver.recv() {
-        writer.add(packet, &headers)?;
+    let mut headers = Vec::new();
+    loop {
+        match receiver.recv() {
+            Ok(Message::Headers(sets)) => headers = sets,
+            Ok(Message::Packet(packet)) => writer.add(packet, &headers)?,
+            Ok(Message::Stop) | Err(_) => break,
+        }
     }
     let started = writer.started();
     let (_, frames, bytes) = writer.finish()?;
