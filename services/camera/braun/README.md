@@ -10,16 +10,28 @@ from. Apps get previews and photos; the Camera app is one.
 
 - A `qcom-camss` media graph, with each sensor's driver linked to a CSIPHY.
   braun routes CSIPHY → `msm_csid0` → `msm_vfe0_rdi0` → `msm_vfe0_video0`.
-- Sensor drivers with 10-bit Bayer output and the standard controls:
+- Sensor drivers with 10-bit Bayer or packed monochrome output and the standard controls
   `exposure`, `analogue_gain`, `horizontal_blanking`, `pixel_rate`,
   `camera_orientation` and `camera_sensor_rotation`. A focus motor is a
   lens entity on an ancillary link from its sensor, with
   `focus_absolute`.
 - The `braun` user, which the package makes, in the `video` group.
 
+### Monochrome sensors
+
+On CAMSS, braun maps `MEDIA_BUS_FMT_Y10_1X10` to `V4L2_PIX_FMT_Y10P`.
+The sensor needs a width divisible by four and an even height. A monochrome
+sensor defaults to the auxiliary role. Clients can request it by ID even
+when the lens selector hides auxiliary cameras.
+
+The CPU preview averages each 2×2 block before tone mapping. The exposure
+meter also tracks the brightest sample in each block. Photos keep all
+samples at full resolution and reject saturated samples individually.
+The monochrome path skips colour interpolation and white balance.
+
 ## Cameras and their files
 
-braun takes from the kernel what it says: the frame size and Bayer order,
+braun uses the kernel's frame size and sensor format,
 the line time and exposure range, gain codes, facing, rotation and the lens.
 What it does not say comes from two kinds of file:
 

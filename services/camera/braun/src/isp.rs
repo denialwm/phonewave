@@ -117,6 +117,16 @@ pub struct Rendering {
 }
 
 impl Rendering {
+    pub fn monochrome() -> Self {
+        Self {
+            wb: [1.0; 3],
+            ccm: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            light: 0.0,
+            ct: 0.0,
+            shading: [[1.0; 3]; SHADING_NODES],
+        }
+    }
+
     pub fn neutral(colour: &Colour) -> Self {
         let ct = SHOWN_CT;
         Self {
@@ -397,6 +407,67 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
+/// The preview layout is shared with Bayer, but the four samples in each
+/// cell all measure light. Average them before the tone curve. Measure
+/// highlights on the brightest sample so small clipped details count.
+fn preview_mono(
+    data: &[u8],
+    stride: usize,
+    camera: &Camera,
+    digital: f32,
+    zoom: f32,
+    tone: &Tone,
+) -> (Preview, Stats) {
+    let (cols, rows) = (camera.width as usize / 2, camera.height as usize / 2);
+    let (seen_x, seen_y) = cropped(cols, rows, zoom);
+    let (left, top) = ((cols - seen_x) / 2, (rows - seen_y) / 2);
+    let step = seen_x.div_ceil(PREVIEW_CELLS).max(1);
+    let (w, h) = (seen_x / step, seen_y / step);
+    let (width, height) = turned(w, h, camera.rotation);
+    let mut bgra = vec![255; width * height * 4];
+    let mut histogram = [0; 256];
+    let mut luminance = 0.0;
+    let scale = 1.0 / (1023.0 - camera.black);
+    for y in 0..h {
+        let offset = 2 * (top + y * step) * stride;
+        let a = &data[offset..][..stride];
+        let b = &data[offset + stride..][..stride];
+        for x in 0..w {
+            let p = 2 * (left + x * step);
+            let raw = [
+                camera.sample(a, p),
+                camera.sample(a, p + 1),
+                camera.sample(b, p),
+                camera.sample(b, p + 1),
+            ];
+            let brightest = raw.into_iter().fold(0.0, f32::max);
+            let bin = (brightest - camera.black) * scale * 255.0;
+            histogram[bin.clamp(0.0, 255.0) as usize] += 1;
+            let mean = raw.iter().sum::<f32>() * 0.25;
+            let light = lift((mean - camera.black).max(0.0) * scale, digital);
+            luminance += f64::from(light);
+            let (ox, oy) = place(x, y, w, h, camera.rotation, camera.mirror);
+            let at = (oy * width + ox) * 4;
+            bgra[at..at + 3].copy_from_slice(&tone.display([light; 3]));
+        }
+    }
+    let stats = stats_from_raw(
+        &histogram,
+        vec![[0.0; 3]; ZONES_X * ZONES_Y],
+        vec![0; ZONES_X * ZONES_Y],
+        luminance,
+        (w * h) as u32,
+    );
+    (
+        Preview {
+            width,
+            height,
+            bgra,
+        },
+        stats,
+    )
+}
+
 /// Renders frame `data` (`stride` bytes a row) of `camera` to an
 /// upright preview with `rendering` and `digital` gain, and gathers its
 /// statistics. `zoom` crops the middle of the frame: the preview and the
@@ -411,6 +482,9 @@ pub fn preview(
     zoom: f32,
     tone: &Tone,
 ) -> (Preview, Stats) {
+    if camera.monochrome() {
+        return preview_mono(data, stride, camera, digital, zoom, tone);
+    }
     let cells_x = camera.width as usize / 2;
     let cells_y = camera.height as usize / 2;
     let (seen_x, seen_y) = cropped(cells_x, cells_y, zoom);

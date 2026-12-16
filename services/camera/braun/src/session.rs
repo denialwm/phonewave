@@ -242,7 +242,7 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let camera = find(id).ok_or_else(|| format!("no camera {id}"))?;
         let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
-        let gpu = gpu();
+        let gpu = if camera.monochrome() { None } else { gpu() };
         let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
         let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
         let mut gpu_session = gpu.as_ref().and_then(|gpu| {
@@ -266,7 +266,11 @@ impl Session {
         device
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
-        let mut rendering = Rendering::neutral(&camera.colour);
+        let mut rendering = if camera.monochrome() {
+            Rendering::monochrome()
+        } else {
+            Rendering::neutral(&camera.colour)
+        };
         let mut sweep = camera
             .lens
             .as_ref()
@@ -388,7 +392,9 @@ impl Session {
                     .map_err(failed)?;
                 since_exposure = 0;
             }
-            isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+            if !camera.monochrome() {
+                isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+            }
             if let Some(active) = &mut sweep
                 && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
             {

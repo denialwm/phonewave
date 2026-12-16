@@ -317,6 +317,9 @@ impl Gpu {
         dmabufs: &[Option<(RawFd, usize)>],
         max_raw_bytes: usize,
     ) -> Result<GpuSession, String> {
+        if camera.monochrome() {
+            return Err("the preview shader requires a colour filter array".into());
+        }
         let out_bytes = isp::largest_preview(camera).max(4) as vk::DeviceSize;
         let stats_bytes = (STATS_U32S * size_of::<u32>()) as vk::DeviceSize;
         let params_bytes = size_of::<Params>() as vk::DeviceSize;

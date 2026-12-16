@@ -1,7 +1,7 @@
 //! A camera routed to memory and streaming, through qcom-camss: the sensor's
 //! CSIPHY to CSID 0 to the first raw dump interface of VFE 0, so one camera
 //! streams at a time. Nothing on the way processes the frames: they arrive
-//! as the sensor's packed 10-bit Bayer samples, and everything after that is
+//! as the sensor's packed 10-bit samples, and everything after that is
 //! braun's (`isp`, `photo`).
 
 use std::fs::File;
@@ -118,7 +118,10 @@ impl Device {
                 format(&camsv_sd, 0)?;
                 (
                     graph.node(video)?,
-                    camera.bayer.fourcc_u16(),
+                    camera
+                        .bayer
+                        .fourcc_u16()
+                        .ok_or_else(|| io::Error::other("unsupported CAMSV format"))?,
                     camera.width as usize * 2,
                     if gpu_dmabuf {
                         0
