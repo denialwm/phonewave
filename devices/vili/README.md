@@ -94,8 +94,8 @@ and radio data.
 - NFC: NXP SN110T NCI 2.0 (`nxp-nci_i2c` on I2C15 at `0x28`, `nfc0`).
 - Battery: 2S 5000 mAh pack (`k3s_5000mah`) reported through ADSP PMIC GLINK
   using Xiaomi's SM8350 property layout.
-- Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` configures
-  `hexagonrpcd` and `hexagonrpcd/socinfo/` for it (`lsm6dso` accel/gyro,
+- Sensors run on the SLPI (`fastrpc-sdsp`); `boot/tail/` turns on
+  `hexagonrpcd@sdsp.service` with `hexagonrpcd/socinfo/` (`lsm6dso` accel/gyro,
   `ak0991x` magnetometer, `tcs3701` ambient light, `bosch_bmp285` barometer).
 - Fingerprint and hardware Gatekeeper: side power-button FPC1542 capacitive
   sensor (`fpc,fpc1542`, `/dev/tee_fp`) driven by `fpc-qtee-resident.service`

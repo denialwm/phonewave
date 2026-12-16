@@ -162,7 +162,7 @@ steinerd offers orientation, acceleration, rotation rate, compass heading,
 light and proximity from the ADSP's sensor core: bmi3x0 accelerometer and
 gyroscope, mxg4300 magnetometer, stk3b6x light and proximity, bu52053nvx
 hall, as odm's `etc/sensor/config` lists them (`json_list`). The tail
-turns on `hexagonrpcd.service` (services/sensors/hexagonrpcd), which
+turns on `hexagonrpcd@adsp.service` (services/sensors/hexagonrpcd), which
 serves the ADSP its configuration from the booted slot's stock vendor and
 odm and from persist (`sensors/registry/registry`), and attaches the
 sensors PD (stock: `sscrpcd sensorspd adsp`). The kernel side is

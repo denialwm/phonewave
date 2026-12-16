@@ -258,7 +258,7 @@ core: lsm6dsv accelerometer and gyroscope, stk3a7x light and proximity,
 ak0991x magnetometer, through the core's AKM rotation vector for the
 compass. The ADSP reads its sensor
 configuration from the host when it starts, so the tail turns on
-`hexagonrpcd.service` (services/sensors/hexagonrpcd), which serves it from
+`hexagonrpcd@adsp.service` (services/sensors/hexagonrpcd), which serves it from
 the stock `vendor_b` and persist, copied at each start, read-only.
 `steinerctl list accel proximity ambient_light` shows the three sensors.
 

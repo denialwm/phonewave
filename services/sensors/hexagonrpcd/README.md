@@ -1,9 +1,10 @@
 # hexagonrpcd
 
 linux-msm's [hexagonrpc](https://github.com/linux-msm/hexagonrpc), the
-FastRPC server that hands the ADSP's sensor drivers their configuration when
-the ADSP starts, built for the phones with Phonewave's patches. steinerd
-needs it running from boot on every phone whose sensors live on the ADSP.
+FastRPC server that hands the sensor drivers on the ADSP (or the SLPI)
+their configuration when that DSP starts, built for the phones with
+Phonewave's patches. steinerd needs it running from boot on every phone
+whose sensors live on a Qualcomm DSP.
 
 ## Patches
 
@@ -20,20 +21,20 @@ needs it running from boot on every phone whose sensors live on the ADSP.
 ## On the phones
 
 `image/recipes/hexagonrpcd` builds upstream `da7a374` with the patches and
-`sscregistrygen` from its `tools/`. A phone whose sensors live on the ADSP
-turns on `hexagonrpcd.service` from its boot image's tail. Before each start,
-`hexagonrpcd-stock-sensors.service` runs `stock-sensors`, which copies what
-the ADSP reads from the phone's own partitions, read-only, into
+`sscregistrygen` from its `tools/`. A phone turns on the instance for the
+DSP its sensors run on from its boot image's tail: `hexagonrpcd@adsp.service`,
+or `hexagonrpcd@sdsp.service` where they run on the SLPI. Before each start,
+`hexagonrpcd-stock-sensors@.service` runs `stock-sensors --dsp` for it, which
+copies what the DSP reads from the phone's own partitions, read-only, into
 `/run/hexagonrpcd`, the folder hexagonrpcd serves: the booted slot's vendor
 (`etc/sensors/config`, `etc/sensors/sns_reg_config`) and odm
 (`etc/sensors/config` or `etc/sensor/config`, where the phone has one)
 inside super, and persist (`sensors/registry/registry` and
 `sensors/registry/factory_data`, where it has one), read where it is already
-mounted, as under the fingerprint secure storage. The files are the phone's
-own and never enter this repo. The ADSP reads them only when it starts.
+mounted (`run-persist.mount`). The files are the phone's own and never
+enter this repo. The DSP reads them only when it starts.
 
-Then `stock-sensors` waits, up to 30 s, for the FastRPC node of the DSP that
-runs the sensors: the SLPI's where the phone has one, else the ADSP's,
+Then `stock-sensors` waits, up to 30 s, for that DSP's FastRPC node,
 secure or not. The kernel makes the node only once that DSP is up, which on
 some phones comes after this step (the Pixel 5a's ADSP starts after the
 modem), and hexagonrpcd's sandbox takes `/dev` as it is when the unit

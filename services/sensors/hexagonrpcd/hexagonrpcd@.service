@@ -1,0 +1,30 @@
+# hexagonrpcd for the DSP that runs the phone's sensors: hexagonrpcd@adsp,
+# or hexagonrpcd@sdsp where they run on the SLPI. The phone's tail turns on
+# its instance.
+[Unit]
+Description=Sensor configuration for the %i (hexagonrpcd)
+Requires=hexagonrpcd-stock-sensors@%i.service
+After=hexagonrpcd-stock-sensors@%i.service
+# Until the DSP is up the node is missing and hexagonrpcd exits;
+# Restart=always tries again every second, so no start limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# The DSP's sensor drivers read their configuration from here when the DSP
+# starts, copied each time from the phone's stock partitions. Where the DSP
+# has the non-secure node only, hexagonrpcd opens that.
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-%i-secure -d %i -s -R /run/hexagonrpcd
+Restart=always
+RestartSec=1
+PrivateDevices=yes
+DevicePolicy=closed
+DeviceAllow=/dev/fastrpc-%i-secure rw
+DeviceAllow=/dev/fastrpc-%i rw
+BindPaths=-/dev/fastrpc-%i-secure -/dev/fastrpc-%i
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes

@@ -101,7 +101,7 @@ the kernel loads by itself once the early userspace binds them under
 steinerd offers orientation, acceleration, rotation rate, compass heading,
 light and proximity from the ADSP's sensor core: bmi3x0 accelerometer and
 gyroscope, ak0991x magnetometer, stk36c01 light and proximity, bu52053nvx
-hall. The tail turns on `hexagonrpcd.service` (services/sensors/hexagonrpcd),
+hall. The tail turns on `hexagonrpcd@adsp.service` (services/sensors/hexagonrpcd),
 which serves the ADSP its configuration from the stock `vendor_b`, `odm_b`
 and persist. The tablet's own sensors are described in odm's
 `etc/sensor/config`; with vendor's alone the core finds none.
