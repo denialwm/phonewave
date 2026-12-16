@@ -288,6 +288,9 @@ impl Session {
         let mut since_exposure = 0;
         let mut sequence = 0u64;
         let mut recorder: Option<Recorder> = None;
+        // The camera streams in a mode for video, which only a recording
+        // keeps it in.
+        let mut in_video = false;
         let socket = self.socket.clone();
         let finish = |recorder: &mut Option<Recorder>| finish(&socket, recorder);
         loop {
@@ -300,6 +303,18 @@ impl Session {
                 return Ok(Stop::Close);
             }
             loop {
+                // A recording that stopped, failed or never started leaves
+                // the camera in the photo mode, in the normal readout,
+                // before the next request.
+                if in_video && recorder.is_none() {
+                    let before = camera.clone();
+                    drop(gpu_session.take());
+                    drop(device);
+                    (device, gpu_session) = open_photo(&found, &before, &mut exposure, focus)?;
+                    camera = device.camera.clone();
+                    in_video = false;
+                    since_exposure = 0;
+                }
                 let (request, fds) = match self.next(false) {
                     Ok(Some(next)) => next,
                     Ok(None) => break,
@@ -332,7 +347,22 @@ impl Session {
                         let before = camera.clone();
                         drop(gpu_session.take());
                         drop(device);
-                        (device, gpu_session) = open_video(&found, (width, height), fps)?;
+                        match open_video(&found, (width, height), fps) {
+                            Ok(opened) => (device, gpu_session) = opened,
+                            Err(error) => {
+                                tell(
+                                    &self.socket,
+                                    &Reply::Failed(RECORDING, format!("recording: {error}")),
+                                );
+                                (device, gpu_session) =
+                                    open_photo(&found, &before, &mut exposure, focus)?;
+                                camera = device.camera.clone();
+                                in_video = false;
+                                since_exposure = 0;
+                                continue;
+                            }
+                        }
+                        in_video = true;
                         camera = device.camera.clone();
                         exposure = exposure.carried(&before, &camera);
                         device
@@ -378,23 +408,7 @@ impl Session {
                             ),
                         }
                     }
-                    Request::StopRecording if recorder.is_some() => {
-                        finish(&mut recorder);
-                        // Back to the photo mode, in the normal readout.
-                        let before = camera.clone();
-                        drop(gpu_session.take());
-                        drop(device);
-                        (device, gpu_session) =
-                            open_stream(&found, found.photo_mode(), None).map_err(failed)?;
-                        camera = device.camera.clone();
-                        exposure = exposure.carried(&before, &camera);
-                        device
-                            .expose(exposure.lines, exposure.gain)
-                            .map_err(failed)?;
-                        device.focus(focus).map_err(failed)?;
-                        since_exposure = 0;
-                    }
-                    Request::StopRecording => {}
+                    Request::StopRecording => finish(&mut recorder),
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::FullResolution(full) => self.full = full,
                     Request::Focus(x, y) => {
@@ -661,6 +675,24 @@ fn open_video(
     }
     let mode = camera.video_mode(size.0, size.1);
     open_stream(camera, mode, Some(fps)).map_err(|error| format!("{}: {error}", camera.name))
+}
+
+/// Opens `camera` in its photo mode, in its normal readout, with the
+/// exposure carried over from `before` and the lens at `focus`.
+fn open_photo(
+    camera: &Camera,
+    before: &Camera,
+    exposure: &mut Exposure,
+    focus: u32,
+) -> Result<(Device, Option<GpuSession>), String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
+    let (device, session) = open_stream(camera, camera.photo_mode(), None).map_err(failed)?;
+    *exposure = exposure.carried(before, &device.camera);
+    device
+        .expose(exposure.lines, exposure.gain)
+        .map_err(failed)?;
+    device.focus(focus).map_err(failed)?;
+    Ok((device, session))
 }
 
 /// Opens `camera` streaming in `mode`, at `fps` if asked, with the GPU
