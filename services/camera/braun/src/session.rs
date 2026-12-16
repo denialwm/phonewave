@@ -46,6 +46,12 @@ static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
 
+/// Previews on the CPU only, never on Vulkan (braun --cpu); before any
+/// camera opens.
+pub fn cpu_only() {
+    let _ = GPU.set(None);
+}
+
 fn gpu() -> Option<Arc<Gpu>> {
     GPU.get_or_init(|| match Gpu::new() {
         Ok(gpu) => {

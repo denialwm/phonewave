@@ -84,10 +84,6 @@ unsafe impl Sync for Gpu {}
 impl Gpu {
     /// Initializes Vulkan on the first hardware GPU with a compute queue.
     pub fn new() -> Result<Arc<Self>, String> {
-        if std::env::var_os("BRAUN_CPU").is_some() {
-            return Err("disabled by BRAUN_CPU".into());
-        }
-
         let spirv = compile_shader()?;
 
         // SAFETY: dynamically loads libvulkan.so.1 via ash.

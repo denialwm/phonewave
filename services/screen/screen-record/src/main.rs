@@ -41,7 +41,8 @@ const ENCODE: [&str; 10] = [
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
-        None | Some("toggle") => toggle(),
+        None => toggle(BITRATE),
+        Some("toggle") => bitrate(args).and_then(toggle),
         Some("stop") => stop().map(drop),
         Some("capture") => capture::parse_options(args).and_then(capture::run),
         Some(other) => Err(format!("unknown command {other}; use toggle, stop or capture").into()),
@@ -49,6 +50,15 @@ fn main() {
     if let Err(error) = result {
         eprintln!("screen-record: {error}");
         std::process::exit(1);
+    }
+}
+
+/// toggle's options: `--bitrate BPS`, the hardware encoder's bitrate.
+fn bitrate(mut args: impl Iterator<Item = String>) -> Result<u32, Box<dyn Error>> {
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => Ok(BITRATE),
+        (Some("--bitrate"), Some(value), None) => Ok(value.parse()?),
+        _ => Err("usage: screen-record toggle [--bitrate BPS]".into()),
     }
 }
 
@@ -96,14 +106,14 @@ fn stop() -> Result<bool, Box<dyn Error>> {
     Ok(true)
 }
 
-fn toggle() -> Result<(), Box<dyn Error>> {
+fn toggle(bitrate: u32) -> Result<(), Box<dyn Error>> {
     match lock()? {
-        Some(lock) => record(lock),
+        Some(lock) => record(lock, bitrate),
         None => stop().map(drop),
     }
 }
 
-fn record(_lock: File) -> Result<(), Box<dyn Error>> {
+fn record(_lock: File, bitrate: u32) -> Result<(), Box<dyn Error>> {
     let folder = Path::new(&std::env::var_os("HOME").ok_or("HOME is not set")?)
         .join("Videos/Screen recordings");
     fs::create_dir_all(&folder)?;
@@ -120,7 +130,7 @@ fn record(_lock: File) -> Result<(), Box<dyn Error>> {
         fps: FPS,
         hardware: v4l2::find_h264_encoder().map(|device| capture::Hardware {
             device,
-            bitrate: std::env::var("SR_BITRATE").ok().and_then(|b| b.parse().ok()).unwrap_or(BITRATE),
+            bitrate,
         }),
         codec: ENCODE.iter().map(|arg| (*arg).to_owned()).collect(),
         ffmpeg: vec![

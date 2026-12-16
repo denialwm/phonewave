@@ -18,11 +18,13 @@ const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(20);
 const RETRIES: u32 = 3;
 
-/// The switch for the docked double-send test: set, the docked keyboard is
-/// not blocked, so its Bluetooth link stays connected while its input
-/// arrives over the dock.
+/// --no-block, for the docked double-send test: the docked keyboard is not
+/// blocked, so its Bluetooth link stays connected while its input arrives
+/// over the dock.
+static NO_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn no_block() -> bool {
-    std::env::var_os("ACCESSORY_PAIR_NO_BLOCK").is_some()
+    NO_BLOCK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 enum Event {
@@ -534,12 +536,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         match arg.as_str() {
             "--version" => println!("accessory-pair {}", env!("CARGO_PKG_VERSION")),
             "--help" => println!(
-                "accessory-pair\nPairs the Bluetooth accessories that a dock driver reports \
-                 (ACCESSORY_BT_ADDRESS uevents), silently."
+                "accessory-pair [--no-block]\nPairs the Bluetooth accessories that a dock \
+                 driver reports (ACCESSORY_BT_ADDRESS uevents), silently. --no-block keeps a \
+                 docked keyboard's Bluetooth link up."
             ),
+            "--no-block" => NO_BLOCK.store(true, std::sync::atomic::Ordering::Relaxed),
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
-        return Ok(());
+        if arg != "--no-block" {
+            return Ok(());
+        }
     }
     let state = std::env::var_os("STATE_DIRECTORY")
         .map(PathBuf::from)

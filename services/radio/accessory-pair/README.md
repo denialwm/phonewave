@@ -79,8 +79,8 @@ Works, no prompt)`, `kept off Bluetooth while docked`, `battery 87% ->
 
 ## Docked double-send test
 
-With `ACCESSORY_PAIR_NO_BLOCK` set (e.g. a unit drop-in carrying
-`Environment=ACCESSORY_PAIR_NO_BLOCK=1`), a docked keyboard is not blocked:
+Run as `accessory-pair --no-block` (stop the unit first), a docked keyboard
+is not blocked:
 its Bluetooth link stays connected while its input arrives over the dock. Use
 it to check whether the keyboard sends keys over both paths at once; drop the
 switch (and the block logic) if it does not.
