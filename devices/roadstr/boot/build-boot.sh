@@ -44,7 +44,7 @@ L=$HOME/.cache/phonewave/src/infiniti-audioreach-topology
 mkdir -p $T/device/firmware/qcom/eliza
 alsatplg -c $T/Motorola-Edge70.conf -o $T/device/firmware/qcom/eliza/Motorola-Edge70-tplg.bin 2>/dev/null
 mkdir -p $T/device/firmware/ath11k/WCN6750/hw1.0
-python3 $HERE/ath11k-board2 'bus=ahb,qmi-chip-id=1,qmi-board-id=255,variant=Motorola_roadstr' \
+python3 ${HERE:h:h:h}/tools/lib/ath11k-board2 'bus=ahb,qmi-chip-id=1,qmi-board-id=255,variant=Motorola_roadstr' \
 	$F/ath11k/board.bin $F/ath11k/regdb.bin $T/device/firmware/ath11k/WCN6750/hw1.0/board-2.bin
 # The fingerprint sensor's signed app, joined from the stock segments.
 mkdir -p $T/device/firmware/jiiov

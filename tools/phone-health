@@ -1,5 +1,9 @@
 #!/bin/sh
-# Read-only parity check, run on the phone: ssh roadstr sh < parity-check.sh
+# A read-only health report of a phone: kernel, boot handoff, systemd,
+# Denial, remote processors, radios, GPU, power and the kernel's warnings.
+#   phone-health HOST
+host=${1:?usage: phone-health HOST}
+exec ssh "$host" sh <<'EOF'
 echo "== kernel"; uname -r; cat /proc/cmdline
 echo "== handoff"; [ -e /proc/device-tree/chosen/linux,fdt-handoff ] && echo linux,fdt-handoff || echo none
 tr '\0' ' ' </proc/device-tree/compatible; echo
@@ -14,8 +18,8 @@ busctl get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered 2>&1
 echo "== wifi"; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev 2>&1
 cat /sys/class/net/wlan0/address 2>/dev/null
 echo "== gpu"
-d=/sys/class/devfreq/3d00000.gpu
-[ -d $d ] && echo "gov $(cat $d/governor) cur $(cat $d/cur_freq) min $(cat $d/min_freq) max $(cat $d/max_freq)"
+for d in /sys/class/devfreq/*gpu*; do
+	echo "$d: gov $(cat $d/governor) cur $(cat $d/cur_freq) min $(cat $d/min_freq) max $(cat $d/max_freq)"; done
 ls /dev/dri
 echo "== power"
 for p in /sys/class/power_supply/*; do echo "$(basename $p): $(cat $p/status 2>/dev/null) $(cat $p/capacity 2>/dev/null) $(cat $p/current_now 2>/dev/null)"; done
@@ -24,3 +28,4 @@ ls /sys/firmware/devicetree/base >/dev/null && echo "live tree ok"
 echo "== modules"; lsmod | wc -l
 echo "== dmesg warnings"
 dmesg --level=emerg,alert,crit,err,warn | tail -n 60
+EOF

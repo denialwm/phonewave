@@ -99,7 +99,7 @@ If a `boot_b` image does not come back:
 
 The bootloader may fall back to slot A on its own; that is not relied on.
 
-`tools/preloader-fastboot` asks the preloader for fastboot over its
+`tools/phone-preloader-fastboot` (Phonewave's) asks the preloader for fastboot over its
 serial port (`0e8d:2000`, open for about three seconds at the start of
 each boot). Untested.
 

@@ -59,12 +59,12 @@ Because `/dev/q6apm-lpi` and the ALSA VA capture PCM (`MultiMedia5`) share
 `VA_CODEC_DMA_TX_0`, a downstream consumer acquires the PCM cleanly with
 newline-terminated commands on the control socket:
 
-- `HOLD` — Stops and closes `/dev/q6apm-lpi` and replies
+- `HOLD`: Stops and closes `/dev/q6apm-lpi` and replies
   `{"type":"held","capture_pcm":"plughw:0,4","sample_rate":16000,"channels":1}`.
   The client can now capture 16 kHz mono audio with any engine.
-- `RESUME` — Re-arms `/dev/q6apm-lpi` and replies `{"type":"resumed"}`.
+- `RESUME`: Re-arms `/dev/q6apm-lpi` and replies `{"type":"resumed"}`.
   Disconnecting while holding also re-arms LPI automatically.
-- `STATUS` — Reports `armed`, `holding`, and `capture_pcm`.
+- `STATUS`: Reports `armed`, `holding`, and `capture_pcm`.
 
 For simple scripts or one-shot handlers, pass `--exec CMD` (or set
 `on_trigger = CMD` in the config file): `lpi-gate` pauses LPI, exports

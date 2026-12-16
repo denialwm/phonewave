@@ -193,5 +193,5 @@ there is no rtc-offset to carry.
 
 The `steinerd/top` derivation in the Sensors section: confirm it with
 `steinerctl raw accel 25` while the tablet stands upright as the screen's
-own picture (unrotated, landscape) — about +9.8 on the axis keeps the
+own picture (unrotated, landscape); about +9.8 on the axis keeps the
 tail's `+x`, about -9.8 takes `-x`.

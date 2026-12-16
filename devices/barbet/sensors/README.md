@@ -5,7 +5,7 @@ and proximity, MMC56X3X magnetometer, ICP101XX pressure) run on the ADSP's
 sensor process. The stack is the shared one: `hexagonrpcd` serves the process
 its files over FastRPC, the process publishes SEE on QRTR (service 400), and
 `steinerd` reads SEE and exposes it on D-Bus as `org.steinerd.Sensors1`.
-Denial takes the screen rotation from steinerd. Kernel work: none — the
+Denial takes the screen rotation from steinerd. Kernel work: none; the
 FastRPC node comes with the SoC dtsi.
 
 ```
@@ -26,7 +26,7 @@ data they need:
   registry asserts in `SNS_REG_INIT` and takes the whole ADSP down.
 - `hexagonrpcd/socinfo/` carries the platform attributes the ADSP expects on
   top of the kernel's `soc_id` and `revision`.
-- `steinerd/top` says which sensor-core axis points at the screen's top edge —
+- `steinerd/top` says which sensor-core axis points at the screen's top edge:
   barbet's LSM6DSR sits with `-x` up in portrait.
 
 ## Verification

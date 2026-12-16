@@ -3,13 +3,13 @@
 The Pad 3 ("erhai", SM8750 "sun") audio, as the re-landing stands it up.
 Everything stock is pinned in the vault under `erhai/reference/stock-audio/` (see its README); the
 UCM2 profiles are in `services/audio/ucm/ucm2/Qualcomm/sm8750/OnePlus-Pad3/`
-and shipped by `alsa-ucm-phonewave` — the packaging is the same as the
+and shipped by `alsa-ucm-phonewave`; the packaging is the same as the
 other phones, no image recipe change.
 
 ## Use cases
 
 The card the re-landing builds (the in-tree q6apm machine on the sm8750
-machine driver, model `OnePlus-Pad3`, driver name `sm8750` — that is why
+machine driver, model `OnePlus-Pad3`, driver name `sm8750`; that is why
 the profiles sit under `Qualcomm/sm8750/`) exposes:
 
 | Device | PCM | The profile's route |
@@ -26,13 +26,13 @@ share it, the mono sources offered as channel 0 of the stereo capture
 (alsa-ucm-conf's split PCM: PipeWire splits it itself, other ALSA clients
 get a dsnoop).
 
-The PCM device numbers come from the topology's MultiMedia order — the
+The PCM device numbers come from the topology's MultiMedia order; the
 kernel's q6apm creates the FE links from the m4's `STREAM_SG_PCM_ADD`
 sequence (MM1..MM3 = devices 0..2).
 
 The profile mirrors the NX809J's: PipeWire sets the volume in software,
 the UCM pins the fixed gains, and the ADSP stream gain stays at unity
-(8192, the stock ceiling — the stock's level steps are the audiox_param
+(8192, the stock ceiling; the stock's level steps are the audiox_param
 sets below, not mixer levels).
 
 The card has no `Voice Call` verb: the tablet has no modem, so a call is
@@ -43,7 +43,7 @@ voice backend to load a voice graph.
 
 All stock values are from the vault-pinned stock capture (`erhai/reference/stock-audio/`):
 
-- **Speaker** — `odm/etc/mixer_paths.xml`'s `speaker` path: every PA on
+- **Speaker**: `odm/etc/mixer_paths.xml`'s `speaker` path: every PA on
   `aw_dev_N_prof` = "Music" + `aw_dev_N_switch` = "Enable" (N = 0, 1, 2,
   3, 5, 6). Stock sets no `aw_dev_N_volume` anywhere; the per-band gains
   live in the ACF profiles (`firmware/qcom/sm8750/erhai/aw88261_acf.bin`,
@@ -51,13 +51,13 @@ All stock values are from the vault-pinned stock capture (`erhai/reference/stock
   `odm/etc/audio/audiox_param/` `SPK_<SCENARIO>_lvl1..5` sets (OPAX,
   Erhai_20250730_V16). The TDM framing (48k/32/8) is
   `odm/etc/backend_conf.xml`'s `TDM-LPAIF-RX-SECONDARY`.
-- **Headphones** — `odm/etc/mixer_paths.xml`'s `headphones` path,
+- **Headphones**: `odm/etc/mixer_paths.xml`'s `headphones` path,
   translated to the in-tree wcd939x/lpass-rx-macro control names
   (`RX_HPH_PWR_MODE` → `RX_HPH PWR Mode`, `Compander` → `..._COMP
   Switch`); stock's RX digital volume 82 (−1 dB on the vendor 0..84
   scale) is 39 on the in-tree −84..40 scale; HPHL/HPHR Volume 16 is
   stock's fixed analog level. Level steps: the `HP_*` audiox_param sets.
-- **Mic1** — the stock resourcemanager's default IN device, the
+- **Mic1**: the stock resourcemanager's default IN device, the
   `handset-mic` path (`vendor/etc/audio/sku_sun/`): AMIC5 → ADC4 →
   decimator 0, `ADC_HIFI` at zero ADC gain, decimator 84 (0 dB on the
   in-tree's 0..124 scale). The stock port takes a second mic (AMIC1 →
@@ -65,13 +65,13 @@ All stock values are from the vault-pinned stock capture (`erhai/reference/stock
   decimators take AMIC5 and the source is channel 0. Which SWR input
   carries ADC4 is the DT's: "ADC4_OUTPUT" routes to "TX SWR_INPUT3",
   which the active LPASS v9_2 tx-macro names "SWR_MIC3" (the old "ADC3"
-  item name does not exist in the v9_2 enum — a cset for it fails
+  item name does not exist in the v9_2 enum; a cset for it fails
   silently and the codec TX DAPM chain never powers).
-- **Mic2/Mic3** — the stock `handset-dmic-endfire` (`dual-mic`
+- **Mic2/Mic3**: the stock `handset-dmic-endfire` (`dual-mic`
   configuration: DMIC2 + DMIC3) and `dmic1` paths. Stock's 1-channel
   endfire *output* was its ACDB graph; the profile captures the raw
   stereo pair instead.
-- **Headset** — the stock `headset-mic` path: AMIC2 → ADC2, `TX1 MODE`
+- **Headset**: the stock `headset-mic` path: AMIC2 → ADC2, `TX1 MODE`
   ADC_LP, ADC2 Volume 10, decimator 84. The USB-C jack detection is the
   WCD939x's MBHC (the DT's `qcom,usbcss` mode switch and the MBHC
   thresholds), reported by the card's "Headphone Jack" and "Mic Jack"
@@ -83,7 +83,7 @@ All stock values are from the vault-pinned stock capture (`erhai/reference/stock
 |---|---|---|
 | 1 | Which TDM slot drives which physical speaker (the DT `sound-channel` is each PA's slot: aw_dev_0 = i2c9 0x34, aw_dev_1 = i2c4 0x35, aw_dev_2 = i2c9 0x35, aw_dev_3 = i2c4 0x34, aw_dev_5 = i2c4 0x36, aw_dev_6 = i2c9 0x36) | Play a known L/R/mono test through `hw,1`; read each PA's slot from `dmesg` at boot (the aw88261 probe logs its channel) and correlate with the speaker that moves |
 | 2 | Which physical mics DMIC0..3 are (the endfire pair is assumed to be DMIC2 + DMIC3, stock's) | Record from Mic2 with both mics; identify the pair in the stereo image, or measure per-mic in a quiet room |
-| 3 | The stock HPH/PA level mapping — that the ACF profile + audiox_param ceiling matches the stock loudness | Play the same file at the stock and phonewave maximum, SPL-meter the output, compare against the pinned `SPK_*`/`HP_*` level-set intent |
+| 3 | The stock HPH/PA level mapping: that the ACF profile + audiox_param ceiling matches the stock loudness | Play the same file at the stock and phonewave maximum, SPL-meter the output, compare against the pinned `SPK_*`/`HP_*` level-set intent |
 
 ## Topology
 
@@ -130,18 +130,18 @@ sound/soc/qcom/qdsp6/topology.c) loads the graph as built:
 - the TDM sink is the classic TDM module 0x0700100E, which the in-tree
   switch has no case for (mainline added none since the audio-if
   modules); the widget handler for aif_in discards the rc, so the
-  graph still loads — the module is registered from its common tokens
+  graph still loads; the module is registered from its common tokens
   (id, instance, ports) and the stock instance carries the endpoint
   configuration in the ADSP firmware, as on the caihong
   phone. The endpoint's framing tokens (8 slots x 32 bit, internal
   sync) are in the tplg for the record;
 - the SAL, MFC and LOG modules load from their common tokens; the
   stock's module params (the MFC channel mixer table) have no in-tree
-  token case and are not forwarded to the ADSP — the caihong phone
+  token case and are not forwarded to the ADSP; the caihong phone
   works with the same in-tree kernel, so the ADSP defaults suffice.
 
 The kcontrols the profiles set (the rest are the in-tree codec
-drivers' — the AW88261's `Speaker ChN *`, the WCD9395's RX/TX macro
+drivers': the AW88261's `Speaker ChN *`, the WCD9395's RX/TX macro
 controls):
 
 | kcontrol | where |
@@ -180,7 +180,7 @@ ride it:
 - **A2DP** (headphones, speakers; the Pad 3 as a sink too) is ACL data:
   BlueZ's built-in `a2dp`/`avrcp` plugins hand the transport to
   PipeWire's bluez5 plugin (`pipewire-audio`), which encodes on the host
-  — SBC, AAC (libfdk-aac), aptX and aptX HD (libfreeaptx), LDAC
+  : SBC, AAC (libfdk-aac), aptX and aptX HD (libfreeaptx), LDAC
   (libldac), FastStream, Opus. (LE Audio, LC3 over ISO, is not tried
   yet.)
 - **HFP** (headsets, VoIP calls) is PipeWire's native HFP back end over
