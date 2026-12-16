@@ -327,6 +327,8 @@ pub struct V4l2Encoder {
     /// Planes per input buffer: 1 for NV12, 2 for NV12M.
     input_planes: usize,
     inputs: Vec<Vec<Mapping>>,
+    /// The planes a queued or taken back input buffer is described in.
+    input_desc: [Plane; 2],
     free: Vec<usize>,
     outputs: Vec<Mapping>,
     parser: Parser,
@@ -526,6 +528,7 @@ impl V4l2Encoder {
             },
             input_planes,
             inputs: Vec::new(),
+            input_desc: [Plane::default(); 2],
             free: Vec::new(),
             outputs: Vec::new(),
             parser: Parser::new(settings.codec),
@@ -621,8 +624,9 @@ impl V4l2Encoder {
     /// Takes back the input frames the encoder is done with.
     fn reclaim(&mut self) -> io::Result<()> {
         loop {
-            let mut planes = vec![Plane::default(); self.input_planes];
-            let mut done = buffer(v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0, &mut planes);
+            let planes = &mut self.input_desc[..self.input_planes];
+            planes.fill(Plane::default());
+            let mut done = buffer(v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0, planes);
             match ioctl(&self.file, v4l2::VIDIOC_DQBUF, &mut done) {
                 Ok(()) => self.free.push(done.index as usize),
                 Err(error)
@@ -685,7 +689,8 @@ impl V4l2Encoder {
 
     fn submit(&mut self, index: usize, pts_us: i64) -> io::Result<()> {
         let layout = self.layout;
-        let mut planes = vec![Plane::default(); self.input_planes];
+        let planes = &mut self.input_desc[..self.input_planes];
+        planes.fill(Plane::default());
         if self.input_planes == 1 {
             planes[0].bytesused = layout.bytes as u32;
             planes[0].length = self.inputs[index][0].length as u32;
@@ -695,11 +700,7 @@ impl V4l2Encoder {
                 plane.length = mapping.length as u32;
             }
         }
-        let mut queued = buffer(
-            v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-            index as u32,
-            &mut planes,
-        );
+        let mut queued = buffer(v4l2::BUF_TYPE_VIDEO_OUTPUT_MPLANE, index as u32, planes);
         queued.timestamp = libc::timeval {
             tv_sec: (pts_us.div_euclid(1_000_000)) as libc::time_t,
             tv_usec: (pts_us.rem_euclid(1_000_000)) as libc::suseconds_t,
