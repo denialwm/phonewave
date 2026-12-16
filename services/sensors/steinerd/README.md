@@ -57,9 +57,8 @@ loads them every time the AoC starts, then waits for the sensor list to
 settle.
 
 The AoC's `com.google.usf` rpmsg service reaches steinerd as
-`/dev/aoc-usf`: `70-steinerd-usf.rules` binds it to `rpmsg_char`. The unit's
-`PrivateDevices=` hides that device, so the boot image's tail lets it
-through with a drop-in. When the AoC stops, steinerd reports the sensors
+`/dev/aoc-usf`: `70-steinerd-usf.rules` binds it to `rpmsg_char`, the one
+device class the unit lets steinerd open. When the AoC stops, steinerd reports the sensors
 gone and waits for it to come back. USF's gyroscope is calibrated already,
 so there is no `gyro_cal` there; its rotation vector gives the heading's
 accuracy in radians, which steinerd reports as `HeadingAccuracy`: 3 within

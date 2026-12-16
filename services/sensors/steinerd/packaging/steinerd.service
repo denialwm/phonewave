@@ -1,6 +1,7 @@
 [Unit]
 Description=Sensor service
-After=dbus.service
+# Where USF's factory calibration is, on a phone that has it.
+After=dbus.service run-persist.mount
 
 [Service]
 Type=dbus
@@ -18,7 +19,11 @@ ProtectControlGroups=yes
 CapabilityBoundingSet=~CAP_SYS_MODULE
 SystemCallFilter=~@module
 ProtectKernelLogs=yes
-PrivateDevices=yes
+# Of the device nodes, only USF's: /dev/aoc-usf, an rpmsg_char device
+# (70-steinerd-usf.rules) that appears once the AoC is up, which a private
+# /dev would not show.
+DevicePolicy=closed
+DeviceAllow=char-rpmsg_char rw
 RestrictAddressFamilies=AF_UNIX AF_QIPCRTR
 RestrictSUIDSGID=yes
 LockPersonality=yes
