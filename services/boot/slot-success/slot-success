@@ -112,7 +112,7 @@ retries() {
 devinfo_part=$partlabels/devinfo
 devinfo() {
     [ -e "$devinfo_part" ] || return 1
-    [ "$(head -c 4 "$devinfo_part")" = DEVI ] || return 1
+    [ "$(head -c 4 "$devinfo_part" | tr -d '\0')" = DEVI ] || return 1
     [ "$(devinfo_byte 4) $(devinfo_byte 5)" = "3 0" ]
 }
 
