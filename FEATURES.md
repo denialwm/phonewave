@@ -206,7 +206,7 @@ last.
 | Display | works | 2026-12-12, devices-145, user | Own mediatek-dpu, 2944x1840 at 120 Hz (preferred) and 60 Hz (`B2=0x91, B3=0x40`, wider horizontal blanking required by the NT36532 TDDI for active stylus decoding; 144 Hz cannot carry pen frames) |
 | Brightness | works | devices-14, probe | 2x SGM37604A |
 | Wake from screen off | works | 2026-12-12, devices-143, user | Power key (MT6363 SPMI PMIC wake) and power-button fingerprint unlock |
-| GPU | works | 2026-12-11, devices-127, user, probe | Panthor (`arm/mali/arch11.8/mali_csffw.bin` in tail); panvk needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` |
+| GPU | works | 2026-12-11, devices-127, user, probe / 2026-12-16, devices-165, probe | Panthor (`arm/mali/arch11.8/mali_csffw.bin` in tail); PanVK runs on Valhall v11 through mesa-denial's patch (pkgrel 6), no environment variable |
 | Touch | works | devices-43 | Fingers |
 | Keys | works | devices-47 | Power and volume |
 | Haptics | none | | |
