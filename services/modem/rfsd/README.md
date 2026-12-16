@@ -12,20 +12,26 @@ It never writes the stock partitions:
 | The modem asks for | rfsd uses |
 | --- | --- |
 | NV id 1, 2, 3 (`nv_normal.bin`, `nv_user.bin`, `nv_protected.bin`) | `STATE/nv/`, copied from the stock efs on the first start |
-| an absolute path naming `confpack` or `carrierconfig` | the images folder, read-only (`RFSD_IMAGES`) |
+| an absolute path naming `confpack` or `carrierconfig` | the images folder, read-only (`images=`) |
 | any other absolute path | refused |
-| a relative path (`/mnt/vendor/efs/` on Android) | `STATE/efs/`, a copy of the stock efs (`RFSD_EFS`) made on the first start |
+| a relative path (`/mnt/vendor/efs/` on Android) | `STATE/efs/`, a copy of the stock efs (`efs=`) made on the first start |
 
 Paths take plain names only (no `..`), and links in the images folder may
 not lead out of it. `STATE` is systemd's `StateDirectory`, `/var/lib/rfsd`.
 The modem boots from the stock NV (the kernel loads it); what it saves here
 is not fed back.
 
-Usage: `rfsd PORT`, with `RFSD_IMAGES` and `RFSD_EFS` set. udev starts
-`rfsd@<port>.service` when a port `wwanNrfsM` appears
+Usage: `rfsd [--trace] PORT`; `--trace` logs each frame's first bytes.
+udev starts `rfsd@<port>.service` when a port `wwanNrfsM` appears
 (`packaging/70-rfsd.rules`), and the unit stops when the port goes away. The
-phone's boot image tail sets the two folders in
-`rfsd@.service.d/<device>.conf` and orders it after the mounts.
+phone's boot image tail names the two folders in `rfsd.conf`:
+
+```
+images=/run/oriole/modem/images/default
+efs=/run/oriole/efs
+```
+
+and orders the unit after the mounts in `rfsd@.service.d/<device>.conf`.
 
 ## Protocol
 

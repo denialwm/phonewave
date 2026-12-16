@@ -1,8 +1,7 @@
 # The remote file system of the Shannon modem whose RFS port is %i. udev
 # starts it when the port appears (70-rfsd.rules). The phone's boot image tail
-# says where the modem's files are, in a drop-in (rfsd@.service.d/):
-# RFSD_IMAGES, the read-only folder of its images and carrier configurations,
-# and RFSD_EFS, the read-only stock efs it starts from.
+# says where the modem's files are (rfsd.conf), and orders the unit after
+# their mounts in a drop-in (rfsd@.service.d/).
 [Unit]
 Description=Remote file system of the modem on %i
 BindsTo=dev-%i.device
