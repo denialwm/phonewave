@@ -101,6 +101,8 @@ static int g_burst_active = 0;
 static double g_last_run = 0.0;
 static void (*g_remote_register_buf)(void *buf, int size, int fd) = NULL;
 static char g_cache_dir[512] = "/var/cache/npud";
+/* Set from the command line (main). */
+static const char *g_fsr4_weights, *g_fg_weights, *g_qnn_dir;
 
 static void on_sig(int sig)
 {
@@ -614,9 +616,8 @@ static void session_destroy(struct session *s)
 
 static int load_default_weights(uint8_t *buf, size_t want)
 {
-	const char *env = getenv("NPUD_FSR4_WEIGHTS_PATH");
 	const char *candidates[] = {
-		env,
+		g_fsr4_weights,
 		"/var/lib/npud/weights.bin",
 		"/usr/share/npud/weights.bin",
 		NULL,
@@ -829,12 +830,10 @@ static int session_init(struct session *s, uint32_t tw, uint32_t th, uint32_t n_
 
 static uint8_t *load_default_fg_weights(size_t *out_len)
 {
-	const char *env = getenv("NPUD_FG_WEIGHTS_PATH");
 	const char *candidates[] = {
-		env,
+		g_fg_weights,
 		"/var/lib/npud/fg_rife422_qnn.bin",
 		"/usr/share/npud/fg_rife422_qnn.bin",
-		"/tmp/fg_rife422_qnn.bin",
 		NULL,
 	};
 	for (int i = 0; candidates[i] || i == 0; i++) {
@@ -1256,7 +1255,7 @@ static int init_qnn(void)
 	}
 
 	void *so = NULL;
-	const char *qdir = getenv("NPUD_QNN_DIR");
+	const char *qdir = g_qnn_dir;
 	if (qdir && qdir[0]) {
 		char p[512];
 		snprintf(p, sizeof(p), "%s/libQnnHtp.so", qdir);
@@ -1330,19 +1329,25 @@ static int listen_abstract(const char *name)
 
 int main(int argc, char **argv)
 {
-	(void)argc;
-	(void)argv;
+	/* npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE] */
+	for (int i = 1; i < argc; i += 2) {
+		if (i + 1 >= argc)
+			goto usage;
+		if (!strcmp(argv[i], "--cache"))
+			snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", argv[i + 1]);
+		else if (!strcmp(argv[i], "--qnn"))
+			g_qnn_dir = argv[i + 1];
+		else if (!strcmp(argv[i], "--fsr4-weights"))
+			g_fsr4_weights = argv[i + 1];
+		else if (!strcmp(argv[i], "--fg-weights"))
+			g_fg_weights = argv[i + 1];
+		else
+			goto usage;
+	}
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 
-	const char *cdir = getenv("NPUD_CACHE_DIR");
-	if (cdir && cdir[0]) {
-		snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", cdir);
-	} else if (access("/var/cache/npud", W_OK) != 0 &&
-		   mkdir("/var/cache/npud", 0755) < 0 && errno != EEXIST) {
-		snprintf(g_cache_dir, sizeof(g_cache_dir), "/tmp/npud-cache");
-	}
 	ensure_dir(g_cache_dir);
 
 	if (init_qnn() < 0)
@@ -1446,4 +1451,7 @@ int main(int argc, char **argv)
 		g_q.backendFree(g_be);
 	fprintf(stderr, "npud: shutdown complete\n");
 	return 0;
+usage:
+	fprintf(stderr, "usage: npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE]\n");
+	return 2;
 }
