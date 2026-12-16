@@ -8,7 +8,7 @@
 #
 # The daemon turns an adapter on and keeps its tags, but polls only when a
 # client asks for it through org.neard.Adapter.StartPollLoop: the field is
-# off until then. A device turns neard.service on from its boot image's tail.
+# off until then. Its udev rule starts it on any phone with an NFC adapter.
 pkgname=neard
 pkgdesc="Near Field Communication daemon"
 _commit=2493ac74dda7e2eba007c9a97c1a6110838d747a
@@ -60,11 +60,45 @@ build() {
 
 package() {
   meson install -C build --destdir "$pkgdir"
+  # meson reads systemd's unit directory from the sysroot's pkg-config, which
+  # prefixes it with the sysroot: the unit goes where systemd looks.
+  if [[ $sysroot != / && -e $pkgdir$sysroot/usr/lib/systemd/system/neard.service ]]; then
+    install -Dm644 "$pkgdir$sysroot"/usr/lib/systemd/system/neard.service \
+      "$pkgdir"/usr/lib/systemd/system/neard.service
+    local top=${sysroot#/}
+    rm -r "$pkgdir/${top%%/*}"
+  fi
   # The daemon's D-Bus policy belongs in /usr/share, as Arch puts every
   # package's; /etc/dbus-1 is for the administrator's.
   install -Dm644 "$pkgdir"/etc/dbus-1/system.d/org.neard.conf \
     "$pkgdir"/usr/share/dbus-1/system.d/org.neard.conf
   rm -r "$pkgdir"/etc/dbus-1
+  # Any phone with an NFC controller starts the daemon; the others never do.
+  install -d "$pkgdir"/usr/lib/udev/rules.d
+  cat > "$pkgdir"/usr/lib/udev/rules.d/70-neard.rules <<'EOF'
+# Start neard once the kernel has an NFC adapter.
+SUBSYSTEM=="nfc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="neard.service"
+EOF
+  # Upstream's unit runs as root with no sandbox. neard writes no file and
+  # opens only D-Bus, generic netlink and NFC sockets; the NFC netlink
+  # commands need CAP_NET_ADMIN, raw NFC sockets CAP_NET_RAW.
+  install -d "$pkgdir"/usr/lib/systemd/system/neard.service.d
+  cat > "$pkgdir"/usr/lib/systemd/system/neard.service.d/50-sandbox.conf <<'EOF'
+[Service]
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_NFC
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+EOF
   aarch64-linux-gnu-strip "$pkgdir"/usr/lib/nfc/neard "$pkgdir"/usr/bin/{nfctool,nciattach}
   install -Dm644 neard-$_commit/COPYING "$pkgdir"/usr/share/licenses/neard/COPYING
 }
