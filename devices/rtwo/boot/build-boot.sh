@@ -41,12 +41,12 @@ mkdir -p "$device/firmware"
   cpio -0 -pdm --quiet "$device/firmware")
 #
 # The speakers' topology, built from ../audio/topology/Motorola-Edge40Pro.m4
-# with the audioreach-topology macros beside it, at the name the sound card
+# with Phonewave's AudioReach macros (services/audio/topology), at the name the sound card
 # asks for; the sound card does not start without it. The two WSA883x
 # amplifiers have no speaker protection: the stream gain is capped at unity
 # in the macros, and the UCM profile keeps the amplifiers under the kernel's
 # caps. alsatplg reports the DAI widgets the kernel adds as undefined.
-(cd "$here/../audio/topology" && m4 -I . Motorola-Edge40Pro.m4) > "$work/Motorola-Edge40Pro.conf"
+m4 -I "$top/services/audio/topology" "$here/../audio/topology/Motorola-Edge40Pro.m4" > "$work/Motorola-Edge40Pro.conf"
 mkdir -p "$device/firmware/qcom/sm8550"
 alsatplg -c "$work/Motorola-Edge40Pro.conf" -o "$device/firmware/qcom/sm8550/Motorola-Edge40Pro-tplg.bin" 2>/dev/null
 "$top/image/boot-tail" "$release" "$device" "$work/tail.erofs"

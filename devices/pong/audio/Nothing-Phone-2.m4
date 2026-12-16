@@ -9,8 +9,11 @@ include(`audioreach/device-subgraph.m4')
 include(`util/route.m4')
 include(`util/mixer.m4')
 include(`audioreach/tokens.m4')
+dnl The amplifiers have no speaker protection: the stream gain is capped at
+dnl 4096 (-6 dB; 8192 is 0 dB).
+define(`VOL_CTRL_MAX', `4096')dnl
 dnl Playback MultiMedia1
-STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback.m4, FRONTEND_DAI_MULTIMEDIA1,
+STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback-capped.m4, FRONTEND_DAI_MULTIMEDIA1,
 	`S16_LE', 48000, 48000, 2, 2,
 	0x00004001, 0x00004001, 0x00006001)
 dnl Tertiary MI2S Playback

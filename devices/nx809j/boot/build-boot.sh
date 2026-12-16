@@ -40,9 +40,9 @@ mkdir $T/device/firmware
 	ath12k qca goodix -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
 # The audio topology, built from ../audio/topology/Nubia-NX809J.m4 (the vault's
 # copy is the shipped one, without the external display). alsatplg reports the
-# DAI widgets the kernel adds as undefined.
-TP=$HERE/../audio/topology
-m4 -I $TP $TP/Nubia-NX809J.m4 > $T/Nubia-NX809J.conf
+# DAI widgets the kernel adds as undefined. The AudioReach macros are
+# Phonewave's one copy, services/audio/topology.
+m4 -I ${HERE:h:h:h}/services/audio/topology $HERE/../audio/topology/Nubia-NX809J.m4 > $T/Nubia-NX809J.conf
 mkdir -p $T/device/firmware/qcom/kaanapali
 alsatplg -c $T/Nubia-NX809J.conf -o $T/device/firmware/qcom/kaanapali/Nubia-NX809J-tplg.bin 2>/dev/null
 # The voice call profile, made from the stock ACDB as audio/voice.toml says;

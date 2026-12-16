@@ -34,9 +34,8 @@ holds what is not public:
   `gmu_gen70000.bin` and `a730_zap.mbn`, laid out as the tail's `firmware/`,
   from the phone's vendor partition. The build stops without them.
 
-The speakers' topology is built from `audio/` with a checkout of
-[linux-msm/audioreach-topology](https://github.com/linux-msm/audioreach-topology)
-at `~/.cache/phonewave/src/audioreach-topology`.
+The speakers' topology is built from `audio/` with Phonewave's AudioReach
+macros, `services/audio/topology`.
 
     boot/build-boot.sh RELEASE boot-pong.img
 

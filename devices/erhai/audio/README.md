@@ -88,8 +88,8 @@ All stock values are from the vault-pinned stock capture (`erhai/reference/stock
 ## Topology
 
 `topology/OnePlus-Pad3-tdm.m4` builds the card's AudioReach (q6apm)
-topology; the includes under `topology/audioreach/` and
-`topology/util/` are the two validated references' (the commit history
+topology with Phonewave's AudioReach macros (`services/audio/topology`),
+which carry what the two validated references added (the commit history
 records the provenance):
 
 - the stream subgraphs, the codec-DMA device subgraphs and the
@@ -107,11 +107,10 @@ records the provenance):
   frame sync, one data lane) is field-validated on the caihong phone,
   which has the same 6x AW882xx TDM layout on the in-tree q6apm.
 
-Build (from `topology/`, the recipe is the pudding's, see
-devices/pudding/README.md):
+Build (from the repository's top):
 
 ```sh
-m4 -I . OnePlus-Pad3-tdm.m4 > /tmp/OnePlus-Pad3.conf
+m4 -I services/audio/topology devices/erhai/audio/topology/OnePlus-Pad3-tdm.m4 > /tmp/OnePlus-Pad3.conf
 alsatplg -c /tmp/OnePlus-Pad3.conf -o /tmp/OnePlus-Pad3-tplg.bin
 ```
 

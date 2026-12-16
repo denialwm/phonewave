@@ -36,15 +36,11 @@ fw=$vault/firmware
 (cd "$fw/tail" && sha256sum -c --quiet ../SHA256SUMS)
 mkdir -p "$device/firmware"
 cp -a "$fw/tail/." "$device/firmware/"
-# The speakers' topology, built from ../audio/Nothing-Phone-2.m4 with the macros
-# of linux-msm's audioreach-topology (a checkout of
-# github.com/linux-msm/audioreach-topology); the sound card does not start
-# without it. The amplifiers have no speaker protection: the stream volume is
-# capped at -6 dB (4096; 8192 is 0 dB) in the generated file, so no build
-# lacks the cap. alsatplg reports the DAI widgets the kernel adds as undefined.
-macros=$HOME/.cache/phonewave/src/audioreach-topology/src
-(cd "$here/../audio" && m4 -I "$macros" Nothing-Phone-2.m4) | sed 's/max "65535"/max "4096"/' > "$work/Nothing-Phone-2.conf"
-grep -q 'max "4096"' "$work/Nothing-Phone-2.conf" || { echo "the topology's volume cap did not apply" >&2; exit 1; }
+# The speakers' topology, built from ../audio/Nothing-Phone-2.m4 with
+# Phonewave's AudioReach macros (services/audio/topology); the sound card does
+# not start without it. The stream gain is capped in the topology itself.
+# alsatplg reports the DAI widgets the kernel adds as undefined.
+m4 -I "$top/services/audio/topology" "$here/../audio/Nothing-Phone-2.m4" > "$work/Nothing-Phone-2.conf"
 mkdir -p "$device/firmware/qcom/sm8450"
 alsatplg -c "$work/Nothing-Phone-2.conf" -o "$device/firmware/qcom/sm8450/Nothing-Phone-2-tplg.bin" 2>/dev/null
 "$top/image/boot-tail" "$release" "$device" "$work/tail.erofs"

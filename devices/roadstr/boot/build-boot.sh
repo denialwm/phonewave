@@ -36,11 +36,10 @@ F=$V/firmware
 install -Dm644 -t $T/device/firmware/qcom $F/qcom/gen71700_sqe.fw $F/qcom/gen71700_gmu.bin
 install -Dm644 -t $T/device/firmware/qca $F/bt/*
 # The audio topology, built from ../audio/Motorola-Edge70.m4 with
-# infiniti-mainline's audioreach-topology macros; the sound card does not
+# Phonewave's AudioReach macros (services/audio/topology); the sound card does not
 # start without it. alsatplg reports the DAI widgets the kernel adds as
 # undefined.
-L=$HOME/.cache/phonewave/src/infiniti-audioreach-topology
-(cd ${HERE:h}/audio && m4 -I $L Motorola-Edge70.m4) > $T/Motorola-Edge70.conf
+m4 -I ${HERE:h:h:h}/services/audio/topology ${HERE:h}/audio/Motorola-Edge70.m4 > $T/Motorola-Edge70.conf
 mkdir -p $T/device/firmware/qcom/eliza
 alsatplg -c $T/Motorola-Edge70.conf -o $T/device/firmware/qcom/eliza/Motorola-Edge70-tplg.bin 2>/dev/null
 mkdir -p $T/device/firmware/ath11k/WCN6750/hw1.0

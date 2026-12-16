@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # The Motorola Edge 70's AudioReach topology, qcom/eliza/Motorola-Edge70-tplg.bin.
-# Built by ../boot/build-boot.sh with infiniti-mainline's audioreach-topology
-# macros: m4 -I MACROS Motorola-Edge70.m4 | alsatplg -c /dev/stdin -o ...
+# Built by ../boot/build-boot.sh with Phonewave's AudioReach macros:
+# m4 -I services/audio/topology Motorola-Edge70.m4 | alsatplg -c /dev/stdin -o ...
 # The speaker path converts the 16-bit streams to the 32-bit I2S slots.
 include(`audioreach/audioreach.m4')
 include(`audioreach/stream-subgraph.m4')
@@ -24,7 +24,7 @@ STREAM_SG_PCM_ADD(audioreach/subgraph-stream-capture.m4, FRONTEND_DAI_MULTIMEDIA
 dnl
 dnl Both amplifiers on the island's I2S: stock's MI2S-LPAIF_RXTX-RX-PRIMARY,
 dnl 32-bit slots, data line SD0. The kernel drives it as quaternary MI2S.
-DEVICE_SG_ADD(subgraph-device-i2s-mfc-playback.m4, `Quaternary', QUATERNARY_MI2S_RX,
+DEVICE_SG_ADD(audioreach/subgraph-device-i2s-mfc-playback.m4, `Quaternary', QUATERNARY_MI2S_RX,
 	`S32_LE', 48000, 48000, 2, 2,
 	LPAIF_INTF_TYPE_RXTX, I2S_INTF_TYPE_PRIMARY, SD_LINE_IDX_I2S_SD0, DATA_FORMAT_FIXED_POINT,
 	0x00004005, 0x00004005, 0x00006050, `QUATERNARY_MI2S_RX')

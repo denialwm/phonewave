@@ -146,13 +146,12 @@ name does not load here. To refresh it, read it from the booted slot's
 ## Audio
 
 The ADSP's audio graphs are the topology `qcom/kaanapali/Nubia-NX809J-tplg.bin`,
-built from `audio/topology/Nubia-NX809J.m4` (Linaro's audioreach-topology
-templates at 592149f, in `audioreach/` and `util/`). `boot/build-boot.sh`
-builds it so for every boot image; the vault's copy is the shipped one:
+built from `audio/topology/Nubia-NX809J.m4` with Phonewave's AudioReach
+macros (`services/audio/topology`). `boot/build-boot.sh` builds it so for
+every boot image; the vault's copy is the shipped one:
 
 ```
-T=devices/nx809j/audio/topology
-m4 -I $T $T/Nubia-NX809J.m4 > Nubia-NX809J.conf
+m4 -I services/audio/topology devices/nx809j/audio/topology/Nubia-NX809J.m4 > Nubia-NX809J.conf
 alsatplg -c Nubia-NX809J.conf -o Nubia-NX809J-tplg.bin
 ```
 

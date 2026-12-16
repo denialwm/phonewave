@@ -8,9 +8,8 @@ include(`util/mixer.m4')
 include(`audioreach/tokens.m4')
 dnl
 dnl Nubia RedMagic 11 Pro (nx809j, Kaanapali): the ADSP audio graphs, as
-dnl qcom/kaanapali/Nubia-NX809J-tplg.bin. Built as the README says; the
-dnl templates in audioreach/ and util/ are Linaro audioreach-topology at
-dnl 592149f. Argument order follows the binary the phone shipped with: without
+dnl qcom/kaanapali/Nubia-NX809J-tplg.bin. Built as the README says, with
+dnl Phonewave's AudioReach macros (services/audio/topology). Argument order follows the binary the phone shipped with: without
 dnl the DisplayPort lines this reproduces it byte for byte.
 dnl
 dnl How the pieces fit. The kernel (q6apm) builds nothing itself: every path

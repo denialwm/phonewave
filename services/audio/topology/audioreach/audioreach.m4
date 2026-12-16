@@ -156,6 +156,14 @@ define(`MODULE_ID_PLACEHOLDER_ENCODER', `0x07001008') dnl
 define(`MODULE_ID_PLACEHOLDER_DECODER', `0x07001009') dnl
 define(`MODULE_ID_I2S_SINK', `0x0700100A') dnl
 define(`MODULE_ID_I2S_SOURCE', `0x0700100B') dnl
+define(`MODULE_ID_TDM_SINK', `0x0700100E') dnl
+define(`MODULE_ID_TDM_SOURCE', `0x0700100F') dnl
+dnl Stock DeviceRX_Speaker graph modules (SAL limiter, channel splitter and the
+dnl AWinic AW882xx AFE / speaker-kit modules the stock audio ADSP ships)
+define(`MODULE_ID_SAL', `0x07001010') dnl
+define(`MODULE_ID_SPLITTER', `0x07001011') dnl
+define(`MODULE_ID_AW_AFE', `0x10013D01') dnl
+define(`MODULE_ID_AW_SKT', `0x10013D02') dnl
 define(`MODULE_ID_AUDIO_IF_SINK', `0x0700117C') dnl
 define(`MODULE_ID_AUDIO_IF_SOURCE', `0x0700117D') dnl
 define(`MODULE_ID_MFC', `0x07001015') dnl
