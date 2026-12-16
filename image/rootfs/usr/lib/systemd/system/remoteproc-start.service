@@ -1,0 +1,12 @@
+# Starts the remote processors the boot tail's phone.conf names
+# (remoteproc-start=), which their driver leaves off; phonewave-tail turns
+# it on.
+[Unit]
+Description=Start the remote processors the boot image names
+After=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-system/remoteproc-start start
+ExecStop=/usr/lib/phonewave-system/remoteproc-start stop

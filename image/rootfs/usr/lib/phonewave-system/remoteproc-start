@@ -1,0 +1,42 @@
+#!/bin/sh
+# Starts the remote processors a phone's boot tail names, which their
+# driver leaves off, such as the Pixel 6's always-on compute, which holds
+# its sensors and its audio; stops them again. The tail's phone.conf names
+# them, comma separated, as /sys/bus/platform/devices calls them:
+#   remoteproc-start=19000000.remoteproc
+# Each comes up with the firmware its driver names, from the tail's
+# firmware/. Usage: remoteproc-start [--root DIR] start|stop
+set -u
+usage() { echo "usage: remoteproc-start [--root DIR] start|stop" >&2; exit 2; }
+root=
+if [ "${1-}" = --root ]; then
+	[ $# -ge 2 ] || usage
+	root=$2
+	shift 2
+fi
+action=${1-}
+case $action in start|stop) ;; *) usage ;; esac
+conf=$root/usr/lib/modules/$(uname -r)/phone.conf
+names=$(sed -n -e 's/#.*//' -e 's/[[:space:]]//g' -e 's/^remoteproc-start=//p' "$conf" 2>/dev/null | tr , ' ')
+status=0
+for name in $names; do
+	state=
+	# The driver comes up in its own time after udev's trigger: 30 s.
+	i=0
+	while [ $i -lt 60 ]; do
+		for s in "$root/sys/bus/platform/devices/$name"/remoteproc/remoteproc*/state; do
+			[ -e "$s" ] && state=$s
+		done
+		[ -n "$state" ] || [ "$action" = stop ] || { sleep 0.5; i=$((i + 1)); continue; }
+		break
+	done
+	if [ -z "$state" ]; then
+		[ "$action" = stop ] || { echo "remoteproc-start: no remote processor $name" >&2; status=1; }
+		continue
+	fi
+	case $action in
+	start) [ "$(cat "$state")" = running ] || echo start > "$state" || status=1 ;;
+	stop) [ "$(cat "$state")" != running ] || echo stop > "$state" || status=1 ;;
+	esac
+done
+exit $status

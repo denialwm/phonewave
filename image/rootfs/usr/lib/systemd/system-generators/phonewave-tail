@@ -9,7 +9,8 @@
 # /usr/lib/phonewave/tail-units/NAME, one rule a line:
 #   WHEN FOLDER UNIT...
 # WHEN is KEY=VALUE, a line of phone.conf, or FILE:KEY=VALUE, a line of the
-# tail's FILE. FOLDER is the dependency folder the units go in, such as
+# tail's FILE; KEY=* matches the key with any value, for a program that
+# reads the value itself. FOLDER is the dependency folder the units go in, such as
 # multi-user.target.wants or fprintd.service.requires. A phone without the
 # package has no rule, and nothing starts; a rule whose unit is missing is
 # skipped with a message.
@@ -71,8 +72,12 @@ for file in "$rules"/*; do
 	sed 's/#.*//' "$file" | while read -r when folder units; do
 		[ -n "$when" ] || continue
 		case $when in
-		*:*) lines "$tail/${when%%:*}" | grep -qxF "${when#*:}" ;;
-		*) printf '%s\n' "$conf" | grep -qxF "$when" ;;
+		*:*) have=$(lines "$tail/${when%%:*}") line=${when#*:} ;;
+		*) have=$conf line=$when ;;
+		esac
+		case $line in
+		*=\*) printf '%s\n' "$have" | awk -v p="${line%\*}" 'index($0, p) == 1 { f = 1 } END { exit !f }' ;;
+		*) printf '%s\n' "$have" | grep -qxF "$line" ;;
 		esac || continue
 		for unit in $units; do
 			if [ -n "$print" ]; then

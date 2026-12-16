@@ -1,0 +1,43 @@
+#!/bin/sh
+# Checks the phonewave-system programs that read their line of the boot
+# tail's phone.conf, on a fake root: runtime-pm-auto writes auto to each
+# named platform device and reports a missing one; remoteproc-start starts
+# and stops a named remote processor, and leaves one already running.
+set -u
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+lib=$here/../rootfs/usr/lib/phonewave-system
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+tail=$work/usr/lib/modules/$(uname -r)
+mkdir -p "$tail"
+dev=$work/sys/bus/platform/devices
+
+mkdir -p "$dev/a600000.usb/power" "$dev/88e8000.phy/power"
+echo on > "$dev/a600000.usb/power/control"
+echo on > "$dev/88e8000.phy/power/control"
+printf '# test\nruntime-pm-auto = a600000.usb,88e8000.phy, gone.usb\n' > "$tail/phone.conf"
+"$lib/runtime-pm-auto" --root "$work" 2> "$work/err" || bad "runtime-pm-auto: exit status"
+[ "$(cat "$dev/a600000.usb/power/control")" = auto ] || bad "runtime-pm-auto: a600000.usb"
+[ "$(cat "$dev/88e8000.phy/power/control")" = auto ] || bad "runtime-pm-auto: 88e8000.phy"
+grep -q "no platform device gone.usb" "$work/err" || bad "runtime-pm-auto: a missing device is not reported"
+
+mkdir -p "$dev/19000000.remoteproc/remoteproc/remoteproc3"
+state=$dev/19000000.remoteproc/remoteproc/remoteproc3/state
+echo offline > "$state"
+printf 'remoteproc-start=19000000.remoteproc\n' > "$tail/phone.conf"
+"$lib/remoteproc-start" --root "$work" start || bad "remoteproc-start: start exit status"
+[ "$(cat "$state")" = start ] || bad "remoteproc-start: not started"
+echo running > "$state"
+"$lib/remoteproc-start" --root "$work" start || bad "remoteproc-start: start again"
+[ "$(cat "$state")" = running ] || bad "remoteproc-start: a running one was written"
+"$lib/remoteproc-start" --root "$work" stop || bad "remoteproc-start: stop exit status"
+[ "$(cat "$state")" = stop ] || bad "remoteproc-start: not stopped"
+
+printf 'sensors=adsp\n' > "$tail/phone.conf"
+"$lib/runtime-pm-auto" --root "$work" || bad "runtime-pm-auto without its line"
+"$lib/remoteproc-start" --root "$work" start || bad "remoteproc-start without its line"
+
+[ "$fail" = 0 ] && echo "phonewave-system programs: all checks pass"
+exit "$fail"

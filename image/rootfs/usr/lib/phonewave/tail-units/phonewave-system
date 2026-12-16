@@ -1,0 +1,4 @@
+# phonewave-system's units that only some phones run, from the boot tail's
+# phone.conf (phonewave-tail). Each program reads its line's value itself.
+runtime-pm-auto=*	sysinit.target.wants	runtime-pm-auto.service
+remoteproc-start=*	multi-user.target.wants	remoteproc-start.service

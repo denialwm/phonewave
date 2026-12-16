@@ -1,0 +1,10 @@
+# Lets the platform devices the boot tail's phone.conf names suspend at
+# runtime (runtime-pm-auto=); phonewave-tail turns it on.
+[Unit]
+Description=Let the devices the boot image names suspend at runtime
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/phonewave-system/runtime-pm-auto

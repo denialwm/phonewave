@@ -181,10 +181,16 @@ run says which units a line turns on, in
 phonewave-system's generator, `usr/lib/systemd/system-generators/phonewave-tail`,
 links them at every boot before systemd loads its units. A rule may also
 match a line of another tail file: the fingerprint session follows the
-`Worker=` of `fingerprint/sensor.conf`. Unit names stay between packages,
+`Worker=` of `fingerprint/sensor.conf`. `KEY=*` matches any value, for a
+program that reads its line itself: phonewave-system's `runtime-pm-auto=`
+(platform devices allowed to suspend at runtime, such as a USB controller)
+and `remoteproc-start=` (remote processors their driver leaves off). Unit names stay between packages,
 which update together, and never reach a boot image; a phone without the
 package starts nothing. `phonewave-tail --tail DIR --print` lists what a
-tail turns on, and `image/tests/phonewave-tail` checks every device's.
+tail turns on, and `image/tests/phonewave-tail` checks every device's;
+`image/tests/phonewave-system-programs` checks the two programs. A tail's
+`denial/outputs.conf` (the panel's mode) becomes Denial's
+`/etc/denial/outputs.conf` where the phone has none.
 
 A package only some phones need stays out of `packages/` and goes in the
 tail: the device's `tail-packages` names it, one name a line, and

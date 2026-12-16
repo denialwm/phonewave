@@ -1,0 +1,26 @@
+#!/bin/sh
+# Lets the platform devices a phone's boot tail names suspend at runtime,
+# which their drivers forbid by default: a USB controller and its PHY, for
+# one, while no cable is attached. The tail's phone.conf names them, comma
+# separated, as /sys/bus/platform/devices calls them:
+#   runtime-pm-auto=a600000.usb,88e8000.phy
+# Usage: runtime-pm-auto [--root DIR]
+set -u
+root=
+case ${1-} in
+--root) root=${2:?usage: runtime-pm-auto [--root DIR]} ;;
+'') ;;
+*) echo "usage: runtime-pm-auto [--root DIR]" >&2; exit 2 ;;
+esac
+conf=$root/usr/lib/modules/$(uname -r)/phone.conf
+devices=$(sed -n -e 's/#.*//' -e 's/[[:space:]]//g' -e 's/^runtime-pm-auto=//p' "$conf" 2>/dev/null | tr , ' ')
+status=0
+for d in $devices; do
+	control=$root/sys/bus/platform/devices/$d/power/control
+	if [ -e "$control" ]; then
+		echo auto > "$control" || status=1
+	else
+		echo "runtime-pm-auto: no platform device $d" >&2
+	fi
+done
+exit $status

@@ -15,7 +15,7 @@ fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 
 mkdir "$work/rules"
-(cd "$repo" && git ls-files '*tail-units') | while read -r file; do
+(cd "$repo" && git ls-files '*tail-units' '*/tail-units/*') | while read -r file; do
 	cp "$repo/$file" "$work/rules/$(echo "$file" | tr / -)"
 done
 whens=$(cat "$work"/rules/* | sed -e 's/#.*//' -e '/^[[:space:]]*$/d' | awk '{ print $1 }' | sort -u)
@@ -38,7 +38,8 @@ for tail in "$repo"/devices/*/boot/tail; do
 	device=${device##*/}
 	if [ -f "$tail/phone.conf" ]; then
 		for line in $(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$tail/phone.conf"); do
-			echo "$whens" | grep -qxF "$line" || bad "$device: phone.conf $line has no rule"
+			echo "$whens" | grep -qxF "$line" || echo "$whens" | grep -qxF "${line%%=*}=*" ||
+				bad "$device: phone.conf $line has no rule"
 		done
 	fi
 	if [ -d "$tail/systemd" ]; then
@@ -60,6 +61,7 @@ sensors=sdsp	multi-user.target.wants	hexagonrpcd@sdsp.service
 modem=dmail	multi-user.target.wants	dmail.service
 fingerprint/sensor.conf:Worker=g6	multi-user.target.wants	g6-resident.service
 secure-storage=goodix	fprintd.service.requires	goodix-secure-storage.service
+runtime-pm-auto=*	sysinit.target.wants	g6-resident.service
 EOF
 
 run() { # TAIL, then the expected links, one FOLDER/UNIT -> TARGET a line
@@ -75,11 +77,12 @@ $expect"
 
 t=$work/new
 mkdir -p "$t/fingerprint"
-printf '# what it has\nsensors = adsp\nmodem=dmail\nsecure-storage=goodix\n' > "$t/phone.conf"
+printf '# what it has\nsensors = adsp\nmodem=dmail\nsecure-storage=goodix\nruntime-pm-auto=a.usb,b.phy\n' > "$t/phone.conf"
 printf '[Sensor]\nWorker=g6\n' > "$t/fingerprint/sensor.conf"
 run "$t" "fprintd.service.requires/goodix-secure-storage.service -> /usr/lib/systemd/system/goodix-secure-storage.service
 multi-user.target.wants/g6-resident.service -> /usr/lib/systemd/system/g6-resident.service
-multi-user.target.wants/hexagonrpcd@adsp.service -> /usr/lib/systemd/system/hexagonrpcd@.service"
+multi-user.target.wants/hexagonrpcd@adsp.service -> /usr/lib/systemd/system/hexagonrpcd@.service
+sysinit.target.wants/g6-resident.service -> /usr/lib/systemd/system/g6-resident.service"
 grep -q 'no dmail.service for modem=dmail' "$work/err" || bad "a missing unit is not reported"
 
 t=$work/old-adsp
