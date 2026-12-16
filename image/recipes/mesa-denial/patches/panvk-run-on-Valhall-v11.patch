@@ -1,0 +1,25 @@
+panvk: run on Valhall v11
+
+PanVK starts on v11 only with PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1, since
+Mesa has not tested it there. The Mali-G615 (v11) of the Lenovo Idea Tab
+Pro's Dimensity 8300 runs Denial on PanVK with that variable set; this lets
+v11 through as v10 and v12 are, so no environment is needed.
+
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -455,7 +455,6 @@
+    switch (arch) {
+    case 6:
+    case 7:
+-   case 11:
+    case 14:
+       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+@@ -468,6 +467,7 @@
+ 
+    case 9:
+    case 10:
++   case 11:
+    case 12:
+    case 13:
+       break;

@@ -29,6 +29,11 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   Manager GPUs (Mali-G57, G68, G77, G78) used by the Nord CE 2 (ivan) and
   Pixel 6 (oriole), pairing Valhall descriptors, ISA, and IDVS
   MALLOC_VERTEX_JOB with the panfrost JM submission backend.
+- `panvk-run-on-Valhall-v11.patch`: PanVK starts on v11 without
+  `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, as it does on v10 and v12. The
+  Idea Tab Pro's Mali-G615 (tb373fu) ran Denial on PanVK with the variable
+  in a drop-in of its boot image's tail, which configured Denial for one
+  phone through its environment.
 
 ## Chasing GPU faults
 

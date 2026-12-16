@@ -39,7 +39,7 @@ USB gadget: ECM networking + ACM serial + FunctionFS fastboot);
 `boot/build-boot.sh N` packs release `devices-N-tb373fu` from
 `linux-perpetua-build`: it verifies zero build warnings and runs
 `devices/handoff/test`, builds an erofs tail containing the kernel modules,
-`boot/tail/` drop-ins (`denial.service.d/tb373fu.conf`), and device firmware
+`boot/tail/` (`phone.conf`, the fingerprint sensor), and device firmware
 (`novatek_ts_fw_tm.bin`, `mediatek/tb373fu-wifi-nvram.bin`,
 `arm/mali/arch11.8/mali_csffw.bin`), packs it onto the template `boot_b`
 with `devices/boot/mediatek-lk --tail`, and AVB-signs the result into
@@ -61,10 +61,10 @@ Perpetua drives USB-PD and buck charging natively:
 
 ## Denial
 
-Denial runs from the shared image's `denial` pacman package with the tail
-drop-in `boot/tail/systemd/system/denial.service.d/tb373fu.conf`
-(`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, which Mesa wants before panvk runs
-on the G615); the launcher finds panthor's render node itself.
+Denial runs from the shared image's `denial` pacman package, on PanVK:
+mesa-denial lets PanVK run on the G615's Valhall v11
+(`image/recipes/mesa-denial/patches/`); the launcher finds panthor's render
+node itself.
 
 Perpetua has the touchscreen, the pen and the keys: power and volume-down
 on the PMIC (`mtk-pmic-keys`), volume-up on the SoC keypad
