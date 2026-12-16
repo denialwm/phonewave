@@ -1,0 +1,3 @@
+# The binned RAW10 mode uses 14-bit reciprocal gain codes.
+analogue_gain = { m0 = 0, c0 = 16384, m1 = -1, c1 = 16384 }
+max_gain = 16
