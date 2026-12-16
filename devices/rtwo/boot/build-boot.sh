@@ -39,6 +39,39 @@ cp -a "$here/tail/." "$device/"
 mkdir -p "$device/firmware"
 (cd "$vault/firmware/tail" && find . -type f ! -name SHA256SUMS -print0 |
   cpio -0 -pdm --quiet "$device/firmware")
+# The WCN7850's board id is not programmed on every phone: one reports 255,
+# which no entry of the generic board-2.bin names, so ath12k found no board
+# data. Motorola's own (modem_b's kiwi/bdwlan.elf.rtwo.*) is made for
+# Android's firmware: linux-firmware's amss.bin crashes while it loads. As
+# on the 12R, board id 255 gets the data of Qualcomm's reference board 270,
+# added to the generic board-2.bin under rtwo's name.
+python3 - "$device/firmware/ath12k/WCN7850/hw2.0/board-2.bin" <<'PY'
+import struct, sys
+path = sys.argv[1]
+pre = 'bus=pci,vendor=17cb,device=1107,subsystem-vendor=17cb,'
+src = (pre + 'subsystem-device=3378,qmi-chip-id=2,qmi-board-id=270').encode()
+dst = (pre + 'subsystem-device=1107,qmi-chip-id=2,qmi-board-id=255').encode()
+pad = lambda b: b + bytes(-len(b) % 4)
+ie = lambda kind, body: struct.pack('<II', kind, len(body)) + pad(body)
+d = open(path, 'rb').read()
+assert d.startswith(b'QCA-ATH12K-BOARD\0')
+o = len(pad(b'QCA-ATH12K-BOARD\0'))
+names, data = set(), None
+while o < len(d):
+    kind, n = struct.unpack_from('<II', d, o)
+    body, p, here, blob = d[o + 8:o + 8 + n], 0, [], None
+    while p < len(body):
+        sub, m = struct.unpack_from('<II', body, p)
+        here.append(body[p + 8:p + 8 + m]) if sub == 0 else None
+        blob = body[p + 8:p + 8 + m] if sub == 1 else blob
+        p += 8 + (m + 3) // 4 * 4
+    if kind == 0:
+        names.update(here)
+        data = blob if src in here else data
+    o += 8 + (n + 3) // 4 * 4
+assert data and data[:4] == b'\x7fELF' and dst not in names
+open(path, 'wb').write(d + ie(0, ie(0, dst) + ie(1, data)))
+PY
 #
 # The speakers' topology, built from ../audio/topology/Motorola-Edge40Pro.m4
 # with Phonewave's AudioReach macros (services/audio/topology), at the name the sound card

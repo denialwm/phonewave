@@ -9,7 +9,11 @@ phone has one, else on `userdata`. The ADSP, CDSP, modem, IPA, GPU zap shader
 and video firmware come from the phone's own `modem_b`
 (`image/stock-firmware`). The image has no linux-firmware: the tail
 carries the GPU microcode (modem_b's, at the name the kernel asks for) and
-linux-firmware's generic WCN7850 Wi-Fi and Bluetooth files.
+linux-firmware's generic WCN7850 Wi-Fi and Bluetooth files. A WCN7850 whose
+board id is not programmed (255) matches no entry of the generic
+board-2.bin; the packer adds one with the data of Qualcomm's reference board
+270, as the 12R's file has. Motorola's own board data (modem_b's
+`kiwi/bdwlan.elf.rtwo.*`) crashes linux-firmware's `amss.bin` while it loads.
 `ssh rtwo` reaches the phone as root over USB at 10.77.71.2.
 
 The phone has no `denial` partition: the image goes on `userdata`, which
