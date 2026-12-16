@@ -377,24 +377,48 @@ fn buffer(kind: u32, index: u32, planes: &mut [Plane]) -> Buffer {
     }
 }
 
-/// The level a stream of `settings` needs, as the control's menu index.
+/// The least level, from 4.1 up, whose frame size and sample rate a
+/// stream of `settings` keeps within, as the control's menu index; the
+/// highest when none does.
 fn level(settings: &Settings) -> u32 {
-    let samples = settings.width as u64 * settings.height as u64 * settings.fps as u64;
-    let big = settings.width as u64 * settings.height as u64 > 2_228_224;
+    let (width, height) = (settings.width as u64, settings.height as u64);
+    let fps = settings.fps as u64;
     match settings.codec {
-        // H.264 menu: 4.1 = 12, 4.2 = 13, 5.1 = 15, 5.2 = 16.
-        Codec::H264 => match (big, samples > 62_914_560) {
-            (false, false) => 12,
-            (false, true) => 13,
-            (true, false) => 15,
-            (true, true) => 16,
-        },
-        // HEVC menu: 4.1 = 6, 5 = 7, 5.1 = 8.
-        Codec::Hevc => match (big, samples > 267_386_880) {
-            (false, _) => 6,
-            (true, false) => 7,
-            (true, true) => 8,
-        },
+        // H.264 (Table A-1): macroblocks a frame, macroblocks a second.
+        Codec::H264 => {
+            let frame = width.div_ceil(16) * height.div_ceil(16);
+            let levels = [
+                (12, 8_192, 245_760),      // 4.1
+                (13, 8_704, 522_240),      // 4.2
+                (14, 22_080, 589_824),     // 5
+                (15, 36_864, 983_040),     // 5.1
+                (16, 36_864, 2_073_600),   // 5.2
+                (17, 139_264, 4_177_920),  // 6
+                (18, 139_264, 8_355_840),  // 6.1
+                (19, 139_264, 16_711_680), // 6.2
+            ];
+            levels
+                .iter()
+                .find(|&&(_, size, rate)| frame <= size && frame * fps <= rate)
+                .map_or(19, |&(index, ..)| index)
+        }
+        // HEVC (Table A.8): luma samples a frame, luma samples a second.
+        Codec::Hevc => {
+            let frame = width * height;
+            let levels = [
+                (6, 2_228_224, 133_693_440),     // 4.1
+                (7, 8_912_896, 267_386_880),     // 5
+                (8, 8_912_896, 534_773_760),     // 5.1
+                (9, 8_912_896, 1_069_547_520),   // 5.2
+                (10, 35_651_584, 1_069_547_520), // 6
+                (11, 35_651_584, 2_139_095_040), // 6.1
+                (12, 35_651_584, 4_278_190_080), // 6.2
+            ];
+            levels
+                .iter()
+                .find(|&&(_, size, rate)| frame <= size && frame * fps <= rate)
+                .map_or(12, |&(index, ..)| index)
+        }
     }
 }
 
@@ -972,7 +996,32 @@ pub fn annexb(packet: &Packet, headers: &[Vec<u8>]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Codec, Parser, annexb, nal_units};
+    use super::{Codec, Parser, Settings, annexb, level, nal_units};
+
+    #[test]
+    fn levels() {
+        let at = |codec, width, height, fps| {
+            level(&Settings {
+                codec,
+                width,
+                height,
+                fps,
+                bitrate: 0,
+            })
+        };
+        // H.264 menu: 4.1 = 12, 4.2 = 13, 5.1 = 15, 5.2 = 16.
+        assert_eq!(at(Codec::H264, 1920, 1080, 30), 12);
+        assert_eq!(at(Codec::H264, 1920, 1080, 60), 13);
+        assert_eq!(at(Codec::H264, 1920, 1080, 120), 15);
+        assert_eq!(at(Codec::H264, 3840, 2160, 30), 15);
+        assert_eq!(at(Codec::H264, 3840, 2160, 60), 16);
+        // HEVC menu: 4.1 = 6, 5 = 7, 5.1 = 8, 5.2 = 9.
+        assert_eq!(at(Codec::Hevc, 1920, 1080, 60), 6);
+        assert_eq!(at(Codec::Hevc, 1920, 1080, 120), 7);
+        assert_eq!(at(Codec::Hevc, 3840, 2160, 30), 7);
+        assert_eq!(at(Codec::Hevc, 3840, 2160, 60), 8);
+        assert_eq!(at(Codec::Hevc, 3840, 2160, 120), 9);
+    }
 
     #[test]
     fn annexb_round_trip() {
