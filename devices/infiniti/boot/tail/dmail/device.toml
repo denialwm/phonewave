@@ -1,0 +1,17 @@
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 24 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+[ims]
+manufacturer = "OnePlus"
+model = "CPH2747"
+build = "BP2A.250605.015"
+release = "16"
+sdk = "36"
+
+[modem]
+feature_map = { partition = "oplusreserve1", offset = 0x493000 }
