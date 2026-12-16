@@ -3,12 +3,11 @@
 # drop-in. It keeps the trusted apps' files where stock does, under
 # persist's data/, and commits their authenticated RPMB writes, which the
 # Gatekeeper PIN needs. With persist mounted read-only (an override of
-# run-goodix-persist.mount in /etc) it writes only under
+# run-persist.mount in /etc) it writes only under
 # /var/lib/goodix-secure-storage, and no PIN can be set.
 [Unit]
 Description=Goodix protected-file storage and RPMB callbacks
-Requires=run-goodix-persist.mount
-After=run-goodix-persist.mount
+RequiresMountsFor=/run/persist
 Before=fprintd.service
 Wants=phonewave-fingerprint-calibration.service
 After=phonewave-fingerprint-calibration.service
@@ -27,7 +26,7 @@ LimitCORE=0
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=-/run/goodix/persist/data
+ReadWritePaths=-/run/persist/data
 RestrictAddressFamilies=AF_UNIX
 
 [Install]

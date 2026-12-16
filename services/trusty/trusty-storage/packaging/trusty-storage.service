@@ -2,8 +2,8 @@
 Description=Trusty secure storage proxy
 Documentation=https://github.com/denialwm/phonewave/tree/main/services/trusty/trusty-storage
 # The device's tail mounts the partition that holds Trusty's persistent
-# storage at /run/trusty/persist.
-RequiresMountsFor=/run/trusty/persist /var/lib
+# storage at /run/persist.
+RequiresMountsFor=/run/persist /var/lib
 BindsTo=dev-trusty\x2dipc\x2ddev0.device
 After=dev-trusty\x2dipc\x2ddev0.device
 
@@ -12,10 +12,10 @@ Type=notify
 NotifyAccess=main
 StateDirectory=trusty-storage
 StateDirectoryMode=0700
-ExecStart=/usr/bin/trusty-storage --data /var/lib/trusty-storage --persist /run/trusty/persist/ss --write
+ExecStart=/usr/bin/trusty-storage --data /var/lib/trusty-storage --persist /run/persist/ss --write
 Restart=on-failure
 ProtectSystem=strict
-ReadWritePaths=/run/trusty/persist
+ReadWritePaths=/run/persist
 ProtectHome=yes
 PrivateNetwork=yes
 PrivateTmp=yes

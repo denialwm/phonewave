@@ -5,7 +5,8 @@ Description=Fingerprint sensor calibration from the phone's partition
 ConditionPathExists=/usr/lib/modules/%v/fingerprint/sensor.conf
 ConditionPathExists=!/var/lib/phonewave-fingerprint/calibration
 DefaultDependencies=no
-After=local-fs.target
+# Read persist where run-persist.mount holds it, never beside it.
+After=local-fs.target run-persist.mount
 Before=fprintd.service
 
 [Service]

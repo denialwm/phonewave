@@ -154,9 +154,9 @@ The tail's `usb-runtime-pm.service` allows it, so the controller suspends
 
 The bootloader starts Trusty, the secure OS, beside Linux; linux-perpetua's
 Trusty driver reaches it, and `trusty-storage` serves its storage
-(`services/trusty/trusty-storage`). The tail mounts `persist` at
-`/run/trusty/persist`, where Trusty's storage that outlives a reset
-lives, and `trusty-apploader` then loads the tail's `firmware/trusty/`
+(`services/trusty/trusty-storage`), which mounts `persist` at
+`/run/persist` (the image's `run-persist.mount`), where Trusty's storage
+that outlives a reset lives, and `trusty-apploader` then loads the tail's `firmware/trusty/`
 apps. `trusty-keymaster` then configures Keymaster with the stock build's
 versions (the tail's `trusty-keymaster.conf`: only ever
 raise them) and agrees the shared HMAC key that auth tokens are signed
@@ -184,7 +184,7 @@ sets read-only and mounts under `/run/oriole` before dmail starts:
 | `modem.bin` | the booted slot's `modem` partition, `images/default/`, beside the carrier configurations dmail reads |
 | `nv_normal.bin`, `nv_protected.bin` | `efs` |
 | `replay_region.bin` | `modem_userdata` |
-| `cpsha` | `persist/modem/`, through Trusty's `/run/trusty/persist` (without it the CP boots with a zero cpsha) |
+| `cpsha` | `persist/modem/`, through `/run/persist` (without it the CP boots with a zero cpsha) |
 
 The CP always boots with the stock NV. While it runs, it saves its NV and
 its efs files over its RFS port: `rfsd` (services/modem/rfsd) serves them

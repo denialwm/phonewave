@@ -46,7 +46,7 @@ the registry file says what to load:
 cdt 0x36100
 mlb -1
 script oriole_dvt.reg
-calibration /run/trusty/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
+calibration /run/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
 ```
 
 `cdt` and `mlb` are the board numbers the stock HAL takes from the

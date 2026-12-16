@@ -8,7 +8,7 @@
 # does /run/vili-speakers/ready tell the UCM profile to offer the speakers.
 set -eu
 card=Pro
-persist=/run/goodix/persist/audio
+persist=/run/persist/audio
 ready=/run/vili-speakers/ready
 c() { amixer -q -c "$card" cset name="$1" "$2"; }
 g() { amixer -c "$card" cget name="$1" | sed -n 's/^  : values=//p'; }

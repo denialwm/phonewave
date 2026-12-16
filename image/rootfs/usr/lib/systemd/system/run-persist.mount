@@ -1,0 +1,16 @@
+# The phone's persist partition, read-write, for the services that keep
+# their files there as stock Android does: secure storage's protected files
+# (data/), Trusty's storage that outlives a reset (ss/), and the factory
+# calibrations the speaker and sensor setups read. Nothing starts it on its
+# own: a unit that needs it says RequiresMountsFor=/run/persist. A phone
+# that wants persist left alone overrides Options= with ro in
+# /etc/systemd/system/run-persist.mount.d/.
+[Unit]
+Description=The phone's persist partition
+
+[Mount]
+What=/dev/disk/by-partlabel/persist
+Where=/run/persist
+Type=ext4
+Options=rw,nosuid,nodev,noexec
+DirectoryMode=0700

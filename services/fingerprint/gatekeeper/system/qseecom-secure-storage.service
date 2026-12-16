@@ -5,8 +5,7 @@
 # always refused).
 [Unit]
 Description=QSEECOM protected-file storage and RPMB callbacks
-Requires=run-goodix-persist.mount
-After=run-goodix-persist.mount
+RequiresMountsFor=/run/persist
 Before=fprintd.service
 ConditionPathExists=/dev/qseecom_app
 
@@ -24,7 +23,7 @@ LimitCORE=0
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=-/run/goodix/persist/data
+ReadWritePaths=-/run/persist/data
 RestrictAddressFamilies=AF_UNIX
 
 [Install]

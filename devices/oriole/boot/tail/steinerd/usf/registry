@@ -10,9 +10,9 @@ mlb -1
 script oriole_dvt.reg
 script append/motion_state.reg
 # This phone's factory calibration, from its persist partition.
-calibration /run/trusty/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
-calibration /run/trusty/persist/sensors/registry/lsm6dsr_gyro_fac_cal.reg
-calibration /run/trusty/persist/sensors/registry/tmd3719_als_fac_cal.reg
-calibration /run/trusty/persist/sensors/registry/tmd3719_prox_fac_cal.reg
-calibration /run/trusty/persist/sensors/registry/icp10101_baro_fac_cal.reg
-calibration /run/trusty/persist/sensors/registry/vd6282_rls_fac_cal.reg
+calibration /run/persist/sensors/registry/lsm6dsr_accel_fac_cal.reg
+calibration /run/persist/sensors/registry/lsm6dsr_gyro_fac_cal.reg
+calibration /run/persist/sensors/registry/tmd3719_als_fac_cal.reg
+calibration /run/persist/sensors/registry/tmd3719_prox_fac_cal.reg
+calibration /run/persist/sensors/registry/icp10101_baro_fac_cal.reg
+calibration /run/persist/sensors/registry/vd6282_rls_fac_cal.reg

@@ -247,7 +247,7 @@ int main(int argc, char **argv)
 	    st.st_nlink != 1 || (st.st_mode & 077) || flock(s.lock, LOCK_EX | LOCK_NB))
 		goto done;
 
-	s.store.base = open("/run/goodix/persist/data", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	s.store.base = open("/run/persist/data", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	struct statvfs vfs;
 	if (s.store.base < 0 || fstatvfs(s.store.base, &vfs))
 		goto done;

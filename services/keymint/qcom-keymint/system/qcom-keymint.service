@@ -1,8 +1,11 @@
 [Unit]
 Description=Qualcomm OneKeyMint host proxy daemon
 ConditionPathExists=/dev/tee0
-Requires=goodix-secure-storage.service qcom-keymint.socket
-After=goodix-secure-storage.service qcom-keymint.socket
+Requires=qcom-keymint.socket
+# KeyMint's protected files and RPMB writes go through the secure storage
+# listener the phone's tail turns on (goodix- or qseecom-secure-storage):
+# start after whichever it is.
+After=qcom-keymint.socket goodix-secure-storage.service qseecom-secure-storage.service
 
 [Service]
 Type=simple

@@ -6,7 +6,7 @@
 # with (always the stock copies: rfsd keeps the CP's writes in
 # /var/lib/rfsd), modem_userdata the replay region. The tail's
 # firmware/google/gs101-modem/ links to them, and to cpsha on persist, which
-# Trusty's run-trusty-persist.mount holds read-write.
+# run-persist.mount holds read-write.
 set -eu
 slot=$(sed -n 's/^androidboot\.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig)
 [ -n "$slot" ] || { echo "no androidboot.slot_suffix in /proc/bootconfig" >&2; exit 1; }

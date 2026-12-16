@@ -61,7 +61,7 @@ and fprintd's `70-goodix.conf` drop-in.
 
 - `goodix-secure-storage` serves the trusted apps' protected files and RPMB
   callbacks. It keeps the files where stock does, under `data/` of `persist`,
-  mounted at `/run/goodix/persist`, with the owner, mode and SELinux label
+  mounted at `/run/persist`, with the owner, mode and SELinux label
   of the file each replaces, so Android on the other slot still reads them,
   and commits the trusted apps'
   authenticated RPMB writes: the Gatekeeper PIN needs both. Factory
@@ -97,7 +97,7 @@ for Gatekeeper in the Qualcomm TEE's keymaster64, `gatekeeper/gatekeeper-trusty.
 for Trusty's Gatekeeper app, after AOSP's trusty Gatekeeper HAL.
 
 How `persist` is mounted is the mode. An owner who wants neither written
-overrides the mount in `/etc/systemd/system/run-goodix-persist.mount.d/`
+overrides the mount in `/etc/systemd/system/run-persist.mount.d/`
 with `Options=ro,noload,nosuid,nodev,noexec`: secure storage then writes
 only under `/var/lib/goodix-secure-storage`, and the phone can set no PIN.
 

@@ -23,7 +23,7 @@ IPC channel is `/dev/trusty-ipc-dev0`.
 |---|---|---|
 | RPMB | `/dev/bsg/0:0:0:49476`, the UFS RPMB well-known LUN | `tp`: tamper proof |
 | `0` | `/var/lib/trusty-storage/0` | `td`: tamper detecting, on the data partition |
-| `persist/0` | `/run/trusty/persist/ss/0` | `tdp`: tamper detecting, kept across a reset |
+| `persist/0` | `/run/persist/ss/0` | `tdp`: tamper detecting, kept across a reset |
 | `alternate/0` | `/var/lib/trusty-storage/alternate/0` | `td` while Android runs a GSI; not used here |
 
 Trusty keeps the superblocks of the file systems, and their counters, in
@@ -31,7 +31,7 @@ the RPMB. Android kept `td` on its own data partition, so installing Linux
 erased it as a factory reset would: on the first start Trusty logs
 `fs td: clear requested, create empty` and starts it over. `tdp` lives on
 the phone's `persist` partition, which the device's boot tail mounts at
-`/run/trusty/persist`, and stays as Android left it.
+`/run/persist`, and stays as Android left it.
 
 ## What it lets through
 
@@ -67,7 +67,7 @@ served never returns, and the loader port stays busy until a reboot.
 
 A device turns them on from its boot tail, with links in
 `systemd/system/multi-user.target.wants/`, a mount unit for
-`/run/trusty/persist`, and its signed apps under `firmware/trusty/`.
+`/run/persist`, and its signed apps under `firmware/trusty/`.
 Signed apps are the vendor's: they come from the vault, never from this
 repository.
 
