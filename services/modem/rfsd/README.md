@@ -27,8 +27,8 @@ udev starts `rfsd@<port>.service` when a port `wwanNrfsM` appears
 phone's boot image tail names the two folders in `rfsd.conf`:
 
 ```
-images=/run/oriole/modem/images/default
-efs=/run/oriole/efs
+images=/run/stock-firmware/modem/images/default
+efs=/run/stock-firmware/efs
 ```
 
 and orders the unit after the mounts in `rfsd@.service.d/<device>.conf`.

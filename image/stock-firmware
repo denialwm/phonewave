@@ -184,7 +184,9 @@ if [ -n "$missing" ]; then
 	say "$label lacks$missing. Flash stock firmware $release for this phone."
 	exit 1
 fi
-if (cd "$where" && sha256sum -c "$dir/stock-firmware.sha256" >/dev/null 2>&1); then
+if [ ! -f "$dir/stock-firmware.sha256" ]; then
+	say "$label mounted; no hashes of $release to check."
+elif (cd "$where" && sha256sum -c "$dir/stock-firmware.sha256" >/dev/null 2>&1); then
 	say "$label holds stock firmware $release."
 else
 	say "$label holds stock firmware other than $release, the one tested; continuing."

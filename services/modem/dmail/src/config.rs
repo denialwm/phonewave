@@ -326,7 +326,7 @@ mtu_max = 1492
 [sit]
 port = "wwan0sit0"
 confpack = "/mnt/vendor/modem_img/images/default/confpack"
-cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+cfg_db = "/run/stock-firmware/modem/images/default/confpack/cfg.db"
 nr_mode = 1
 preferred_network_type = 9
 

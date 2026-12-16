@@ -40,7 +40,8 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
 
 1. If `/usr/lib/dmail/modem-setup` exists, dmail runs it and waits. It comes
    with dmail (`packaging/modem-setup`) and does what a modem needs before
-   it answers. Exit 0 means the services will appear. A failure, or no
+   it answers, first waiting up to 30 s for the modem's driver to bind.
+   Exit 0 means the services will appear. A failure, or no
    exit within 60 s, sets State to `failed`; its output goes to the journal.
    No script: dmail goes straight on. Aston has one, roadstr has none.
    On SM7250 it also keeps the ADSP offline while the modem boots the
@@ -552,10 +553,12 @@ leaving do on QMI.
 **Boot.** Every step is safe to repeat, so dmail always runs all of them;
 a carrier config the CP already has answers "already loaded".
 
-1. `modem-setup`: with no `/dev/wwan0sit0`, a devlink reload of the control
-   device boots the CP (3.5 s on the Pixel 6); it waits up to 20 s for the
-   port. The stock partitions the CP's file server (rfsd) and the carrier
-   database need are the device's to mount, read-only.
+1. `modem-setup`: it waits up to 30 s for the control device to bind on
+   SPI, then, with no `/dev/wwan0sit0`, starts `run-persist.mount` (the CP
+   reads its cpsha there) and a devlink reload of the control device boots
+   the CP (3.5 s on the Pixel 6); it waits up to 20 s for the port. The
+   stock partitions the CP's file server (rfsd) and the carrier database
+   need are the boot image's to mount, read-only (`stock-firmware.conf`).
 2. Slot map: the tray SIM (physical 0) to logical slot 0. Without it the
    card never shows its applications. A cold CP does not answer it but takes
    it.
@@ -800,7 +803,7 @@ A Shannon modem has a `[sit]` section instead of `[data]`:
 port = "wwan0sit0"
 # the confpack as the CP sees it (over RFS) and as dmail reads it
 confpack = "/mnt/vendor/modem_img/images/default/confpack"
-cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+cfg_db = "/run/stock-firmware/modem/images/default/confpack/cfg.db"
 nr_mode = 1                 # 5G NSA only
 preferred_network_type = 9  # LTE, WCDMA, GSM
 

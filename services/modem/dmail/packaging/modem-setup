@@ -8,13 +8,31 @@
 # partitions, and asks tqftpserv for its files (services/modem/linux-msm).
 set -euo pipefail
 
+# The modem's driver binds in its own time after dmail starts: up to 30 s
+# for a Shannon control on SPI or a Qualcomm modem remoteproc.
+modem_named() {
+	for p in /sys/class/remoteproc/remoteproc*; do
+		[[ -e $p/name && $(<"$p/name") == modem ]] && return 0
+	done
+	return 1
+}
+for _ in {1..150}; do
+	shannon=(/sys/bus/spi/drivers/shannon-ctrl/spi*)
+	[[ -e ${shannon[0]} ]] && break
+	modem_named && break
+	sleep 0.2
+done
+
 # A Samsung Shannon modem (DESIGN.md, SIT): its control device sits on SPI,
 # and the kernel boots the CP on a devlink reload. Its ports exist only while
 # the CP is online; the first SIT port is what dmail opens.
-shannon=(/sys/bus/spi/drivers/shannon-ctrl/spi*)
 if [[ -e ${shannon[0]} ]]; then
 	port=/dev/wwan0sit0
 	if [[ ! -e $port ]]; then
+		# The CP's boot reads its cpsha from persist; without it the CP
+		# boots with a zero one.
+		systemctl start run-persist.mount ||
+			echo "modem-setup: persist is not mounted" >&2
 		devlink dev reload "spi/${shannon[0]##*/}" action driver_reinit
 	fi
 	for _ in {1..100}; do
