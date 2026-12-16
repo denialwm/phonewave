@@ -18,7 +18,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
-use crate::config::{self, Device, Qmap, Settings};
+use crate::config::{self, Device, ModemConfig, Qmap, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::qmi::{self, Client, Message, service};
@@ -335,7 +335,7 @@ impl Daemon<'_> {
             ..ModemProps::starting(self.settings.sim_slot)
         };
         self.publish_modem(&props);
-        run_setup().await?;
+        run_setup(&self.device.modem).await?;
         let (lookup, found) = wait_services().await?;
         let client = |id: u32| -> Result<Rc<Client>, String> {
             Client::new(found[&id])
@@ -677,12 +677,14 @@ pub(crate) async fn fail_send(bus: &Bus, store: &Mutex<Store>, id: u64) {
     bus.message_changed(id, "failed");
 }
 
-/// Runs the device's `modem-setup`, if it has one.
-pub(crate) async fn run_setup() -> Result<(), String> {
+/// Runs the device's `modem-setup`, if it has one, with what the device
+/// file tells it.
+pub(crate) async fn run_setup(modem: &ModemConfig) -> Result<(), String> {
     if !Path::new(SETUP).exists() {
         return Ok(());
     }
     let mut child = std::process::Command::new(SETUP)
+        .envs(modem.setup_env())
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| format!("{SETUP}: {e}"))?;

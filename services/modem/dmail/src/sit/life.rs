@@ -161,7 +161,7 @@ impl Daemon<'_> {
         self.bus
             .update_location(|p| *p = LocationProps::with_state("unavailable"));
         self.publish_data("off");
-        run_setup().await?;
+        run_setup(&self.device.modem).await?;
         let path = Path::new("/dev").join(&cfg.port);
         let port = Rc::new(Port::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         let data = Data::new().map_err(|e| format!("netlink: {e}"))?;
