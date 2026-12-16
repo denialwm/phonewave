@@ -16,11 +16,11 @@ table preserved for LK). `boot/build-boot.sh` takes the ramdisk of the
 `init_boot` image `image/build` wrote and packs it with linux-perpetua's
 `devices/boot/android-v2` (without `--dtb`) and `--tail`.
 
-Vendor firmware is not packed into `boot.img`: `boot/tail/libexec/stock-firmware`
-reads all Android LP extents of `super` (slot 1 for `_b`) in early userspace,
-maps multi-extent `vendor_b` read-only via `dmsetup`, mounts it read-only
-(`ext4,ro,noload`) at `/run/stock-firmware/vendor` (exposing Beanpod TEE TAs
-under `thh/ta/`), copies the phone's own per-unit Wi-Fi calibration from
+Vendor firmware is not packed into `boot.img`: in early userspace the
+shared `image/stock-firmware`, as `boot/tail/stock-firmware.conf` says,
+reads all Android LP extents of `super` (slot 1 for `_b`), maps multi-extent
+`vendor_b` read-only via `dmsetup`, mounts it read-only at
+`/run/stock-firmware/vendor` (exposing Beanpod TEE TAs under `thh/ta/`), copies the phone's own per-unit Wi-Fi calibration from
 `nvdata`, and overlays/binds the firmware read-only onto
 `/usr/lib/modules/<release>/firmware/{mediatek,cirrus}`.
 

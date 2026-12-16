@@ -201,6 +201,12 @@ A device whose kernel needs it records it in its boot tail
   partition that holds it, without the slot suffix; its filesystem and
   mount options; the folder in it; where the kernel looks for it, under the
   tail's `firmware/`; the files without which the phone cannot come up.
+  A phone whose firmware lies in several partitions, or in logical ones
+  inside `super`, gives a layout instead (`mounts`, `copies`, `firmware`,
+  `files`; the comment at the top of `image/stock-firmware` says how), as
+  the MediaTek phones do. `stock-firmware --lp-table SUPER NAME SLOT` prints
+  a logical partition's device-mapper table, and `image/tests/stock-firmware-lp`
+  checks that reader.
 - `stock-firmware.sha256`: the hashes of that release's files. The signed
   headers (`.mdt`) carry the hashes of their segments, so a few small files
   pin the whole set.

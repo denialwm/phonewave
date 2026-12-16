@@ -50,9 +50,22 @@ if [ -f "$device/tail-packages" ]; then
   done < "$device/tail-packages"
 fi
 if [ -f "$device/stock-firmware.conf" ]; then
-  target=$(. "$device/stock-firmware.conf"; echo "$target")
   install -Dm755 "$(dirname "$0")/stock-firmware" "$stage/$name/libexec/stock-firmware"
-  mkdir -p "$stage/$name/firmware/$target"
+  # What stock-firmware binds over: the tail is read-only on the phone.
+  # shellcheck disable=SC1090,SC2154
+  points=$(slot= target= firmware= files=; . "$device/stock-firmware.conf"
+    [ -z "$target" ] || echo "d $target"
+    for f in $firmware; do echo "d ${f%%=*}"; done
+    for f in $files; do echo "f ${f%%=*}"; done)
+  while read -r kind path; do
+    [ -n "$path" ] || continue
+    if [ "$kind" = d ]; then
+      mkdir -p "$stage/$name/firmware/$path"
+    else
+      mkdir -p "$(dirname "$stage/$name/firmware/$path")"
+      [ -e "$stage/$name/firmware/$path" ] || : >"$stage/$name/firmware/$path"
+    fi
+  done <<<"$points"
 fi
 # Compressed with LZ4: the firmware and System.map shrink by about half,
 # which a boot partition with little room left needs (the RedMagic's, once

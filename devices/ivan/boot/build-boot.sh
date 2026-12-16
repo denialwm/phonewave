@@ -3,8 +3,9 @@
 # image: gzip-compressed kernel, the shared early userspace as its ramdisk,
 # the stock DTB table kept for LK, and after them the erofs tail image/boot-tail
 # packs with modules, units, hardware configs, and tail-packages (mtk-ccci-fsd).
-# Vendor firmware is NOT packed here: tail/libexec/stock-firmware mounts it
-# read-only from the phone's own super (vendor, odm) and nvdata partitions.
+# Vendor firmware is not packed here: image/stock-firmware mounts it
+# read-only, as tail/stock-firmware.conf says, from the phone's own super
+# (vendor, odm) and nvdata partitions.
 #
 # Usage: build-boot.sh N INIT_BOOT [--name NAME] [BUILD-OPTIONS...]
 #   (release <version>-devicesN-ivan, built unless it exists; writes the
@@ -35,8 +36,6 @@ unpack_bootimg --boot_img $INIT_BOOT --out $T/init_boot > /dev/null
 [[ -s $T/init_boot/ramdisk ]] || { echo "$INIT_BOOT holds no ramdisk" >&2; exit 1 }
 mkdir $T/device
 cp -a $HERE/tail/. $T/device/
-# Empty mountpoints for libexec/stock-firmware's read-only firmware overlays.
-mkdir -p $T/device/firmware/mediatek $T/device/firmware/trustonic
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot

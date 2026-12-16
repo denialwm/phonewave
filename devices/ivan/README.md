@@ -25,9 +25,9 @@ table preserved for LK, unsigned AVB hash footer). `boot/build-boot.sh` takes
 the ramdisk of the `init_boot` image `image/build` wrote and packs it with
 linux-perpetua's `devices/boot/android-v2` (without `--dtb`) and `--tail`.
 
-Vendor firmware is not packed into `boot.img`: `boot/tail/libexec/stock-firmware`
-reads the Android LP metadata of `super` in early userspace, mounts stock
-`vendor` and `odm` read-only with `erofs,fsoffset=`, copies the phone's own
+Vendor firmware is not packed into `boot.img`: in early userspace the
+shared `image/stock-firmware`, as `boot/tail/stock-firmware.conf` says,
+mounts stock `vendor` and `odm` from `super` read-only, copies the phone's own
 per-unit Wi-Fi calibration from `nvdata`, and overlays them read-only onto
 `/usr/lib/modules/<release>/firmware/{mediatek,trustonic}`.
 
