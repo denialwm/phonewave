@@ -231,11 +231,13 @@ package_fingerprint-phonewave() {
     uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/qseecom-gatekeeper-worker uff/qseecom-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
-  # Goodix's PIN provider and secure storage, which a phone turns on from its
-  # boot image's tail, linking fprintd-goodix.conf as an fprintd drop-in.
+  # The units below run on the phones whose boot tail asks for them:
+  # tail-units says when (image/rootfs, phonewave-tail).
+  install -Dm644 "$_src/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/fingerprint-phonewave"
+  # Goodix's PIN provider and secure storage.
   install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
-  # The G6's resident session, which the Pixel 6 turns on from its tail.
+  # The G6's resident session.
   install -Dm644 "$_src/g6/system/g6-resident.service" -t "$pkgdir/usr/lib/systemd/system"
   # Trustonic TEE daemon and Goodix G3s resident session, for MediaTek Trustonic phones.
   install -Dm644 "$_src"/g3s/system/{trustonic-daemon.service,g3s-resident.service} \
@@ -244,10 +246,9 @@ package_fingerprint-phonewave() {
   install -Dm644 "$_src"/fpc/system/{beanpod-daemon.service,fpc-resident.service,fpc-qtee-resident.service} \
     "$_src/gf3626/system/gf3626-resident.service" \
     -t "$pkgdir/usr/lib/systemd/system"
-  # Trusty's, Trustonic's, Beanpod's, and QSEECOM's PIN providers, turned on from the phone's tail.
+  # Trusty's, Trustonic's, Beanpod's, and QSEECOM's PIN providers.
   install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service,qseecom-secure-storage.service,qseecom-gatekeeper.socket,qseecom-gatekeeper@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
-  install -Dm644 "$_src/goodix/system/fprintd-goodix.conf" "$lib/fprintd-goodix.conf"
   install -Dm644 "$_src/goodix/system/gatekeeper.sysusers" "$pkgdir/usr/lib/sysusers.d/gatekeeper.conf"
   install -Dm644 "$_src/uff/system/phonewave-fingerprint-calibration.service" \
     "$pkgdir/usr/lib/systemd/system/phonewave-fingerprint-calibration.service"

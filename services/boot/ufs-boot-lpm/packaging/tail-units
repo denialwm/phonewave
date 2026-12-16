@@ -1,0 +1,3 @@
+# A phone whose boot tail's phone.conf turns it on holds the UFS host out of
+# its low-power states while it boots.
+ufs-boot-lpm=on	sysinit.target.wants	ufs-boot-lpm.service

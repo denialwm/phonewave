@@ -55,4 +55,5 @@ package() {
   install -Dm755 "$srcdir/build/qcom-keymintd" "$pkgdir/usr/lib/phonewave-keymint/qcom-keymintd"
   install -Dm644 "$_src/system/qcom-keymint.socket" "$pkgdir/usr/lib/systemd/system/qcom-keymint.socket"
   install -Dm644 "$_src/system/qcom-keymint.service" "$pkgdir/usr/lib/systemd/system/qcom-keymint.service"
+  install -Dm644 "$_src/system/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/qcom-keymint"
 }

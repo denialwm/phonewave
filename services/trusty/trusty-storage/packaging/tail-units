@@ -1,0 +1,3 @@
+# A phone whose TEE is Trusty, from the boot tail's phone.conf: its apps are
+# loaded at boot.
+tee=trusty	multi-user.target.wants	trusty-apploader.service

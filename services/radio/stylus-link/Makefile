@@ -16,4 +16,5 @@ install:
 	install -Dm755 $(BIN)/stylus-link $(DESTDIR)$(PREFIX)/bin/stylus-link
 	install -Dm644 packaging/stylus-link.service $(DESTDIR)$(PREFIX)/lib/systemd/system/stylus-link.service
 	sed -i 's|/usr/bin/stylus-link|$(PREFIX)/bin/stylus-link|g' $(DESTDIR)$(PREFIX)/lib/systemd/system/stylus-link.service
+	install -Dm644 packaging/tail-units $(DESTDIR)$(PREFIX)/lib/phonewave/tail-units/stylus-link
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/stylus-link/LICENSE

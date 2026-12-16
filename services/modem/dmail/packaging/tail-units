@@ -1,0 +1,3 @@
+# When a phone runs dmail: phonewave-tail reads this from the boot tail's
+# phone.conf. dmail/device.toml in the tail describes the modem.
+modem=dmail	multi-user.target.wants	dmail.service

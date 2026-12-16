@@ -1,0 +1,2 @@
+# A phone or tablet with docking accessories, from its boot tail's phone.conf.
+accessory-pair=on	bluetooth.target.wants	accessory-pair.service

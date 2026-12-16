@@ -1,6 +1,6 @@
 # The Goodix trusted app's protected files and RPMB callbacks. A phone whose
-# sensor needs it turns it on from its boot image's tail, with fprintd's
-# drop-in. It keeps the trusted apps' files where stock does, under
+# sensor needs it turns it on from its boot tail (secure-storage=goodix),
+# and fprintd requires it there. It keeps the trusted apps' files where stock does, under
 # persist's data/, and commits their authenticated RPMB writes, which the
 # Gatekeeper PIN needs. With persist mounted read-only (an override of
 # run-persist.mount in /etc) it writes only under

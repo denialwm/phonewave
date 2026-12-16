@@ -1,0 +1,3 @@
+# A phone whose RTC cannot be set, turned on from its boot tail's phone.conf.
+rtc-offset=on	sysinit.target.wants	rtc-offset.service
+rtc-offset=on	paths.target.wants	rtc-offset-sync.path

@@ -1,0 +1,3 @@
+# A touch controller that brokers an OPP stylus, from the boot tail's
+# phone.conf.
+stylus-link=on	multi-user.target.wants	stylus-link.service

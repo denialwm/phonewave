@@ -62,5 +62,6 @@ package() {
   install -m755 build/tools/sscregistrygen "$pkgdir/usr/lib/hexagonrpcd/"
   install -Dm644 "$_src"/{hexagonrpcd@,hexagonrpcd-stock-sensors@}.service -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/70-hexagonrpcd.rules" -t "$pkgdir/usr/lib/udev/rules.d"
+  install -Dm644 "$_src/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/hexagonrpcd"
   install -Dm644 hexagonrpc-$_commit/COPYING "$pkgdir/usr/share/licenses/hexagonrpcd/COPYING"
 }

@@ -54,7 +54,7 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/systemd/system/denial.service.d/50-infiniti.conf`, `boot/tail/infiniti/outputs.conf` | the panel, 1272x2772 at 60 Hz |
 | `boot/tail/systemd/system/usb-runtime-pm.service` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
-| `boot/tail/systemd/system/*.target.wants/` | turn on the USB runtime PM and hexagonrpcd; steinerd starts over D-Bus |
+| `boot/tail/phone.conf`, `boot/tail/systemd/system/sysinit.target.wants/` | turn on hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
 
 The display and the GPU are one DRM device (the kernel no longer passes
 `msm.separate_gpu_kms`), so Denial picks the card and the render node by

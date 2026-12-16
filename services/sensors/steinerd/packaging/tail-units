@@ -1,0 +1,3 @@
+# D-Bus starts steinerd on its first client; a phone whose boot tail's
+# phone.conf says so starts it with the system.
+steinerd=at-boot	multi-user.target.wants	steinerd.service

@@ -106,7 +106,7 @@ a package first installs one, phonewave-system's pacman hook enables it, and
 starts a system service on a running phone: the image's install turns them on, and so does the
 update that brings a new one. Updates leave units alone after that, so what
 the user turns off stays off. A device turns on the services its hardware
-has from its boot image's tail.
+has from its boot image's tail ("The kernel's modules").
 
 Phones update from two signed repositories at `packages.denialwm.org`:
 `[denial]` (`arch/$arch`), Denial's releases, and `[denial-phone]`
@@ -161,9 +161,9 @@ needs the new version stops `pacman -Syu`.
 on a phone with no `init_boot`), a read-only erofs
 filesystem that `boot-tail` packs: the kernel's modules, every firmware file
 the phone needs beyond its own partitions (the image carries no
-linux-firmware: it serves phones of every vendor), the units that belong to the kernel, such as
-workarounds for its open issues, the services its hardware has, turned on by
-links in `systemd/system/<target>.wants/`, and what services read about the
+linux-firmware: it serves phones of every vendor), `phone.conf`, which says
+what the phone has, the units that belong to the kernel, such as
+workarounds for its open issues, and what services read about the
 hardware, such as dmail's `dmail/device.toml`. The bootloader loads only the kernel the
 header lists. The early userspace mounts the rest in place, from the
 partition, at `/usr/lib/modules` (`fsoffset=` the payload the header lists,
@@ -174,13 +174,25 @@ points `firmware_class.path` at its `firmware/` and
 hands its `systemd/system/` to systemd through `/run`. Nothing is copied;
 the image holds an empty `/usr/lib/modules`.
 
+`phone.conf` holds one `KEY=VALUE` a line, such as `modem=dmail` or
+`sensors=adsp`. It names no unit: each package whose units only some phones
+run says which units a line turns on, in
+`/usr/lib/phonewave/tail-units/NAME` (its source's `tail-units`), and
+phonewave-system's generator, `usr/lib/systemd/system-generators/phonewave-tail`,
+links them at every boot before systemd loads its units. A rule may also
+match a line of another tail file: the fingerprint session follows the
+`Worker=` of `fingerprint/sensor.conf`. Unit names stay between packages,
+which update together, and never reach a boot image; a phone without the
+package starts nothing. `phonewave-tail --tail DIR --print` lists what a
+tail turns on, and `image/tests/phonewave-tail` checks every device's.
+
 A package only some phones need stays out of `packages/` and goes in the
 tail: the device's `tail-packages` names it, one name a line, and
 `boot-tail` copies the newest file `image/pack` built for it into the
 tail's `packages/`. At boot, phonewave-system's
 `phonewave-tail-packages.service` installs the ones the phone does not
-have yet, then starts the units the tail's own `<target>.wants/` links name
-from them, which systemd could not see when it planned the boot. From then
+have yet, reloads systemd, and starts the units the tail turns on from
+them, which systemd could not see when it planned the boot. From then
 on they are packages like any other, and `pacman -Syu` keeps them current.
 
 The kernel, its modules and their firmware are one partition write, so they

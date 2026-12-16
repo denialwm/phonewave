@@ -293,8 +293,8 @@ contact and the warm worker, and points at the signed app,
 `firmware/goodix/goodixfp64.elf`, which
 `services/fingerprint/goodix/build.py --assemble-only` assembles from the
 stock `vendor_firmware_mnt`. `denial/fingerprint.json` places the mark. The
-tail also turns on the Goodix PIN and secure storage units, with fprintd's
-`70-goodix.conf` drop-in.
+tail's `phone.conf` also turns on the Goodix PIN and secure storage units,
+which fprintd then requires.
 
 | Path | What |
 |---|---|

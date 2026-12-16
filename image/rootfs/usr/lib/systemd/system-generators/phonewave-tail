@@ -1,0 +1,88 @@
+#!/bin/sh
+# Turns on the units a phone's boot tail asks for. systemd runs it as a
+# generator, before it loads any unit, with the folder to write in:
+#   phonewave-tail NORMAL_DIR [EARLY_DIR LATE_DIR]
+# The tail is the running kernel's /usr/lib/modules/RELEASE (image/boot-tail).
+# Its phone.conf says what the phone has, one KEY=VALUE a line
+# (modem=dmail, sensors=adsp); its other files hold each service's own
+# settings. A package whose units only some phones run says when, in
+# /usr/lib/phonewave/tail-units/NAME, one rule a line:
+#   WHEN FOLDER UNIT...
+# WHEN is KEY=VALUE, a line of phone.conf, or FILE:KEY=VALUE, a line of the
+# tail's FILE. FOLDER is the dependency folder the units go in, such as
+# multi-user.target.wants or fprintd.service.requires. A phone without the
+# package has no rule, and nothing starts; a rule whose unit is missing is
+# skipped with a message.
+#
+#   phonewave-tail [--root DIR] [--tail DIR] [--rules DIR] --print
+# prints FOLDER/UNIT for each unit, in place of linking, for a look at a tail.
+set -u
+usage() {
+	echo "usage: phonewave-tail [--root DIR] [--tail DIR] [--rules DIR] --print | NORMAL_DIR [EARLY_DIR LATE_DIR]" >&2
+	exit 2
+}
+say() { echo "phonewave-tail: $*" >&2; }
+
+root= tail= rules= print=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--root) [ $# -ge 2 ] || usage; root=$2; shift 2 ;;
+	--tail) [ $# -ge 2 ] || usage; tail=$2; shift 2 ;;
+	--rules) [ $# -ge 2 ] || usage; rules=$2; shift 2 ;;
+	--print) print=1; shift ;;
+	-*) usage ;;
+	*) break ;;
+	esac
+done
+out=${1-}
+[ -n "$print" ] || [ -n "$out" ] || usage
+tail=${tail:-$root/usr/lib/modules/$(uname -r)}
+rules=${rules:-$root/usr/lib/phonewave/tail-units}
+[ -d "$tail" ] && [ -d "$rules" ] || exit 0
+
+# FILE's lines without comments and blanks.
+lines() { sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$1" 2>/dev/null; }
+
+conf=$(lines "$tail/phone.conf")
+# Boot images packed before phone.conf turn their services on with links of
+# their own, which keep working, all but the one to hexagonrpcd.service, now
+# hexagonrpcd@DSP.service. That link meant sensors on the ADSP, and on the
+# SLPI where a drop-in pointed the unit at the SDSP's node.
+old=$tail/systemd/system
+if [ ! -e "$tail/phone.conf" ] && [ -L "$old/multi-user.target.wants/hexagonrpcd.service" ]; then
+	if [ -e "$old/hexagonrpcd.service.d/10-sdsp.conf" ]; then
+		conf=sensors=sdsp
+	else
+		conf=sensors=adsp
+	fi
+fi
+
+# The unit file a link names: a template's for one of its instances.
+unit_file() {
+	case $1 in
+	*@*.*) file=${1%%@*}@.${1##*.} ;;
+	*) file=$1 ;;
+	esac
+	[ -e "$root/usr/lib/systemd/system/$file" ] && echo "/usr/lib/systemd/system/$file"
+}
+
+for file in "$rules"/*; do
+	[ -f "$file" ] || continue
+	sed 's/#.*//' "$file" | while read -r when folder units; do
+		[ -n "$when" ] || continue
+		case $when in
+		*:*) lines "$tail/${when%%:*}" | grep -qxF "${when#*:}" ;;
+		*) printf '%s\n' "$conf" | grep -qxF "$when" ;;
+		esac || continue
+		for unit in $units; do
+			if [ -n "$print" ]; then
+				echo "$folder/$unit"
+			elif path=$(unit_file "$unit"); then
+				mkdir -p "$out/$folder" && ln -sf "$path" "$out/$folder/$unit"
+			else
+				say "no $unit for $when (${file##*/})"
+			fi
+		done
+	done
+done
+exit 0

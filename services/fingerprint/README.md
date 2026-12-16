@@ -55,9 +55,9 @@ phones (`Documentation/ABI/testing/dev-fp-illumination`).
 
 A Goodix phone also keeps the lock PIN in the TEE's Gatekeeper, and its
 trusted apps keep protected files. The package ships the units
-(`goodix/system/`); a phone whose sensor needs them turns them on from its
-tail with links to `goodix-gatekeeper.socket`, `goodix-secure-storage.service`
-and fprintd's `70-goodix.conf` drop-in.
+(`goodix/system/`); a phone whose sensor needs them turns them on with
+`gatekeeper=goodix` and `secure-storage=goodix` in its tail's `phone.conf`,
+and fprintd then requires the storage (`tail-units`).
 
 - `goodix-secure-storage` serves the trusted apps' protected files and RPMB
   callbacks. It keeps the files where stock does, under `data/` of `persist`,
@@ -79,7 +79,7 @@ and fprintd's `70-goodix.conf` drop-in.
   (`/etc/sudoers.d/20-phone-fingerprint`).
 
 A Trusty phone (oriole) keeps the PIN in Trusty's Gatekeeper the same way:
-its tail links `trusty-gatekeeper.socket`, at the same
+its tail's `gatekeeper=trusty` turns on `trusty-gatekeeper.socket`, at the same
 `/run/gatekeeper/worker.sock`, and `trusty-gatekeeper-worker` keeps the
 SID and handle in `/var/lib/trusty-gatekeeper`. Its tokens are signed with
 the key `trusty-keymaster` agrees at boot (`services/trusty`).

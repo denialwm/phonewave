@@ -67,8 +67,8 @@ sudo make install
 ```
 
 The udev rule starts the service on the first dock event; a device whose
-accessories are docked at boot also links the unit into
-`bluetooth.target.wants` from its boot image's tail.
+accessories are docked at boot also starts it with Bluetooth, with
+`accessory-pair=on` in its boot tail's `phone.conf` (`packaging/tail-units`).
 
 ## Logs
 

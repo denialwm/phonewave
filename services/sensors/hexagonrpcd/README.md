@@ -21,9 +21,10 @@ whose sensors live on a Qualcomm DSP.
 ## On the phones
 
 `image/recipes/hexagonrpcd` builds upstream `da7a374` with the patches and
-`sscregistrygen` from its `tools/`. A phone turns on the instance for the
-DSP its sensors run on from its boot image's tail: `hexagonrpcd@adsp.service`,
-or `hexagonrpcd@sdsp.service` where they run on the SLPI. Before each start,
+`sscregistrygen` from its `tools/`. A phone names the DSP its sensors run
+on in its boot tail's `phone.conf`, `sensors=adsp` or `sensors=sdsp` (on the
+SLPI), and `tail-units` turns on `hexagonrpcd@adsp.service` or
+`hexagonrpcd@sdsp.service`. Before each start,
 `hexagonrpcd-stock-sensors@.service` runs `stock-sensors --dsp` for it, which
 copies what the DSP reads from the phone's own partitions, read-only, into
 `/run/hexagonrpcd`, the folder hexagonrpcd serves: the booted slot's vendor

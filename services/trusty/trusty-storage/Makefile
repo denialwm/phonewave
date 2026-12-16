@@ -26,6 +26,7 @@ install: trusty-storage trusty-apploader
 	install -Dm644 packaging/trusty-storage.service $(DESTDIR)$(PREFIX)/lib/systemd/system/trusty-storage.service
 	install -Dm644 packaging/trusty-apploader.service $(DESTDIR)$(PREFIX)/lib/systemd/system/trusty-apploader.service
 	install -Dm644 packaging/70-trusty.rules $(DESTDIR)$(PREFIX)/lib/udev/rules.d/70-trusty.rules
+	install -Dm644 packaging/tail-units $(DESTDIR)$(PREFIX)/lib/phonewave/tail-units/trusty-storage
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/trusty-storage/LICENSE
 
 clean:

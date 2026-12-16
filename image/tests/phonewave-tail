@@ -1,0 +1,101 @@
+#!/bin/sh
+# Checks phonewave-tail, the generator that turns on what a boot tail asks
+# for, against every device's tail and the packages' tail-units rules:
+# each phone.conf line has a rule, each rule's units exist, no tail links a
+# package's unit itself. Then on fake tails: links into a fake root, a
+# template instance, a missing unit, a FILE:KEY=VALUE rule and the
+# hexagonrpcd fallback for boot images packed before phone.conf.
+set -eu
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
+gen=$repo/image/rootfs/usr/lib/systemd/system-generators/phonewave-tail
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+
+mkdir "$work/rules"
+(cd "$repo" && git ls-files '*tail-units') | while read -r file; do
+	cp "$repo/$file" "$work/rules/$(echo "$file" | tr / -)"
+done
+whens=$(cat "$work"/rules/* | sed -e 's/#.*//' -e '/^[[:space:]]*$/d' | awk '{ print $1 }' | sort -u)
+
+# Every unit a rule names is a file in the repository or one a recipe
+# installs from upstream.
+units=$(cat "$work"/rules/* | sed -e 's/#.*//' -e '/^[[:space:]]*$/d' | awk '{ for (i = 3; i <= NF; i++) print $i }' | sort -u)
+for unit in $units; do
+	case $unit in
+	*@*.*) file=${unit%%@*}@.${unit##*.} ;;
+	*) file=$unit ;;
+	esac
+	(cd "$repo" && git ls-files | grep -q "/$file\$") ||
+		grep -qF "$file" "$repo"/image/recipes/*/PKGBUILD ||
+		bad "rule names $unit, which nothing installs"
+done
+
+for tail in "$repo"/devices/*/boot/tail; do
+	device=${tail%/boot/tail}
+	device=${device##*/}
+	if [ -f "$tail/phone.conf" ]; then
+		for line in $(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$tail/phone.conf"); do
+			echo "$whens" | grep -qxF "$line" || bad "$device: phone.conf $line has no rule"
+		done
+	fi
+	if [ -d "$tail/systemd" ]; then
+		links=$(find "$tail/systemd" -type l -lname '/usr/lib/*')
+		[ -z "$links" ] || bad "$device links package files itself: $links"
+	fi
+	"$gen" --tail "$tail" --rules "$work/rules" --print > /dev/null || bad "$device: generator failed"
+done
+
+# Fake tails.
+root=$work/root
+mkdir -p "$root/usr/lib/systemd/system" "$root/usr/lib/phonewave/tail-units"
+touch "$root/usr/lib/systemd/system/hexagonrpcd@.service" "$root/usr/lib/systemd/system/g6-resident.service" \
+	"$root/usr/lib/systemd/system/goodix-secure-storage.service"
+cat > "$root/usr/lib/phonewave/tail-units/test" <<'EOF'
+# comment
+sensors=adsp	multi-user.target.wants	hexagonrpcd@adsp.service
+sensors=sdsp	multi-user.target.wants	hexagonrpcd@sdsp.service
+modem=dmail	multi-user.target.wants	dmail.service
+fingerprint/sensor.conf:Worker=g6	multi-user.target.wants	g6-resident.service
+secure-storage=goodix	fprintd.service.requires	goodix-secure-storage.service
+EOF
+
+run() { # TAIL, then the expected links, one FOLDER/UNIT -> TARGET a line
+	tail=$1 expect=$2 out=$work/out
+	rm -rf "$out"
+	"$gen" --root "$root" --tail "$tail" "$out" 2> "$work/err"
+	got=$(cd "$out" 2>/dev/null && find . -type l -printf '%P -> %l\n' | sort || true)
+	[ "$got" = "$expect" ] || bad "$tail: got
+$got
+expected
+$expect"
+}
+
+t=$work/new
+mkdir -p "$t/fingerprint"
+printf '# what it has\nsensors = adsp\nmodem=dmail\nsecure-storage=goodix\n' > "$t/phone.conf"
+printf '[Sensor]\nWorker=g6\n' > "$t/fingerprint/sensor.conf"
+run "$t" "fprintd.service.requires/goodix-secure-storage.service -> /usr/lib/systemd/system/goodix-secure-storage.service
+multi-user.target.wants/g6-resident.service -> /usr/lib/systemd/system/g6-resident.service
+multi-user.target.wants/hexagonrpcd@adsp.service -> /usr/lib/systemd/system/hexagonrpcd@.service"
+grep -q 'no dmail.service for modem=dmail' "$work/err" || bad "a missing unit is not reported"
+
+t=$work/old-adsp
+mkdir -p "$t/systemd/system/multi-user.target.wants"
+ln -s /usr/lib/systemd/system/hexagonrpcd.service "$t/systemd/system/multi-user.target.wants/hexagonrpcd.service"
+run "$t" "multi-user.target.wants/hexagonrpcd@adsp.service -> /usr/lib/systemd/system/hexagonrpcd@.service"
+
+t=$work/old-sdsp
+mkdir -p "$t/systemd/system/multi-user.target.wants" "$t/systemd/system/hexagonrpcd.service.d"
+ln -s /usr/lib/systemd/system/hexagonrpcd.service "$t/systemd/system/multi-user.target.wants/hexagonrpcd.service"
+touch "$t/systemd/system/hexagonrpcd.service.d/10-sdsp.conf"
+run "$t" "multi-user.target.wants/hexagonrpcd@sdsp.service -> /usr/lib/systemd/system/hexagonrpcd@.service"
+
+t=$work/empty
+mkdir -p "$t"
+run "$t" ""
+
+[ "$fail" = 0 ] && echo "phonewave-tail: all checks pass"
+exit "$fail"

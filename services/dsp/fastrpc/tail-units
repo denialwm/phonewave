@@ -1,0 +1,3 @@
+# The ADSP's audio process with the stock audio modules, from the boot tail's
+# phone.conf.
+audio-pd=adsp	multi-user.target.wants	adsprpcd_audiopd.service

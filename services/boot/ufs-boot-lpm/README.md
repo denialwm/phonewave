@@ -19,7 +19,7 @@ the boot has one) and writes the saved values back, gating last. Stopping
 The values restored are the kernel's, not stock's: the kernel's auto-hibern8
 timer is 150 ms, stock sets 5 ms after boot.
 
-Devices turn it on from their boot image's tail with a
-`systemd/system/sysinit.target.wants/ufs-boot-lpm.service` link.
+Devices turn it on with `ufs-boot-lpm=on` in their boot tail's
+`phone.conf` (`packaging/tail-units`).
 
 `make check` runs shellcheck and the tests (`tests/run.sh`, a fake sysfs).

@@ -1,0 +1,2 @@
+# KeyMint in QTEE, from the boot tail's phone.conf.
+keymint=qcom	sockets.target.wants	qcom-keymint.socket

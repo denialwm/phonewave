@@ -17,4 +17,5 @@ install:
 	install -Dm644 packaging/accessory-pair.service $(DESTDIR)$(PREFIX)/lib/systemd/system/accessory-pair.service
 	sed -i 's|/usr/bin/accessory-pair|$(PREFIX)/bin/accessory-pair|g' $(DESTDIR)$(PREFIX)/lib/systemd/system/accessory-pair.service
 	install -Dm644 packaging/70-accessory-pair.rules $(DESTDIR)$(PREFIX)/lib/udev/rules.d/70-accessory-pair.rules
+	install -Dm644 packaging/tail-units $(DESTDIR)$(PREFIX)/lib/phonewave/tail-units/accessory-pair
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/accessory-pair/LICENSE

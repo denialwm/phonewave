@@ -1,0 +1,22 @@
+# What a phone's fingerprint sensor and its TEE need, from the boot tail.
+# The sensor's session service follows the worker fingerprint/sensor.conf
+# names.
+fingerprint/sensor.conf:Worker=g3s	multi-user.target.wants	g3s-resident.service
+fingerprint/sensor.conf:Worker=g6	multi-user.target.wants	g6-resident.service
+fingerprint/sensor.conf:Worker=gf3626	multi-user.target.wants	gf3626-resident.service
+fingerprint/sensor.conf:Worker=fpc	multi-user.target.wants	fpc-resident.service
+fingerprint/sensor.conf:Worker=fpc-qtee	multi-user.target.wants	fpc-qtee-resident.service
+# The TEE's daemon, from phone.conf.
+tee=beanpod	multi-user.target.wants	beanpod-daemon.service
+tee=trustonic	multi-user.target.wants	trustonic-daemon.service
+# The secure storage the TEE's apps keep their files through, from
+# phone.conf; fprintd waits for Goodix's.
+secure-storage=goodix	multi-user.target.wants	goodix-secure-storage.service
+secure-storage=goodix	fprintd.service.requires	goodix-secure-storage.service
+secure-storage=qseecom	multi-user.target.wants	qseecom-secure-storage.service
+# The Gatekeeper that checks the PIN, from phone.conf.
+gatekeeper=beanpod	sockets.target.wants	beanpod-gatekeeper.socket
+gatekeeper=goodix	sockets.target.wants	goodix-gatekeeper.socket
+gatekeeper=qseecom	sockets.target.wants	qseecom-gatekeeper.socket
+gatekeeper=trustonic	sockets.target.wants	trustonic-gatekeeper.socket
+gatekeeper=trusty	sockets.target.wants	trusty-gatekeeper.socket

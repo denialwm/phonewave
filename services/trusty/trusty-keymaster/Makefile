@@ -20,6 +20,7 @@ check: tests/test_proto trusty-keymaster
 install: trusty-keymaster
 	install -Dm755 trusty-keymaster $(DESTDIR)$(PREFIX)/bin/trusty-keymaster
 	install -Dm644 packaging/trusty-keymaster.service $(DESTDIR)$(PREFIX)/lib/systemd/system/trusty-keymaster.service
+	install -Dm644 packaging/tail-units $(DESTDIR)$(PREFIX)/lib/phonewave/tail-units/trusty-keymaster
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/trusty-keymaster/LICENSE
 
 clean:

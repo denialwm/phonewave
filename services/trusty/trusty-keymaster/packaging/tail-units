@@ -1,0 +1,2 @@
+# Trusty's Keymaster, from the boot tail's phone.conf.
+keymint=trusty	multi-user.target.wants	trusty-keymaster.service

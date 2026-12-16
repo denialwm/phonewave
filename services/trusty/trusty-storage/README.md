@@ -65,9 +65,9 @@ by its data.
 The order matters: an app load that reaches Trusty before its storage is
 served never returns, and the loader port stays busy until a reboot.
 
-A device turns them on from its boot tail, with links in
-`systemd/system/multi-user.target.wants/`, a mount unit for
-`/run/persist`, and its signed apps under `firmware/trusty/`.
+A device turns the loader on with `tee=trusty` in its boot tail's
+`phone.conf` (`packaging/tail-units`), and carries its signed apps under
+`firmware/trusty/`; persist is phonewave-system's `run-persist.mount`.
 Signed apps are the vendor's: they come from the vault, never from this
 repository.
 

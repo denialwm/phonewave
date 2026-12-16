@@ -51,8 +51,8 @@ proved on the Pad 4 in his `iceland-pen` daemon.
   panel returns to the user's rate. Without Denial nothing happens.
 
 Every image carries it; a device whose touch controller brokers an OPP
-stylus turns it on from its boot image's tail
-(`systemd/system/multi-user.target.wants/stylus-link.service`). Started
+stylus turns it on with `stylus-link=on` in its boot tail's `phone.conf`
+(`packaging/tail-units`). Started
 before the touch driver has bound, it waits for the controller.
 
 ## Build and install

@@ -1,0 +1,4 @@
+# The DSP the phone's sensors run on, from the boot tail's phone.conf: the
+# ADSP, or the SLPI, whose FastRPC node is the SDSP's.
+sensors=adsp	multi-user.target.wants	hexagonrpcd@adsp.service
+sensors=sdsp	multi-user.target.wants	hexagonrpcd@sdsp.service

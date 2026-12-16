@@ -71,6 +71,7 @@ package_fastrpc-audio() {
   install -Dm644 "$_src/fastrpc-dsp-partition.service" -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/audio-libraries.conf" \
     "$pkgdir/usr/lib/systemd/system/adsprpcd_audiopd.service.d/audio-libraries.conf"
+  install -Dm644 "$_src/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/fastrpc-audio"
   install -Dm755 "$_src/dsp-partition" -t "$pkgdir/usr/lib/fastrpc-phonewave"
   install -d "$pkgdir/usr/share/qcom/phonewave"
   ln -s /run/dsp "$pkgdir/usr/share/qcom/phonewave/dsp"
