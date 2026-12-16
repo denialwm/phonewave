@@ -120,8 +120,8 @@ ADC1 Capture Volume                    23
 It is a UCM profile, `services/audio/ucm/ucm2/Qualcomm/sm7250/barbet`,
 selected by the card's `sm7250` driver and `barbet` name. WirePlumber applies
 it; the ALSA restore units must not write a different saved route over it,
-so the tail carries a drop-in that keeps only `alsa-restore.service`'s store
-at shutdown.
+so every image keeps only `alsa-restore.service`'s store at shutdown
+(`image/rootfs`).
 
 The `barbet` card appears once `modem-setup` has started the ADSP.
 Microphone capture also carried a DC offset in the bring-up.
