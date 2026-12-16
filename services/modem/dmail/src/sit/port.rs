@@ -236,10 +236,11 @@ impl Port {
     }
 }
 
-/// With DMAIL_SIT_TRACE set, logs each frame's first bytes.
+/// Set by `dmail --trace-sit`: each SIT frame's first bytes are logged.
+pub static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn trace(dir: char, frame: &[u8]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("DMAIL_SIT_TRACE").is_some()) {
+    if !TRACE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let head: String = frame.iter().take(48).map(|b| format!("{b:02x}")).collect();

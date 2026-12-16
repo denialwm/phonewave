@@ -1,4 +1,5 @@
-//! dmail: the modem service. See DESIGN.md.
+//! dmail: the modem service. See DESIGN.md. `dmail --trace-sit` logs the
+//! first bytes of each frame to and from a Shannon modem.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -24,6 +25,17 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--trace-sit") => {
+            dmail::sit::port::TRACE.store(true, std::sync::atomic::Ordering::Relaxed)
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown argument {other}; usage: dmail [--trace-sit]"
+            ));
+        }
+    }
     let signals = Signals::new([Signal::Term, Signal::Int]).map_err(|e| format!("signals: {e}"))?;
     let Some(device_file) = config::device_file() else {
         return wait(signals);
