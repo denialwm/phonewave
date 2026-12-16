@@ -28,6 +28,38 @@ pub struct Device {
     pub sit: Option<SitConfig>,
     /// VoLTE: what the modem is told about the phone. None: no VoLTE.
     pub ims: Option<ImsConfig>,
+    /// What modem-setup hands the modem before it starts.
+    #[serde(default)]
+    pub modem: ModemConfig,
+}
+
+/// What modem-setup hands the modem before it starts. See DESIGN.md, Boot.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModemConfig {
+    /// Where the phone keeps the feature map its modem reads from SMEM.
+    pub feature_map: Option<FeatureMap>,
+}
+
+/// A partition, by its label, and the byte offset of the record in it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureMap {
+    pub partition: String,
+    pub offset: u64,
+}
+
+impl ModemConfig {
+    /// The environment modem-setup reads this from.
+    pub fn setup_env(&self) -> Vec<(&'static str, String)> {
+        match &self.feature_map {
+            Some(map) => vec![
+                ("DMAIL_FEATURE_MAP_PARTITION", map.partition.clone()),
+                ("DMAIL_FEATURE_MAP_OFFSET", map.offset.to_string()),
+            ],
+            None => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -211,6 +243,14 @@ impl Device {
             }
             return Ok(device);
         }
+        if let Some(map) = &device.modem.feature_map {
+            if map.partition.is_empty() || map.partition.contains('/') {
+                return Err(format!(
+                    "{}: [modem.feature_map] partition must be a partition label",
+                    path.display()
+                ));
+            }
+        }
         device.endpoint()?;
         if device.data.qmap != "v5" {
             return Err(format!(
@@ -318,6 +358,37 @@ mtu_max = 1492
         let device: Device = toml::from_str(text).unwrap();
         assert_eq!(device.data.dpm.tx, 24);
         assert_eq!(device.endpoint().unwrap().kind, ENDPOINT_EMBEDDED);
+    }
+
+    #[test]
+    fn reads_the_feature_map() {
+        let text = r#"
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 24 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+[modem]
+feature_map = { partition = "oplusreserve1", offset = 0x493000 }
+"#;
+        let path = std::env::temp_dir().join(format!("dmail-fmap-{}.toml", std::process::id()));
+        fs::write(&path, text).unwrap();
+        let device = Device::load(&path).unwrap();
+        assert_eq!(
+            device.modem.setup_env(),
+            vec![
+                ("DMAIL_FEATURE_MAP_PARTITION", "oplusreserve1".to_string()),
+                ("DMAIL_FEATURE_MAP_OFFSET", "4796416".to_string()),
+            ]
+        );
+        fs::write(&path, text.replace("oplusreserve1", "../sda")).unwrap();
+        assert!(Device::load(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        let device: Device = toml::from_str("").unwrap();
+        assert!(device.modem.setup_env().is_empty());
     }
 
     #[test]

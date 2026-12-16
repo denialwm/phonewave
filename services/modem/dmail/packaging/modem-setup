@@ -51,6 +51,55 @@ if [[ -z $mss ]]; then
 	echo "modem-setup: no modem remoteproc" >&2
 	exit 1
 fi
+
+# IPA, the modem's data path, has to be up before the modem starts: on the
+# Xiaomi 17, IPA coming up after a modem start reset the phone. udev loads
+# its module; IPA loads its GSI firmware as it probes, so a probe that ran
+# before the firmware was there is bound again.
+for ipa in /sys/bus/platform/devices/*.ipa; do
+	[[ -e $ipa ]] || continue
+	for _ in {1..50}; do
+		[[ -e $ipa/driver ]] && break
+		sleep 0.2
+	done
+	if [[ ! -e $ipa/driver && -e /sys/bus/platform/drivers/ipa/bind ]]; then
+		echo "${ipa##*/}" > /sys/bus/platform/drivers/ipa/bind 2>/dev/null || true
+	fi
+	# The modem still starts, without its data path.
+	[[ -e $ipa/driver ]] || echo "modem-setup: IPA ${ipa##*/} has no driver" >&2
+done
+
+# Some OnePlus modems read a feature map from SMEM at start: region, SIM
+# configuration, IMEI SV. Without it they come up with no IMEI. The kernel's
+# project-info gives the SMEM item as feature_map on boards that need it;
+# the device file names where the phone keeps the record, an XML <Feature>
+# element, which is only read. The item is RAM: it is written before each
+# start, and left alone while the modem runs.
+map=/sys/devices/platform/project-info/feature_map
+if [[ ! -e $map || $(<"$mss/state") == running ]]; then
+	:
+elif [[ -n ${DMAIL_FEATURE_MAP_PARTITION:-} ]]; then
+	part=/dev/disk/by-partlabel/$DMAIL_FEATURE_MAP_PARTITION
+	for _ in {1..50}; do
+		[[ -e $part ]] && break
+		sleep 0.2
+	done
+	if [[ ! -e $part ]]; then
+		echo "modem-setup: no partition $DMAIL_FEATURE_MAP_PARTITION" >&2
+		exit 1
+	fi
+	# The record up to its closing tag, within 4 KiB.
+	record=$(dd if="$part" iflag=skip_bytes bs=4096 skip="$DMAIL_FEATURE_MAP_OFFSET" \
+		count=1 status=none | tr -d '\000' | sed -n '1,/<\/Feature>/p')
+	if [[ $record != *'<Feature>'* || $record != *'</Feature>'* ]]; then
+		echo "modem-setup: no feature map in $DMAIL_FEATURE_MAP_PARTITION at $DMAIL_FEATURE_MAP_OFFSET" >&2
+		exit 1
+	fi
+	printf '%s\n' "$record" > "$map"
+else
+	echo "modem-setup: this phone's modem wants a feature map; the device file names none" >&2
+fi
+
 # A crash stops the modem: no restart behind dmail's back, no memory dump.
 # A crashed modem keeps its dump setting until it is stopped.
 if [[ $(<"$mss/state") == crashed ]]; then
