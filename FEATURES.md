@@ -699,8 +699,8 @@ last.
 | Headphone jack | partial | 2026-12-06, 7.3.7+, user | Playback and plug detection, switching both ways; the headset microphone records only noise |
 | Mobile data | not started |  | dmail does not drive this modem yet (IPA v4.2, without QMAP v5) |
 | SMS | not started |  | dmail. Received on postmarketOS with ModemManager |
-| Calls | not started |  | dmail. Worked on postmarketOS with ModemManager, q6voiced and callaudiod, earpiece and loudspeaker |
-| Call audio | not started |  | The UCM VoiceCall profile is in place; needs calls |
+| Calls | works | 2026-12-18, 7.3.7+, user | dmail, started at boot from the tail's `dmail/device.toml`: the SIM unlocks, the phone registers, and outgoing and incoming calls connect, with sound both ways (5 minute call on 3G) |
+| Call audio | works | 2026-12-18, 7.3.7+, user | callaudio switches to the VoiceCall profile and holds its `CallPCM` (VoiceMMode1, `hw:0,3`), which starts the kernel's q6voice path. Earpiece with the bottom microphone, loudspeaker with the top one; needs the kernel's aw88261 start at unmute and the mono-only TX channel info, and callaudio skipping unavailable profiles. Mute (`VoiceMMode1 Capture Switch`) and volume not confirmed yet |
 | VoLTE | not started |  |  |
 | GNSS | not started |  |  |
 | NFC | not started |  | Stock has it (khaje-hawao-nfc-overlay); no NFC device on perpetua |
