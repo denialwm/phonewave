@@ -14,8 +14,8 @@ arguments. Android boot header v3, as on the phones launched with Android
 12: the ramdisk is vendor_boot's, and boot carries only the kernel, so the
 tail is in the page after it, where the early userspace of every release
 looks for it (before phonewave 3e7be4d it did not read a ramdisk size from
-the header). `boot/build-boot.sh` builds the kernel from a local
-linux-perpetua tree (`devices/hawao`) and packs it with the tail on the
+the header). `boot/build-boot.sh` takes a linux-perpetua-build release of the
+kernel (`devices/hawao`) and packs it with the tail on the
 boot_a header with linux-perpetua's `devices/boot/android-gki --tail`,
 uncompressed, as the phone booted it, with the AVB footer. It takes the
 ramdisk of an init_boot image of `image/init-boot` (the one a release ships
@@ -40,10 +40,10 @@ firmware/qcom/sm6225/motorola/hawao, where the device tree asks for the
 split `.mdt` files. Squashed, they would not fit beside the kernel in the
 96 MiB partition.
 
-Building: `boot/build-boot.sh INIT_BOOT [--name NAME]` writes the vault's
-boot/boot-NAME.img and boot/vendor_boot-NAME.img. `PHONEWAVE_KERNEL` names the linux-perpetua tree
-(default: `linux-perpetua` beside this repository) and `PERPETUA_OUT` its
-build folder (default: `build-hawao` beside the tree). Needs avbtool,
+Building: `boot/build-boot.sh N INIT_BOOT [--name NAME]` packs release
+`devices-N-hawao` of `$PERPETUA_BUILD`, built first when it is missing
+(`devices/README.md`, "A kernel release"), and writes the vault's
+boot/boot-NAME.img and boot/vendor_boot-NAME.img, NAME defaulting to N. Needs avbtool,
 mkbootimg, unpack_bootimg and mkfs.erofs (erofs-utils). A new init_boot needs a new
 boot image.
 
