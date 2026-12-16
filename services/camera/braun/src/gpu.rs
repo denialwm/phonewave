@@ -1121,4 +1121,26 @@ mod tests {
         // SPIR-V magic number
         assert_eq!(words[0], 0x0723_0203);
     }
+
+    #[test]
+    fn shader_obeys_vulkan_1_1_layout_rules() {
+        use std::io::{ErrorKind, Write};
+        use std::process::{Command, Stdio};
+
+        // WGSL validation runs before Naga assigns SPIR-V decorations.
+        // Check the emitted module when SPIRV-Tools is available on the host.
+        let words = compile_shader().unwrap();
+        let mut validator = match Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => panic!("cannot run spirv-val: {err}"),
+        };
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        validator.stdin.take().unwrap().write_all(&bytes).unwrap();
+        assert!(validator.wait().unwrap().success());
+    }
 }

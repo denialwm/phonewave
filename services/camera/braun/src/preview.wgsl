@@ -37,9 +37,6 @@ struct Params {
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-// 16x16 transpose tile (+1 padding column avoids bank conflicts).
-var<workgroup> tile: array<u32, 272>;
-
 const ZONES_X: u32 = 16u;
 const ZONES_Y: u32 = 12u;
 const SHADING_COLS: u32 = 17u;
@@ -101,14 +98,11 @@ fn tone_lookup(v: f32) -> u32 {
     return tone_lut[idx];
 }
 
-// Dispatched in input (x, y) 16x16 tiles so raw reads are always coalesced
-// along sensor rows; 90/270-degree rotations transpose through shared memory
-// so output BGRA writes are also contiguous cache lines.
+// Keep reads along sensor rows. Write each pixel at its final coordinates:
+// Naga 30 emits an explicit ArrayStride on workgroup arrays, which is
+// invalid for Vulkan 1.1 workgroup storage (VUID-StandaloneSpirv-None-10684).
 @compute @workgroup_size(16, 16, 1)
-fn main(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let width = params.dims0.x;
     let height = params.dims0.y;
     let out_width = params.dims0.z;
@@ -118,9 +112,8 @@ fn main(
     let is_mtk = (flags & 2u) != 0u;
     let has_shading = (flags & 4u) != 0u;
 
-    let x = wid.x * 16u + lid.x;
-    let y = wid.y * 16u + lid.y;
-    var pixel: u32 = 0xff000000u;
+    let x = id.x;
+    let y = id.y;
 
     if x < width && y < height {
         let stride = params.dims1.x;
@@ -225,25 +218,25 @@ fn main(
         let green = tone_lookup(cg_out);
         let blue = tone_lookup(cb_out);
 
-        pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
-    }
+        let pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
 
-    if rotation == 90u || rotation == 270u {
-        tile[lid.y * 17u + lid.x] = pixel;
-        workgroupBarrier();
-        let tx = wid.x * 16u + lid.y;
-        let ty = wid.y * 16u + lid.x;
-        if tx < width && ty < height {
-            var ox = select(ty, height - 1u - ty, rotation == 90u);
-            let oy = select(width - 1u - tx, tx, rotation == 90u);
-            if mirror {
-                ox = out_width - 1u - ox;
+        var ox = x;
+        var oy = y;
+        switch rotation {
+            case 90u: {
+                ox = height - 1u - y;
+                oy = x;
             }
-            out_bgra[oy * out_width + ox] = tile[lid.x * 17u + lid.y];
+            case 180u: {
+                ox = width - 1u - x;
+                oy = height - 1u - y;
+            }
+            case 270u: {
+                ox = y;
+                oy = width - 1u - x;
+            }
+            default: {}
         }
-    } else if x < width && y < height {
-        var ox = select(x, width - 1u - x, rotation == 180u);
-        let oy = select(y, height - 1u - y, rotation == 180u);
         if mirror {
             ox = out_width - 1u - ox;
         }
