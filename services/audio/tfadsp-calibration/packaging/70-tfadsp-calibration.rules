@@ -1,0 +1,3 @@
+# Each sound card's control device starts tfadsp-calibration@, which sets
+# up the card the boot tail names and nothing else.
+SUBSYSTEM=="sound", KERNEL=="controlC*", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="tfadsp-calibration@%k.service"
