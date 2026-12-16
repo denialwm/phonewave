@@ -216,9 +216,14 @@ async fn register_as(loc: &Client, client_type: u32, id: Option<&[u8]>) -> Resul
         | EVENT_ENGINE_STATE
         | EVENT_FIX_SESSION;
     let mut msg = Message::request(REGISTER_EVENTS).with(0x01, mask.to_le_bytes());
+    // 0x10 is the client's string id. 0x12 (enablePosRequestNotification)
+    // asks for a notification to the framework on each position request
+    // this client makes; the LOC interface ignores it for a framework
+    // client. Stock Android's HAL sends it as false with the id, as here.
     if let Some(id) = id {
         msg = msg.with(0x10, id).with(0x12, [0u8]);
     }
+    // 0x11 is the client type.
     loc.call(msg.with(0x11, client_type.to_le_bytes()), TIMEOUT)
         .await
         .map(drop)
