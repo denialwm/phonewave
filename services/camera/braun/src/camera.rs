@@ -70,19 +70,21 @@ impl Role {
     }
 }
 
-/// The colour filter layout of the sensor's 2x2 cells.
+/// The sensor's filter arrangement. Monochrome has no colour filters.
 #[derive(Clone, Copy, Debug)]
 pub enum Bayer {
     Bggr,
     Gbrg,
     Grbg,
     Rggb,
+    Mono,
 }
 
 impl Bayer {
-    /// The 10-bit Bayer media bus codes.
+    /// The 10-bit media bus codes.
     fn from_code(code: u32) -> Option<Self> {
         match code {
+            0x200a => Some(Bayer::Mono),
             0x3007 => Some(Bayer::Bggr),
             0x300e => Some(Bayer::Gbrg),
             0x300a => Some(Bayer::Grbg),
@@ -93,6 +95,7 @@ impl Bayer {
 
     pub fn mbus_code(self) -> u32 {
         match self {
+            Bayer::Mono => 0x200a,
             Bayer::Bggr => 0x3007,
             Bayer::Gbrg => 0x300e,
             Bayer::Grbg => 0x300a,
@@ -103,6 +106,7 @@ impl Bayer {
     /// The packed 10-bit pixel format Qualcomm CAMSS writes.
     pub fn fourcc(self) -> u32 {
         let code = match self {
+            Bayer::Mono => *b"Y10P",
             Bayer::Bggr => *b"pBAA",
             Bayer::Gbrg => *b"pGAA",
             Bayer::Grbg => *b"pgAA",
@@ -113,23 +117,25 @@ impl Bayer {
 
     /// The unpacked 16-bit LE pixel format MediaTek CAMSV writes (10-bit
     /// sample in bits 13..4, shifted right by 4).
-    pub fn fourcc_u16(self) -> u32 {
+    pub fn fourcc_u16(self) -> Option<u32> {
         let code = match self {
+            Bayer::Mono => return None,
             Bayer::Bggr => *b"BG14",
             Bayer::Gbrg => *b"GB14",
             Bayer::Grbg => *b"GR14",
             Bayer::Rggb => *b"RG14",
         };
-        u32::from_le_bytes(code)
+        Some(u32::from_le_bytes(code))
     }
 
-    /// Where red, the two greens and blue sit in a cell, as (x, y).
+    /// Red, two greens and blue in a 2×2 cell as (x, y). For a sensor
+    /// without a colour filter these are simply the samples in row order.
     pub fn cell(self) -> [(usize, usize); 4] {
         match self {
             Bayer::Bggr => [(1, 1), (1, 0), (0, 1), (0, 0)],
             Bayer::Gbrg => [(0, 1), (0, 0), (1, 1), (1, 0)],
             Bayer::Grbg => [(1, 0), (0, 0), (1, 1), (0, 1)],
-            Bayer::Rggb => [(0, 0), (1, 0), (0, 1), (1, 1)],
+            Bayer::Rggb | Bayer::Mono => [(0, 0), (1, 0), (0, 1), (1, 1)],
         }
     }
 }
@@ -284,6 +290,10 @@ impl Camera {
         }
     }
 
+    pub fn monochrome(&self) -> bool {
+        matches!(self.bayer, Bayer::Mono)
+    }
+
     /// The 10-bit sample at `x` of a raw frame row.
     #[inline]
     pub fn sample(&self, row: &[u8], x: usize) -> f32 {
@@ -385,7 +395,17 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let sensor = v4l2::open(node).map_err(error("opening"))?;
     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
     let bayer = Bayer::from_code(format.code)
-        .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
+        .ok_or_else(|| format!("format 0x{:04x} is not supported RAW10", format.code))?;
+    let mono = matches!(bayer, Bayer::Mono);
+    if mono
+        && (graph.driver != CAMSS
+            || format.width < 4
+            || !format.width.is_multiple_of(4)
+            || format.height < 2
+            || !format.height.is_multiple_of(2))
+    {
+        return Err("Y10P needs CAMSS, four-pixel groups and even height".into());
+    }
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
@@ -501,7 +521,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         phy,
         pipeline,
         facing,
-        role: None,
+        role: mono.then_some(Role::Auxiliary),
         zoom: None,
         width: format.width,
         height: format.height,
@@ -530,7 +550,7 @@ fn clockwise(correction: u32) -> u32 {
 }
 
 fn calibrate(camera: &mut Camera, calibration: &Calibration) {
-    camera.role = calibration.role;
+    camera.role = calibration.role.or(camera.role);
     camera.zoom = calibration
         .zoom
         .or((calibration.role == Some(Role::Main)).then_some(1.0));
@@ -551,6 +571,9 @@ fn calibrate(camera: &mut Camera, calibration: &Calibration) {
                 .notes
                 .push("focus travel empty: the whole travel used".into());
         }
+    }
+    if camera.monochrome() {
+        return;
     }
     if calibration.has_colour() {
         match calibration.colour() {
@@ -635,3 +658,6 @@ mod tests {
         assert_eq!(clockwise(180), 180);
     }
 }
+
+#[cfg(test)]
+mod mono_tests;

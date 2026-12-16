@@ -5,7 +5,6 @@
 //! preview's exposure, so the photo looks like the preview with less noise
 //! and more detail.
 
-use std::fs::File;
 use std::io::Write;
 
 use crate::camera::{Camera, place, turned};
@@ -49,12 +48,11 @@ impl Plane {
 
 type Rgb = [Plane; 3];
 
-/// A frame's green per cell over black, which frames are aligned on, and
-/// the cells where any sample clipped.
-fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
+/// Signal per 2×2 cell for alignment. A monochrome cell has four
+/// luminance samples instead of a pair of green ones.
+fn alignment_plane(data: &[u8], stride: usize, camera: &Camera) -> Plane {
     let (width, height) = (camera.width as usize / 2, camera.height as usize / 2);
     let mut plane = Plane::new(width, height);
-    let mut clipped = vec![false; width * height];
     let cell = camera.bayer.cell();
     for y in 0..height {
         let rows = [
@@ -64,11 +62,15 @@ fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
         for x in 0..width {
             let raw = cell.map(|(dx, dy)| camera.sample(rows[dy], 2 * x + dx));
             let at = y * width + x;
-            clipped[at] = raw.iter().any(|&value| value >= camera.clip);
-            plane.data[at] = (raw[1] + raw[2]) * 0.5 - camera.black;
+            let mean = if camera.monochrome() {
+                raw.iter().sum::<f32>() * 0.25
+            } else {
+                (raw[1] + raw[2]) * 0.5
+            };
+            plane.data[at] = mean - camera.black;
         }
     }
-    (plane, clipped)
+    plane
 }
 
 /// Log radiance of the green.
@@ -280,7 +282,7 @@ pub fn develop(
     zoom: f32,
     size: Option<(u32, u32)>,
     rendering: &Rendering,
-    out: File,
+    out: impl Write,
 ) -> std::io::Result<()> {
     let started = std::time::Instant::now();
     let (width, height) = (camera.width as usize, camera.height as usize);
@@ -290,41 +292,52 @@ pub fn develop(
     // middle of the burst.
     let middle = &groups[groups.len() / 2];
     let reference = pyramid(
-        guide(&green(&middle.frames[0], stride, camera).0, middle.exposure),
+        guide(
+            &alignment_plane(&middle.frames[0], stride, camera),
+            middle.exposure,
+        ),
         levels,
     );
 
-    // Radiance on the mosaic, and the weight of each cell.
+    // Reject a whole Bayer cell when one channel saturates. On a mono
+    // sensor each pixel can use the longest exposure that held for it.
+    let mono = camera.monochrome();
+    let units = if mono {
+        width * height
+    } else {
+        cells_x * cells_y
+    };
+    let unit = |x: usize, y: usize| {
+        if mono {
+            y * width + x
+        } else {
+            y / 2 * cells_x + x / 2
+        }
+    };
     let mut numerator = Plane::new(width, height);
-    let mut weights = vec![0f32; cells_x * cells_y];
-    let mut shortest_clipped = vec![false; cells_x * cells_y];
+    let mut weights = vec![0f32; units];
+    let mut shortest_clipped = vec![false; units];
     let shortest = groups
         .iter()
         .map(|group| group.exposure)
         .fold(f32::MAX, f32::min);
     for group in groups {
         let mut sum = Plane::new(width, height);
-        let mut clipped = vec![false; cells_x * cells_y];
+        let mut clipped = vec![false; units];
         for frame in &group.frames {
-            let (frame_green, clip) = green(frame, stride, camera);
+            let frame_signal = alignment_plane(frame, stride, camera);
             let (dx, dy) = align(
                 &reference,
-                &pyramid(guide(&frame_green, group.exposure), levels),
+                &pyramid(guide(&frame_signal, group.exposure), levels),
             );
             for y in 0..height {
                 let sy = fold(y as isize + 2 * dy as isize, height);
                 let row = &frame[sy * stride..][..stride];
                 let out = &mut sum.data[y * width..][..width];
                 for (x, value) in out.iter_mut().enumerate() {
-                    *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
-                        - camera.black;
-                }
-            }
-            for y in 0..cells_y {
-                let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
-                for x in 0..cells_x {
-                    let sx = (x as i32 + dx).clamp(0, cells_x as i32 - 1) as usize;
-                    clipped[y * cells_x + x] |= clip[sy * cells_x + sx];
+                    let sample = camera.sample(row, fold(x as isize + 2 * dx as isize, width));
+                    clipped[unit(x, y)] |= sample >= camera.clip;
+                    *value += sample - camera.black;
                 }
             }
         }
@@ -334,7 +347,7 @@ pub fn develop(
         let weight = group.exposure * count;
         for y in 0..height {
             for x in 0..width {
-                if clipped[y / 2 * cells_x + x / 2] {
+                if clipped[unit(x, y)] {
                     continue;
                 }
                 let at = y * width + x;
@@ -359,27 +372,47 @@ pub fn develop(
     channel_of[cell[3].1][cell[3].0] = 2;
     let mut shader = Shader::new(cells_x);
     for y in 0..height {
-        if y % 2 == 0 {
+        if !mono && y % 2 == 0 {
             shader.row(&rendering.shading, y / 2, cells_y);
         }
         for x in 0..width {
-            let weight = weights[y / 2 * cells_x + x / 2];
+            let weight = weights[unit(x, y)];
             let value = &mut numerator.data[y * width + x];
-            *value = if weight > 0.0 {
-                *value / weight * shader.at(x / 2)[channel_of[y % 2][x % 2]]
+            if weight > 0.0 {
+                *value /= weight;
+                if !mono {
+                    *value *= shader.at(x / 2)[channel_of[y % 2][x % 2]];
+                }
             } else {
-                level
-            };
+                *value = level;
+            }
         }
     }
-    let rgb = demosaic(&numerator, camera.bayer.cell());
-    drop(numerator);
+    // A monochrome sensor already has full-resolution luminance.
+    // Share its one plane across channels without demosaicing.
+    enum Planes {
+        Luma(Plane),
+        Colour(Rgb),
+    }
+    let planes = if mono {
+        Planes::Luma(numerator)
+    } else {
+        let channels = demosaic(&numerator, cell);
+        drop(numerator);
+        Planes::Colour(channels)
+    };
+    let rgb = match &planes {
+        Planes::Luma(y) => [y; 3],
+        Planes::Colour(channels) => channels.each_ref(),
+    };
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
     // preview shows, and light sources held white. Radiance is raw codes
     // per exposure; the tone takes light relative to clipping at the
     // preview's exposure `base`.
+    let neutral = mono.then(Rendering::monochrome);
+    let rendering = neutral.as_ref().unwrap_or(rendering);
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
     let scale = base / (1023.0 - camera.black);
@@ -395,7 +428,7 @@ pub fn develop(
                 rgb[2].data[at] * wb,
             ]
             .map(|value| lift(value * scale, digital));
-            let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
+            let colour = if shortest_clipped[unit(x, y)] {
                 [TONE_RANGE; 3]
             } else {
                 [
@@ -411,7 +444,7 @@ pub fn develop(
             pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
         }
     }
-    drop(rgb);
+    drop(planes);
     let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),
