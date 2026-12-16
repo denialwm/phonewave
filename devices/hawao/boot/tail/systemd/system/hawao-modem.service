@@ -1,6 +1,6 @@
 [Unit]
 Description=Moto G42 modem, for Wi-Fi (dmail's modem-setup)
-# The WCN3990's WLAN firmware runs on the modem: Wi-Fi comes up once the
+# The WCN3988's WLAN firmware runs on the modem: Wi-Fi comes up once the
 # modem has booted, with rmtfs serving its file system read-only from the
 # phone's own partitions and tqftpserv its files. dmail runs modem-setup
 # itself where it drives the modem; it does not yet drive this one (its IPA

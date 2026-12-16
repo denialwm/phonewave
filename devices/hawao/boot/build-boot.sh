@@ -49,7 +49,7 @@ unpack_bootimg --boot_img $INIT_BOOT --out $T/init_boot > /dev/null
 [[ -s $T/init_boot/ramdisk ]] || { echo "$INIT_BOOT holds no ramdisk" >&2; exit 1 }
 mkdir $T/device
 cp -a $HERE/tail/. $T/device/
-# The WCN3950 patch and NVMs (bt_firmware), the AW88261 parameters and the
+# The WCN3988's Bluetooth patch and NVMs (bt_firmware), the AW88261 parameters and the
 # SQE microcode (vendor firmware), the ath10k board data (modem image/) and
 # ath10k's firmware-5.bin (linux-firmware's: the image has no
 # linux-firmware), laid out as the tail's firmware/. The ADSP, CDSP, modem, zap, IPA and WLAN

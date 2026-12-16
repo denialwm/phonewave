@@ -29,7 +29,7 @@ stock/ the 96 MiB boot_a read back from the phone with an unsigned AVB
 footer, the template of the header and footer, and vendor_boot_a as read
 back (no footer), the template of its header and the source of its device
 tree; firmware/tail/ the firmware
-the tail carries, laid out as its firmware/: the WCN3950 patch and NVMs
+the tail carries, laid out as its firmware/: the WCN3988's Bluetooth patch and NVMs
 (bt_firmware), the AW88261 parameters and SQE microcode (vendor firmware),
 and the ath10k board data (modem image/); boot/ the built images.
 
