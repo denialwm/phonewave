@@ -206,6 +206,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
+| `FullResolution(on)` | Take the photos that follow in the sensor's full resolution mode, where its profile names one (`full_resolution`) |
+| `Record(hevc, width, height, fps, bitrate)` with a file | Record video from the open camera into the file, as fragmented MP4; a zero leaves the value to braun (1920x1080, 30 fps, about 17 Mbit/s for H.264) |
+| `StopRecording` | Stop the recording |
 
 | Reply | Meaning |
 |---|---|
@@ -213,7 +216,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Frame(slot, width, height, sequence)` | A BGRA preview in `slot`, rows packed. braun skips a frame while every slot is unread |
 | `Captured(shot)` | The burst is in; the photo is developing |
 | `Saved(shot)` | The photo is written |
-| `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed |
+| `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed; for `0xffffffff`, the recording did, and the camera is back in its photo mode |
+| `Recording(width, height, fps, encoder)` | The recording started, at that size and rate, on that encoder |
+| `Recorded(frames, dropped, bytes)` | The recording is stopped and its file whole |
 
 One camera streams at a time. The session that opens one last takes it,
 and the one streaming hears `Failed(0, "another app took the camera")`.
@@ -222,12 +227,18 @@ and the one streaming hears `Failed(0, "another app took the camera")`.
 braunctl list
 braunctl cameras
 braunctl preview ov50e40 frame.ppm
-braunctl shot ov50e40 photo.jpg
+braunctl shot ov50e40 photo.jpg [full]
+braunctl encoders
+braunctl encode pattern.h264 [hevc]
+braunctl record ov50e40 video.mp4 [SECONDS] [hevc] [WIDTHxHEIGHT] [FPS fps] [MBIT mbit]
 ```
 
-`list` finds the cameras itself, without the daemon; the others go through
-it. `preview` and `shot` stream 60 frames first, so exposure, white balance
-and focus settle.
+`list` finds the cameras itself, without the daemon, and `encoders` the
+video encoders; `encode` sends a moving test pattern through the first
+encoder, 2 s of 1080p30, into a raw stream. The others go through the
+daemon. `preview` and `shot` stream 60 frames first, so exposure, white
+balance and focus settle; `shot ... full` takes the photo in full
+resolution. `record` records 10 s of H.264 1080p30 unless asked otherwise.
 
 ## Devices
 
