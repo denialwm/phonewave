@@ -81,4 +81,4 @@ Hold a volume key while the phone starts to stop at the install screen
 ## Denial
 
 `mediatek-dpu` drives the panel and has no render node; `panfrost` renders.
-The tail's `denial.service.d/pissarro.conf` points Denial at `/dev/dri/renderD128`.
+Denial's launcher finds that render node itself.

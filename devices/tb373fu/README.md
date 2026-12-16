@@ -63,8 +63,8 @@ Perpetua drives USB-PD and buck charging natively:
 
 Denial runs from the shared image's `denial` pacman package with the tail
 drop-in `boot/tail/systemd/system/denial.service.d/tb373fu.conf`
-(`DENIAL_RENDER_DEVICE=/dev/dri/renderD128` and
-`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`).
+(`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, which Mesa wants before panvk runs
+on the G615); the launcher finds panthor's render node itself.
 
 Perpetua has the touchscreen, the pen and the keys: power and volume-down
 on the PMIC (`mtk-pmic-keys`), volume-up on the SoC keypad

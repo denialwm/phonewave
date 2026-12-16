@@ -207,6 +207,5 @@ patch cut out of its `bin/hw/gpsd` (pixel6-mainline-nura's
 
 ## Denial
 
-exynosdrm drives the panel and has no render node; panfrost renders. The
-tail's `denial.service.d/oriole.conf` points Denial at panfrost's render
-node.
+exynosdrm drives the panel and has no render node; panfrost renders.
+Denial's launcher finds panfrost's render node itself.
