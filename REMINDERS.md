@@ -54,10 +54,12 @@ not part of any device's configuration.
   computer's USB port (SDP) at 100 mA, less than the phone draws. A udev rule
   used to raise it to the 500 mA USB 2.0 allows. Fix it in the kernel's
   battery manager driver.
-- **Sleep.** The image turns suspend and hibernation off on every phone
-  (`image/rootfs/etc/systemd/sleep.conf.d/70-phone-no-sleep.conf`). When
-  suspend comes back, the kernel chooses the sleep state (the Edge 70 used
-  deep sleep, `mem`), not a device file.
+- **Sleep.** Suspend is off on every phone (`70-phone-sleep.conf` in
+  phonewave-system) unless the kernel's boot tail turns it on
+  (`devices/<codename>/boot/tail/systemd/sleep.conf.d/70-phone-sleep.conf`).
+  aston, nx809j, roadstr and tb373fu have it. Add the file to another phone's
+  tail once its FEATURES Suspend row says works; the kernel chooses the
+  state (`mem_sleep_default`), not a device file.
 - **Wi-Fi power saving and scan addresses.** The Edge 70 had two
   NetworkManager settings: power saving on (`wifi.powersave=3`) and random
   scan addresses off (`wifi.scan-rand-mac-address=no`). Power saving lowered

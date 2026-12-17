@@ -191,6 +191,10 @@ tail turns on, and `image/tests/phonewave-tail` checks every device's;
 `image/tests/phonewave-system-programs` checks the two programs. A tail's
 `denial/outputs.conf` (the panel's mode) becomes Denial's
 `/etc/denial/outputs.conf` where the phone has none.
+Sleep stays off (`70-phone-sleep.conf` in phonewave-system) unless the
+tail carries `systemd/sleep.conf.d/70-phone-sleep.conf`: tmpfiles copies it
+to `/run` at boot, where it replaces the default, so the phone sleeps only
+with a kernel that resumes reliably.
 
 A package only some phones need stays out of `packages/` and goes in the
 tail: the device's `tail-packages` names it, one name a line, and
