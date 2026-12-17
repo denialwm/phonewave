@@ -44,11 +44,13 @@ without writing anything to the phone:
 
 ## Install
 
-The image goes on the `boot` partition of slot `_b` (or the active slot once
-verified) with `fastboot flash boot_b boot-vili.img`; never write `_a` (stock
-Android lives on `_a`) and never switch the active slot without checking every
-partition first (`tools/phone-slot-check`). The root and the rest follow
-`image/README.md`.
+`_b` is the active slot: the phone starts Phonewave from it at every boot, with
+no Android beside it. The image goes on its `boot` partition with `fastboot
+flash boot_b boot-vili.img`, or from the running system by writing
+`/dev/disk/by-partlabel/boot_b` and rebooting at once (the running system
+mounts its tail from that partition). Never write `_a`, and never switch the
+active slot without checking every partition first (`tools/phone-slot-check`).
+The root and the rest follow `image/README.md`.
 
 Never write: slot `_a` partitions, the partition table, or `persist`,
 `modemst1`, `modemst2`, `fsg` and `fsc`, which hold the phone's calibration
