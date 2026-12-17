@@ -1,0 +1,147 @@
+diff --git a/libfprint/fp-device.c b/libfprint/fp-device.c
+index 552d01a4..24e6302e 100644
+--- a/libfprint/fp-device.c
++++ b/libfprint/fp-device.c
+@@ -858,7 +858,7 @@ fp_device_open (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -943,7 +943,7 @@ fp_device_close (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1173,7 +1173,7 @@ fp_device_enroll (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1338,7 +1338,7 @@ fp_device_verify (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1480,7 +1480,7 @@ fp_device_identify (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1613,7 +1613,7 @@ fp_device_capture (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1704,7 +1704,7 @@ fp_device_delete_print (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1782,7 +1782,7 @@ fp_device_list_prints (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -1859,7 +1859,7 @@ fp_device_clear_storage (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task)
++  if (priv->current_task || priv->is_suspended || priv->suspend_resume_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
+index 590772b5..f0052b7d 100644
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -1734,15 +1734,15 @@ update_attr (const char *attr, const char *value)
+ }
+ 
+ static void
+-complete_suspend_resume_task (FpDevice *device)
++complete_suspend_after_action (FpDevice *device)
+ {
+-  g_autoptr(GTask) task = NULL;
+-  FpDevicePrivate *priv = fp_device_get_instance_private (device);
+-
+-  g_assert (priv->suspend_resume_task);
+-  task = g_steal_pointer (&priv->suspend_resume_task);
++  fpi_device_suspend_complete (device, NULL);
++}
+ 
+-  g_task_return_boolean (task, TRUE);
++static void
++complete_resume_after_action (FpDevice *device)
++{
++  fpi_device_resume_complete (device, NULL);
+ }
+ 
+ void
+@@ -1786,7 +1786,7 @@ fpi_device_suspend (FpDevice *device)
+     case FPI_DEVICE_ACTION_CLEAR_STORAGE:
+       g_signal_connect_object (priv->current_task,
+                                "notify::completed",
+-                               G_CALLBACK (complete_suspend_resume_task),
++                               G_CALLBACK (complete_suspend_after_action),
+                                device,
+                                G_CONNECT_SWAPPED);
+ 
+@@ -1822,16 +1822,23 @@ fpi_device_resume (FpDevice *device)
+         }
+       break;
+ 
++    case FPI_DEVICE_ACTION_CLOSE:
++      g_signal_connect_object (priv->current_task,
++                               "notify::completed",
++                               G_CALLBACK (complete_resume_after_action),
++                               device,
++                               G_CONNECT_SWAPPED);
++      break;
++
+     default:
+     case FPI_DEVICE_ACTION_PROBE:
+     case FPI_DEVICE_ACTION_OPEN:
+-    case FPI_DEVICE_ACTION_CLOSE:
+     case FPI_DEVICE_ACTION_DELETE:
+     case FPI_DEVICE_ACTION_LIST:
+     case FPI_DEVICE_ACTION_CLEAR_STORAGE:
+       /* cannot happen as we make sure these tasks complete before suspend */
+       g_assert_not_reached ();
+-      complete_suspend_resume_task (device);
++      fpi_device_resume_complete (device, NULL);
+       break;
+     }
+ }

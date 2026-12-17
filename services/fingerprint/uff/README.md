@@ -18,7 +18,7 @@ a phone names its sensor are in `../README.md`.
 | `uff-service-worker.c`, `uff-resident.h` | The `uff` worker, built on `uff-probe.c` |
 | `helper/` | The helper fprintd's uff driver starts, for every sensor (Rust) |
 | `libfprint/uff.c` | libfprint driver, built as `drivers/uff.c` in libfprint |
-| `libfprint/*.patch` | libfprint v1.94.100 (`80a4b5ec`) patches: tests without introspection, platform device discovery, the uff driver in the build |
+| `libfprint/*.patch` | libfprint v1.94.100 (`80a4b5ec`) patches: tests without introspection, platform device discovery, the uff driver in the build, close-while-suspended and short-action suspend fixes |
 | `libfprint/test-uff-suspend.c` | libfprint test for suspend and resume, built as `tests/test-uff-suspend.c` |
 | `uff-denial-presentation.c` | `presentation` contact: asks Denial through `denial-fingerprint-v1` to light the sensor area the helper passes it |
 | `uff-touch-contact.c`, `uff-contact.h` | `touch` contact: a finger held on the mark, from the touchscreen alone |

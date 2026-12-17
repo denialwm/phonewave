@@ -1,0 +1,6 @@
+post_upgrade() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemctl try-restart fprintd.service >/dev/null 2>&1 || true
+}

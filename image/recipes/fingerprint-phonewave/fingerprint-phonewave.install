@@ -1,0 +1,26 @@
+post_upgrade() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  # Resident workers authenticate clients by /proc/<pid>/exe inode, so a live
+  # binary upgrade leaves an old resident daemon rejecting new workers until it
+  # restarts. Stop fprintd across the restart so no client races the sensor.
+  fprintd_was_active=0
+  if systemctl is-active --quiet fprintd.service; then
+    fprintd_was_active=1
+    systemctl stop fprintd.service >/dev/null 2>&1 || true
+  fi
+
+  systemctl try-restart \
+    g3s-resident.service \
+    g6-resident.service \
+    gf3626-resident.service \
+    fpc-resident.service \
+    fpc-qtee-resident.service >/dev/null 2>&1 || true
+
+  if [ "$fprintd_was_active" = 1 ]; then
+    systemctl start fprintd.service >/dev/null 2>&1 || true
+  fi
+}

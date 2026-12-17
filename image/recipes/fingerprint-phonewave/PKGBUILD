@@ -219,11 +219,13 @@ package_libfprint-phonewave() {
   depends=(glib2 libgudev libgusb libcrypto.so pixman)
   provides=("libfprint=$_libfprint_version" libfprint-2.so=2-64)
   conflicts=(libfprint)
+  install=libfprint-phonewave.install
   meson install -C libfprint-build --destdir "$pkgdir" --skip-subprojects --no-rebuild
 }
 
 package_fingerprint-phonewave() {
   depends=(fprintd libfprint-phonewave wayland util-linux)
+  install=fingerprint-phonewave.install
   local lib=$pkgdir/usr/lib/phonewave-fingerprint
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"

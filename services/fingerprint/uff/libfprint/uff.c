@@ -34,7 +34,7 @@ typedef struct {
   GSource *deadline;
   GSource *sleep_deadline;
   gboolean cancelled, failed, result_seen, reported;
-  gboolean suspending, suspended, resuming;
+  gboolean suspending, suspended, resuming, suspend_queued;
   guint result, identifier, stages;
   guint power_phase; /* 0 legacy, 1 idle/quiescent, 2 capture/on, 3 cleaned/quiescent */
 } FpiDeviceUff;
@@ -50,6 +50,7 @@ sleep_complete (FpDevice *dev, GError *error)
   FpiDeviceUff *self = (FpiDeviceUff *) dev;
   if (self->sleep_deadline)
     { g_source_destroy (self->sleep_deadline); self->sleep_deadline = NULL; }
+  self->suspend_queued = FALSE;
   if (self->suspending)
     {
       self->suspending = FALSE;
@@ -89,15 +90,22 @@ sleep_command (FpDevice *dev, gboolean suspend)
   const char *request = suspend ? "suspend\n" : "resume\n";
   self->suspending = suspend;
   self->resuming = !suspend;
+  self->suspend_queued = FALSE;
   if (!matching (dev) ||
-      !self->worker || self->power_phase != 1 ||
-      self->failed || self->cancelled || self->result_seen ||
-      (!suspend && !self->suspended))
+      !self->worker ||
+      (suspend ? (self->power_phase != 0 && self->power_phase != 1)
+               : (self->power_phase != 1 || !self->suspended)) ||
+      self->failed || self->cancelled || self->result_seen)
     {
       sleep_complete (dev, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
       return;
     }
   self->sleep_deadline = fpi_device_add_timeout (dev, 2000, sleep_timeout, NULL, NULL);
+  if (suspend && self->power_phase == 0)
+    {
+      self->suspend_queued = TRUE;
+      return;
+    }
   /* At most one short command is outstanding, so this cannot fill the pipe. */
   if (!g_output_stream_write_all (self->control,
                                   request, strlen (request), NULL, NULL, &error))
@@ -357,6 +365,12 @@ read_line (GObject *object, GAsyncResult *result, gpointer user_data)
         { g_source_destroy (self->deadline); self->deadline = NULL; }
       if (self->power_phase != 1)
         self->deadline = fpi_device_add_timeout (dev, 30000, timeout, NULL, NULL);
+      if (self->power_phase == 1 && self->suspending && self->suspend_queued)
+        {
+          self->suspend_queued = FALSE;
+          if (!g_output_stream_write_all (self->control, "suspend\n", 8, NULL, NULL, &error))
+            sleep_complete (dev, g_steal_pointer (&error));
+        }
     }
   else if (!self->result_seen && length <= 80 && sscanf (line, "UFF1 progress %u%n", &value, &consumed) == 1 &&
       consumed == (int) length && value <= 20 && value > self->stages &&
@@ -543,7 +557,7 @@ start (FpDevice *dev)
     }
   g_assert (operation != NULL);
   self->cancelled = self->failed = self->result_seen = self->reported = FALSE;
-  self->suspending = self->resuming = self->suspended = FALSE;
+  self->suspending = self->resuming = self->suspended = self->suspend_queued = FALSE;
   self->result = self->identifier = self->stages = self->power_phase = 0;
   self->prints = g_ptr_array_new_with_free_func (g_object_unref);
   g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new (
