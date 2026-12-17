@@ -685,7 +685,7 @@ last.
 | GPU | works | 2026-12-07, 7.3.7+, probe | Adreno 610: freedreno, turnip. The GPU levels vote DDR as stock's bus-max. Denial's composer is register-bound here (half the bigger Adrenos' register file): 43.6 ms a frame scrolling Settings on denial main, 17.0 ms with its shaders specialized for the A610 (denial `stagecraft-a610`) |
 | Touch | works | 2026-12-07, 7.3.7+, user | FT5x06-compatible |
 | Keys | ? |  | Power (pm8941_pwrkey), volume down (pm8941_resin), volume up (gpio-keys) register |
-| Haptics | works | 2026-12-07, 7.3.7+, user | gpio-vibrator (gpio25); a force-feedback rumble buzzes |
+| Haptics | works | 2026-12-18, 7.3.7+, user | gpio-vibrator (gpio25); a force-feedback rumble buzzes. Taps last at least 38 ms (hapticd `min_duration_ms`): shorter ones barely move the motor (stock plays 50 ms or more) |
 | Storage | works | 2026-12-07, 7.3.7+, probe | UFS; powered down in suspend as stock (spm level 5) |
 | USB device | works | 2026-12-07, 7.3.7+, probe | SSH over USB |
 | USB host | not started |  | dwc3 is peripheral-only in the device tree and nothing switches VBUS on (the SGM41542's boost); the TUSB320-compatible SGM7220 reports a host cable |
