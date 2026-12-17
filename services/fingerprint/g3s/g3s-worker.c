@@ -616,7 +616,8 @@ static int resident_serve(const char *firmware)
 		if (g.study_pending) {
 			g.study_pending = false;
 			if (!g.broken && !g3s_tee_files(&g.tee, true))
-				(void)call(&g, g.study_pkt, sizeof(g.study_pkt));
+				fprintf(stderr, "G3s print update: %d\n",
+					call(&g, g.study_pkt, sizeof(g.study_pkt)));
 			g3s_tee_files(&g.tee, false);
 			explicit_bzero(g.study_pkt, sizeof(g.study_pkt));
 		}
