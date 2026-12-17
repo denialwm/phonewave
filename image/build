@@ -16,6 +16,10 @@
 #   --setup       with --dev-access, no logix: the phone's setup makes the
 #                 account, as on every image without --dev-access.
 #
+# QEMU: PHONEWAVE_QEMU, else the workstation's qemu-aarch64-static (a static
+# build, as the root runs it), else Arch's qemu-user-static, downloaded once
+# into the cache and checked against Arch's keyring.
+#
 # One image for every phone. Writes $PHONEWAVE_CACHE (default
 # /mnt/development/phonewave-cache)/image/out/: userdata.img, the shared
 # init_boot.img, flash.sh. Each phone's boot image is its own:
@@ -47,7 +51,7 @@ done
   { echo "--local-builds and --published exclude each other" >&2; exit 2; }
 shared=$cache/image
 out=$shared/out
-qemu=$shared/qemu/usr/bin/qemu-aarch64-static
+qemu=${PHONEWAVE_QEMU:-$(command -v qemu-aarch64-static || echo "$shared/qemu/usr/bin/qemu-aarch64-static")}
 gnupg=$shared/gnupg
 root=$out/root
 
@@ -62,8 +66,11 @@ verify_with() {  # KEYRING FILE: FILE.sig is a good signature by a key in KEYRIN
 
 host() {
   mkdir -p "$shared/qemu" "$shared/pkg" "$out"
+  # The init_boot comes last: what it needs is checked first.
+  "$here/init-boot" --check
+  [ -z "${PHONEWAVE_QEMU:-}" ] || [ -x "$qemu" ] || { echo "PHONEWAVE_QEMU: no $qemu" >&2; exit 1; }
 
-  if [ ! -x "$qemu" ]; then
+  if [ ! -x "$qemu" ] && [ -z "${PHONEWAVE_QEMU:-}" ]; then
     local version file
     version=$(curl -sSf https://archlinux.org/packages/extra/x86_64/qemu-user-static/json/ |
       python -c 'import json,sys; d=json.load(sys.stdin); e=d["epoch"]; print((f"{e}:" if e else "") + d["pkgver"] + "-" + d["pkgrel"])')
@@ -162,7 +169,7 @@ EOF
   [ -n "$published" ] && flags+=(--published)
   [ -n "$dev_access" ] && flags+=(--dev-access)
   [ -n "$setup" ] && flags+=(--setup)
-  PHONEWAVE_CACHE=$cache PHONEWAVE_VAULT=$vault \
+  PHONEWAVE_CACHE=$cache PHONEWAVE_VAULT=$vault PHONEWAVE_QEMU=$qemu \
     unshare --map-auto --map-root-user --mount --pid --fork --mount-proc \
     "$0" --inside "${flags[@]}"
 
