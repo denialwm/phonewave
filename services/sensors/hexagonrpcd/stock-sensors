@@ -185,13 +185,19 @@ def stage(out, slot, note=""):
             vendor = os.path.join(work, "vendor")
             if not os.path.isdir(os.path.join(vendor, "etc/sensors/config")):
                 return False
-            persist = mounted_at(PERSIST)
-            if persist is None:
-                persist = os.path.join(work, "persist")
-                os.mkdir(persist)
-                # noload: never replay persist's journal.
-                subprocess.run(["mount", "-o", "ro,noload", PERSIST, persist], check=True)
-                mounted.append(persist)
+            # A mount of its own: another script's mount of persist (the
+            # modem's tqftpserv-stock) may go away while this one copies.
+            persist = os.path.join(work, "persist")
+            os.mkdir(persist)
+            # noload: never replay persist's journal.
+            if subprocess.run(["mount", "-o", "ro,noload", PERSIST, persist],
+                              stderr=subprocess.DEVNULL).returncode:
+                # Mounted read-write elsewhere: a bind keeps it while this reads.
+                rw = mounted_at(PERSIST)
+                if rw is None:
+                    sys.exit(f"stock-sensors: cannot mount {PERSIST}")
+                subprocess.run(["mount", "--bind", "-o", "ro", rw, persist], check=True)
+            mounted.append(persist)
 
             os.makedirs(out, mode=0o700, exist_ok=True)
             for entry in os.listdir(out):

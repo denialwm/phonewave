@@ -34,23 +34,22 @@ fi
 
 persist=/dev/disk/by-partlabel/persist
 [ -e "$persist" ] && [ ! -e "$readwrite/.from-persist" ] || exit 0
-# The kernel refuses a second, read-only mount of an ext4 filesystem that is
-# mounted read-write, as under the fingerprint secure storage: read it there.
-at=$(findmnt -n -o TARGET --source "$persist" | head -n 1)
-own=
-if [ -z "$at" ]; then
-	at=$(mktemp -d)
-	own=$at
-	mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$persist" "$at"
+# Read it from a mount of its own: another script's mount of persist may go
+# away while this one copies. The kernel refuses a second, read-only mount of
+# an ext4 filesystem that is mounted read-write, as under the fingerprint
+# secure storage: then a bind of that mount, which keeps it while this reads.
+at=$(mktemp -d)
+if ! mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$persist" "$at" 2> /dev/null; then
+	rw=$(findmnt -n -o TARGET --source "$persist" | head -n 1)
+	[ -n "$rw" ] && mount --bind -o ro "$rw" "$at" ||
+		{ rmdir "$at"; echo "tqftpserv-stock: cannot read persist" >&2; exit 1; }
 fi
 if [ -d "$at/rfs/msm/mpss" ]; then
 	mkdir -p -m 0700 "$readwrite"
 	cp -Rn "$at/rfs/msm/mpss/." "$readwrite/"
 	echo "tqftpserv-stock: persist's rfs/msm/mpss in $readwrite"
 fi
-if [ -n "$own" ]; then
-	umount "$own"
-	rmdir "$own"
-fi
+umount "$at"
+rmdir "$at"
 mkdir -p -m 0700 "$readwrite"
 touch "$readwrite/.from-persist"
