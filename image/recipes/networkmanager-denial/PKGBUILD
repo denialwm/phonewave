@@ -1,0 +1,185 @@
+# Arch's networkmanager (daemon, plugins and nmcli; libnm stays Arch's) with
+# the patches the phones need. Build: image/pack networkmanager-denial
+#
+# The same release as Arch Linux ARM's networkmanager, configured like it for
+# the components the phones use, with _patches from patches/ applied;
+# patches/README.md says why each is there. No ModemManager (dmail owns the
+# modem), teamd, OVS, PPP, NBFT, nmtui or nm-cloud-setup.
+#
+# Its own name, providing, conflicting with and replacing Arch's
+# networkmanager: pacman -Syu swaps it in on every phone (image/README.md,
+# "Replacing an Arch package"). Retiring it, once Arch's networkmanager has
+# the fixes: a last release, empty, depending only on networkmanager at that
+# version, with no provides, conflicts or replaces.
+pkgname=networkmanager-denial
+_pkgname=NetworkManager
+pkgver=1.58.1
+_patches=(keep-wowlan-connected-on-wake.patch)
+pkgrel=1
+pkgdesc="Network connection manager and user applications"
+url="https://networkmanager.dev/"
+arch=(aarch64)
+license=('LGPL-2.1-or-later AND GPL-2.0-or-later')
+options=(!strip !debug !lto)
+depends=(
+  audit
+  bash
+  curl
+  glib2
+  glibc
+  iproute2
+  jansson
+  libgcc
+  libndp
+  libnm
+  libpsl
+  nspr
+  nss
+  readline
+  systemd-libs
+  wpa_supplicant
+)
+provides=("networkmanager=$pkgver")
+conflicts=(networkmanager)
+replaces=(networkmanager)
+backup=(etc/NetworkManager/NetworkManager.conf)
+source=("https://gitlab.freedesktop.org/NetworkManager/NetworkManager/-/releases/$pkgver/downloads/$_pkgname-$pkgver.tar.xz")
+sha256sums=('262864cfd198123d3e5dbe91937441b97ee9059d6d712e1a5bfbb1c54668d14d')
+. "$startdir/../../cross.sh"
+
+prepare() {
+  local p
+  for p in "${_patches[@]}"; do
+    patch -d $_pkgname-$pkgver -Np1 < "$startdir/patches/$p"
+  done
+  cat > cross.ini <<EOT
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+cpp = 'aarch64-linux-gnu-g++'
+ar = 'aarch64-linux-gnu-ar'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+
+[built-in options]
+c_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
+cpp_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
+c_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+cpp_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOT
+}
+
+build() {
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
+  export PKG_CONFIG_FDO_SYSROOT_RULES=1
+  rm -rf build
+  meson setup build $_pkgname-$pkgver --cross-file cross.ini \
+    --prefix=/usr \
+    --sysconfdir=/etc \
+    --localstatedir=/var \
+    --libexecdir=lib \
+    --sbindir=bin \
+    --buildtype=release \
+    -Db_lto=false \
+    -Ddist_version="$pkgver-denial.$pkgrel" \
+    -Dsystemdsystemunitdir=/usr/lib/systemd/system \
+    -Dsystemdsystemgeneratordir=/usr/lib/systemd/system-generators \
+    -Dudev_dir=/usr/lib/udev \
+    -Ddbus_conf_dir=/usr/share/dbus-1/system.d \
+    -Diptables=/usr/bin/iptables \
+    -Dip6tables=/usr/bin/ip6tables \
+    -Dnft=/usr/bin/nft \
+    -Ddnsmasq=/usr/bin/dnsmasq \
+    -Dmodprobe=/usr/bin/modprobe \
+    -Dsession_tracking_consolekit=false \
+    -Dsuspend_resume=systemd \
+    -Dpolkit_noauth_group=wheel \
+    -Dselinux=false \
+    -Dwext=false \
+    -Dwifi=true \
+    -Diwd=false \
+    -Dppp=false \
+    -Dmodem_manager=false \
+    -Dofono=false \
+    -Dconcheck=true \
+    -Dteamdctl=false \
+    -Dovs=false \
+    -Dnmcli=true \
+    -Dnmtui=false \
+    -Dnm_cloud_setup=false \
+    -Dbluez5_dun=false \
+    -Debpf=false \
+    -Dnbft=false \
+    -Dclat=false \
+    -Dconfig_plugins_default=keyfile \
+    -Difcfg_rh=false \
+    -Difupdown=false \
+    -Dnetconfig=no \
+    -Dconfig_dns_rc_manager_default=symlink \
+    -Dintrospection=false \
+    -Dvapi=false \
+    -Ddocs=false \
+    -Dman=false \
+    -Dtests=no \
+    -Dmore_asserts=no \
+    -Dmore_logging=false \
+    -Dqt=false
+  meson compile -C build -j "$(($(nproc) - 4))"
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+
+  # Move anything pkg-config prefixed with $sysroot back into /.
+  if [[ $sysroot != / && -d $pkgdir$sysroot ]]; then
+    cp -a "$pkgdir$sysroot"/. "$pkgdir"/
+    local top=${sysroot#/}
+    rm -rf "$pkgdir/${top%%/*}"
+  fi
+
+  cd "$pkgdir"
+
+  # /etc/NetworkManager
+  install -d etc/NetworkManager/{conf,dnsmasq,dnsmasq-shared}.d
+  install -dm700 etc/NetworkManager/system-connections
+  install -m644 /dev/stdin etc/NetworkManager/NetworkManager.conf <<'END'
+# Configuration file for NetworkManager.
+# See "man 5 NetworkManager.conf" for details.
+END
+
+  # packaged configuration (matches Arch's networkmanager)
+  install -Dm644 /dev/stdin usr/lib/NetworkManager/conf.d/20-connectivity.conf <<'END'
+[connectivity]
+uri=http://ping.archlinux.org/nm-check.txt
+END
+
+  install -d usr/lib/NetworkManager/dispatcher.d/no-wait.d
+
+  # libnm stays Arch's package.
+  rm -rf \
+    usr/include/libnm \
+    usr/lib/girepository-1.0 \
+    usr/lib/libnm.* \
+    usr/lib/nm-libnm-helper \
+    usr/lib/pkgconfig/libnm.pc \
+    usr/share/gir-1.0 \
+    usr/share/vala \
+    usr/share/gtk-doc
+
+  # Strip binaries and shared objects for aarch64.
+  find usr/bin usr/lib -type f \( -perm -u+x -o -name '*.so*' \) -print0 | \
+    while IFS= read -r -d '' f; do
+      if file -b "$f" | grep -q 'ELF 64-bit.*ARM aarch64'; then
+        aarch64-linux-gnu-strip --strip-unneeded "$f" || true
+      fi
+    done
+}

@@ -3,7 +3,6 @@ base
 archlinuxarm-keyring
 sudo
 openssh
-networkmanager
 wpa_supplicant
 iw
 wireless-regdb

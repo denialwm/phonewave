@@ -1,0 +1,54 @@
+From: Denial OS <denial@denialwm.org>
+Subject: [PATCH] manager: keep Wake-on-LAN / Wake-on-WLAN devices connected on wake
+
+NetworkManager already skips tearing down devices with Wake-on-LAN or
+Wake-on-WLAN enabled on PrepareForSleep(true), leaving the interface up
+and associated across s2idle. On PrepareForSleep(false), however,
+do_sleep_wake() forcibly sets NM_UNMANAGED_MANAGER_DISABLED on those
+devices, which deauthenticates Wi-Fi, drops open TCP sockets, and forces
+a 4-8 second scan and reconnect on every wake.
+
+Skip that belated teardown on resume and refresh dynamic IP leases via
+nm_device_update_dynamic_ip_setup() instead (the same mechanism already
+used for software devices). Existing addresses, routes, and sockets stay
+up across wake, while hardware rfkill changes are still applied and any
+AP loss during sleep is still reported normally by the driver and
+wpa_supplicant.
+---
+--- a/src/core/nm-manager.c	2026-12-17 10:03:50.324519706 +0100
++++ b/src/core/nm-manager.c	2026-12-17 10:03:50.324677907 +0100
+@@ -7370,14 +7370,12 @@
+                 if (nm_device_is_software(device))
+                     continue;
+ 
+-                /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
+-                 * but for now it's the only way to make sure we re-check their connectivity.
++                /* Keep Wake-on-LAN / Wake-on-WLAN devices up across resume;
++                 * dynamic IP leases are renewed below, and any AP loss during
++                 * suspend is reported through normal carrier/supplicant events.
+                  */
+                 if (device_is_wake_on_lan(priv->platform, device))
+-                    nm_device_set_unmanaged_by_flags(device,
+-                                                     NM_UNMANAGED_MANAGER_DISABLED,
+-                                                     NM_UNMAN_FLAG_OP_SET_UNMANAGED,
+-                                                     NM_DEVICE_STATE_REASON_SLEEPING);
++                    continue;
+ 
+                 /* Check if the device is unmanaged but the state transition is still pending.
+                  * If so, change state now so that later we re-manage the device forcing a
+@@ -7431,6 +7429,15 @@
+                     nm_device_set_enabled(device, enabled);
+             }
+ 
++            if (waking_from_suspend
++                && !nm_device_get_unmanaged_flags(device, NM_UNMANAGED_MANAGER_DISABLED)
++                && device_is_wake_on_lan(priv->platform, device)) {
++                /* DHCP leases could have gone stale across sleep, renew them
++                 * without tearing down the link. */
++                nm_device_update_dynamic_ip_setup(device, "wake up");
++                continue;
++            }
++
+             /* The reason determines whether the device will be managed_type=managed
+              * or managed_type=external. Pass the correct reason to restore the state
+              * that was set before sleeping. */

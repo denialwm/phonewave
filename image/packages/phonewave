@@ -54,3 +54,6 @@ ffmpeg-denial
 # BlueZ that reads HID Report Maps past 512 octets (the OnePlus Pad 3
 # Keyboard), in place of Arch's.
 bluez-denial
+# NetworkManager that keeps WoWLAN-enabled Wi-Fi associated across s2idle wake
+# instead of tearing down and re-scanning, in place of Arch's.
+networkmanager-denial
