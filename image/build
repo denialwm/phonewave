@@ -295,6 +295,16 @@ inside() {
   rm -f "$root/etc/.updated" "$root/var/.updated"
   echo LANG=C.UTF-8 > "$root/etc/locale.conf"
   touch "$root/usr/lib/clock-epoch"
+  # Fresh images ship alongside kernels whose s2idle suspend/resume works.
+  # Keep AllowSuspend=no in phonewave-system (/usr/lib) so pacman -Syu on
+  # older installs without a manual kernel update does not turn sleep on.
+  install -Dm644 /dev/stdin "$root/etc/systemd/sleep.conf.d/70-phone-no-sleep.conf" <<'EOF'
+[Sleep]
+AllowSuspend=yes
+AllowHibernation=no
+AllowSuspendThenHibernate=no
+AllowHybridSleep=no
+EOF
 
   if [ -n "$dev_access" ]; then
     # Root's keys from every phone's vault, as the init_boot's rescue takes
