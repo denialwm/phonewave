@@ -8,6 +8,11 @@ Description=QSEECOM protected-file storage and RPMB callbacks
 RequiresMountsFor=/run/persist
 Before=fprintd.service
 ConditionPathExists=/dev/qseecom_app
+# secure-storage=qseecom in the tail's phone.conf keeps it running. Where a
+# fingerprint app needs GPFS too it runs only while a PIN request needs it,
+# and may start as often as PINs are tried: Gatekeeper limits the attempts.
+StopWhenUnneeded=yes
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify

@@ -5,10 +5,10 @@
 
 int main(void)
 {
-	uint8_t p[G3S_ALGO_INIT_SIZE];
+	uint8_t p[G3S_SIMPLE_MAX * 2];
 
 	g3s_sensor_init_packet(p, G3S_SCREEN_SDC);
-	assert(g3s_get32(p + 4) == 1002 && g3s_get32(p + 8) == 2 && p[440] == 1);
+	assert(g3s_get32(p + 4) == 1002 && g3s_get32(p + 8) == 2 && p[G3S_SENSOR_SCREEN] == 1);
 
 	g3s_algo_init_packet(p);
 	assert(g3s_get32(p + 4) == 1001 && g3s_get32(p + 8) == 0 && g3s_get32(p + 36) == 1);
@@ -57,6 +57,16 @@ int main(void)
 	/* Auth image & compare code */
 	g3s_auth_image_packet(p, 0);
 	assert(g3s_get32(p + 4) == 1001 && g3s_get32(p + 8) == 2 && g3s_get32(p + 0x24) == 1);
+#ifdef G3S_QTEE
+	assert(p[0x58] == 2);
+	assert(g3s_compare_code(1137) == 1 && g3s_compare_code(1141) == 1);
+#endif
+	/* The template update names the same finger as the match. */
+	uint8_t done[G3S_AUTH_DONE_SIZE];
+	g3s_put32(p + G3S_AUTH_IMG_FID, 0x80c51a56u);
+	g3s_auth_done_packet(done, p);
+	assert(g3s_get32(done + 4) == 1000 && g3s_get32(done + 8) == 12);
+	assert(g3s_get32(done + 0x28) == 0x80c51a56u);
 	assert(g3s_compare_code(1008) == 1 && g3s_compare_code(1010) == 3);
 
 	printf("g3s packets ok\n");

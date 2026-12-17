@@ -15,7 +15,11 @@
 #include "fs_msg.h"
 #include "gpfs_msg.h"
 
+/* A worker may name its app's template root before including this, and with
+ * GOODIX_CALIBRATION_ALL serve every file of the calibration folder. */
+#ifndef GOODIX_TEMPLATE_ROOT
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
+#endif
 /* Factory calibration the trusted apps read from persist's goodix/, served
  * read-only from the calibration copy. One list for every Goodix family, as
  * secure storage serves them all: the NX809J's ultrasonic app, then the
@@ -39,7 +43,7 @@ struct goodix_listener {
     uint32_t id,is64;
 };
 struct goodix_storage {
-    struct qcomtee_object *registration;
+    struct qcomtee_object *registration,*gpfs;
     struct goodix_listener *listeners[2];
     pthread_t worker;
     int started,initialized,calibration,store,files[8],last_errno;
@@ -50,24 +54,34 @@ struct goodix_storage {
  * store, -1 denied. The basename is copied to name. */
 static int storage_name(const char *path,char name[80])
 {
+#ifdef GOODIX_CALIBRATION_ALL
+    static const char *persist[]={"/mnt/vendor/persist/goodix/","/persist/goodix/","/mnt/vendor/persist//goodix/"};
+#else
     static const char *calibration[]={GOODIX_CALIBRATION_NAMES};
     static const char *persist[]={"/mnt/vendor/persist/goodix/","/persist/goodix/"};
+#endif
     if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) {errno=EINVAL;return -1;}
+    const char *base=NULL;int where=0;
     for (size_t j=0;j<sizeof(persist)/sizeof(*persist);j++) {
         size_t n=strlen(persist[j]);
         if (strncmp(path,persist[j],n)) continue;
+#ifdef GOODIX_CALIBRATION_ALL
+        base=path+n;
+#else
         for (size_t i=0;i<sizeof(calibration)/sizeof(*calibration);i++)
             if (!strcmp(path+n,calibration[i])) {snprintf(name,80,"%s",calibration[i]);return 0;}
+#endif
     }
     size_t n=strlen(GOODIX_TEMPLATE_ROOT);
-    if (strncmp(path,GOODIX_TEMPLATE_ROOT,n)) {errno=EACCES;return -1;}
-    const char *base=path+n;size_t len=strlen(base);
+    if (!strncmp(path,GOODIX_TEMPLATE_ROOT,n)) {base=path+n;where=1;}
+    if (!base) {errno=EACCES;return -1;}
+    size_t len=strlen(base);
     if (!len || len>=64 || base[0]=='.') {errno=EACCES;return -1;}
     for (size_t i=0;i<len;i++) {
         char c=base[i];
         if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-')) {errno=EACCES;return -1;}
     }
-    snprintf(name,80,"%s",base);return 1;
+    snprintf(name,80,"%s",base);return where;
 }
 static void storage_log(uint32_t id,uint32_t cmd,const char *path)
 {
@@ -294,18 +308,21 @@ static int storage_gp(struct goodix_listener *l)
     if (op==0 || op==1) {
         const tz_gpfile_read_req_t *r=(void *)req;
         /* The app sizes its chunks to the registered buffer, past the
-         * nominal 500 KiB arrays: what fits after the header is allowed. */
+         * nominal 500 KiB arrays: what fits after the header is allowed. Of a
+         * longer request that much is moved and reported, as stock's libdrmfs
+         * does; refused, the G3s app removes its calibration to rebuild it. */
         size_t header=op?offsetof(tz_gpfile_write_req_t,buf):offsetof(tz_gpfile_read_rsp_t,buf);
         size_t cap=size>header?size-header:0;
-        if (r->offset<0 || r->count>cap || (uint64_t)r->offset+r->count>GOODIX_STORE_LIMIT) {errno=EINVAL;goto done;}
+        uint32_t want=r->count>cap?(uint32_t)cap:r->count;
+        if (r->offset<0 || (uint64_t)r->offset+want>GOODIX_STORE_LIMIT) {errno=EINVAL;goto done;}
         fd=storage_openat(s,r->pathname,op?O_RDWR|O_CREAT:O_RDONLY);
         if (fd<0) goto done;
         uint32_t moved=0;
         if (op) {
             const tz_gpfile_write_req_t *w=(void *)req;
             if (w->backup && storage_backup(s,fd,r->pathname)) goto done;
-            while (moved<r->count) {
-                ssize_t n=pwrite(fd,w->buf+moved,r->count-moved,(off_t)r->offset+moved);
+            while (moved<want) {
+                ssize_t n=pwrite(fd,w->buf+moved,want-moved,(off_t)r->offset+moved);
                 if (n<0 && errno==EINTR) continue;
                 if (n<=0) goto done;
                 moved+=(uint32_t)n;
@@ -314,8 +331,8 @@ static int storage_gp(struct goodix_listener *l)
             ((tz_gpfile_write_rsp_t *)mem)->num_bytes_written=moved;
         } else {
             tz_gpfile_read_rsp_t *o=mem;
-            while (moved<r->count) {
-                ssize_t n=pread(fd,o->buf+moved,r->count-moved,(off_t)r->offset+moved);
+            while (moved<want) {
+                ssize_t n=pread(fd,o->buf+moved,want-moved,(off_t)r->offset+moved);
                 if (n<0 && errno==EINTR) continue;
                 if (n<0) goto done;
                 if (!n) break;
@@ -368,11 +385,17 @@ static void *storage_worker(void *root)
     for (;;) {pthread_testcancel();if (qcomtee_object_process_one(root)) break;}
     return NULL;
 }
+static void __attribute__((unused)) storage_gpfs_stop(struct goodix_storage *s)
+{
+    if (s->gpfs) {qcomtee_object_refs_dec(s->gpfs);s->gpfs=NULL;}
+    if (s->listeners[1]) {qcomtee_object_refs_dec(&s->listeners[1]->callback);s->listeners[1]=NULL;}
+}
 /* Call after the app is unloaded: releasing the registration unregisters
  * only our listeners. */
 static void storage_stop(struct goodix_storage *s)
 {
     if (!s->initialized) return;
+    if (s->gpfs) {qcomtee_object_refs_dec(s->gpfs);s->gpfs=NULL;}
     if (s->registration) {qcomtee_object_refs_dec(s->registration);s->registration=NULL;}
     if (s->started) {pthread_cancel(s->worker);pthread_join(s->worker,NULL);s->started=0;}
     for (int i=0;i<2;i++) if (s->listeners[i]) {qcomtee_object_refs_dec(&s->listeners[i]->callback);s->listeners[i]=NULL;}
@@ -389,6 +412,39 @@ static int storage_open_dir(const char *path,int create)
     if (fd>=0 && create && (fstat(fd,&st) || st.st_uid!=0 || (st.st_mode&077))) {close(fd);errno=EACCES;return -1;}
     return fd;
 }
+static struct qcomtee_object *storage_registration(struct qcomtee_object *env)
+{
+    uint32_t id=87;struct qcomtee_param args[]={in(&id,4),newobj()};
+    return invoke(env,"open IRegisterListenerCBO",0,args,2)?NULL:args[1].object;
+}
+/* Listener i: 0 FS, 1 GPFS. */
+static int storage_listen(struct goodix_storage *s,struct qcomtee_object *root,struct qcomtee_object *registration,int i)
+{
+    struct goodix_listener *l=calloc(1,sizeof(*l));
+    if (!l) return -1;
+    l->storage=s;l->id=i?GPFILE_SERVICE_ID:FILE_SERVICE_ID;l->size=i?GPFILE_SERVICE_BUF_LEN:FILE_SERVICE_BUF_LEN;
+    if (qcomtee_object_cb_init(&l->callback,&storage_ops,root)) {free(l);return -1;}
+    s->listeners[i]=l;
+    if (qcomtee_memory_object_alloc(l->size,root,&l->memory)) return -1;
+    memset(qcomtee_memory_object_addr(l->memory),0,l->size);
+    /* A successful invoke hands one reference to QTEE, even on rejection. */
+    qcomtee_object_refs_inc(&l->callback);
+    struct qcomtee_param reg[]={in(&l->id,4),obj(&l->callback),obj(l->memory)};
+    qcomtee_result_t status=UINT32_MAX;
+    int r=qcomtee_object_invoke(registration,0,reg,3,&status);
+    if (r || status || i==0)
+        fprintf(stderr,"register listener %#x: transport=%d service=%d\n",l->id,r,(int32_t)status);
+    if (r) qcomtee_object_refs_dec(&l->callback);
+    return r || status?-1:0;
+}
+/* Serves GPFS for a while, after a storage_start without own_gpfs: the
+ * caller keeps the shared credential storage service off it meanwhile. */
+static int __attribute__((unused)) storage_gpfs_start(struct goodix_storage *s,struct qcomtee_object *root,struct qcomtee_object *env)
+{
+    s->gpfs=storage_registration(env);
+    if (s->gpfs && !storage_listen(s,root,s->gpfs,1)) return 0;
+    storage_gpfs_stop(s);return -1;
+}
 static int storage_start(struct goodix_storage *s,struct qcomtee_object *root,struct qcomtee_object *env,
                          const char *calibration,const char *store,bool own_gpfs)
 {
@@ -403,32 +459,14 @@ static int storage_start(struct goodix_storage *s,struct qcomtee_object *root,st
         (calibration_stat.st_dev==store_stat.st_dev && calibration_stat.st_ino==store_stat.st_ino)) {
         errno=EINVAL;perror("calibration and template directories must differ");goto fail;
     }
-    uint32_t id=87;struct qcomtee_param args[]={in(&id,4),newobj()};
-    if (invoke(env,"open IRegisterListenerCBO",0,args,2)) goto fail;
-    s->registration=args[1].object;
+    s->registration=storage_registration(env);
+    if (!s->registration) goto fail;
     int err=pthread_create(&s->worker,NULL,storage_worker,root);
     if (err) {errno=err;perror("storage thread");goto fail;}
     s->started=1;
-    for (int i=0;i<2;i++) {
-        /* GPFS is the shared credential storage service's unless the caller
-         * serves it, so a Gatekeeper call can run during Goodix enrollment. */
-        if (i==1 && !own_gpfs) continue;
-        struct goodix_listener *l=calloc(1,sizeof(*l));
-        if (!l) goto fail;
-        l->storage=s;l->id=i?GPFILE_SERVICE_ID:FILE_SERVICE_ID;l->size=i?GPFILE_SERVICE_BUF_LEN:FILE_SERVICE_BUF_LEN;
-        if (qcomtee_object_cb_init(&l->callback,&storage_ops,root)) {free(l);goto fail;}
-        s->listeners[i]=l;
-        if (qcomtee_memory_object_alloc(l->size,root,&l->memory)) goto fail;
-        memset(qcomtee_memory_object_addr(l->memory),0,l->size);
-        /* A successful invoke hands one reference to QTEE, even on rejection. */
-        qcomtee_object_refs_inc(&l->callback);
-        struct qcomtee_param reg[]={in(&l->id,4),obj(&l->callback),obj(l->memory)};
-        qcomtee_result_t status=UINT32_MAX;
-        int r=qcomtee_object_invoke(s->registration,0,reg,3,&status);
-        fprintf(stderr,"register listener %#x: transport=%d service=%d\n",l->id,r,(int32_t)status);
-        if (r) qcomtee_object_refs_dec(&l->callback);
-        if (r || status) goto fail;
-    }
+    /* GPFS is the shared credential storage service's unless the caller
+     * serves it, so a Gatekeeper call can run during Goodix enrollment. */
+    if (storage_listen(s,root,s->registration,0) || (own_gpfs && storage_listen(s,root,s->registration,1))) goto fail;
     return 0;
  fail:
     storage_stop(s);return -1;

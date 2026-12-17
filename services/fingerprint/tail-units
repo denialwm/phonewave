@@ -2,6 +2,7 @@
 # The sensor's session service follows the worker fingerprint/sensor.conf
 # names.
 fingerprint/sensor.conf:Worker=g3s	multi-user.target.wants	g3s-resident.service
+fingerprint/sensor.conf:Worker=g3s-qtee	multi-user.target.wants	g3s-qtee-resident.service
 fingerprint/sensor.conf:Worker=g6	multi-user.target.wants	g6-resident.service
 fingerprint/sensor.conf:Worker=gf3626	multi-user.target.wants	gf3626-resident.service
 fingerprint/sensor.conf:Worker=fpc	multi-user.target.wants	fpc-resident.service

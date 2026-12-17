@@ -13,6 +13,8 @@ each sensor family and the contact children.
 | [`goodix`](goodix) (`goodix-sz-ops.c`) | Goodix G3s optical (Motorola's "SZ" app) | `goodixfp64` | `rtwo` |
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
 | [`qfp`](qfp) | Qualcomm 3D Sonic QFS4008 ultrasonic | `fp_qcom_v1` | `pudding` |
+| [`g3s`](g3s) | Goodix G3s optical, in Trustonic Kinibi | `0506...tabin` | `ivan` |
+| [`g3s`](g3s) | Goodix G3s optical, in QTEE | `goodixfp64` | `spacewar` |
 | [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 | [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
 | [`chipone`](chipone) | Chipone side capacitive | `fngap64`, a legacy QSEE app from the modem partition | `hawao` |
@@ -91,6 +93,16 @@ its tail's `phone.conf`, and fprintd then requires the storage
 - The phone's user is in the `gatekeeper` group, which reaches the socket
   and may start Denial's PIN-gated fingerprint session for Settings
   (`/etc/sudoers.d/20-phone-fingerprint`).
+
+A QSEECOM phone (`vili`, `spacewar`) uses `qseecom-gatekeeper.socket` and
+`qseecom-secure-storage` the same way. `g3s-qtee-worker` is `g3s/g3s-worker.c`
+built for QTEE: its app keeps the encrypted prints through GPFS (listener
+0x7000), which the PIN's protected files use too and of which the TEE has
+one. Each side serves it only while it holds
+`/var/lib/qseecom-secure-storage/listener.lock`: the worker for single
+commands, the storage service while it runs. So `spacewar` sets
+`gatekeeper=qseecom` without `secure-storage=qseecom`, and the service runs
+only during a PIN request.
 
 A Trusty phone (oriole) keeps the PIN in Trusty's Gatekeeper the same way:
 its tail's `gatekeeper=trusty` turns on `trusty-gatekeeper.socket`, at the same
