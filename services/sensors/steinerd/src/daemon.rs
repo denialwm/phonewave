@@ -44,8 +44,8 @@ enum Source {
     /// channels.
     WiseRgb,
     Proximity,
-    // USF only, for now.
     Pressure,
+    // USF only, for now.
     StepCounter,
     Pickup,
     DoubleTwist,
@@ -74,8 +74,7 @@ impl Source {
     fn ssc(self) -> bool {
         !matches!(
             self,
-            Source::Pressure
-                | Source::StepCounter
+            Source::StepCounter
                 | Source::Pickup
                 | Source::DoubleTwist
                 | Source::SignificantMotion
@@ -1112,6 +1111,10 @@ impl State {
                     None => return,
                 }
             }
+            (Source::Pressure, msg::MEASUREMENT) => match floats()[..] {
+                [hpa, ..] => Reading::Pressure(hpa),
+                _ => return,
+            },
             _ => return,
         };
         self.reading(reading, ssc_ns(e.timestamp));

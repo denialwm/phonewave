@@ -79,11 +79,13 @@ sensor takes no rate, and the AoC runs a slower rate than a sensor's
 slowest at its slowest: `steinerctl raw pressure`, `steinerctl raw accel
 25`.
 
-The barometer, step counter, pickup, double twist and significant motion
-come from USF only; on a Qualcomm phone their `Has` properties stay false.
-The barometer's slowest rate is once every 10 s, so steinerd runs it once a
-second. USF's step counter counts from zero each time it starts and reports
-after about ten steps; steinerd adds its counts up into `Steps`. Of the
+The barometer is read from the sensor core's `pressure` sensor on both
+Qualcomm phones and USF. The step counter, pickup, double twist and
+significant motion come from USF only; on a Qualcomm phone their `Has`
+properties stay false. USF's barometer has a slowest rate of once every
+10 s, so steinerd runs it once a second. USF's step counter counts from zero
+each time it starts and reports after about ten steps; steinerd adds its
+counts up into `Steps`. Of the
 AoC's two pickup sensors steinerd takes "Quick Pickup", which fires as the
 phone leaves the table; "Device Pickup" came seconds late. The three event
 sensors stay armed while claimed and fire again on the next event.
