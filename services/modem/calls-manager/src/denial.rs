@@ -7,15 +7,26 @@ use serde_json::Value;
 
 const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
 
-/// Denial's settings document, read afresh; Null when there is none.
+/// Denial's settings document, read afresh: as the running session
+/// publishes it, every default included (`$XDG_RUNTIME_DIR/denial/settings.json`),
+/// else the user's own file, which holds only what they changed. Null when
+/// there is none.
 pub fn settings() -> Value {
-    std::env::var_os("XDG_CONFIG_HOME")
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|dir| dir.join("denial/settings.json"))
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(|dir| dir.is_absolute());
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    [runtime, config]
+        .into_iter()
+        .flatten()
+        .find_map(|dir| read_json(&dir.join("denial/settings.json")))
         .unwrap_or(Value::Null)
+}
+
+fn read_json(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// The calls app the user set, by its desktop entry's id: Denial's
