@@ -592,14 +592,16 @@ static int gf_process_irq(struct gf_ctx *g, uint32_t *irq_type_out)
 }
 
 /* Wait for an IRQ on /dev/tee_fp while watching ctrl_fd for cancel or suspend.
- * Returns 0 on IRQ ready, 1 on suspend/resume cycle (caller must re-arm TA),
- * or < 0 on cancel/timeout/error. */
+ * Returns 0 on IRQ ready, 1 on suspend/resume cycle needing re-arm,
+ * 2 on suspend/resume cycle with sensor kept armed, or < 0 on cancel/timeout/error. */
 static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
 {
 	int64_t deadline = timeout_ms >= 0 ? monotonic_ms() + timeout_ms : INT64_MAX;
 
-	if (gf_irq_level(g) > 0)
+	if (gf_irq_level(g) > 0) {
+		gf_drain_irq(g);
 		return 0;
+	}
 
 	while (!worker_stopping) {
 		if (g->resident)
@@ -630,8 +632,10 @@ static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
 			if (cr < 0)
 				return -ECANCELED;
 			if (allow_suspend && !strcmp(cmd, "suspend")) {
-				(void)gf_cancel_sensor(g);
-				gf_power_off(g);
+				/* Keep the sensor powered and armed in authenticate standby across
+				 * s2idle so a touch on the side sensor can assert its wakeup IRQ,
+				 * and leave /dev/tee_fp unread until resume so the wakeup event is
+				 * picked up immediately by the standby loop. */
 				if (emit_line(g, "UFW1 suspended") < 0)
 					return -EPIPE;
 				while (!worker_stopping) {
@@ -639,11 +643,9 @@ static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
 					if (cr < 0)
 						return -ECANCELED;
 					if (!strcmp(cmd, "resume")) {
-						if (gf_ensure_init(g) < 0)
-							return -EIO;
 						if (emit_line(g, "UFW1 resumed") < 0)
 							return -EPIPE;
-						return 1;
+						return 2;
 					}
 				}
 				return -ECANCELED;
@@ -960,10 +962,14 @@ static int do_verify(struct gf_ctx *g)
 		if (rc < 0)
 			goto abort_verify;
 		if (rc == 1) {
-			/* Resumed from suspend: re-arm authenticate and continue standby. */
+			/* Resumed after power-off: re-arm authenticate and continue standby. */
 			rc = gf_arm_authenticate(g);
 			if (rc)
 				goto abort_verify;
+			continue;
+		}
+		if (rc == 2) {
+			/* Resumed while still armed: re-check pending/live IRQ immediately. */
 			continue;
 		}
 
