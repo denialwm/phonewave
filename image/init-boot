@@ -2,6 +2,7 @@
 # Pack the early userspace into the init_boot image every phone shares; no
 # device access.
 # Usage: image/init-boot OUTPUT [--dev-access] [--rescue] [--ramdisk]
+#        image/init-boot --check
 #
 #   --dev-access  root's SSH keys from every phone's vault let the rescue's
 #                 SSH in. Only for images that never leave this workstation.
@@ -11,9 +12,14 @@
 #   --ramdisk     write only the legacy-lz4 ramdisk, for a phone without an
 #                 init_boot partition, whose boot image carries it after the
 #                 kernel.
+#   --check       only check that everything the build reads is there, and
+#                 exit: image/build runs it before its root, not after.
 #
 # PHONEWAVE_VAULT names the vault (image/initramfs-bin/ and the keys);
-# PHONEWAVE_KERNEL the linux-perpetua source, for the rescue's font.
+# PHONEWAVE_KERNEL the linux-perpetua source, for the rescue's font. A cross
+# compiler without a C library of its own (Fedora's aarch64-linux-gnu-gcc
+# builds kernels only) links against cross.sh's Arch Linux ARM sysroot
+# (PHONEWAVE_SYSROOT) instead.
 #
 # The ramdisk is image/initramfs/, which reads what phone it runs on from the
 # device tree; busybox and dropbearmulti from the vault's
@@ -29,9 +35,11 @@
 # phone has so far.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-usage='usage: image/init-boot OUTPUT [--dev-access] [--rescue] [--ramdisk]'
+usage='usage: image/init-boot OUTPUT [--dev-access] [--rescue] [--ramdisk] | --check'
 out=${1:?$usage}
 shift
+check=
+[ "$out" = --check ] && { check=1; [ $# = 0 ] || { echo "$usage" >&2; exit 2; }; }
 dev_access= rescue= ramdisk=
 for arg; do
   case $arg in
@@ -43,7 +51,32 @@ for arg; do
 done
 vault=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}
 font=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}/lib/fonts/font_ter16x32.c
+sysroot=${PHONEWAVE_SYSROOT:-/mnt/development/denial-os/cross/alarm-sysroot}
 partition_size=$((8 << 20))
+
+# Everything the build reads, checked before it starts.
+[ -r "$font" ] ||
+  { echo "no $font: set PHONEWAVE_KERNEL to a linux-perpetua checkout" >&2; exit 1; }
+for bin in busybox dropbearmulti; do
+  [ -r "$vault/image/initramfs-bin/$bin" ] ||
+    { echo "no $vault/image/initramfs-bin/$bin: set PHONEWAVE_VAULT" >&2; exit 1; }
+done
+for tool in aarch64-linux-gnu-gcc cpio lz4 ${ramdisk:-mkbootimg avbtool unpack_bootimg}; do
+  command -v $tool > /dev/null || { echo "$tool is missing" >&2; exit 1; }
+done
+# The cross compiler links static programs itself, or against the sysroot as
+# cross.sh does (-B puts the sysroot's libraries before gcc's own).
+ccflags=()
+probe=$(mktemp -d)
+if ! printf '#include <dirent.h>\nint main(void){return 0;}\n' |
+    aarch64-linux-gnu-gcc -static -pthread -x c - -o "$probe/a" 2> /dev/null; then
+  ccflags=(--sysroot="$sysroot" -B"$sysroot/usr/lib")
+  printf '#include <dirent.h>\nint main(void){return 0;}\n' |
+    aarch64-linux-gnu-gcc "${ccflags[@]}" -static -pthread -x c - -o "$probe/a" 2> /dev/null ||
+    { rm -rf "$probe"; echo "aarch64-linux-gnu-gcc links no static program, alone or with $sysroot (PHONEWAVE_SYSROOT)" >&2; exit 1; }
+fi
+rm -rf "$probe"
+[ -z "$check" ] || exit 0
 
 umask 022
 work=$(mktemp -d)
@@ -62,9 +95,9 @@ if [ -n "$dev_access" ]; then
 fi
 sed -n '/fontdata_ter16x32 = {/,/^} };/p' "$font" | grep -o '0x[0-9a-f]\{2\}' | paste -sd , > "$work/font.inc"
 [ "$(tr , '\n' < "$work/font.inc" | wc -l)" = 16384 ] || { echo "$font is not 256 glyphs of 16x32" >&2; exit 1; }
-aarch64-linux-gnu-gcc -static -O2 -pthread -Wall -Wextra -Werror -I"$work" \
+aarch64-linux-gnu-gcc "${ccflags[@]}" -static -O2 -pthread -Wall -Wextra -Werror -I"$work" \
   -o "$root/bin/fastboot" "$here/fastboot/fastboot.c"
-aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
+aarch64-linux-gnu-gcc "${ccflags[@]}" -static -O2 -Wall -Wextra -Werror \
   -o "$root/bin/key-held" "$here/fastboot/key-held.c"
 (cd "$root" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --reproducible --quiet) > "$work/ramdisk.cpio"
 lz4 -q -l -12 --favor-decSpeed "$work/ramdisk.cpio" "$work/ramdisk.cpio.lz4"

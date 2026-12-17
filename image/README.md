@@ -441,9 +441,17 @@ the initramfs rescue, and keeps the phone's SSH host keys.
 - Output and caches live in `/mnt/development/phonewave-cache`
   (`PHONEWAVE_CACHE`), never in home; the image in `image/out/`.
 - No root needed: the build runs in a user namespace, with the workstation's
-  `/dev` and `/sys` out of reach of the install scripts. QEMU comes from
-  Arch's `qemu-user-static`, checked against Arch's keyring; Arch Linux ARM's
-  keyring is trusted only through its pinned build key.
+  `/dev` and `/sys` out of reach of the install scripts. QEMU is
+  `PHONEWAVE_QEMU`, else the workstation's `qemu-aarch64-static` (a static
+  build, such as Fedora's `qemu-user-static-aarch64`), else Arch's
+  `qemu-user-static`, downloaded and checked against Arch's keyring; Arch
+  Linux ARM's keyring is trusted only through its pinned build key.
+- The init_boot comes last, so `image/init-boot --check` runs first: the
+  font in `PHONEWAVE_KERNEL`'s `lib/fonts`, the vault's
+  `image/initramfs-bin/`, and a cross compiler that links static programs.
+  A compiler with no C library of its own (Fedora's
+  `aarch64-linux-gnu-gcc`) links against the `PHONEWAVE_SYSROOT` Arch Linux
+  ARM root, as the recipes do.
 - About two minutes once packages are cached. `--dev-access` puts in root's
   SSH keys from every phone's vault, the vault's `image/private-rootfs/`
   (the Wi-Fi network), the owner's wallpaper (`image/wallpaper/`) and the
