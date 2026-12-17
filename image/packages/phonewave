@@ -31,6 +31,9 @@ phonewave-pushd
 denial-app-calls
 denial-app-camera
 denial-app-messages
+# Denial's store; the AppStream catalog gives its apps names and icons.
+denial-app-packages
+archlinux-appstream-data
 denial-app-sensors
 slot-success
 ufs-boot-lpm

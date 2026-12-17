@@ -2,7 +2,7 @@
 # among them: Denial builds it into its own package.
 # Build: image/pack denial-apps
 pkgbase=denial-apps
-_apps=(calls camera messages sensors)
+_apps=(calls camera messages packages sensors)
 pkgname=("${_apps[@]/#/denial-app-}")
 license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
 _src=$startdir/../../../../denial-apps
@@ -15,7 +15,12 @@ depends=(glibc gcc-libs libxkbcommon wayland vulkan-icd-loader fontconfig)
 
 build() {
   cd "$_src"
-  cargo build --release --locked --target $TARGET -p calls -p camera -p messages -p sensors
+  # alpm also builds alpm-sys for this computer, for its build script: that
+  # pkg-config lookup takes this computer's libalpm, not the phone's.
+  export HOST_PKG_CONFIG_SYSROOT_DIR=/
+  export HOST_PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/share/pkgconfig
+  cargo build --release --locked --target $TARGET -p calls -p camera -p messages -p packages \
+    -p packages-service -p sensors
 }
 
 _package_app() {  # APP DESKTOP-NAME
@@ -53,6 +58,22 @@ package_denial-app-messages() {
   sed -i 's|^ExecStart=.*|ExecStart=/usr/lib/denial-apps/messages-notifier|' "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
   install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
   ln -s ../messages-notifier.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/messages-notifier.service"
+}
+
+package_denial-app-packages() {
+  pkgdesc="Packages, Denial's store, and its pacman service"
+  depends=("${depends[@]}" pacman dbus polkit)
+  optdepends=('archlinux-appstream-data: app names, summaries and icons')
+  _package_app packages Packages
+  local bin=$_src/target/$TARGET/release svc=$_src/apps/packages-service/packaging
+  install -Dm755 "$bin/denial-packages" "$pkgdir/usr/lib/denial-apps/denial-packages"
+  install -Dm644 "$svc/denial-packages.service" "$pkgdir/usr/lib/systemd/system/denial-packages.service"
+  install -Dm644 "$svc/org.denialwm.Packages1.service" "$pkgdir/usr/share/dbus-1/system-services/org.denialwm.Packages1.service"
+  install -Dm644 "$svc/org.denialwm.Packages1.conf" "$pkgdir/usr/share/dbus-1/system.d/org.denialwm.Packages1.conf"
+  install -Dm644 "$svc/org.denialwm.packages.policy" "$pkgdir/usr/share/polkit-1/actions/org.denialwm.packages.policy"
+  install -Dm644 "$svc/denial-packages-notifier.service" "$pkgdir/usr/lib/systemd/user/denial-packages-notifier.service"
+  install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
+  ln -s ../denial-packages-notifier.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/denial-packages-notifier.service"
 }
 
 package_denial-app-sensors() {
