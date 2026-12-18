@@ -22,3 +22,11 @@ cheetah_dvt.reg and append/motion_state.reg under sensors. Supply the
 firmware/SHA256SUMS and sensors.SHA256SUMS manifests for those trees.
 Keep proprietary files private. The tested installation needs a Mesa
 build with the G710 GPU ID enabled. Stock Mesa alone failed GBM init.
+
+## Video
+
+The GS201 MFC uses the stock non-secure codec firmware. Place it in the
+vault as `firmware/tail/s5p-mfc-v15.fw` and include its digest in the
+firmware manifest. The V4L2 decoder processed a 48-frame H.264 test
+stream via FFmpeg's `h264_v4l2m2m`. This checks the hardware decoder
+independently of any application's playback backend.
