@@ -4,9 +4,10 @@
 # firmware the image does not carry and tail/. The boot userspace is
 # the legacy-lz4 ramdisk image/init-boot writes for a phone that keeps it in
 # boot; no device access.
-# Usage: build-boot.sh N [--name NAME] [BUILD-OPTIONS...]
+# Usage: build-boot.sh N [--name NAME] [--dev-access] [--rescue] [BUILD-OPTIONS...]
 #   (release <version>-devicesN-barbet, built unless it exists; writes the
-#   vault's boot/boot-NAME.img, NAME defaulting to N)
+#   vault's boot/boot-NAME.img, NAME defaulting to N). --dev-access and
+#   --rescue go to image/init-boot, the rest to devices-build.
 set -eu
 N=${1:?number}
 shift
@@ -15,6 +16,15 @@ if [ "${1:-}" = --name ]; then
 	NAME=${2:?name}
 	shift 2
 fi
+# init-boot's own options, wherever they stand; the rest stay in "$@".
+INIT_BOOT=
+for arg; do
+	shift
+	case $arg in
+	--dev-access | --rescue) INIT_BOOT="$INIT_BOOT $arg" ;;
+	*) set -- "$@" "$arg" ;;
+	esac
+done
 P=${PERPETUA_BUILD:-/mnt/development/denial-os/linux-perpetua-build}
 V=${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/barbet
 K=${PHONEWAVE_KERNEL:-/mnt/development/denial-os/linux-perpetua}
@@ -98,7 +108,8 @@ install -m644 "$VENDOR_FW/bdwlan-barbet.bin" "$ATH/barbet/board.bin"
 "$HERE/../../../image/boot-tail" "$OUT" "$T/device" "$T/tail.erofs"
 # The phone keeps its ramdisk in boot, so the shared early userspace is
 # written as the legacy-lz4 ramdisk image/boot-tail does not carry.
-"$HERE/../../../image/init-boot" "$T/ramdisk.lz4" --ramdisk
+# shellcheck disable=SC2086 # init-boot's options, split on purpose
+"$HERE/../../../image/init-boot" "$T/ramdisk.lz4" --ramdisk $INIT_BOOT
 
 mkdir -p "$V/boot"
 cd "$V/boot"
