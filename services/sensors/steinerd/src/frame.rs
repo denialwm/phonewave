@@ -5,6 +5,11 @@
 //! vendor's choice; where its y is not the screen's top edge, the boot
 //! image's tail says which of its axes is, in `steinerd/top`: `+y` (the
 //! default), `+x`, `-y` or `-x`. Both frames share z.
+//!
+//! Where the core hands on a magnetometer's axes in another frame than the
+//! accelerometer's, `steinerd/mag-top` names the magnetometer's axis that
+//! points to the top edge, the same way; without it the magnetometer is
+//! taken to share the accelerometer's frame.
 
 use std::fs;
 use std::path::Path;
@@ -12,6 +17,9 @@ use std::path::Path;
 /// The file a boot image carries in its tail, which the phone mounts as its
 /// modules folder.
 const TAIL_FILE: &str = "steinerd/top";
+
+/// The tail's file for the magnetometer's axes.
+const MAG_TAIL_FILE: &str = "steinerd/mag-top";
 
 /// The sensor core's axis that points to the screen's top edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,26 +35,31 @@ impl Frame {
     /// The frame the booted kernel's tail names; the screen's own without
     /// one.
     pub fn load() -> Self {
-        let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease") else {
-            return Self::default();
-        };
+        Self::read(TAIL_FILE).unwrap_or_default()
+    }
+
+    /// The magnetometer's frame the booted kernel's tail names; `core`, the
+    /// accelerometer's, without one.
+    pub fn load_mag(core: Self) -> Self {
+        Self::read(MAG_TAIL_FILE).unwrap_or(core)
+    }
+
+    /// The frame in the tail's `file`, if it has one that reads.
+    fn read(file: &str) -> Option<Self> {
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
         let path = Path::new("/usr/lib/modules")
             .join(release.trim())
-            .join(TAIL_FILE);
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        match Self::parse(text.trim()) {
-            Some(frame) => frame,
-            None => {
-                eprintln!(
-                    "steinerd: {}: {:?} is not +y, +x, -y or -x",
-                    path.display(),
-                    text.trim()
-                );
-                Self::default()
-            }
+            .join(file);
+        let text = fs::read_to_string(&path).ok()?;
+        let frame = Self::parse(text.trim());
+        if frame.is_none() {
+            eprintln!(
+                "steinerd: {}: {:?} is not +y, +x, -y or -x",
+                path.display(),
+                text.trim()
+            );
         }
+        frame
     }
 
     fn parse(axis: &str) -> Option<Self> {

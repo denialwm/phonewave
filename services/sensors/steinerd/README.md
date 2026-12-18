@@ -30,6 +30,12 @@ sensor hub and nothing more.
   orientation and heading into the screen's frame with it; `steinerctl raw`
   shows the core's own. To find it, stand the phone upright and read
   `steinerctl raw accel 25`: the axis near +9.8 is the one.
+- Where the core passes the magnetometer on in other axes than the
+  accelerometer's, `steinerd/mag-top` names the magnetometer's top axis the
+  same way (`top`'s without the file). To find it, lay the phone flat with
+  its top edge to magnetic north: in `steinerctl raw mag 25`, less the bias
+  steinerd logs, whichever of x and y reads the larger size is the axis,
+  with the sign it reads (x at -40 µT is `-x`).
 
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
