@@ -695,7 +695,7 @@ last.
 | Speakers | works | 2026-12-06, 7.3.7+, user | AW88261, through the Moto G42 UCM profile, S16LE |
 | Microphones | works | 2026-12-05, 7.3.7+, probe | Bottom and top microphones (loopback tone test) |
 | Headphone jack | partial | 2026-12-06, 7.3.7+, user | Playback and plug detection, switching both ways; the headset microphone records only noise |
-| Mobile data | not started |  | dmail does not drive this modem yet (IPA v4.2, without QMAP v5) |
+| Mobile data | works | 2026-12-18, 7.3.7+, probe | dmail with `qmap = "v4"` (IPA v4.2): Movistar 4G, DNS through the carrier, 5 MB down at 1.2 MB/s, 1 MB up at 72 kB/s |
 | SMS | not started |  | dmail. Received on postmarketOS with ModemManager |
 | Calls | works | 2026-12-18, 7.3.7+, user | dmail, started at boot from the tail's `dmail/device.toml`: the SIM unlocks, the phone registers, and outgoing and incoming calls connect, with sound both ways (5 minute call on 3G) |
 | Call audio | works | 2026-12-18, 7.3.7+, user | callaudio switches to the VoiceCall profile and holds its `CallPCM` (VoiceMMode1, `hw:0,3`), which starts the kernel's q6voice path. Earpiece with the bottom microphone, loudspeaker with the top one; needs the kernel's aw88261 start at unmute and the mono-only TX channel info, and callaudio skipping unavailable profiles. Mute (`VoiceMMode1 Capture Switch`) and volume not confirmed yet |
