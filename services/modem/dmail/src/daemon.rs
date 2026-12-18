@@ -18,7 +18,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
-use crate::config::{self, Device, Settings};
+use crate::config::{self, Device, Qmap, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::qmi::{self, Client, Message, service};
@@ -389,6 +389,7 @@ impl Daemon<'_> {
             m,
             netlink: Netlink::new().map_err(|e| format!("rtnetlink: {e}"))?,
             endpoint: self.device.endpoint()?,
+            qmap: self.device.data.qmap().ok_or("qmap is \"v4\" or \"v5\"")?,
             sim: Sim::Missing,
             attached: false,
             port_ready: false,
@@ -956,6 +957,8 @@ struct Life {
     m: Modem,
     netlink: Netlink,
     endpoint: data::Endpoint,
+    /// The data port's framing, from the device file.
+    qmap: Qmap,
     sim: Sim,
     /// Registered with packet service attached.
     attached: bool,
@@ -1321,7 +1324,7 @@ impl Life {
         let report = move |r| {
             let _ = tx.try_send(Event::Ims(r));
         };
-        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, report)))
+        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, self.qmap, report)))
     }
 
     async fn on_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps, r: Registration) {
@@ -1454,7 +1457,12 @@ impl Life {
         // The link is dmail's alone: whatever is left of it is stale.
         self.drop_link();
         self.netlink
-            .add_rmnet(&cfg.ipa_netdev, LINK, MUX_ID.into(), netlink::RMNET_FLAGS)
+            .add_rmnet(
+                &cfg.ipa_netdev,
+                LINK,
+                MUX_ID.into(),
+                netlink::rmnet_flags(self.qmap),
+            )
             .map_err(net)?;
 
         data::bind_mux(&self.m.wds, self.endpoint, MUX_ID)
@@ -1506,6 +1514,7 @@ impl Life {
         data::set_format(
             &self.m.wda,
             self.endpoint,
+            self.qmap,
             cfg.dl_datagrams,
             cfg.dl_datagram_size,
         )

@@ -67,6 +67,24 @@ pub struct DataConfig {
     pub mtu_max: u32,
 }
 
+/// The data port's framing: QMAPv5 on IPA v4.5 and later, QMAPv4 (QMAP
+/// with the MAPv4 checksum header and trailer) before that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qmap {
+    V4,
+    V5,
+}
+
+impl DataConfig {
+    pub fn qmap(&self) -> Option<Qmap> {
+        match self.qmap.as_str() {
+            "v4" => Some(Qmap::V4),
+            "v5" => Some(Qmap::V5),
+            _ => None,
+        }
+    }
+}
+
 /// A SIT modem: its port and what the CP needs before it registers. See
 /// DESIGN.md, SIT.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -212,11 +230,8 @@ impl Device {
             return Ok(device);
         }
         device.endpoint()?;
-        if device.data.qmap != "v5" {
-            return Err(format!(
-                "{}: only qmap = \"v5\" is supported",
-                path.display()
-            ));
+        if device.data.qmap().is_none() {
+            return Err(format!("{}: qmap is \"v4\" or \"v5\"", path.display()));
         }
         Ok(device)
     }
@@ -318,6 +333,23 @@ mtu_max = 1492
         let device: Device = toml::from_str(text).unwrap();
         assert_eq!(device.data.dpm.tx, 24);
         assert_eq!(device.endpoint().unwrap().kind, ENDPOINT_EMBEDDED);
+    }
+
+    #[test]
+    fn qmap_versions() {
+        let data = |qmap: &str| DataConfig {
+            qmap: qmap.into(),
+            ..DataConfig::default()
+        };
+        assert_eq!(data("v4").qmap(), Some(Qmap::V4));
+        assert_eq!(data("v5").qmap(), Some(Qmap::V5));
+        assert_eq!(data("v3").qmap(), None);
+        assert_eq!(data("").qmap(), None);
+        // Each version its own checksum offload, both with deaggregation.
+        let v4 = crate::netlink::rmnet_flags(Qmap::V4);
+        let v5 = crate::netlink::rmnet_flags(Qmap::V5);
+        assert_eq!(v4, 0b0000_1101);
+        assert_eq!(v5, 0b0011_0001);
     }
 
     #[test]
