@@ -174,6 +174,6 @@ its own (it read 1971 in December 2026), and the device tree grants no
 - The kernel suspends (s2idle) and wakes on the RTC. Nothing suspends the
   phone on its own yet; the idle policy belongs to Denial.
 - Microphone capture is mono, 32 kHz. The DC offset of the bring-up went with
-  the PRI TDM data delay (linux-perpetua, `qcom,tdm-data-delay = <2>`); what
-  remains is level: at the UCM's 0 dB the noise floor is -88 dBFS
-  (phonewave#73 raises ADC1 to +24 dB).
+  the PRI TDM data delay (linux-perpetua, `qcom,tdm-data-delay = <2>`). At
+  0 dB the mics were quiet (noise floor -88 dBFS), so the UCM sets ADC1 to
+  +24 dB (phonewave#73).
