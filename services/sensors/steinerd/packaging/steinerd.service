@@ -28,6 +28,9 @@ RestrictAddressFamilies=AF_UNIX AF_QIPCRTR
 RestrictSUIDSGID=yes
 LockPersonality=yes
 UMask=0077
+# The magnetometer bias steinerd fits itself, where the core does not
+# (src/magcal.rs).
+StateDirectory=steinerd
 
 [Install]
 WantedBy=multi-user.target

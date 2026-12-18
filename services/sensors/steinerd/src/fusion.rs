@@ -2,8 +2,8 @@
 //! on the DSP publish `rotv`; the Pixel 5a's does not, and stock Android
 //! fused the rotation vector in its own sensor HAL instead. This is that
 //! fusion: a Mahony filter over the accelerometer, the gyroscope and the
-//! magnetometer, whose hard- and soft-iron correction the core still does
-//! (`mag_cal`).
+//! magnetometer, whose hard-iron bias the core's `mag_cal` gives, or,
+//! where that never learns it, steinerd's own fit (`magcal`).
 
 /// The proportional gain, 1/s². Higher tracks turns faster and shakes more.
 const KP: f32 = 1.0;

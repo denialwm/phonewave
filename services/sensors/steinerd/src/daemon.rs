@@ -15,6 +15,7 @@ use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
 use crate::frame::Frame;
 use crate::fusion::{Fusion, heading};
 use crate::iio;
+use crate::magcal::{self, HardIron};
 use crate::orientation::Classifier;
 use crate::pb::{self, Value};
 use crate::qmi;
@@ -292,6 +293,12 @@ struct State {
     /// how well the core knows it (0-3): the heading's accuracy.
     mag_bias: [f32; 3],
     mag_accuracy: u8,
+    /// How well the core's own `mag_cal` knows the bias; while it does
+    /// not (0), steinerd fits the bias itself.
+    core_mag_accuracy: u8,
+    hard_iron: HardIron,
+    /// Why the last fit missed, said once.
+    mag_miss: Option<magcal::Miss>,
     /// The local rotation vector, while the compass runs where the hub has
     /// no `rotv`. It holds the filter; the last reading of each sensor it
     /// fuses follows.
@@ -847,7 +854,16 @@ impl State {
                 && self.lacks_rotation_vector(),
             self.fusion.as_mut(),
         ) {
-            (true, None) => self.fusion = Some(Fusion::new()),
+            (true, None) => {
+                self.fusion = Some(Fusion::new());
+                // The bias a past run fitted, until this one fits again.
+                if self.mag_accuracy == 0
+                    && let Some(b) = magcal::load()
+                {
+                    self.mag_bias = b;
+                    self.mag_accuracy = 1;
+                }
+            }
             (false, Some(_)) => {
                 self.fusion = None;
                 self.fusion_at = None;
@@ -1109,6 +1125,33 @@ impl State {
         }
     }
 
+    /// Takes steinerd's own fit of the magnetometer's bias.
+    fn calibrated(&mut self, fit: Result<magcal::Bias, magcal::Miss>) {
+        match fit {
+            Ok(b) => {
+                if b.accuracy != self.mag_accuracy || self.mag_miss.is_some() {
+                    eprintln!(
+                        "steinerd: magnetometer bias {:.1?} µT, field {:.1} µT, accuracy {}",
+                        b.centre, b.radius, b.accuracy
+                    );
+                }
+                self.mag_miss = None;
+                if b.accuracy >= 2 {
+                    magcal::save(b.centre);
+                }
+                self.mag_bias = b.centre;
+                self.mag_accuracy = b.accuracy;
+            }
+            // Said once each time the reason changes, and only while
+            // nothing better is known.
+            Err(miss) if self.mag_accuracy <= 1 && self.mag_miss != Some(miss) => {
+                eprintln!("steinerd: magnetometer not calibrated yet: {miss:?}");
+                self.mag_miss = Some(miss);
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Turns one reading, taken at `ns`, into the properties.
     fn reading(&mut self, reading: Reading, ns: u64) {
         match reading {
@@ -1140,6 +1183,12 @@ impl State {
             }
             Reading::GyroBias(bias) => self.gyro_bias = bias,
             Reading::Mag([x, y, z]) => {
+                if self.core_mag_accuracy == 0
+                    && self.fusion.is_some()
+                    && let Some(fit) = self.hard_iron.feed([x, y, z])
+                {
+                    self.calibrated(fit);
+                }
                 let [bx, by, bz] = self.mag_bias;
                 let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
                 if self.fusion.is_some() {
@@ -1147,8 +1196,12 @@ impl State {
                 }
             }
             Reading::MagBias(bias, accuracy) => {
-                self.mag_bias = bias;
-                self.mag_accuracy = accuracy;
+                self.core_mag_accuracy = accuracy;
+                // An empty mag_cal leaves steinerd's own fit in place.
+                if accuracy > 0 {
+                    self.mag_bias = bias;
+                    self.mag_accuracy = accuracy;
+                }
             }
             Reading::Rotation([x, y, z, w], accuracy) => {
                 let changed = accuracy != self.props.heading_accuracy;
