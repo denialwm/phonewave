@@ -1,0 +1,23 @@
+#!/bin/bash
+# A group-writable source checkout must not invalidate the signed G7 app.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+umask 002
+mkdir -p release/{artifacts,modules-root/lib/modules/test} device/{denial,fingerprint,firmware/trusty}
+echo '{"release":"test"}' >release/manifest.json
+touch release/artifacts/{kernel.config,System.map}
+echo Presentation=goodix-g7 >device/fingerprint/sensor.conf
+echo '{}' >device/denial/fingerprint.json
+echo fixture >device/firmware/trusty/g7.app
+"$here/../boot-tail" release device tail.erofs
+for path in /test{,/denial,/denial/fingerprint.json,/fingerprint,/fingerprint/sensor.conf,/firmware,/firmware/trusty,/firmware/trusty/g7.app}; do
+  dump.erofs --path="$path" tail.erofs | grep -Eq 'Uid: 0 +Gid: 0 +Access: 0(644|755)/'
+done
+# Do not chmod through a firmware link into the host.
+mv device/firmware/trusty/g7.app outside
+ln -s "$work/outside" device/firmware/trusty/g7.app
+"$here/../boot-tail" release device linked.erofs
+test "$(stat -c %a outside)" = 664

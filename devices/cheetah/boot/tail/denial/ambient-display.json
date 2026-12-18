@@ -1,0 +1,5 @@
+{
+  "output": "DSI-1",
+  "switch": "/sys/module/panel_samsung_s6e3hc4/parameters/ambient",
+  "brightness": 150
+}
