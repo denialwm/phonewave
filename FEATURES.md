@@ -381,38 +381,39 @@ last.
 | --- | --- | --- | --- |
 | Boot | works | 2026-11-21, perpetua 328f3b32e09b, probe | `boot_b`; UFS root, systemd running with no failed units |
 | Display | works | 2026-11-21, perpetua 328f3b32e09b, user | Samsung SOFEF01, 1080x2400 at 60 Hz; the panel lights on a power-button wake and Denial appears |
-| Brightness | ? | | |
+| Brightness | works | 2026-12-03, 7.3.0+, user / 2026-12-18, 7.3.7-devices50, probe | The DSI backlight (0-1023); automatic brightness follows the light sensor |
 | Wake from screen off | works | 2026-11-17, 7.3.0+ #10, user | Power key; the panel blanks after the 30 s DPMS timeout |
 | GPU | works | 2026-11-21, perpetua 328f3b32e09b, probe | Adreno 620; the GMU firmware loads |
 | Touch | works | 2026-11-21, perpetua 328f3b32e09b, user | ST FTS over SPI |
 | Keys | works | 2026-11-17, 7.3.0+ #10, probe | Power and volume |
-| Haptics | untested | | TI DRV2624 |
+| Haptics | partial | 2026-12-18, 7.3.7-devices50, probe | TI DRV2624: `drv2624:haptics` registers force feedback and hapticd runs on it; a felt vibration not yet confirmed |
 | Storage | works | 2026-11-21, perpetua 328f3b32e09b, probe | UFS |
 | USB device | works | 2026-11-21, perpetua 328f3b32e09b, probe | USB NCM networking, high speed |
 | USB host | ? | | |
-| Video out (USB-C) | ? | | |
+| Video out (USB-C) | none | | The Pixel 5a has no DisplayPort alternate mode |
 | Charging | works | 2026-11-21, perpetua 328f3b32e09b, probe | USB powered; the battery reported full at 100 % |
 | Battery | partial | 2026-11-17, 7.3.0+ #10, probe | Voltage-derived estimate, 4.43 V; no coulomb counter |
 | Wi-Fi | works | 2026-11-21, perpetua 328f3b32e09b, probe | WCN3990 behind the modem; `wlan0` DHCP and SSH |
-| Bluetooth | not started | | The WCN3990 patch and NVM are in the tail; the controller answers only after the WLAN has powered the combo chip (issue #10) |
-| Speakers | partial | 2026-11-27, perpetua d677c5774d62, probe | The TAS2562 route is in the UCM profile; with the ADSP up (started by hand) a 1 kHz tone plays on `hw:0,1`. The image still needs the ADSP start (issue #10) |
-| Microphones | partial | 2026-11-27, perpetua d677c5774d62, probe | The RT5514P route is in the UCM profile; with the ADSP up (started by hand) 32 kHz mono capture on `hw:0,0` is real audio. The image still needs the ADSP start (issue #10); the DC offset remains |
-| Headphone jack | ? | | |
-| Mobile data | not started | | Modem data not brought up |
+| Bluetooth | works | 2026-12-18, 7.3.7-devices50, probe | WCN3990 on hci_qca; the device tree sets `qcom,no-deep-sleep` (linux-perpetua#110), without which the controller stops answering after two idle seconds. The adapter powers on; BR/EDR inquiry untested |
+| Speakers | works | 2026-12-18, 7.3.7-devices50, probe | TAS2562 on QUIN TDM, `hw:0,1`, through PipeWire; the boot starts the ADSP. A 1 kHz tone plays and the microphone hears it |
+| Microphones | partial | 2026-12-18, 7.3.7-devices50, probe | RT5514P on PRI TDM, 32 kHz mono `hw:0,0`, real audio through PipeWire. The UCM sets ADC1 at 0 dB, which is quiet (noise floor -88 dBFS); +24 dB is phonewave#73 |
+| Headphone jack | not started | | The phone has a 3.5 mm jack; no kernel route for it yet |
+| Mobile data | not started | | dmail runs and the modem registers its SIM; no data session has been shown to pass traffic. The DPM endpoints are corrected in phonewave#76 |
 | SMS | not started | | |
 | Calls | not started | | |
 | Call audio | not started | | |
 | VoLTE | not started | | |
 | GNSS | works | 2026-12-09, dmail barbet/gnss, probe | The modem's engine through dmail `Location1`. The SM7250 turns the privileged client type (3) down and takes the framework one (1), which dmail now retries as; it also reports its engine lock as a bitmask in TLV 0x12. Indoors, cold start: first fix after 243 s, then ±12 m on 6 satellites used of 12 tracked. GeoClue and Droidloom's GNSS HAL untried |
 | NFC | not started | | |
-| Camera | not started | | |
+| Camera | partial | 2026-12-14, linux-perpetua#74, probe / 2026-12-18, 7.3.7-devices50, probe | IMX363 main camera previews and shoots 4032x3024 through braun; the IMX481 ultrawide streams but no frame reaches the VFE on this kernel; IMX355 front camera fails on I2C (believed faulty hardware). Gain profiles in phonewave#77 |
+| Flashlight | works | 2026-11-17, 7.3.0+, probe / 2026-12-18, 7.3.7-devices50, probe | The PM8150L flash LED, `white:flash`, which the phone session's udev rule hands to the user |
 | Video decode | ? | | |
 | Rotation | works | 2026-11-30, 7.3.0+, user | steinerd through the ADSP; portrait, both landscape directions and back, with the tail's `steinerd/top` `-x` |
 | Light and proximity | works | 2026-12-03, 7.3.0+, user, probe | TCS3701 through the shared `hexagonrpcd`; automatic brightness follows the light (user), proximity answers (probe) |
-| Compass and gyroscope | works | 2026-12-03, 7.3.0+, probe / 2026-12-09, steinerd barbet/compass, probe | MMC56X3X magnetometer, LSM6DSR gyroscope and ICP101XX pressure through the shared `hexagonrpcd`. The sensor core has no rotation vector (this firmware never fused; stock Android fused in its own HAL), so steinerd fuses the heading itself from the magnetometer that the core's `mag_cal` corrects |
-| Fingerprint | not started | | |
+| Compass and gyroscope | partial | 2026-12-03, 7.3.0+, probe / 2026-12-09, steinerd barbet/compass, probe | MMC56X3X magnetometer, LSM6DSR gyroscope and ICP101XX pressure through the shared `hexagonrpcd`. The sensor core has no rotation vector (this firmware never fused; stock Android fused in its own HAL), so steinerd fuses the heading itself. The core's `mag_cal` never learns the magnetometer's bias, so the heading runs on the gyroscope alone until steinerd fits it (phonewave#74) |
+| Fingerprint | partial | 2026-12-18, linux-perpetua#87 and phonewave#44, user | FPC1020 through its trusted application over QSEECOM: enroll, reboot and unlock work with the two open PRs |
 | Suspend | works | 2026-11-21, perpetua 328f3b32e09b, probe | s2idle, one RTC-wake cycle; power savings unmeasured. Userspace has no idle policy yet |
-| Cooling | ? | | |
+| Cooling | partial | 2026-12-18, 7.3.7-devices50, probe | The thermal zones read (SoC, skin, charger, modem, Wi-Fi); throttling under load untested |
 | Denial | works | 2026-11-17, 7.3.0+ #10, user | |
 | Native apps | ? | | |
 | Android apps | ? | | |

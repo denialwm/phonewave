@@ -173,5 +173,7 @@ its own (it read 1971 in December 2026), and the device tree grants no
   coulomb count.
 - The kernel suspends (s2idle) and wakes on the RTC. Nothing suspends the
   phone on its own yet; the idle policy belongs to Denial.
-- Microphone capture is mono and still partial: the RT5514P DSP loads and
-  streams, but the samples carry a DC offset.
+- Microphone capture is mono, 32 kHz. The DC offset of the bring-up went with
+  the PRI TDM data delay (linux-perpetua, `qcom,tdm-data-delay = <2>`); what
+  remains is level: at the UCM's 0 dB the noise floor is -88 dBFS
+  (phonewave#73 raises ADC1 to +24 dB).
