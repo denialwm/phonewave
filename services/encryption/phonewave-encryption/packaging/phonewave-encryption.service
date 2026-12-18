@@ -1,0 +1,35 @@
+# Starts before the person's session so the locked marker is right when
+# Denial and the user's services look for it.
+[Unit]
+Description=The key of the phone's encrypted folders
+Requires=phonewave-encryption.socket
+After=phonewave-encryption.socket local-fs.target
+Before=systemd-user-sessions.service denial.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/phonewave-encryption serve
+StandardOutput=journal
+StandardError=journal
+StateDirectory=phonewave-encryption
+StateDirectoryMode=0700
+ReadWritePaths=/run/phonewave-encryption
+# PAM counts wrong account passwords there.
+ReadWritePaths=-/run/faillock
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

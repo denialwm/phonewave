@@ -1,0 +1,15 @@
+# Unlock requests for the phone's encrypted folders: Denial's lock screen
+# and Settings reach the service through the gatekeeper group.
+[Unit]
+Description=Unlock requests for the phone's encrypted folders
+
+[Socket]
+ListenStream=/run/phonewave-encryption/unlock.sock
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=gatekeeper
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

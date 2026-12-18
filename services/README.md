@@ -12,6 +12,7 @@ tests, packaging and README.
 | [`clock/rtc-offset`](clock/rtc-offset) | Keeps the system clock across reboots when the RTC cannot be set | any |
 | [`memory/zram-swap`](memory/zram-swap) | Compressed swap in RAM, sized from the installed memory | any |
 | [`pin/phonewave-gatekeeper`](pin/phonewave-gatekeeper) | Keeps the lock PIN behind root where the hardware has no PIN provider | any |
+| [`encryption/phonewave-encryption`](encryption/phonewave-encryption) | Keeps the key of the person's encrypted folders sealed with the lock PIN, and moves plain folders under it | any with ext4 `encrypt` |
 | [`boot/slot-success`](boot/slot-success) | Marks the Linux slot booted successfully once the boot has proved itself, so the bootloader keeps booting it | any A/B Qualcomm |
 | [`boot/ufs-boot-lpm`](boot/ufs-boot-lpm) | Keeps the UFS host out of its low-power states while booting, as stock Android init does, and restores them once booted | any UFS phone |
 | [`trusty/trusty-storage`](trusty/trusty-storage) | Trusty's secure storage and trusted-app loading: its files, the UFS RPMB | any with Trusty (`oriole`) |

@@ -1,0 +1,16 @@
+# Phonewave's encrypted folders (services/encryption/phonewave-encryption).
+# Build: image/pack phonewave-encryption
+pkgname=phonewave-encryption
+pkgdesc="The key of the phone's encrypted folders, released by the lock PIN"
+license=(MIT)
+_src=$startdir/../../../services/encryption/phonewave-encryption
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs coreutils util-linux)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}

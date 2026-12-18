@@ -38,6 +38,8 @@ denial-app-sensors
 slot-success
 ufs-boot-lpm
 phonewave-gatekeeper
+# The key of the person's encrypted folders; idle until set up.
+phonewave-encryption
 # NFC; its udev rule starts it on a phone with an NFC controller.
 neard
 # fprintd's library with the uff driver, in place of Arch's, and the phone

@@ -1,0 +1,79 @@
+# phonewave-encryption
+
+The key of the phone's encrypted folders, released by the lock PIN.
+
+The person's folders, such as their home and Droidloom's Android data, are
+encrypted with fscrypt: one v2 key, AES-256-XTS for contents and
+AES-256-CTS for names, with the inode and block numbers as the IV so the UFS
+inline crypto engine does the work where the root filesystem is mounted
+`inlinecrypt`. The rest of the system stays plain, so the phone boots, rings
+and shows its lock screen before anyone types the PIN.
+
+## How it works
+
+`phonewave-encryption.service` runs as root from before the person's
+session to shutdown. The key lives only sealed, in
+`/var/lib/phonewave-encryption`: AES-256-GCM under an Argon2id hash of the
+lock PIN (128 MiB, four passes). At boot the folders stay encrypted and
+`/run/phonewave-encryption/locked` says so; Denial and the session's
+services read it before they touch the home. The PIN releases the key to
+the filesystem, the marker goes, and the service keeps the key until
+shutdown, so a PIN set again with the account password seals it anew. With
+the PIN off the key is sealed with the empty secret and unlocks at boot by
+itself.
+
+Wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
+every fifth up to ten, after each one up to thirty, then doubling every ten,
+up to a day. The count is kept on disk.
+
+## The unlock socket
+
+`/run/phonewave-encryption/unlock.sock`, for the `gatekeeper` group. One
+request per connection: a 24-byte header, `PWEN1\0\0\0`, the op, the two
+secrets' lengths and a zero, all `u32` little endian, then the secrets. The
+reply is 24 bytes: `PWER1\0\0\0`, the status (0 or a negative errno), the
+wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held) and a
+zero.
+
+| Op | Secrets | Does |
+|---|---|---|
+| 1, status | none | the flags |
+| 2, unlock | the PIN | releases the key |
+| 3, change | the current PIN, the new one | seals the key with the new PIN; an empty PIN is the PIN off |
+| 4, reset | the caller's account password, the new PIN | seals the key with the new PIN, while the key is held; PAM's `login` stack checks the password |
+| 5, setup | the first PIN | makes the key; root only, once |
+
+Statuses: `-EACCES` a wrong PIN or password, `-EAGAIN` wait, `-ENOENT` not
+set up, `-ENOKEY` the key is not held for a reset, `-EEXIST` already set up,
+`-EPERM` not root.
+
+## Moving folders under the key
+
+fscrypt encrypts only empty folders, so a folder with data moves:
+
+```sh
+phonewave-encryption setup                  # the PIN, twice
+phonewave-encryption migrate /home/NAME /var/lib/droidloom/users
+phonewave-encryption finish /home/NAME /var/lib/droidloom/users
+```
+
+`migrate` stops the services that use the folder, copies it with `cp -a`
+into an encrypted `D.encrypting` beside it, compares every entry of the copy
+with the original (type, mode, owner, times, size, contents, link targets,
+extended attributes, hard links), swaps the two in one `renameat2`, keeps the
+original as `D.plain` and starts the services again. A run stopped anywhere
+leaves `D` whole, and the next run picks up where it stopped. A login
+session in the folder, such as a shell, is not stopped: close it first.
+`finish` deletes `D.plain` and trims the freed blocks; `rollback` puts it
+back and keeps the encrypted folder as `D.encrypted`.
+
+The filesystem needs the ext4 features `encrypt` and `stable_inodes`
+(`tune2fs -O encrypt,stable_inodes`, also on a mounted filesystem).
+
+## Install
+
+```sh
+make check
+make
+sudo make install
+```
