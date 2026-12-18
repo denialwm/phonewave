@@ -48,11 +48,13 @@ max_gain = 16
 `analogue_gain` is gain = (m0 × code + c0) / (m1 × code + c1), as SMIA
 sensors describe it.
 
-braun streams in the mode the sensor is in when it finds it, as its driver
-chose it: the preview, photos, and video in no larger a mode. A quad Bayer
-sensor whose largest mode is its remosaic, every pixel read out, names it,
-and braun streams in the largest of the others and opens it for photos a
-client asks in full resolution only (`FullResolution`):
+braun streams in the mode the sensor's driver starts it in (the TRY format
+of a new handle, so a mode an earlier run left set, such as a recording's
+when braun stopped during it, does not carry over): the preview, photos,
+and video in no larger a mode. A quad Bayer sensor whose largest mode is
+its remosaic, every pixel read out, names it, and braun streams in the
+largest of the others and opens it for photos a client asks in full
+resolution only (`FullResolution`):
 
 ```toml
 full_resolution = [8192, 6144]
