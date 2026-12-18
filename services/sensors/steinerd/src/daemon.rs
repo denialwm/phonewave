@@ -299,6 +299,8 @@ struct State {
     hard_iron: HardIron,
     /// Why the last fit missed, said once.
     mag_miss: Option<magcal::Miss>,
+    /// The bias last written for the next run.
+    mag_saved: Option<[f32; 3]>,
     /// The local rotation vector, while the compass runs where the hub has
     /// no `rotv`. It holds the filter; the last reading of each sensor it
     /// fuses follows.
@@ -1136,8 +1138,15 @@ impl State {
                     );
                 }
                 self.mag_miss = None;
-                if b.accuracy >= 2 {
+                // A fit runs every 20 readings while the phone turns: write
+                // only when the centre has moved.
+                if b.accuracy >= 2
+                    && self
+                        .mag_saved
+                        .is_none_or(|s| magcal::dist(s, b.centre) >= magcal::MOVED)
+                {
                     magcal::save(b.centre);
+                    self.mag_saved = Some(b.centre);
                 }
                 self.mag_bias = b.centre;
                 self.mag_accuracy = b.accuracy;

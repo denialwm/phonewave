@@ -16,6 +16,8 @@ const EVERY: usize = 20;
 /// The Earth's field is 22 to 67 µT at the surface; a sphere well outside
 /// that is a magnet or a bad fit, not it.
 const RADIUS: std::ops::RangeInclusive<f32> = 20.0..=70.0;
+/// A saved bias is written again only once a fit moves this far, in µT.
+pub const MOVED: f32 = 1.0;
 
 /// A fitted bias, in the core's axes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,7 +229,8 @@ fn norm(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
-fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+/// How far apart two readings or centres are, in µT.
+pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
