@@ -2323,9 +2323,13 @@ async fn start_gnss(
         .map_err(qmi_error("unlocking the engine"))?;
     let started = async {
         let session = Rc::new(Client::new(addr).map_err(|e| format!("QMI client: {e}"))?);
-        location::register(&session)
+        let client = location::register(&session)
             .await
             .map_err(|e| format!("registering for reports: {e}"))?;
+        log(format!("location: registered as the {client} client"));
+        if let Err(e) = location::set_standalone(&session).await {
+            log(format!("location: asking for standalone positions: {e}"));
+        }
         match location::inject_time(&ctl).await {
             Ok(true) => log("location: gave the engine the time"),
             Ok(false) => log("location: the clock is not synchronized, no time for the engine"),
