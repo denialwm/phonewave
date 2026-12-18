@@ -28,6 +28,11 @@ data they need:
   top of the kernel's `soc_id` and `revision`.
 - `steinerd/top` says which sensor-core axis points at the screen's top edge:
   barbet's LSM6DSR sits with `-x` up in portrait.
+- `steinerd/mag-top` says `+y`: the core passes the MMC56x3 magnetometer on
+  in the screen's own axes, not the LSM6DSR's. Measured flat with the top
+  edge to north: less the fitted bias the field reads (-10, 44) µT in x
+  and y, so +y is north; taken in `-x` the heading came out 90 degrees
+  short.
 
 ## Verification
 

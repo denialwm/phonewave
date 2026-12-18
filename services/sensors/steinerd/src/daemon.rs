@@ -287,6 +287,8 @@ struct State {
     classifier: Classifier,
     /// The sensor hub's axes against the screen's.
     frame: Frame,
+    /// The magnetometer's axes against the screen's.
+    mag_frame: Frame,
     /// The gyroscope's bias in rad/s, as the core last reported it.
     gyro_bias: [f32; 3],
     /// The magnetometer's bias in µT, as `mag_cal` last reported it, and
@@ -334,8 +336,10 @@ const SETTLE_TRIES: usize = 20;
 
 impl Daemon {
     pub async fn run(mut self) -> Result<(), String> {
+        let frame = Frame::load();
         let mut state = State {
-            frame: Frame::load(),
+            frame,
+            mag_frame: Frame::load_mag(frame),
             ..State::default()
         };
         if let Some(registry) = Registry::load() {
@@ -601,7 +605,7 @@ impl Daemon {
                     state.props.rotation_rate = (f64::from(fx), f64::from(fy), f64::from(fz));
                 }
                 if want_compass && let (Some(a), Some((mx, my, mz))) = (accel, sensors.read_mag()) {
-                    let (fx, fy, fz) = state.frame.vector(mx as f32, my as f32, mz as f32);
+                    let (fx, fy, fz) = state.mag_frame.vector(mx as f32, my as f32, mz as f32);
                     let m = (f64::from(fx), f64::from(fy), f64::from(fz));
                     if let Some(h) = iio::tilt_heading(a, m) {
                         state.props.heading = (h * 10.0).round() / 10.0 % 360.0;
@@ -1199,7 +1203,7 @@ impl State {
                     self.calibrated(fit);
                 }
                 let [bx, by, bz] = self.mag_bias;
-                let (x, y, z) = self.frame.vector(x - bx, y - by, z - bz);
+                let (x, y, z) = self.mag_frame.vector(x - bx, y - by, z - bz);
                 if self.fusion.is_some() {
                     self.fuse(ns, None, None, Some([x, y, z]));
                 }
