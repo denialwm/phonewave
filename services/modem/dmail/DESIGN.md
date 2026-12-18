@@ -95,9 +95,14 @@ own units that it starts. Started from the script itself they would live in
 dmail's cgroup and die with dmail, taking the modem down.
 
 The script turns remoteproc recovery and coredumps off, stopping a crashed
-modem first. Where the device tree gives the modem rmtfs memory it starts
-rmtfs, read-only on the phone's own EFS partitions, and tqftpserv, and waits
-until rmtfs serves. Then it starts the modem.
+modem first. Where the device tree has an IPA, it waits for its driver,
+binding it once more where it probed before its firmware was there: IPA
+coming up after the modem reset the Xiaomi 17. Where the kernel's
+project-info gives a `feature_map`, it writes the record the device file
+names (`[modem.feature_map]`, below) there before a modem start; without it
+the OnePlus 15's modem has no IMEI. Where the device tree gives the modem
+rmtfs memory it starts rmtfs, read-only on the phone's own EFS partitions,
+and tqftpserv, and waits until rmtfs serves. Then it starts the modem.
 
 Modem crash: QRTR reports the services gone, also while the modem is still
 coming up. With recovery off the kernel leaves a crashed modem's services
@@ -794,6 +799,16 @@ model = "NX809J"
 build = "BQ2A.250705.001-BP2A.250605.031.A3"
 release = "16"
 sdk = "36"
+```
+
+Where the modem reads a feature map from SMEM at start (OnePlus, through
+the kernel's `project-info`), `[modem.feature_map]` names the partition, by
+its label, and the byte offset of the XML `<Feature>` record in it. dmail
+passes them to `modem-setup`, which only reads the partition:
+
+```toml
+[modem]
+feature_map = { partition = "oplusreserve1", offset = 0x493000 }
 ```
 
 A Shannon modem has a `[sit]` section instead of `[data]`:
