@@ -576,7 +576,13 @@ fn error(what: &'static str) -> impl Fn(std::io::Error) -> String {
 fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String> {
     let node = entity.node.as_deref().ok_or("no device node")?;
     let sensor = v4l2::open(node).map_err(error("opening"))?;
-    let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
+    // The mode the sensor's driver starts in, not the active one: that is
+    // whatever the last user left, a recording's mode when braun stopped
+    // while it recorded. A driver with no TRY format gives the active one.
+    let format = match v4l2::subdev_starting_format(&sensor, 0) {
+        Ok(format) if format.width > 0 && format.code != 0 => format,
+        _ => v4l2::subdev_format(&sensor, 0).map_err(error("format"))?,
+    };
     // A sensor left in a 12-bit readout has its 10-bit one too.
     let bayer = Bayer::from_code(format.code)
         .map(|(bayer, _)| bayer)
@@ -588,8 +594,8 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
-    // The mode the sensor is in now; `Device::open` reads it again for the
-    // mode it sets.
+    // The line time of that mode as it is set now; `Device::open` reads it
+    // again for the mode it sets.
     let line_us = timing::line_us(format.width, hblank, pixel_rate).ok_or("no pixel rate")?;
     let mut notes = Vec::new();
     let facing = match v4l2::value(&sensor, cid::CAMERA_ORIENTATION) {

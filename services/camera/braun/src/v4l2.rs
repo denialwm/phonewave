@@ -108,6 +108,7 @@ const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
     iowr(b'V', 74, size_of::<SubdevFrameSizeEnum>());
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<SubdevFormat>());
 const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<SubdevFormat>());
+const SUBDEV_FORMAT_TRY: u32 = 0;
 const SUBDEV_FORMAT_ACTIVE: u32 = 1;
 pub const FIELD_NONE: u32 = 1;
 
@@ -115,6 +116,20 @@ pub const FIELD_NONE: u32 = 1;
 pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
     let mut format = SubdevFormat {
         which: SUBDEV_FORMAT_ACTIVE,
+        pad,
+        ..Default::default()
+    };
+    ioctl(subdev, VIDIOC_SUBDEV_G_FMT, &mut format)?;
+    Ok(format.format)
+}
+
+/// The format a subdevice's driver starts `pad` in: the TRY format of
+/// `subdev`, which the driver sets up for each new file handle as it does
+/// the active one at probe. Unlike the active format, it does not keep what
+/// a previous user set.
+pub fn subdev_starting_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
+    let mut format = SubdevFormat {
+        which: SUBDEV_FORMAT_TRY,
         pad,
         ..Default::default()
     };
