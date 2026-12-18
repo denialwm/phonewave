@@ -88,7 +88,8 @@ bytes); `android-v2` refuses an image that does not fit.
 The tail turns on dmail, whose `modem-setup` starts `rmtfs` and
 `tqftpserv` and then the modem, which boots the WLAN firmware: without it
 there is no `wlan0`. `dmail/device.toml` names the IPA v4.7's data
-endpoints (AP_MODEM_RX 16, AP_MODEM_TX 2).
+endpoints: DPM's `rx` is the pipe the modem receives on, the AP's
+AP_MODEM_TX (2), and `tx` the AP's AP_MODEM_RX (16).
 
 The ADSP stays offline at boot because the kernel's `qcom,sm7250-adsp-pas`
 resource sets `.auto_boot = false` (`drivers/remoteproc/qcom_q6v5_pas.c`),
