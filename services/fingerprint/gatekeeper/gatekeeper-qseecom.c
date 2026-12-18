@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Gatekeeper backend for legacy Qualcomm QSEECOM keymaster64 (Keymaster 4.1)
- * over /dev/qseecom_app. Uses CBOR integer-key maps for GK_NEW_ENROLL
- * (0x21001) and GK_NEW_VERIFY (0x21002). */
+/* Gatekeeper backend for legacy Qualcomm QSEECOM keymaster64 over
+ * /dev/qseecom_app. Keymaster 4.1 builds take CBOR integer-key maps for
+ * GK_NEW_ENROLL (0x21001) and GK_NEW_VERIFY (0x21002). Older builds (the
+ * Pixel 5a's) take GK_ENROLL (0x1001) and GK_VERIFY (0x1002) with fixed
+ * offset/length words instead; a phone whose keymaster64 is one of those
+ * sets QSEECOM_GATEKEEPER_LAYOUT=offsets in the worker's environment. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -24,6 +27,9 @@
 #define QSEECOM_GK_MAX		16384u
 #define QSEECOM_GK_REPLY_CAP	4096u
 #define QSEECOM_HANDLE_SIZE	58u
+#define QSEECOM_GK_ENROLL_OFFSETS	0x1001u
+#define QSEECOM_GK_VERIFY_OFFSETS	0x1002u
+#define QSEECOM_GK_OFFSETS_DATA	32u
 
 /* Keymaster 4.1 Gatekeeper status codes returned in the 4-byte response header. */
 #define QSEECOM_KM_VERIFICATION_FAILED	(-30)
@@ -49,6 +55,7 @@ enum {
 struct gatekeeper_backend {
 	int fd;
 	uint32_t app_id;
+	bool offsets;
 	int (*exchange)(struct gatekeeper_backend *b,
 			const uint8_t *request, size_t request_size,
 			uint8_t *reply, size_t *reply_size);
@@ -218,6 +225,8 @@ int gatekeeper_backend_open(struct gatekeeper_backend **backend)
 	}
 	b->fd = fd;
 	b->app_id = lk.app_id;
+	const char *layout = getenv("QSEECOM_GATEKEEPER_LAYOUT");
+	b->offsets = layout && !strcmp(layout, "offsets");
 	b->exchange = qseecom_exchange;
 	*backend = b;
 	return 0;
@@ -299,6 +308,108 @@ static int send_and_check_header(struct gatekeeper_backend *backend,
 	return 0;
 }
 
+/* The offset/length layout: the request is a header of u32 words followed
+ * by its buffers at QSEECOM_GK_OFFSETS_DATA; the reply is {s32 status,
+ * u32 offset, u32 length} with the payload at offset. Returns the payload's
+ * place in @reply. */
+static int offsets_send(struct gatekeeper_backend *backend, const uint8_t *request,
+			size_t request_size, bool auth_check, uint8_t *reply,
+			const uint8_t **payload, uint32_t *payload_size,
+			struct gatekeeper_result *result)
+{
+	size_t rsize = QSEECOM_GK_REPLY_CAP;
+	int ret = backend->exchange(backend, request, request_size, reply, &rsize);
+
+	result->exchange_status = ret;
+	result->reply_size = rsize;
+	if (ret)
+		return ret > 0 ? -EIO : ret;
+	result->stage = "response header";
+	if (rsize < 12)
+		return -EPROTO;
+	ret = map_service_status((int32_t)le32_get(reply), auth_check, result);
+	if (ret)
+		return ret;
+	uint32_t off = le32_get(reply + 4), n = le32_get(reply + 8);
+	if (off < 12 || off > rsize || n > rsize - off) {
+		result->stage = "invalid response payload";
+		return -EPROTO;
+	}
+	*payload = reply + off;
+	*payload_size = n;
+	return 0;
+}
+
+static void offsets_buffer(uint8_t *request, size_t *used, unsigned word,
+			   const uint8_t *data, size_t size)
+{
+	le32_put(request + 4 * word, size ? (uint32_t)*used : 0);
+	le32_put(request + 4 * (word + 1), (uint32_t)size);
+	if (size)
+		memcpy(request + *used, data, size);
+	*used += size;
+}
+
+static int offsets_enroll(struct gatekeeper_backend *backend, uint32_t uid,
+			  const struct gatekeeper_credential *current,
+			  const uint8_t *password, size_t password_size,
+			  const uint8_t *desired, size_t desired_size,
+			  uint8_t *request, uint8_t *reply,
+			  uint8_t handle[QSEECOM_HANDLE_SIZE],
+			  struct gatekeeper_result *result)
+{
+	const uint8_t *payload;
+	uint32_t payload_size;
+	size_t used = QSEECOM_GK_OFFSETS_DATA;
+
+	/* {cmd, uid, handle off/len, current password off/len, desired password
+	 * off/len}; a first enrollment has no handle and no current password. */
+	le32_put(request, QSEECOM_GK_ENROLL_OFFSETS);
+	le32_put(request + 4, uid);
+	offsets_buffer(request, &used, 2, current ? current->handle : NULL,
+		       current ? current->handle_size : 0);
+	offsets_buffer(request, &used, 4, password, current ? password_size : 0);
+	offsets_buffer(request, &used, 6, desired, desired_size);
+
+	int ret = offsets_send(backend, request, used, current != NULL, reply,
+			       &payload, &payload_size, result);
+	if (ret)
+		return ret;
+	result->stage = "enroll handle";
+	if (payload_size != QSEECOM_HANDLE_SIZE)
+		return -EPROTO;
+	memcpy(handle, payload, QSEECOM_HANDLE_SIZE);
+	return 0;
+}
+
+static int offsets_verify(struct gatekeeper_backend *backend,
+			  const struct gatekeeper_credential *credential,
+			  uint64_t challenge, const uint8_t *password, size_t password_size,
+			  uint8_t *request, uint8_t *reply, uint8_t hat[GATEKEEPER_HAT_SIZE],
+			  struct gatekeeper_result *result)
+{
+	const uint8_t *payload;
+	uint32_t payload_size;
+	size_t used = QSEECOM_GK_OFFSETS_DATA;
+
+	/* {cmd, uid, u64 challenge, handle off/len, password off/len}. */
+	le32_put(request, QSEECOM_GK_VERIFY_OFFSETS);
+	le32_put(request + 4, credential->uid);
+	le64_put(request + 8, challenge);
+	offsets_buffer(request, &used, 4, credential->handle, credential->handle_size);
+	offsets_buffer(request, &used, 6, password, password_size);
+
+	int ret = offsets_send(backend, request, used, true, reply, &payload,
+			       &payload_size, result);
+	if (ret)
+		return ret;
+	result->stage = "verify token";
+	if (payload_size != GATEKEEPER_HAT_SIZE)
+		return -EPROTO;
+	memcpy(hat, payload, GATEKEEPER_HAT_SIZE);
+	return 0;
+}
+
 int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 			      const struct gatekeeper_credential *current,
 			      const uint8_t *password, size_t password_size,
@@ -327,6 +438,15 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 		return -ENOMEM;
 	}
 
+	int ret;
+	uint8_t handle[QSEECOM_HANDLE_SIZE] = { 0 };
+
+	if (backend->offsets) {
+		ret = offsets_enroll(backend, uid, current, password, password_size,
+				     desired, desired_size, request, reply, handle, result);
+		goto bind;
+	}
+
 	uint8_t cmd_bytes[4];
 	le32_put(cmd_bytes, QSEECOM_GK_ENROLL);
 	struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
@@ -340,13 +460,12 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 	enc_bytes(&enc, GK_KEY_DESIRED_PASSWORD, desired, desired_size);
 
 	size_t cbor_len = 0;
-	int ret = send_and_check_header(backend, &enc, current != NULL, reply, &cbor_len, result);
+	ret = send_and_check_header(backend, &enc, current != NULL, reply, &cbor_len, result);
 	if (!ret) {
 		struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
 		unsigned major;
 		uint64_t fields = 0;
 		bool got_handle = false;
-		uint8_t handle[QSEECOM_HANDLE_SIZE] = { 0 };
 
 		dec_stage(result, "enroll map", reply, &d);
 		if (dec_head(&d, &major, &fields) || major != 5 || fields != 1) {
@@ -376,21 +495,22 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 			if (!got_handle || d.next != d.end)
 				ret = -EPROTO;
 		}
-		if (!ret) {
-			result->stage = "credential binding";
-			uint64_t sid = le64_get(handle + 1);
-			if (handle[0] != 0 || handle[57] != 1 || !sid ||
-			    (current && sid != current->secure_user_id)) {
-				ret = -EPROTO;
-			} else {
-				output->uid = uid;
-				output->secure_user_id = sid;
-				output->handle_size = QSEECOM_HANDLE_SIZE;
-				memcpy(output->handle, handle, QSEECOM_HANDLE_SIZE);
-			}
-		}
-		gatekeeper_clear(handle, sizeof(handle));
 	}
+bind:
+	if (!ret) {
+		result->stage = "credential binding";
+		uint64_t sid = le64_get(handle + 1);
+		if (handle[0] != 0 || handle[57] != 1 || !sid ||
+		    (current && sid != current->secure_user_id)) {
+			ret = -EPROTO;
+		} else {
+			output->uid = uid;
+			output->secure_user_id = sid;
+			output->handle_size = QSEECOM_HANDLE_SIZE;
+			memcpy(output->handle, handle, QSEECOM_HANDLE_SIZE);
+		}
+	}
+	gatekeeper_clear(handle, sizeof(handle));
 
 	gatekeeper_clear(request, QSEECOM_GK_MAX);
 	gatekeeper_clear(reply, QSEECOM_GK_REPLY_CAP);
@@ -423,6 +543,15 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 		return -ENOMEM;
 	}
 
+	int ret;
+	uint8_t hat[GATEKEEPER_HAT_SIZE] = { 0 };
+
+	if (backend->offsets) {
+		ret = offsets_verify(backend, credential, challenge, password, password_size,
+				     request, reply, hat, result);
+		goto bind;
+	}
+
 	uint8_t cmd_bytes[4];
 	le32_put(cmd_bytes, QSEECOM_GK_VERIFY);
 	struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
@@ -434,12 +563,11 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 	enc_bytes(&enc, GK_KEY_PROVIDED_PASSWORD, password, password_size);
 
 	size_t cbor_len = 0;
-	int ret = send_and_check_header(backend, &enc, true, reply, &cbor_len, result);
+	ret = send_and_check_header(backend, &enc, true, reply, &cbor_len, result);
 	if (!ret) {
 		struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
 		unsigned major;
 		uint64_t fields = 0;
-		uint8_t hat[GATEKEEPER_HAT_SIZE] = { 0 };
 		unsigned seen = 0;
 
 		dec_stage(result, "verify map", reply, &d);
@@ -520,23 +648,24 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 			if (d.next != d.end || seen != 0x7fu)
 				ret = -EPROTO;
 		}
-		if (!ret) {
-			result->stage = "token binding";
-			unsigned mac_nonzero = 0;
-			for (unsigned i = 37; i < GATEKEEPER_HAT_SIZE; i++)
-				mac_nonzero |= hat[i];
-			if (hat[0] != 0 ||
-			    le64_get(hat + 1) != challenge ||
-			    le64_get(hat + 9) != credential->secure_user_id ||
-			    memcmp(hat + 25, "\0\0\0\1", 4) != 0 ||
-			    !mac_nonzero) {
-				ret = -EPROTO;
-			} else {
-				memcpy(token, hat, GATEKEEPER_HAT_SIZE);
-			}
-		}
-		gatekeeper_clear(hat, sizeof(hat));
 	}
+bind:
+	if (!ret) {
+		result->stage = "token binding";
+		unsigned mac_nonzero = 0;
+		for (unsigned i = 37; i < GATEKEEPER_HAT_SIZE; i++)
+			mac_nonzero |= hat[i];
+		if (hat[0] != 0 ||
+		    le64_get(hat + 1) != challenge ||
+		    le64_get(hat + 9) != credential->secure_user_id ||
+		    memcmp(hat + 25, "\0\0\0\1", 4) != 0 ||
+		    !mac_nonzero) {
+			ret = -EPROTO;
+		} else {
+			memcpy(token, hat, GATEKEEPER_HAT_SIZE);
+		}
+	}
+	gatekeeper_clear(hat, sizeof(hat));
 
 	gatekeeper_clear(request, QSEECOM_GK_MAX);
 	gatekeeper_clear(reply, QSEECOM_GK_REPLY_CAP);

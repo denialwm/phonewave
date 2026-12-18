@@ -169,6 +169,9 @@ build() {
     "$_src/fpc/fpc-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/fpc-qtee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
     "$_src/gf3626/gf3626-worker.c" -o "$out/gf3626-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread -I"$include" \
+    "$_src"/fpc-qsee/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates}.c \
+    -o "$out/fpc-qsee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
@@ -204,10 +207,15 @@ build() {
   "${cc[@]}" "$_src/g6/test-packets.c" -o "$tests/test-g6-packets"
   "${cc[@]}" "$_src/g3s/test-packets.c" -o "$tests/test-g3s-packets"
   "${cc[@]}" "$_src/gf3626/test-packets.c" -o "$tests/test-gf3626-packets"
+  "${cc[@]}" "$_src/fpc-qsee/test-files.c" "$_src/fpc-qsee/fpc-files.c" -o "$tests/test-fpc-qsee-files"
+  "${cc[@]}" "$_src/fpc-qsee/test-tac.c" "$_src/fpc-qsee/fpc-tac.c" -o "$tests/test-fpc-qsee-tac"
+  "${cc[@]}" "$_src/fpc-qsee/test-templates.c" "$_src"/fpc-qsee/{fpc-templates,fpc-tac}.c \
+    -o "$tests/test-fpc-qsee-templates"
+  "${cc[@]}" "$_src/fpc-qsee/test-probe.c" "$_src/fpc-qsee/fpc-present.c" -o "$tests/test-fpc-qsee-probe"
   for t in test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
-  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
+  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test-fpc-qsee-files test-fpc-qsee-tac test-fpc-qsee-templates test-fpc-qsee-probe test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
 }
@@ -230,7 +238,7 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
-    uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
+    uff/fpc-worker uff/fpc-qtee-worker uff/fpc-qsee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/qseecom-gatekeeper-worker uff/qseecom-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # The units below run on the phones whose boot tail asks for them:
