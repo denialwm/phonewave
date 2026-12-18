@@ -241,6 +241,7 @@ package_fingerprint-phonewave() {
     -t "$pkgdir/usr/lib/systemd/system"
   # The G6's resident session.
   install -Dm644 "$_src/g6/system/g6-resident.service" -t "$pkgdir/usr/lib/systemd/system"
+  install -Dm644 "$_src/g6/system/90-phonewave-g6-worker.hook" -t "$pkgdir/usr/share/libalpm/hooks"
   # Trustonic TEE daemon and Goodix G3s resident session, for MediaTek Trustonic phones.
   install -Dm644 "$_src"/g3s/system/{trustonic-daemon.service,g3s-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"

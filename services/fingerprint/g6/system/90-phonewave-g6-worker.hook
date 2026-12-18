@@ -1,0 +1,11 @@
+# The client and resident must run the same executable (resident_connect).
+# A package upgrade replaces its inode while the old session owns the sensor.
+[Trigger]
+Operation = Upgrade
+Type = Path
+Target = usr/lib/phonewave-fingerprint/g6-worker
+
+[Action]
+Description = Refreshing the active Goodix fingerprint session...
+When = PostTransaction
+Exec = /usr/bin/sh -c 'if grep -qsx Presentation=goodix-g7 /usr/lib/modules/$(uname -r)/fingerprint/sensor.conf && systemctl is-active --quiet g6-resident.service; then systemctl try-restart g6-resident.service fprintd.service; fi'
