@@ -211,7 +211,7 @@ last.
 | Touch | works | devices-43 | Fingers |
 | Keys | works | devices-47 | Power and volume |
 | Haptics | none | | |
-| Storage | works | | UFS |
+| Storage | works | 2026-12-19, devices-572, probe | UFS (`ufshcd-mtk`) with inline crypto enabled (32 keyslots, raw AES-256-XTS, `max_dun_bits=64`); ext4 `inlinecrypt` v2 fscrypt round-trip logs `fscrypt: AES-256-XTS using blk-crypto (native)`. Beanpod KeyMint v3 disk-key backend (`phonewave-keymint`, `keymint=beanpod`) verified live with auth-bound AES-256-GCM key generation, fresh Gatekeeper token unsealing, rejection without/stale/other-SID tokens, and TEE wrong-PIN throttling |
 | USB device | works | probe | High speed only; SSH over USB (`10.77.71.2`) |
 | USB host | not started | | |
 | Video out (USB-C) | works | 2026-12-12, devices-157, user, probe | USB-C DP Alt Mode (`mt6375` TCPC dual-role + 5 V OTG boost via `upm6720` pass-FET, `fsa4480` SBU mux, `usb-dp-selector`, MT6897 `dp-tx@11e10000`, `OVL2_2L` + `OVL6_2L` -> `MERGE0` (`1PI_2PO`) -> `DP_INTF0` (`1T2P`) + `TVDPLL`/`MUX_DP`, ATF SMC unmute); verified 2560x1440 up to 240 Hz (4-lane HBR3 8.1 Gbps, dual-pipe above 600 MHz) in both normal and flipped cable orientations concurrently with the internal 2944x1840 at 120 Hz panel |

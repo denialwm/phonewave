@@ -1,0 +1,47 @@
+# Disk-key KeyMint backends (services/keymint/disk-keymint) for MediaTek TEEs.
+# Build: image/pack phonewave-keymint
+pkgname=phonewave-keymint
+pkgdesc='Disk-key KeyMint backends and boot setup for MediaTek TEEs'
+url='https://github.com/denialwm/phonewave'
+license=(LGPL-2.1-or-later)
+_src=$startdir/../../../services/keymint/disk-keymint
+. "$startdir/../recipe.sh"
+
+build() {
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
+  local out=$srcdir/build include=$srcdir/build/include
+  rm -rf "$out"
+  mkdir -p "$out" "$include/linux"
+  cp "$sysroot/usr/include/linux/tee.h" "$include/linux/"
+
+  local cc=(aarch64-linux-gnu-gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -g -static)
+  local deps=(-I"$include" -I"$_src")
+
+  "${cc[@]}" "${deps[@]}" \
+    "$_src/keymint-setup.c" "$_src/keymint-beanpod.c" \
+    "$_src/km-messages.c" "$_src/keymint-config.c" \
+    -o "$out/beanpod-keymint-setup"
+
+  "${cc[@]}" "${deps[@]}" \
+    "$_src/keymint-selftest.c" "$_src/keymint-beanpod.c" \
+    "$_src/selftest-gk-beanpod.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+    -o "$out/beanpod-keymint-selftest"
+
+  # Host ASan/UBSan tests of the wire encodings, allowlist, and config parser.
+  gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -I"$_src" \
+    "$_src/test_km_messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+    -o "$out/test_km_messages"
+  ASAN_OPTIONS=detect_leaks=0 "$out/test_km_messages" > /dev/null
+}
+
+package() {
+  install -Dm755 "$srcdir/build/beanpod-keymint-setup" \
+    "$pkgdir/usr/lib/phonewave-keymint/beanpod-keymint-setup"
+  install -Dm755 "$srcdir/build/beanpod-keymint-selftest" \
+    "$pkgdir/usr/lib/phonewave-keymint/beanpod-keymint-selftest"
+  install -Dm644 "$_src/system/beanpod-keymint-setup.service" \
+    "$pkgdir/usr/lib/systemd/system/beanpod-keymint-setup.service"
+  install -Dm644 "$_src/system/tail-units" \
+    "$pkgdir/usr/lib/phonewave/tail-units/phonewave-keymint"
+}

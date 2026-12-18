@@ -1,0 +1,20 @@
+[Unit]
+Description=Configure Beanpod KeyMint and check shared auth-token HMAC
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/keymint/disk-keymint
+Requires=beanpod-daemon.service
+After=beanpod-daemon.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-keymint/beanpod-keymint-setup
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

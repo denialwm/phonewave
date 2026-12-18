@@ -46,6 +46,8 @@ libfprint-phonewave
 fingerprint-phonewave
 # Host KeyMint proxy for Qualcomm OneKeyMint phones; turned on from the tail.
 qcom-keymint
+# Disk-key KeyMint backends and boot setup for MediaTek TEEs; turned on from the tail.
+phonewave-keymint
 # Mesa main, for the Adreno 722, in place of Arch's.
 mesa-denial
 vulkan-freedreno-denial

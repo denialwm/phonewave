@@ -1,0 +1,2 @@
+# Disk-key KeyMint boot setup, from the boot tail's phone.conf.
+keymint=beanpod	multi-user.target.wants	beanpod-keymint-setup.service
