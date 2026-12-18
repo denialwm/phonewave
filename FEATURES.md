@@ -673,3 +673,46 @@ last.
 | Native apps | works | 2026-12-13, devices-1, user |  |
 | Android apps | works | 2026-12-13, devices-1, user | Droidloom |
 | NPU (CDSP) | works | 2026-12-14, devices-4, probe | The kernel boots the CDSP with the ADSP from the stock `modem_a` (`cdsp.mdt`, linux-perpetua #116); cdsprpcd attaches with the stock shells from `dsp_a`. Upstream FastRPC's calculator, hap_example and multithreading tests passed on an unsigned process on the board kernel |
+
+## hawao: Motorola Moto G42 (SM6225)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-07, 7.3.7+, probe | The shared image on `userdata`, from slot A: boot_a holds the kernel and the tail, vendor_boot_a the early userspace (`devices/hawao`) |
+| Display | works | 2026-12-07, 7.3.7+, user | Visionox VTDR6110C over DSI |
+| Brightness | ? |  | DSI backlight (0 to 2047) |
+| Wake from screen off | ? |  |  |
+| GPU | works | 2026-12-07, 7.3.7+, probe | Adreno 610: freedreno, turnip. The GPU levels vote DDR as stock's bus-max. Denial's composer is register-bound here (half the bigger Adrenos' register file): 43.6 ms a frame scrolling Settings on denial main, 17.0 ms with its shaders specialized for the A610 (denial `stagecraft-a610`) |
+| Touch | works | 2026-12-07, 7.3.7+, user | FT5x06-compatible |
+| Keys | ? |  | Power (pm8941_pwrkey), volume down (pm8941_resin), volume up (gpio-keys) register |
+| Haptics | works | 2026-12-18, 7.3.7+, user | gpio-vibrator (gpio25); a force-feedback rumble buzzes. Taps last at least 38 ms (hapticd `min_duration_ms`): shorter ones barely move the motor (stock plays 50 ms or more) |
+| Storage | works | 2026-12-07, 7.3.7+, probe | UFS; powered down in suspend as stock (spm level 5) |
+| USB device | works | 2026-12-07, 7.3.7+, probe | SSH over USB |
+| USB host | not started |  | dwc3 is peripheral-only in the device tree and nothing switches VBUS on (the SGM41542's boost); the TUSB320-compatible SGM7220 reports a host cable |
+| Video out (USB-C) | none |  |  |
+| Charging | partial | 2026-12-05, 7.3.7+, user | Motorola's policy on the SGM41542 (kernel): 4.45 V, steps at 85 %, sleep while charging with a 70 s heartbeat. At most 1 A, 5 V only: no fast charging yet |
+| Battery | works | 2026-12-07, 7.3.7+, probe | SM5602 fuel gauge |
+| Wi-Fi | works | 2026-12-18, 7.3.7+, probe | WCN3988, ath10k; its firmware runs on the modem, which dmail's `modem-setup` starts (associated about 23 s after boot) |
+| Bluetooth | works | 2026-12-05, 7.3.7+, probe |  |
+| Speakers | works | 2026-12-06, 7.3.7+, user | AW88261, through the Moto G42 UCM profile, S16LE |
+| Microphones | works | 2026-12-05, 7.3.7+, probe | Bottom and top microphones (loopback tone test) |
+| Headphone jack | partial | 2026-12-06, 7.3.7+, user | Playback and plug detection, switching both ways; the headset microphone records only noise |
+| Mobile data | works | 2026-12-18, 7.3.7+, probe | dmail with `qmap = "v4"` (IPA v4.2): Movistar 4G, DNS through the carrier, 5 MB down at 1.2 MB/s, 1 MB up at 72 kB/s |
+| SMS | not started |  | dmail. Received on postmarketOS with ModemManager |
+| Calls | works | 2026-12-18, 7.3.7+, user | dmail, started at boot from the tail's `dmail/device.toml`: the SIM unlocks, the phone registers, and outgoing and incoming calls connect, with sound both ways (5 minute call on 3G) |
+| Call audio | works | 2026-12-18, 7.3.7+, user | callaudio switches to the VoiceCall profile and holds its `CallPCM` (VoiceMMode1, `hw:0,3`), which starts the kernel's q6voice path. Earpiece with the bottom microphone, loudspeaker with the top one; needs the kernel's aw88261 start at unmute and the mono-only TX channel info, and callaudio skipping unavailable profiles. Mute (`VoiceMMode1 Capture Switch`) and volume not confirmed yet |
+| VoLTE | not started |  |  |
+| GNSS | not started |  |  |
+| NFC | not started |  | Stock has it (khaje-hawao-nfc-overlay); no NFC device on perpetua |
+| Camera | partial | 2026-12-05, 7.3.7+, user | Main camera in Denial's Camera app; the other cameras not yet |
+| Video decode | not started |  | No Venus on perpetua for SM6225 |
+| Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
+| Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
+| Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
+| Fingerprint | not started |  | Needs Motorola's vendor stack (khaje-hawao-fps-overlay) |
+| Suspend | partial | 2026-12-05, 7.3.7+, probe | Deep sleep, 5 of 5 forced on a charger, UFS resumes clean; nothing suspends the phone on its own yet (`70-phone-no-sleep.conf`) |
+| Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
+| Denial | works | 2026-12-07, 7.3.7+, user |  |
+| Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
+| Android apps | ? |  | droidloomd runs |
+| Torch | works | 2026-12-05, 7.3.7+, probe | OCP81373 on a bit-banged I2C; needs the cameras' LDO7 |

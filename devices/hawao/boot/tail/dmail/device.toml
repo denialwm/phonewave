@@ -1,0 +1,9 @@
+# IPA v4.2: no QMAPv5, so QMAPv4 (QMAP with MAPv4 checksums). rx and tx are
+# the kernel's IPA v4.2 AP_MODEM_TX and AP_MODEM_RX endpoints.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 1, tx = 9 }
+qmap = "v4"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
