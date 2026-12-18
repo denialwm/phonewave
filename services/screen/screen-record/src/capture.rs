@@ -972,6 +972,12 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         })
         .ok()
     });
+    // The encoder may have fitted the frame into its own limits; draw at
+    // the size its buffers actually hold.
+    let (width, height) = match &hardware {
+        Some((_, _, layout)) => (layout.width, layout.height),
+        None => (width, height),
+    };
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-hide_banner", "-loglevel", "warning", "-nostdin"]);
     if hardware.is_some() {
