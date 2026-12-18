@@ -50,5 +50,9 @@ physical sensors.
 - The sensor core offers no rotation vector: this sensor firmware has no
   fusion (stock Android fused the rotation vector in its own sensor HAL).
   steinerd fuses the compass itself from the accelerometer, gyroscope and
-  the `mag_cal`-corrected magnetometer; verified against the raw field's
-  geometry to within a degree, holding ±0.6 degrees at rest.
+  magnetometer; verified against the raw field's geometry to within a
+  degree, holding ±0.6 degrees at rest.
+- `mag_cal` sends one event, bias 0 and accuracy 0, and never learns, so
+  steinerd fits the magnetometer's hard-iron bias itself. On this phone it
+  sits near (-33, -17, 35) µT in a 60 µT field; HeadingAccuracy stays 0
+  until the phone has been turned every way for half a minute.

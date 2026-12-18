@@ -140,8 +140,12 @@ magnets put hundreds of µT on it. Its accuracy rises once the phone has been
 turned about in a figure 8. Where the core has no `rotv` (the Pixel 5a's
 SM7250, whose sensor firmware never fused, and whose stock Android fused in
 its own sensor HAL instead), steinerd fuses the same three sensors itself, a
-Mahony filter that trusts the magnetometer only as far as its `mag_cal`
-accuracy and refuses readings the phone's radios have shoved aside.
+Mahony filter that trusts the magnetometer only as far as its calibration
+and refuses readings the phone's radios have shoved aside. Where `mag_cal`
+never learns the bias either (the Pixel 5a's sends one empty event), steinerd
+fits it: half a minute of turning the phone every way gives a sphere whose
+centre is the bias, and the bias is kept in `/var/lib/steinerd/mag-bias` for
+the next start.
 
 Never start an on-change sensor (`steinerctl list` says which) at a rate:
 the core takes it as a fatal error and the ADSP restarts, which took the
