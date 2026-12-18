@@ -75,6 +75,45 @@ pub fn from_providers_except(
         .map(|(_, apn)| (*apn).to_owned())
 }
 
+/// Resolves an IMSI to the longest matching MCC/MNC in the provider database,
+/// then selects that network's Internet APN. The MNC width cannot safely be
+/// guessed from the IMSI itself because it is followed by the subscriber ID.
+pub fn from_imsi_except(
+    xml: &str,
+    imsi: &str,
+    spn: Option<&str>,
+    except: Option<&str>,
+) -> Option<String> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
+    let mut matched: Option<(usize, u16, u16)> = None;
+    for id in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("network-id"))
+    {
+        let mcc_s = id.attribute("mcc")?;
+        let mnc_s = id.attribute("mnc")?;
+        if mcc_s.len() != 3
+            || !(mnc_s.len() == 2 || mnc_s.len() == 3)
+            || !mcc_s.bytes().all(|b| b.is_ascii_digit())
+            || !mnc_s.bytes().all(|b| b.is_ascii_digit())
+            || !imsi.starts_with(&format!("{mcc_s}{mnc_s}"))
+        {
+            continue;
+        }
+        let mcc = mcc_s.parse::<u16>().ok()?;
+        let mnc = mnc_s.parse::<u16>().ok()?;
+        if matched.is_none_or(|(width, _, _)| mnc_s.len() > width) {
+            matched = Some((mnc_s.len(), mcc, mnc));
+        }
+    }
+    let (_, mcc, mnc) = matched?;
+    from_providers_except(xml, mcc, mnc, spn, except)
+}
+
 /// A name's letters and digits, lower case: a SIM may write "PUBLIC" where
 /// the database says "Public Mobile".
 fn key(name: &str) -> String {
@@ -95,6 +134,15 @@ pub fn lookup(mcc: u16, mnc: u16, spn: Option<&str>) -> Option<String> {
 
 pub fn lookup_except(mcc: u16, mnc: u16, except: Option<&str>) -> Option<String> {
     from_providers_except(&fs::read_to_string(PROVIDERS).ok()?, mcc, mnc, None, except)
+}
+
+pub fn lookup_imsi_except(imsi: &str, except: Option<&str>) -> Option<String> {
+    from_imsi_except(
+        &fs::read_to_string(PROVIDERS).ok()?,
+        imsi,
+        None,
+        except,
+    )
 }
 
 /// A carrier's MMS settings in the provider database: the APN, its MMSC
@@ -209,6 +257,24 @@ mod tests {
         assert_eq!(
             from_providers_except(xml, 311, 480, None, Some("VZWIMS")).as_deref(),
             Some("vzwinternet")
+        );
+    }
+
+    #[test]
+    fn resolves_mnc_width_from_imsi() {
+        let xml = r#"<serviceproviders><country code="us">
+          <provider><name>Two digit</name><gsm>
+            <network-id mcc="310" mnc="26"/>
+            <apn value="two-digit-apn"/>
+          </gsm></provider>
+          <provider><name>Three digit</name><gsm>
+            <network-id mcc="310" mnc="260"/>
+            <apn value="fast.t-mobile.com"/>
+          </gsm></provider>
+        </country></serviceproviders>"#;
+        assert_eq!(
+            from_imsi_except(xml, "310260000000000", None, None).as_deref(),
+            Some("fast.t-mobile.com")
         );
     }
 

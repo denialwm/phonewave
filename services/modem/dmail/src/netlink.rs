@@ -17,6 +17,7 @@ const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
@@ -324,15 +325,36 @@ impl Netlink {
         self.request(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE, &body)
     }
 
+    pub fn del_address6(&self, name: &str, address: Ipv6Addr, prefix: u8) -> io::Result<()> {
+        let scope = if address.is_unicast_link_local() {
+            RT_SCOPE_LINK
+        } else {
+            RT_SCOPE_UNIVERSE
+        };
+        let mut body = vec![libc::AF_INET6 as u8, prefix, IFA_F_NODAD, scope];
+        body.extend_from_slice(&index(name)?.to_ne_bytes());
+        attr(&mut body, IFA_LOCAL, &address.octets());
+        attr(&mut body, IFA_ADDRESS, &address.octets());
+        self.request(RTM_DELADDR, 0, &body)
+    }
+
     /// A default route straight out of the link: raw IP has no next hop to
     /// resolve.
     pub fn add_default_route(&self, name: &str, metric: u32) -> io::Result<()> {
-        self.default_route(libc::AF_INET, name, metric)
+        self.default_route(libc::AF_INET, name, metric, true)
     }
 
     /// The same for IPv6.
     pub fn add_default_route6(&self, name: &str, metric: u32) -> io::Result<()> {
-        self.default_route(libc::AF_INET6, name, metric)
+        self.default_route(libc::AF_INET6, name, metric, true)
+    }
+
+    pub fn del_default_route(&self, name: &str, metric: u32) -> io::Result<()> {
+        self.default_route(libc::AF_INET, name, metric, false)
+    }
+
+    pub fn del_default_route6(&self, name: &str, metric: u32) -> io::Result<()> {
+        self.default_route(libc::AF_INET6, name, metric, false)
     }
 
     /// Default routes, IPv4 and IPv6, out of the link in a table of its
@@ -353,6 +375,29 @@ impl Netlink {
             attr(&mut body, RTA_OIF, &index(name)?.to_ne_bytes());
             attr(&mut body, RTA_TABLE, &table.to_ne_bytes());
             self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body)?;
+        }
+        Ok(())
+    }
+
+    pub fn del_table_routes(&self, name: &str, table: u32) -> io::Result<()> {
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let mut body = vec![
+                family as u8,
+                0,
+                0,
+                0,
+                RT_TABLE_COMPAT,
+                RTPROT_STATIC,
+                RT_SCOPE_LINK,
+                RTN_UNICAST,
+            ];
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            attr(&mut body, RTA_OIF, &index(name)?.to_ne_bytes());
+            attr(&mut body, RTA_TABLE, &table.to_ne_bytes());
+            match self.request(RTM_DELROUTE, 0, &body) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                other => other?,
+            }
         }
         Ok(())
     }
@@ -383,7 +428,13 @@ impl Netlink {
         Ok(())
     }
 
-    fn default_route(&self, family: i32, name: &str, metric: u32) -> io::Result<()> {
+    fn default_route(
+        &self,
+        family: i32,
+        name: &str,
+        metric: u32,
+        add: bool,
+    ) -> io::Result<()> {
         let mut body = vec![
             family as u8,
             0,
@@ -397,7 +448,14 @@ impl Netlink {
         body.extend_from_slice(&0u32.to_ne_bytes());
         attr(&mut body, RTA_OIF, &index(name)?.to_ne_bytes());
         attr(&mut body, RTA_PRIORITY, &metric.to_ne_bytes());
-        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body)
+        if add {
+            self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body)
+        } else {
+            match self.request(RTM_DELROUTE, 0, &body) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+                other => other,
+            }
+        }
     }
 }
 

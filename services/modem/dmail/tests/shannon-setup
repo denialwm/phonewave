@@ -1,0 +1,41 @@
+#!/bin/bash
+# Exercise the real setup script with temporary sysfs and device trees.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export PATH="$work/bin:$PATH"
+mkdir -p bin dev sys/bus/{spi/drivers/shannon-ctrl,platform/drivers/shannon-s5300}
+sed -e "s|/sys/|$work/sys/|g" -e "s|/dev/|$work/dev/|g" \
+	"$here/../packaging/modem-setup" > setup
+cat >bin/systemctl <<'MOCK'
+#!/bin/bash
+echo "$*" >> log
+exit "${fail_mount:-0}"
+MOCK
+cat >bin/devlink <<'MOCK'
+#!/bin/bash
+echo "$*" >> log
+touch dev/wwan0sit0
+MOCK
+chmod +x bin/*
+mkdir -p modem/of_node
+ln -s "$work/modem" sys/bus/platform/drivers/shannon-s5300/modem
+if fail_mount=1 bash setup 2>/dev/null; then exit 1; fi
+[[ $(cat log) == 'start run-persist.mount' ]]
+: >log
+bash setup
+[[ $(tail -1 log) == 'dev reload platform/modem action driver_reinit' ]]
+: >log
+bash setup
+[[ ! -s log ]]
+unlink sys/bus/platform/drivers/shannon-s5300/modem
+unlink dev/wwan0sit0
+mkdir sys/bus/spi/drivers/shannon-ctrl/spi9.0
+fail_mount=1 bash setup 2>/dev/null
+[[ $(tail -1 log) == 'dev reload spi/spi9.0 action driver_reinit' ]]
+: >log
+bash setup
+[[ ! -s log ]]
+echo "Shannon setup passed for platform and SPI"

@@ -89,6 +89,12 @@ impl Ims {
         }
     }
 
+    /// Whether `check` would start a try now, so the caller can enable PS
+    /// data permission and let the CP settle before the setup goes out.
+    pub fn wants_start(&self, ready: bool) -> bool {
+        ready && self.state == State::Off && self.config.is_some()
+    }
+
     /// Starts IMS when it is off and may run (`ready`: SIM ready, packet
     /// service attached). `extras`: what dmail knows about the carrier.
     pub async fn check(

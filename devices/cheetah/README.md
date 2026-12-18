@@ -22,3 +22,18 @@ cheetah_dvt.reg and append/motion_state.reg under sensors. Supply the
 firmware/SHA256SUMS and sensors.SHA256SUMS manifests for those trees.
 Keep proprietary files private. The tested installation needs a Mesa
 build with the G710 GPU ID enabled. Stock Mesa alone failed GBM init.
+
+## Mobile service
+
+The S5300 boots over PCIe through linux-perpetua's Shannon driver.
+The bootloader supplies the board and device identity through the kernel's
+device-tree handoff. The boot tail links the modem image and carrier files
+to the booted slot's modem partition. EFS and modem_userdata use read-only
+F2FS mounts with recovery disabled. Trusty's persist mount supplies cpsha.
+Keep these device-specific files on the phone.
+
+The tail selects dmail. Its modem-setup requests a devlink reload on the
+platform control device when the SIT port is absent. The driver creates
+wwan0sit0 and wwan0rfs0. The latter activates Phonewave's rfsd, which keeps
+writes in /var/lib/rfsd. On S5300, set NR mode 0 after radio power-up and
+read it back before continuing registration.
