@@ -1,8 +1,7 @@
-//! A camera routed to memory and streaming, through qcom-camss: the sensor's
-//! CSIPHY to CSID 0 to the first raw dump interface of VFE 0, so one camera
-//! streams at a time. Nothing on the way processes the frames: they arrive
-//! as the sensor's packed 10-bit Bayer samples, and everything after that is
-//! braun's (`isp`, `photo`).
+//! A camera routed to memory and streaming, through qcom-camss (one CSIPHY to
+//! CSID 0 to VFE 0's raw dump) or gs201-csis (sensor to CSIS link to CSIS WDMA).
+//! Nothing on the way processes the frames: they arrive as the sensor's packed
+//! 10-bit Bayer samples, and everything after that is braun's (`isp`, `photo`).
 
 use std::fs::File;
 use std::io;
@@ -12,7 +11,8 @@ use std::sync::Arc;
 use crate::camera::{Camera, Pipeline};
 use crate::media::Graph;
 use crate::v4l2::{
-    self, Buffer, ExportBuffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl,
+    self, Buffer, BufferMem, ExportBuffer, Format, FormatFmt, PixFormat, PixFormatMplane, Plane,
+    RequestBuffers, cid, ioctl,
 };
 
 const CSID: &str = "msm_csid0";
@@ -53,6 +53,7 @@ pub struct Device {
     /// after its node closes.
     lens: Option<File>,
     video: File,
+    buf_type: u32,
     buffers: Vec<Mapping>,
     stride: usize,
     /// A frame is out with the caller.
@@ -79,7 +80,7 @@ impl Device {
             )
         };
         let sensor = graph.node(&camera.entity)?;
-        let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
+        let (video, buf_type, pixelformat, min_stride, req_flags) = match &camera.pipeline {
             Pipeline::QcomCamss => {
                 for index in 0..CSIPHYS {
                     graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
@@ -102,6 +103,7 @@ impl Device {
                 format(&rdi, 1)?;
                 (
                     graph.node(VIDEO)?,
+                    v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                     camera.bayer.fourcc(),
                     camera.width as usize * 5 / 4,
                     0,
@@ -118,6 +120,7 @@ impl Device {
                 format(&camsv_sd, 0)?;
                 (
                     graph.node(video)?,
+                    v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                     camera.bayer.fourcc_u16(),
                     camera.width as usize * 2,
                     if gpu_dmabuf {
@@ -127,36 +130,78 @@ impl Device {
                     },
                 )
             }
+            Pipeline::Csis => {
+                let phy_entity = graph.entity(&camera.phy)?;
+                let wdma = graph
+                    .sinks_of(phy_entity)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| io::Error::other("CSIS link has no WDMA video node"))?;
+
+                format(&sensor, 0)?;
+                let phy = graph.node(&camera.phy)?;
+                format(&phy, 0)?;
+                format(&phy, 1)?;
+                (
+                    graph.node(&wdma.name)?,
+                    v4l2::BUF_TYPE_VIDEO_CAPTURE,
+                    camera.bayer.fourcc(),
+                    camera.width as usize * 5 / 4,
+                    0,
+                )
+            }
         };
         let lens = match &camera.lens {
             Some(lens) => Some(graph.node(&lens.entity)?),
             None => None,
         };
 
-        let mut format = Format {
-            kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-            _pad: 0,
-            pix: PixFormatMplane {
-                width: camera.width,
-                height: camera.height,
-                pixelformat,
-                field: v4l2::FIELD_NONE,
-                num_planes: 1,
-                ..Default::default()
-            },
-            _rest: [0; 200 - size_of::<PixFormatMplane>()],
-            _align: [],
+        let mut format = if buf_type == v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+            Format {
+                kind: buf_type,
+                _pad: 0,
+                fmt: FormatFmt {
+                    pix_mp: PixFormatMplane {
+                        width: camera.width,
+                        height: camera.height,
+                        pixelformat,
+                        field: v4l2::FIELD_NONE,
+                        num_planes: 1,
+                        ..Default::default()
+                    },
+                },
+            }
+        } else {
+            Format {
+                kind: buf_type,
+                _pad: 0,
+                fmt: FormatFmt {
+                    pix: PixFormat {
+                        width: camera.width,
+                        height: camera.height,
+                        pixelformat,
+                        field: v4l2::FIELD_NONE,
+                        ..Default::default()
+                    },
+                },
+            }
         };
         ioctl(&video, v4l2::VIDIOC_S_FMT, &mut format)?;
-        let plane = format.pix.planes[0];
-        let stride = plane.bytesperline as usize;
+        // SAFETY: the driver filled the union member `buf_type` selects.
+        let stride = unsafe {
+            if buf_type == v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                format.fmt.pix_mp.planes[0].bytesperline as usize
+            } else {
+                format.fmt.pix.bytesperline as usize
+            }
+        };
         if stride < min_stride {
             return Err(io::Error::other("video node refused the raw format"));
         }
 
         let mut request = RequestBuffers {
             count: BUFFERS,
-            kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            kind: buf_type,
             memory: v4l2::MEMORY_MMAP,
             flags: req_flags,
             ..Default::default()
@@ -170,6 +215,7 @@ impl Device {
             sensor,
             lens,
             video,
+            buf_type,
             buffers: Vec::new(),
             stride,
             held: None,
@@ -178,7 +224,13 @@ impl Device {
             let mut planes = [Plane::default(); 1];
             let mut buffer = device.buffer(index, &mut planes);
             ioctl(&device.video, v4l2::VIDIOC_QUERYBUF, &mut buffer)?;
-            let length = planes[0].length as usize;
+            let (length, offset) = if device.buf_type == v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                (planes[0].length as usize, planes[0].mem_offset as libc::off_t)
+            } else {
+                // SAFETY: single-plane capture uses `m.offset`.
+                let offset = unsafe { buffer.m.offset } as libc::off_t;
+                (buffer.length as usize, offset)
+            };
             // SAFETY: maps the driver's buffer at the offset it gave.
             let data = unsafe {
                 libc::mmap(
@@ -187,7 +239,7 @@ impl Device {
                     libc::PROT_READ,
                     libc::MAP_SHARED,
                     device.video.as_raw_fd(),
-                    planes[0].mem_offset as libc::off_t,
+                    offset,
                 )
             };
             if data == libc::MAP_FAILED {
@@ -214,15 +266,20 @@ impl Device {
             });
             device.queue(index)?;
         }
-        let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
+        let mut kind = device.buf_type as i32;
         ioctl(&device.video, v4l2::VIDIOC_STREAMON, &mut kind)?;
         Ok(device)
     }
 
     fn buffer(&self, index: u32, planes: &mut [Plane; 1]) -> Buffer {
+        let (m, length) = if self.buf_type == v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+            (BufferMem { planes: planes.as_mut_ptr() }, 1)
+        } else {
+            (BufferMem { offset: 0 }, 0)
+        };
         Buffer {
             index,
-            kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            kind: self.buf_type,
             bytesused: 0,
             flags: 0,
             field: 0,
@@ -233,8 +290,8 @@ impl Device {
             timecode: [0; 4],
             sequence: 0,
             memory: v4l2::MEMORY_MMAP,
-            planes: planes.as_mut_ptr(),
-            length: 1,
+            m,
+            length,
             reserved2: 0,
             request_fd: 0,
         }
@@ -346,12 +403,12 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
+        let mut kind = self.buf_type as i32;
         let _ = ioctl(&self.video, v4l2::VIDIOC_STREAMOFF, &mut kind);
         self.buffers.clear();
         let mut request = RequestBuffers {
             count: 0,
-            kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            kind: self.buf_type,
             memory: v4l2::MEMORY_MMAP,
             ..Default::default()
         };
