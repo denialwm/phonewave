@@ -136,9 +136,10 @@ One internet session on mux 1. The proven sequence:
 
 1. DPM open port: embedded endpoint 1, rx 2, tx 24 (device config).
 2. WDA data format: raw IP, QMAPv5 both ways, 16 datagrams of 8192 bytes
-   (device config).
+   (device config). An IPA older than v4.5 has no QMAPv5: `qmap = "v4"`
+   asks for QMAPv4 instead (QMAP with MAPv4 checksums).
 3. rmnet: `rmnet_data0` on `rmnet_ipa0`, mux 1, deaggregation and MAPv5
-   checksums on.
+   checksums on (MAPv4 with `qmap = "v4"`).
 4. WDS: bind the mux port, IPv4, start network with the APN, read the current
    settings.
 5. dmail sets address, MTU and routes on `rmnet_data0` over rtnetlink.
@@ -782,6 +783,9 @@ dl_datagrams = 16
 dl_datagram_size = 8192
 mtu_max = 1492
 ```
+
+`qmap` is `"v5"` for an IPA v4.5 or later, `"v4"` before that (WDA QMAPv4:
+QMAP with the MAPv4 checksum header and trailer).
 
 With VoLTE or, on a Shannon modem, IMS, `[ims]` names the phone as its
 stock Android does, from the stock build's properties (`device`, the code
