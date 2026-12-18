@@ -13,6 +13,7 @@ each sensor family and the contact children.
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
 | [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 | [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
+| [`fpc-qsee`](fpc-qsee) | FPC1020 rear capacitive, in QSEE | `fpctzappfingerprint` | `barbet` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
