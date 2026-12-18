@@ -4,6 +4,7 @@
 //!
 //! Requests are blocking: the kernel answers them at once.
 
+use crate::config::Qmap;
 use std::cell::Cell;
 use std::ffi::CString;
 use std::io;
@@ -66,12 +67,22 @@ const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
 
 pub const RMNET_INGRESS_DEAGGREGATION: u32 = 1 << 0;
+pub const RMNET_INGRESS_MAP_CKSUMV4: u32 = 1 << 2;
+pub const RMNET_EGRESS_MAP_CKSUMV4: u32 = 1 << 3;
 pub const RMNET_INGRESS_MAP_CKSUMV5: u32 = 1 << 4;
 pub const RMNET_EGRESS_MAP_CKSUMV5: u32 = 1 << 5;
+
 /// What every dmail link on the data port asks for: a new link sets the
-/// port's format for all of them.
-pub const RMNET_FLAGS: u32 =
-    RMNET_INGRESS_DEAGGREGATION | RMNET_INGRESS_MAP_CKSUMV5 | RMNET_EGRESS_MAP_CKSUMV5;
+/// port's format for all of them. QMAPv5 carries the checksum offload in
+/// its own header (IPA v4.5 and later); before that, QMAPv4 has the MAPv4
+/// checksum header and trailer.
+pub fn rmnet_flags(qmap: Qmap) -> u32 {
+    RMNET_INGRESS_DEAGGREGATION
+        | match qmap {
+            Qmap::V4 => RMNET_INGRESS_MAP_CKSUMV4 | RMNET_EGRESS_MAP_CKSUMV4,
+            Qmap::V5 => RMNET_INGRESS_MAP_CKSUMV5 | RMNET_EGRESS_MAP_CKSUMV5,
+        }
+}
 
 pub struct Netlink {
     fd: OwnedFd,

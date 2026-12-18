@@ -4,6 +4,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use crate::config::Qmap;
 use crate::qmi::{Client, Error, Message};
 
 const DPM_OPEN_PORT: u16 = 0x20;
@@ -19,6 +20,8 @@ const WDS_BIND_SUBSCRIPTION: u16 = 0xaf;
 /// The QMI error for a request that changes nothing.
 const NO_EFFECT: u16 = 0x1a;
 const LINK_LAYER_RAW_IP: u32 = 2;
+/// QMAP with the MAPv4 checksum header and trailer.
+const AGGREGATION_QMAP_V4: u32 = 8;
 const AGGREGATION_QMAP_V5: u32 = 9;
 const IPV4: u8 = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,17 +58,22 @@ pub async fn open_port(dpm: &Client, endpoint: Endpoint, rx: u32, tx: u32) -> Re
     dpm.call(msg, TIMEOUT).await.map(drop)
 }
 
-/// Raw IP in QMAPv5 both ways, which the kernel's rmnet expects.
+/// Raw IP in QMAPv4 or QMAPv5 both ways, as the kernel's rmnet is set to.
 pub async fn set_format(
     wda: &Client,
     endpoint: Endpoint,
+    qmap: Qmap,
     dl_datagrams: u32,
     dl_size: u32,
 ) -> Result<(), Error> {
+    let aggregation = match qmap {
+        Qmap::V4 => AGGREGATION_QMAP_V4,
+        Qmap::V5 => AGGREGATION_QMAP_V5,
+    };
     let msg = Message::request(WDA_SET_DATA_FORMAT)
         .with(0x11, LINK_LAYER_RAW_IP.to_le_bytes())
-        .with(0x12, AGGREGATION_QMAP_V5.to_le_bytes())
-        .with(0x13, AGGREGATION_QMAP_V5.to_le_bytes())
+        .with(0x12, aggregation.to_le_bytes())
+        .with(0x13, aggregation.to_le_bytes())
         .with(0x15, dl_datagrams.to_le_bytes())
         .with(0x16, dl_size.to_le_bytes())
         .with(0x17, endpoint.bytes());
