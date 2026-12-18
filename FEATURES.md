@@ -690,7 +690,7 @@ last.
 | Video out (USB-C) | none |  |  |
 | Charging | partial | 2026-12-05, 7.3.7+, user | Motorola's policy on the SGM41542 (kernel): 4.45 V, steps at 85 %, sleep while charging with a 70 s heartbeat. At most 1 A, 5 V only: no fast charging yet |
 | Battery | works | 2026-12-07, 7.3.7+, probe | SM5602 fuel gauge |
-| Wi-Fi | works | 2026-12-07, 7.3.7+, probe | WCN3988, ath10k; its firmware runs on the modem, which `hawao-modem.service` starts |
+| Wi-Fi | works | 2026-12-18, 7.3.7+, probe | WCN3988, ath10k; its firmware runs on the modem, which dmail's `modem-setup` starts (associated about 23 s after boot) |
 | Bluetooth | works | 2026-12-05, 7.3.7+, probe |  |
 | Speakers | works | 2026-12-06, 7.3.7+, user | AW88261, through the Moto G42 UCM profile, S16LE |
 | Microphones | works | 2026-12-05, 7.3.7+, probe | Bottom and top microphones (loopback tone test) |
