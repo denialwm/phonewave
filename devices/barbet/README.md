@@ -158,6 +158,14 @@ deep sleep, so the device tree sets `qcom,no-deep-sleep`
 (denialwm/linux-perpetua#110). With deep sleep on, it stops answering
 after two seconds of idle and the next command crashes it.
 
+## Clock
+
+The PM8150's RTC keeps counting while the phone is off, but from a base of
+its own (it read 1971 in December 2026), and the device tree grants no
+`allow-set-time`, so Linux cannot set it. The tail turns on rtc-offset
+(services/clock/rtc-offset), which keeps the difference in
+`/var/lib/rtc-offset` and puts the clock right at boot, before NTP answers.
+
 ## Notes
 
 - The battery gauge is voltage-derived: the percentage is an estimate, not a

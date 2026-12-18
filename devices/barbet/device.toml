@@ -16,3 +16,8 @@ controller = "st,fts-spi"
 [haptics]
 actuator = "TI DRV2624"
 input_name = "drv2624:haptics"
+
+[rtc]
+driver = "rtc-pm8xxx"
+compatible = "qcom,pm8941-rtc"
+settable = false
