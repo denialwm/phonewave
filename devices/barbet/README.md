@@ -112,10 +112,10 @@ QUIN_TDM_RX_0 Audio Mixer MultiMedia2  on   # playback, hw:0,1
 MultiMedia1 Mixer PRIMARY_TDM_TX_0     on   # capture, hw:0,0
 ASI1 Sel                               Left
 Amp Gain Volume                        16
-Digital Volume Control                 90
+Digital Volume Control                 104
 Stereo1 DMIC Mux                       DMIC1
 Sto1 ADC MIXL DMIC Switch              on
-ADC1 Capture Volume                    23
+ADC1 Capture Volume                    63
 ```
 
 It is a UCM profile, `services/audio/ucm/ucm2/Qualcomm/sm7250/barbet`,
