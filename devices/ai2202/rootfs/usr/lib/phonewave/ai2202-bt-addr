@@ -1,0 +1,31 @@
+#!/bin/sh
+# The WCN6856 has no valid public BD address of its own, so hci_qca leaves
+# hci0 unconfigured. The factory address is in persist/bt_nv.bin (Qualcomm
+# BT NV: 01, tag 01 = BD_ADDR, len 06, address bytes reversed). Read it from
+# a read-only mount (noload: no journal replay) and set it through mgmt.
+set -eu
+idx=${1:-0}
+m=/run/ai2202-persist-ro
+cleanup() { umount "$m" 2>/dev/null || true; rmdir "$m" 2>/dev/null || true; }
+trap cleanup EXIT
+i=0
+while ! test -e "/sys/class/bluetooth/hci$idx"; do
+    i=$((i + 1)); test "$i" -le 30 || { echo "hci$idx not present"; exit 0; }
+    sleep 1
+done
+mkdir -p "$m"
+mount -o ro,noload /dev/disk/by-partlabel/persist "$m"
+set -- $(od -An -tx1 -v "$m/bt_nv.bin")
+cleanup; trap - EXIT
+if test "$#" -lt 9 || test "$2" != 01 || test "$3" != 06; then
+    echo "unexpected bt_nv.bin layout"; exit 1
+fi
+addr="$9:$8:$7:$6:$5:$4"
+case $addr in 00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) echo "invalid address in bt_nv.bin"; exit 1;; esac
+i=0
+until out=$(btmgmt --index "$idx" public-addr "$addr" 2>&1); do
+    i=$((i + 1))
+    if test "$i" -ge 20; then echo "btmgmt public-addr failed: $out"; exit 1; fi
+    sleep 1
+done
+echo "hci$idx public address set from persist (OUI ${addr%:*:*:*}) after $i retries"

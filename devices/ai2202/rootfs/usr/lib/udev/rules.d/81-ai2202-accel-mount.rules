@@ -1,0 +1,5 @@
+# Zenfone 9 (ai2202): the SSC accelerometer reports Android axes (upright: +Y),
+# while iio-sensor-proxy expects upright = -Y with face-up = +Z: rotate X/Y by
+# 180 degrees. iio-sensor-proxy binds the SSC sensors to whichever fastrpc node
+# it finds first, so match both fastrpc-adsp and fastrpc-sdsp.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp|fastrpc-sdsp", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"

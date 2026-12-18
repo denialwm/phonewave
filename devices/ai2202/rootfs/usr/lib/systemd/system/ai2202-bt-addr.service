@@ -1,0 +1,14 @@
+# Give hci0 its factory BD address (persist/bt_nv.bin) so it leaves the
+# unconfigured state and bluetoothd can use it.
+[Unit]
+Description=ASUS Zenfone 9 Bluetooth: set the factory BD address
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave/ai2202-bt-addr 0
+
+[Install]
+WantedBy=multi-user.target
