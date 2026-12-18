@@ -46,7 +46,36 @@ max_gain = 16
 ```
 
 `analogue_gain` is gain = (m0 × code + c0) / (m1 × code + c1), as SMIA
-sensors describe it. A calibration file:
+sensors describe it.
+
+braun streams in the mode the sensor is in when it finds it, as its driver
+chose it: the preview, photos, and video in no larger a mode. A quad Bayer
+sensor whose largest mode is its remosaic, every pixel read out, names it,
+and braun streams in the largest of the others and opens it for photos a
+client asks in full resolution only (`FullResolution`):
+
+```toml
+full_resolution = [8192, 6144]
+```
+
+A sensor with a second, 12-bit readout that merges a high and a low
+conversion gain (dual conversion gain) declares it, and braun records video
+in it whenever the sensor lists its code in a 16:9 size; photos, and the
+preview outside a recording, keep the 10-bit readout:
+
+```toml
+[hdr]
+code = 0x3012        # its media bus code, a 12-bit Bayer one
+black = 64           # in its own codes
+white = 3900         # a sample at or over this is clipped
+min_gain = 4         # the least analogue gain the readout takes
+sensitivity = 1.0    # codes over black against the 10-bit readout's (1 if left out)
+```
+
+Each readout's frames are read by its own black and white level, so the
+same light is four times darker against the 12-bit full scale: auto
+exposure gives it about four times the exposure, and keeps the analogue
+gain at `min_gain` or more. Only Qualcomm CAMSS takes the 12-bit readout. A calibration file:
 
 ```toml
 role = "main"            # main, ultrawide, telephoto or auxiliary
@@ -137,7 +166,7 @@ about 2.5 s after the shutter on the 12R and 1.9 s on the RedMagic 11 Pro.
 
 A shot can also keep the raw frame the preview showed at the shutter, for
 tuning: packed RAW10 as the sensor sends it, and notes with the sensor,
-size, stride, Bayer order, black level, exposure, white balance gains,
+size, stride, Bayer order, bits, black and white level, exposure, white balance gains,
 colour temperature and matrix.
 
 ## Build and install
@@ -177,6 +206,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
+| `FullResolution(on)` | Take the photos that follow in the sensor's full resolution mode, where its profile names one (`full_resolution`) |
+| `Record(hevc, width, height, fps, bitrate)` with a file | Record video from the open camera into the file, as fragmented MP4; a zero leaves the value to braun (1920x1080, 30 fps, about 17 Mbit/s for H.264) |
+| `StopRecording` | Stop the recording |
 
 | Reply | Meaning |
 |---|---|
@@ -184,7 +216,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Frame(slot, width, height, sequence)` | A BGRA preview in `slot`, rows packed. braun skips a frame while every slot is unread |
 | `Captured(shot)` | The burst is in; the photo is developing |
 | `Saved(shot)` | The photo is written |
-| `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed |
+| `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed; for `0xffffffff`, the recording did, and the camera is back in its photo mode |
+| `Recording(width, height, fps, encoder)` | The recording started, at that size and rate, on that encoder |
+| `Recorded(frames, dropped, bytes)` | The recording is stopped and its file whole |
 
 One camera streams at a time. The session that opens one last takes it,
 and the one streaming hears `Failed(0, "another app took the camera")`.
@@ -193,12 +227,18 @@ and the one streaming hears `Failed(0, "another app took the camera")`.
 braunctl list
 braunctl cameras
 braunctl preview ov50e40 frame.ppm
-braunctl shot ov50e40 photo.jpg
+braunctl shot ov50e40 photo.jpg [full]
+braunctl encoders
+braunctl encode pattern.h264 [hevc]
+braunctl record ov50e40 video.mp4 [SECONDS] [hevc] [WIDTHxHEIGHT] [FPS fps] [MBIT mbit]
 ```
 
-`list` finds the cameras itself, without the daemon; the others go through
-it. `preview` and `shot` stream 60 frames first, so exposure, white balance
-and focus settle.
+`list` finds the cameras itself, without the daemon, and `encoders` the
+video encoders; `encode` sends a moving test pattern through the first
+encoder, 2 s of 1080p30, into a raw stream. The others go through the
+daemon. `preview` and `shot` stream 60 frames first, so exposure, white
+balance and focus settle; `shot ... full` takes the photo in full
+resolution. `record` records 10 s of H.264 1080p30 unless asked otherwise.
 
 ## Devices
 
