@@ -1,0 +1,4 @@
+# The Pixel 5a's ultrawide: 117 degrees across the diagonal against 77 for
+# the main camera.
+role = "ultrawide"
+zoom = 0.6
