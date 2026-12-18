@@ -391,13 +391,15 @@ static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint3
 	struct pw_profile *state = device->state;
 	const char *name = NULL;
 	int32_t profile = -1, priority = 0;
+	uint32_t available = SPA_PARAM_AVAILABILITY_unknown;
 	size_t want_len = strlen(state->want);
 
 	if (!device->chosen ||
 	    spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamProfile, NULL,
 				 SPA_PARAM_PROFILE_index, SPA_POD_Int(&profile),
 				 SPA_PARAM_PROFILE_name, SPA_POD_String(&name),
-				 SPA_PARAM_PROFILE_priority, SPA_POD_OPT_Int(&priority)) < 0)
+				 SPA_PARAM_PROFILE_priority, SPA_POD_OPT_Int(&priority),
+				 SPA_PARAM_PROFILE_available, SPA_POD_OPT_Id(&available)) < 0)
 		return;
 	if (id == SPA_PARAM_EnumProfile && !state->device && !strcmp(name, state->want)) {
 		state->want_index = profile;
@@ -406,9 +408,12 @@ static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint3
 	/*
 	 * A verb whose devices conflict makes one profile per combination,
 	 * named "Verb (Device, Device)": take the one ranked highest, of those
-	 * with the device asked for if one is.
+	 * with the device asked for if one is. Skip the ones PipeWire marks
+	 * unavailable: a profile with the headphones ranks above the earpiece's,
+	 * and is unavailable while nothing is plugged in.
 	 */
 	if (id == SPA_PARAM_EnumProfile && !state->want_exact &&
+	    available != SPA_PARAM_AVAILABILITY_no &&
 	    !strncmp(name, state->want, want_len) && !strncmp(name + want_len, " (", 2) &&
 	    (!state->device || names_device(name + want_len + 1, state->device)) &&
 	    (state->want_index < 0 || priority > state->want_priority)) {
