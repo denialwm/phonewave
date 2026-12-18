@@ -61,7 +61,10 @@ for bin in busybox dropbearmulti; do
   [ -r "$vault/image/initramfs-bin/$bin" ] ||
     { echo "no $vault/image/initramfs-bin/$bin: set PHONEWAVE_VAULT" >&2; exit 1; }
 done
-for tool in aarch64-linux-gnu-gcc cpio lz4 ${ramdisk:-mkbootimg avbtool unpack_bootimg}; do
+# --ramdisk only writes the ramdisk; the boot image tools are for the rest.
+tools="aarch64-linux-gnu-gcc cpio lz4"
+[ -n "$ramdisk" ] || tools="$tools mkbootimg avbtool unpack_bootimg"
+for tool in $tools; do
   command -v $tool > /dev/null || { echo "$tool is missing" >&2; exit 1; }
 done
 # The cross compiler links static programs itself, or against the sysroot as
