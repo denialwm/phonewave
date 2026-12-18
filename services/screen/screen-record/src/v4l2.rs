@@ -37,6 +37,7 @@ const CID_B_FRAMES: u32 = CID_CODEC_BASE + 202;
 const CID_GOP_SIZE: u32 = CID_CODEC_BASE + 203;
 const CID_BITRATE_MODE: u32 = CID_CODEC_BASE + 206;
 const CID_BITRATE: u32 = CID_CODEC_BASE + 207;
+const CID_FRAME_RC_ENABLE: u32 = CID_CODEC_BASE + 215;
 const CID_H264_LEVEL: u32 = CID_CODEC_BASE + 359;
 const CID_H264_PROFILE: u32 = CID_CODEC_BASE + 363;
 const BITRATE_MODE_VBR: i32 = 0;
@@ -187,6 +188,19 @@ struct Control {
 }
 
 #[repr(C)]
+struct QueryCtrl {
+    id: u32,
+    kind: u32,
+    name: [u8; 32],
+    minimum: i32,
+    maximum: i32,
+    step: i32,
+    default_value: i32,
+    flags: u32,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
 struct EncoderCmd {
     cmd: u32,
     flags: u32,
@@ -205,6 +219,7 @@ const _: () = {
     assert!(size_of::<Selection>() == 64);
     assert!(size_of::<StreamParm>() == 204);
     assert!(size_of::<EncoderCmd>() == 40);
+    assert!(size_of::<QueryCtrl>() == 68);
 };
 
 const fn request<T>(write: bool, number: u32) -> libc::c_ulong {
@@ -225,6 +240,7 @@ const DQBUF: libc::c_ulong = request::<Buffer>(true, 17);
 const STREAMON: libc::c_ulong = (1 << 30) | (4 << 16) | ((b'V' as libc::c_ulong) << 8) | 18;
 const S_PARM: libc::c_ulong = request::<StreamParm>(true, 22);
 const S_CTRL: libc::c_ulong = request::<Control>(true, 28);
+const QUERYCTRL: libc::c_ulong = request::<QueryCtrl>(true, 36);
 const ENCODER_CMD: libc::c_ulong = request::<EncoderCmd>(true, 77);
 const S_SELECTION: libc::c_ulong = request::<Selection>(true, 95);
 
@@ -232,6 +248,33 @@ fn zeroed<T>() -> T {
     // SAFETY: only used for the plain-data V4L2 structs above, for which all
     // zero bytes are valid.
     unsafe { std::mem::zeroed() }
+}
+
+/// Shrinks `width`x`height` to fit within `max_width`x`max_height` at the
+/// same aspect ratio, keeping both dimensions even for NV12.
+fn fit_even(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width <= max_width && height <= max_height {
+        return (width, height);
+    }
+    let (width, height) =
+        if u64::from(width) * u64::from(max_height) > u64::from(height) * u64::from(max_width) {
+            (
+                max_width,
+                (u64::from(height) * u64::from(max_width) / u64::from(width)) as u32,
+            )
+        } else {
+            (
+                (u64::from(width) * u64::from(max_height) / u64::from(height)) as u32,
+                max_height,
+            )
+        };
+    (width.min(max_width) & !1, height.min(max_height) & !1)
+}
+
+fn query_control(file: &File, id: u32) -> Option<QueryCtrl> {
+    let mut query = QueryCtrl { id, ..zeroed() };
+    ioctl(file, QUERYCTRL, &mut query).ok()?;
+    Some(query)
 }
 
 fn ioctl<T>(file: &File, request: libc::c_ulong, argument: &mut T) -> io::Result<()> {
@@ -378,70 +421,111 @@ impl Encoder {
             ..zeroed()
         };
         ioctl(&file, S_FMT, &mut coded)?;
-        let mut raw = Format {
-            kind: OUTPUT_MPLANE,
-            ..zeroed()
+        let raw_format = |width: u32, height: u32| {
+            let mut format = Format {
+                kind: OUTPUT_MPLANE,
+                ..zeroed()
+            };
+            format.fmt.pix_mp = PixFormatMplane {
+                width,
+                height,
+                pixelformat: NV12,
+                field: FIELD_NONE,
+                colorspace: COLORSPACE_REC709,
+                num_planes: 1,
+                ycbcr_enc: YCBCR_ENC_709,
+                quantization: QUANTIZATION_LIM_RANGE,
+                xfer_func: XFER_FUNC_709,
+                ..zeroed()
+            };
+            format
         };
-        raw.fmt.pix_mp = PixFormatMplane {
-            width,
-            height,
-            pixelformat: NV12,
-            field: FIELD_NONE,
-            colorspace: COLORSPACE_REC709,
-            num_planes: 1,
-            ycbcr_enc: YCBCR_ENC_709,
-            quantization: QUANTIZATION_LIM_RANGE,
-            xfer_func: XFER_FUNC_709,
-            ..zeroed()
-        };
+        let mut raw = raw_format(width, height);
         ioctl(&file, S_FMT, &mut raw)?;
         // SAFETY: S_FMT on a multi-planar type fills pix_mp.
-        let raw = unsafe { raw.fmt.pix_mp };
-        if raw.pixelformat != NV12 || raw.num_planes != 1 {
+        let mut negotiated = unsafe { raw.fmt.pix_mp };
+        if negotiated.pixelformat != NV12 || negotiated.num_planes != 1 {
             return Err(io::Error::other("the encoder refused NV12 input"));
         }
+        // The device clamps frames to its own maximum size. Fit the same
+        // aspect ratio within that, and negotiate again.
+        if negotiated.width != width || negotiated.height != height {
+            let (fit_width, fit_height) =
+                fit_even(width, height, negotiated.width, negotiated.height);
+            raw = raw_format(fit_width, fit_height);
+            ioctl(&file, S_FMT, &mut raw)?;
+            // SAFETY: S_FMT on a multi-planar type fills pix_mp.
+            negotiated = unsafe { raw.fmt.pix_mp };
+            if negotiated.pixelformat != NV12 || negotiated.num_planes != 1 {
+                return Err(io::Error::other("the encoder refused NV12 input"));
+            }
+        }
+        let raw = negotiated;
         let layout = Layout {
-            width,
-            height,
+            width: raw.width,
+            height: raw.height,
             stride: raw.plane_fmt[0].bytesperline,
             chroma_offset: raw.plane_fmt[0].bytesperline * raw.height,
         };
-        ioctl(
+        if let Err(error) = ioctl(
             &file,
             S_SELECTION,
             &mut Selection {
                 kind: OUTPUT,
                 target: SEL_TGT_CROP,
-                width,
-                height,
+                width: layout.width,
+                height: layout.height,
+                ..zeroed()
+            },
+        ) {
+            // Drivers without the selection API encode the whole buffer,
+            // which is what screen-record asks for anyway.
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY) | Some(libc::EINVAL)
+            ) {
+                return Err(error);
+            }
+        }
+        // The rate frames arrive at, and the coded rate rate control
+        // budgets the bitrate by.
+        ioctl(
+            &file,
+            S_PARM,
+            &mut StreamParm {
+                kind: OUTPUT_MPLANE,
+                numerator: 1,
+                denominator: fps,
                 ..zeroed()
             },
         )?;
-        // The rate frames arrive at, and the coded rate rate control
-        // budgets the bitrate by.
-        for kind in [OUTPUT_MPLANE, CAPTURE_MPLANE] {
-            ioctl(
-                &file,
-                S_PARM,
-                &mut StreamParm {
-                    kind,
-                    numerator: 1,
-                    denominator: fps,
-                    ..zeroed()
-                },
-            )?;
-        }
-        for (id, value) in [
-            (CID_H264_PROFILE, H264_PROFILE_HIGH),
-            (CID_H264_LEVEL, H264_LEVEL_5_1),
-            (CID_BITRATE_MODE, BITRATE_MODE_VBR),
-            (CID_BITRATE, bitrate as i32),
-            (CID_GOP_SIZE, fps as i32),
-            (CID_B_FRAMES, 0),
-        ] {
+        // Some kernels take the rate only on the output queue.
+        let _ = ioctl(
+            &file,
+            S_PARM,
+            &mut StreamParm {
+                kind: CAPTURE_MPLANE,
+                numerator: 1,
+                denominator: fps,
+                ..zeroed()
+            },
+        );
+        let set_control = |id: u32, value: i32| {
             ioctl(&file, S_CTRL, &mut Control { id, value })
-                .map_err(|error| io::Error::other(format!("control {id:#x}: {error}")))?;
+                .map_err(|error| io::Error::other(format!("control {id:#x}: {error}")))
+        };
+        set_control(CID_FRAME_RC_ENABLE, 1)?;
+        set_control(CID_H264_PROFILE, H264_PROFILE_HIGH)?;
+        if let Some(control) = query_control(&file, CID_H264_LEVEL) {
+            set_control(CID_H264_LEVEL, H264_LEVEL_5_1.min(control.maximum))?;
         }
+        // The standard bitrate mode control is newer than some kernels.
+        if query_control(&file, CID_BITRATE_MODE).is_some() {
+            set_control(CID_BITRATE_MODE, BITRATE_MODE_VBR)?;
+        }
+        set_control(CID_BITRATE, bitrate as i32)?;
+        set_control(CID_GOP_SIZE, fps as i32)?;
+        set_control(CID_B_FRAMES, 0)?;
 
         let inputs = request_buffers(&file, OUTPUT_MPLANE, INPUTS)?;
         let dmabufs = (0..inputs)
