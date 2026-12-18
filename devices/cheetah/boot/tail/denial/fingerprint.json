@@ -1,0 +1,14 @@
+{
+  "sensor": "goodix-g7",
+  "output": "DSI-1",
+  "panel_name": "samsung,s6e3hc4",
+  "panel_width": 1440,
+  "panel_height": 3120,
+  "x": 600,
+  "y": 2241,
+  "width": 240,
+  "height": 240,
+  "max_duration_ms": 3000,
+  "settle_ms": 150,
+  "illumination_backend": "panel_fd"
+}
