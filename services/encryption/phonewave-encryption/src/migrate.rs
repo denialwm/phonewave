@@ -293,13 +293,30 @@ fn systemctl(verb: &str, units: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Units stopped for the move; started again when dropped.
-struct Stopped(Vec<String>);
+/// Units stopped for the move, masked until it ends so that nothing, such as
+/// a crash recovery that restarts what it depends on, starts them again
+/// while a folder is copied; unmasked and started again when dropped. The
+/// mask is a runtime one, so a reboot clears it too.
+struct Stopped {
+    units: Vec<String>,
+    masked: Vec<String>,
+}
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        if let Err(error) = systemctl("start", &self.0) {
-            eprintln!("phonewave-encryption: {error}; start them by hand");
+        let unmasked = Command::new("systemctl")
+            .args(["unmask", "--runtime", "--quiet", "--"])
+            .args(&self.masked)
+            .status();
+        if self.masked.is_empty() || unmasked.is_ok_and(|status| status.success()) {
+            if let Err(error) = systemctl("start", &self.units) {
+                eprintln!("phonewave-encryption: {error}; start them by hand");
+            }
+        } else {
+            eprintln!(
+                "phonewave-encryption: could not unmask {}; `systemctl unmask --runtime` them and start them by hand",
+                self.masked.join(" ")
+            );
         }
     }
 }
@@ -346,8 +363,23 @@ fn stop_users(directories: &[&Path]) -> io::Result<Stopped> {
     if !units.is_empty() {
         println!("stopping {}", units.join(" "));
     }
+    // A transient unit cannot be masked, and nothing restarts one either.
+    let masked = units
+        .iter()
+        .filter(|unit| {
+            Command::new("systemctl")
+                .args(["mask", "--runtime", "--quiet", "--"])
+                .arg(unit)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .cloned()
+        .collect();
+    let stopped = Stopped {
+        units: units.clone(),
+        masked,
+    };
     systemctl("stop", &units)?;
-    let stopped = Stopped(units);
     // A session's other processes leave once its leader has: give them time.
     let mut left = users(directories)?;
     for _ in 0..20 {
