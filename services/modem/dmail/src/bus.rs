@@ -62,6 +62,9 @@ pub enum Command {
     LocationStop(String, Reply),
     /// A bus name left the bus.
     NameLost(String),
+    /// The PIN opened the message store, with what came while the phone was
+    /// locked: MMS notices among it are due.
+    Unlocked,
 }
 
 /// Sends a command to the core and waits for its answer. zbus keeps the
@@ -217,7 +220,10 @@ impl Modem {
     /// Turns the cellular radio off (airplane mode) or back on. Saved across
     /// restarts.
     async fn set_radio_power(&self, powered: bool) -> Result<(), Error> {
-        ask(&self.commands, |reply| Command::SetRadioPower(powered, reply)).await
+        ask(&self.commands, |reply| {
+            Command::SetRadioPower(powered, reply)
+        })
+        .await
     }
 
     /// Turns the radio off and on, which ends calls and data for a few
@@ -413,12 +419,17 @@ impl Messages {
         }
         pdu::encode_submit(&peer, &text, 0, false)
             .map_err(|e| Error::InvalidArgs(format!("{e:?}")))?;
-        let id = self
-            .store
-            .lock()
-            .unwrap()
-            .add_outgoing(&peer, &text, now())
-            .map_err(store_error)?;
+        let id = {
+            let mut store = self.store.lock().unwrap();
+            if store.is_locked() {
+                return Err(Error::NotReady(
+                    "the phone is locked: messages send after the PIN".into(),
+                ));
+            }
+            store
+                .add_outgoing(&peer, &text, now())
+                .map_err(store_error)?
+        };
         self.commands
             .send(Command::Send(id))
             .await

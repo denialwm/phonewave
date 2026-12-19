@@ -14,6 +14,10 @@ pub const DEVICE_FILE: &str = "/etc/dmail/device.toml";
 const TAIL_DEVICE_FILE: &str = "dmail/device.toml";
 pub const APN_FILE: &str = "/etc/dmail/apn.toml";
 pub const STATE_DIR: &str = "/var/lib/dmail";
+/// The folder in `STATE_DIR` with the person's messages, calls and MMS
+/// parts: under the PIN's key where the phone encrypts its data, so closed
+/// while the phone is locked (see `crate::locked`).
+pub const STORE: &str = "store";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

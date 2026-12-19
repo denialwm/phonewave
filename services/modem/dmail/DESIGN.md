@@ -230,8 +230,8 @@ Checked on aston, 2026-10-21, to the SIM's own number: `sent` after 1.1 s,
 the copy received after 1.2 s, `delivered` after 6.7 s; the modem's reference
 matched the report's.
 
-Store: SQLite in `/var/lib/dmail/messages.db`, readable by dmail only. Apps
-read it through D-Bus. Schema steps are counted in `PRAGMA user_version` and
+Store: SQLite in `/var/lib/dmail/store/messages.db`, readable by dmail only,
+with the call log, and MMS parts in `store/mms/`. Apps read it through D-Bus. Schema steps are counted in `PRAGMA user_version` and
 only ever added: each runs once, at start, in a transaction of its own. Step
 1 is the first schema, which stores from before the count already have; step
 2 adds blocked messages, the archive, the block list, delivery reports and
@@ -242,6 +242,26 @@ last one comes (they are acked as they come, so memory alone would lose
 them) and drops a group whose last part has not come within a day. An
 older dmail on a newer store still runs and ignores what it does not know. Before a phone's store takes a
 step for the first time, a copy goes beside it as `messages.db.before-<date>`.
+
+Locked phone: where the phone encrypts its data, `store/` is under the key
+of the person's PIN (dmail names it in phonewave-encryption's `folders.d`), so
+after a restart it stays closed until the PIN. dmail starts all the same, as
+calls and SMS come in before anyone unlocks, with an empty store in place of
+the real one. Each received SMS, status report, MMS notice and ended call is
+sealed to the inbox key (an X25519 sealed box) and written to `inbox/`, a
+file each, as it comes: the modem acks what it hands over, so memory alone
+would lose it to a restart. The public half of the key is `inbox.pub`,
+beside the store; the secret half is `store/inbox.key`, made at the first
+start that opens the store. Sending refuses until the PIN and nothing
+fetches MMS. Once the PIN opened the key, phonewave-encryption reloads dmail
+(SIGHUP): dmail opens the store, takes the sealed files in, in the order
+they came and as they would have gone then (the block list applies here),
+sends `MessageReceived`, `MessageChanged` and `CallLogged` for them, and on a
+SIT modem fetches the MMS notices among them. A start with the phone
+unlocked takes in what a locked start that never saw the PIN left. A dmail
+from before kept the store in `/var/lib/dmail/` itself: the first start that
+opens the store moves it into `store/`, the MMS parts' paths with it.
+Settings stay beside the store, readable while locked.
 
 Conversations: one per peer. Phone numbers match on their last 9 digits, as
 on Android (whole numbers when shorter than 7 digits): the network sends

@@ -1,5 +1,6 @@
 //! dmail: the modem service. See DESIGN.md. `dmail --trace-sit` logs the
-//! first bytes of each frame to and from a Shannon modem.
+//! first bytes of each frame to and from a Shannon modem. SIGHUP (systemctl
+//! reload) opens the message store once the phone's PIN opened its key.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -8,9 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use async_executor::LocalExecutor;
 use async_signal::{Signal, Signals};
-use dmail::bus::Bus;
+use dmail::bus::{Bus, Command};
 use dmail::config::{self, Device, Settings};
 use dmail::daemon::Daemon;
+use dmail::locked;
+use dmail::sms::inbox::Inbox;
 use dmail::sms::store::Store;
 use futures_lite::{StreamExt, future};
 
@@ -37,24 +40,26 @@ fn run() -> Result<(), String> {
         }
     }
     let signals = Signals::new([Signal::Term, Signal::Int]).map_err(|e| format!("signals: {e}"))?;
+    // Taken from the start, so that a reload never ends dmail.
+    let mut reloads = Signals::new([Signal::Hup]).map_err(|e| format!("signals: {e}"))?;
     let Some(device_file) = config::device_file() else {
         return wait(signals);
     };
     let device = Device::load(&device_file)?;
     eprintln!("dmail: device file {}", device_file.display());
     let state_dir = PathBuf::from(config::STATE_DIR);
-    let store =
-        Store::open(&state_dir.join("messages.db")).map_err(|e| format!("message store: {e}"))?;
-    dmail::mms::sweep(&store, &dmail::mms::dir());
-    let unsent = store
-        .fail_unsent()
-        .map_err(|e| format!("message store: {e}"))?;
-    if !unsent.is_empty() {
-        eprintln!(
-            "dmail: {} messages were cut off while sending",
-            unsent.len()
-        );
-    }
+    let store = if locked::is_locked() {
+        eprintln!("dmail: the phone waits for the PIN: what comes in is sealed until then");
+        Store::locked(Inbox::new(&state_dir)).map_err(|e| format!("message store: {e}"))?
+    } else {
+        // What came during a locked start that never saw the PIN: no app
+        // listens yet, as for what the SIM kept.
+        let (store, news) = locked::open(&state_dir, &[])?;
+        if !news.is_empty() {
+            eprintln!("dmail: {} news from while locked", news.len());
+        }
+        store
+    };
     let store = Arc::new(Mutex::new(store));
     let settings = Settings::load(&state_dir);
     let (commands_tx, commands) = async_channel::unbounded();
@@ -62,10 +67,22 @@ fn run() -> Result<(), String> {
     let ex = LocalExecutor::new();
     future::block_on(ex.run(async {
         let nmea = dmail::nmea::serve(&ex, commands_tx.clone());
+        let unlocked = commands_tx.clone();
         let bus = Bus::serve(&ex, commands_tx, store.clone(), settings)
             .await
             .map_err(|e| format!("D-Bus: {e}"))?;
         eprintln!("dmail: on the system bus");
+        {
+            let (store, bus, state_dir) = (store.clone(), bus.clone(), state_dir.clone());
+            ex.spawn(async move {
+                while reloads.next().await.is_some() {
+                    if locked::unlock(&store, &state_dir, &bus) {
+                        let _ = unlocked.send(Command::Unlocked).await;
+                    }
+                }
+            })
+            .detach();
+        }
         // A GNSS receiver of its own takes the location commands.
         let commands = match dmail::bcm::find() {
             Some(path) => dmail::bcm::serve(&ex, path, &bus, &nmea, commands),

@@ -16,14 +16,21 @@ use std::path::{Path, PathBuf};
 use crate::daemon::log;
 use crate::sms::store::Store;
 
-/// Where fetched messages' parts are kept, a directory each.
+/// Where fetched messages' parts are kept, a directory each: in the store's
+/// folder, so under the PIN's key with the messages.
 pub fn dir() -> PathBuf {
-    Path::new(crate::config::STATE_DIR).join("mms")
+    Path::new(crate::config::STATE_DIR)
+        .join(crate::config::STORE)
+        .join("mms")
 }
 
 /// Removes the directories of messages that are gone: those no part names
 /// and no notice still to fetch owns.
+/// Nothing while the store is locked: it is empty, and names no part.
 pub fn sweep(store: &Store, base: &Path) {
+    if store.is_locked() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };

@@ -12,6 +12,7 @@ async-executor = "1"
 async-io = "2.6"
 async-signal = "0.2"
 blocking = "1"
+crypto_box = { version = "0.9", features = ["seal"] }
 futures-lite = "2.6"
 libc = "0.2"
 roxmltree = "0.21.1"
@@ -23,3 +24,6 @@ zbus = "5.18"
 [profile.release]
 lto = "thin"
 strip = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::inbox::{Event, Inbox};
 use super::pdu::{Deliver, Part, PortData};
 
 /// Parts still missing after this long are shown as they are.
@@ -126,6 +127,9 @@ const MIGRATIONS: [&str; 6] = [
 
 pub struct Store {
     db: Connection,
+    /// While the phone is locked the store is closed: this one is empty and
+    /// keeps what comes in sealed for the unlock. See `super::inbox`.
+    inbox: Option<Inbox>,
 }
 
 /// One row of `ListConversations`: peer, and of its last message the text,
@@ -167,6 +171,35 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// An empty store in place of the real one while the phone is locked:
+    /// what would change the real one goes to `inbox`.
+    pub fn locked(inbox: Inbox) -> rusqlite::Result<Self> {
+        Ok(Self {
+            inbox: Some(inbox),
+            ..Self::in_memory()?
+        })
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.inbox.is_some()
+    }
+
+    /// What came while locked that has no sealed file.
+    pub fn held(&self) -> &[Event] {
+        self.inbox.as_ref().map_or(&[], Inbox::held)
+    }
+
+    /// Keeps the event for the unlock when the store is locked.
+    fn sealed(&mut self, event: impl FnOnce() -> Event) -> bool {
+        match &mut self.inbox {
+            Some(inbox) => {
+                inbox.keep(event());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Takes the schema steps the store has not taken yet, each in a
     /// transaction of its own.
     fn init(mut db: Connection) -> rusqlite::Result<Self> {
@@ -178,7 +211,7 @@ impl Store {
             tx.pragma_update(None, "user_version", version)?;
             tx.commit()?;
         }
-        Ok(Self { db })
+        Ok(Self { db, inbox: None })
     }
 
     /// Stores a received PDU. Returns the new message's id and conversation
@@ -191,6 +224,13 @@ impl Store {
         m: &Deliver,
         now: i64,
     ) -> rusqlite::Result<Option<(u64, String)>> {
+        let arrived = now;
+        if self.sealed(|| Event::Pdu {
+            tpdu: pdu.to_vec(),
+            arrived,
+        }) {
+            return Ok(None);
+        }
         let time = m.time.unwrap_or(now);
         let tx = self.db.transaction()?;
         let added = tx.execute(
@@ -252,6 +292,12 @@ impl Store {
         if part.sequence == 0 || part.sequence > part.total {
             return Ok(None);
         }
+        if self.sealed(|| Event::Pdu {
+            tpdu: pdu.to_vec(),
+            arrived: now,
+        }) {
+            return Ok(None);
+        }
         let tx = self.db.transaction()?;
         tx.execute(
             "DELETE FROM port_parts WHERE arrived < ?1",
@@ -310,7 +356,7 @@ impl Store {
     /// Keeps an MMS notice until its message is fetched. False when the
     /// notice was here already (the network resends what it thinks lost).
     pub fn mms_notice(
-        &self,
+        &mut self,
         transaction_id: &str,
         location: &str,
         sender: &str,
@@ -318,6 +364,16 @@ impl Store {
         now: i64,
         expires: i64,
     ) -> rusqlite::Result<bool> {
+        if self.sealed(|| Event::Notice {
+            transaction_id: transaction_id.into(),
+            location: location.into(),
+            sender: sender.into(),
+            size,
+            arrived: now,
+            expires,
+        }) {
+            return Ok(true);
+        }
         Ok(self.db.execute(
             "INSERT OR IGNORE INTO mms_notices
                  (transaction_id, location, sender, size, arrived, expires, next_try)
@@ -569,6 +625,13 @@ impl Store {
         reference: u8,
         outcome: &str,
     ) -> rusqlite::Result<Option<(u64, String)>> {
+        if self.sealed(|| Event::Report {
+            recipient: recipient.into(),
+            reference,
+            outcome: outcome.into(),
+        }) {
+            return Ok(None);
+        }
         let tx = self.db.transaction()?;
         let waiting: Vec<(i64, i64, String)> = tx
             .prepare(
@@ -612,6 +675,16 @@ impl Store {
         };
         tx.commit()?;
         Ok(done)
+    }
+
+    /// MMS part files that moved from the folder `from` to `to`: their
+    /// paths follow. Returns how many moved.
+    pub fn move_parts(&self, from: &str, to: &str) -> rusqlite::Result<usize> {
+        self.db.execute(
+            "UPDATE message_parts SET path = ?2 || substr(path, length(?1) + 1)
+             WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
+            params![from, to],
+        )
     }
 
     /// Newest conversation first: the archived ones, or the others.
@@ -792,22 +865,31 @@ impl Store {
             .collect()
     }
 
-    /// Adds a call that ended to the log; returns its id. Outcomes:
-    /// answered, missed, declined (turned down here), unanswered (out).
+    /// Adds a call that ended to the log; returns its id, none while the
+    /// store is locked. Outcomes: answered, missed, declined (turned down
+    /// here), unanswered (out).
     pub fn log_call(
-        &self,
+        &mut self,
         number: &str,
         incoming: bool,
         outcome: &str,
         times: (i64, i64, i64),
-    ) -> rusqlite::Result<u64> {
+    ) -> rusqlite::Result<Option<u64>> {
+        if self.sealed(|| Event::Call {
+            number: number.into(),
+            incoming,
+            outcome: outcome.into(),
+            times,
+        }) {
+            return Ok(None);
+        }
         let (started, connected, ended) = times;
         self.db.execute(
             "INSERT INTO calls (number, incoming, outcome, started, connected, ended)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![number, incoming, outcome, started, connected, ended],
         )?;
-        Ok(self.db.last_insert_rowid() as u64)
+        Ok(Some(self.db.last_insert_rowid() as u64))
     }
 
     /// Up to `limit` logged calls with ids below `before` (0 for the newest),
@@ -1359,11 +1441,15 @@ mod tests {
 
     #[test]
     fn logs_calls_newest_first() {
-        let s = Store::in_memory().unwrap();
+        let mut s = Store::in_memory().unwrap();
         let out = s
             .log_call("+3901", false, "answered", (10, 14, 70))
+            .unwrap()
             .unwrap();
-        let missed = s.log_call("", true, "missed", (100, 0, 130)).unwrap();
+        let missed = s
+            .log_call("", true, "missed", (100, 0, 130))
+            .unwrap()
+            .unwrap();
         let log = s.call_log(0, 10).unwrap();
         assert_eq!(log.len(), 2);
         assert_eq!(

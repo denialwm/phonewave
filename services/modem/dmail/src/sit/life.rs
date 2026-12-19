@@ -1529,6 +1529,7 @@ impl Life {
             Command::NameLost(name) => {
                 d.location.remove(&name);
             }
+            Command::Unlocked => self.mms_at = Some(Instant::now()),
         }
         Ok(())
     }

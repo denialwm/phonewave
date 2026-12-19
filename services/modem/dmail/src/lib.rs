@@ -11,6 +11,7 @@ pub mod data;
 pub mod geoclue;
 pub mod ims;
 pub mod location;
+pub mod locked;
 pub mod mms;
 pub mod modem;
 pub mod netlink;

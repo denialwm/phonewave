@@ -263,6 +263,7 @@ impl Daemon<'_> {
                 Command::NameLost(name) => {
                     self.location.remove(&name);
                 }
+                Command::Unlocked => {}
             }
         }
     }
@@ -619,7 +620,8 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
         .unwrap()
         .log_call(&t.call.number, t.call.incoming, outcome, times);
     match logged {
-        Ok(id) => d.bus.call_logged(id),
+        Ok(Some(id)) => d.bus.call_logged(id),
+        Ok(None) => {}
         Err(e) => log(format!("logging call {}: {e}", t.call.id)),
     }
 }
@@ -1741,6 +1743,8 @@ impl Life {
                     log(format!("location: {e:?}"));
                 }
             }
+            // This modem fetches no MMS.
+            Command::Unlocked => {}
             Command::Hold(id, hold, reply) => {
                 let states: Vec<_> = self
                     .calls
@@ -1947,7 +1951,9 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
-        Ok(pdu::Tpdu::PortData(p)) => return port_data(d, tpdu, &p),
+        Ok(pdu::Tpdu::PortData(p)) => {
+            return port_data(&mut d.store.lock().unwrap(), tpdu, &p, now());
+        }
         Err(e) => {
             log(format!("undecodable SMS: {e}"));
             return;
@@ -1980,8 +1986,9 @@ const MMS_EXPIRY: i64 = 7 * 24 * 60 * 60;
 /// until the message is fetched (on a SIT modem; see sit::life). A push
 /// split over several SMS waits in the store for its other parts: the SMS
 /// are acked as they come, so a part held only in memory would be lost.
-/// Every backend sends its port data here.
-pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
+/// Every backend sends its port data here, as does the unlock with what came
+/// while the phone was locked (`now` is when it came).
+pub(crate) fn port_data(store: &mut Store, tpdu: &[u8], p: &pdu::PortData, now: i64) {
     use crate::mms::{self, pdu::Expiry};
     if p.port != mms::WAP_PUSH_PORT {
         return log(format!(
@@ -1993,7 +2000,7 @@ pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
     let joined;
     let data = match p.part {
         None => &p.data,
-        Some(part) => match d.store.lock().unwrap().port_part(tpdu, p, part, now()) {
+        Some(part) => match store.port_part(tpdu, p, part, now) {
             Ok(Some(data)) => {
                 joined = data;
                 &joined
@@ -2019,21 +2026,13 @@ pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
         Ok(None) => return log("MMS push other than a notice: not read"),
         Err(e) => return log(format!("MMS notice: {e}")),
     };
-    let now = now();
     let expires = match n.expiry {
         Some(Expiry::At(t)) => t,
         Some(Expiry::After(s)) => now.saturating_add(s.min(i64::MAX as u64) as i64),
         None => now + MMS_EXPIRY,
     };
     let sender = n.from.as_deref().unwrap_or(&p.sender);
-    let kept = d.store.lock().unwrap().mms_notice(
-        &n.transaction_id,
-        &n.location,
-        sender,
-        n.size,
-        now,
-        expires,
-    );
+    let kept = store.mms_notice(&n.transaction_id, &n.location, sender, n.size, now, expires);
     match kept {
         Ok(true) => log(format!(
             "MMS notice: {} octets to fetch",

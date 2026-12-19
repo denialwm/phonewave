@@ -1,11 +1,15 @@
 [Unit]
 Description=Modem service
-After=dbus.service
+# Where the phone encrypts its data, phonewave-encryption says first whether
+# the PIN is still to come; dmail then starts with the message store closed.
+After=dbus.service phonewave-encryption.service
 Conflicts=ModemManager.service
 
 [Service]
 Type=exec
 ExecStart=/usr/bin/dmail
+# After the PIN, phonewave-encryption reloads dmail to open the message store.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
