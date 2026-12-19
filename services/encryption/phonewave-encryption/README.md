@@ -113,7 +113,10 @@ Their services wait for the PIN: NetworkManager, BlueZ and fprintd carry
 which the service writes when the PIN releases the key. Its
 `phonewave-encryption unlocked` moves what is still plain, starts each named
 unit that is enabled, reloads the ones that already run, and has journald
-flush this boot's lines from `/run` to the encrypted journal. So after a
+flush this boot's lines from `/run` to the encrypted journal. The waiting
+units are ordered after it, so one that something asks for on D-Bus right
+after the PIN, as Denial's shell does NetworkManager, starts only once its
+folder moved. So after a
 restart the phone joins Wi-Fi only after the PIN; SSH over USB works all
 along. dmail runs before the PIN, since calls and messages come then: it
 seals what comes in and takes it into its store when reloaded (its

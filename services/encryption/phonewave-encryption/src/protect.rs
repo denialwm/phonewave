@@ -145,12 +145,13 @@ fn systemctl(arguments: &[&str]) -> Option<String> {
 }
 
 /// A unit that waited for the key: reloaded where it runs and can reload,
-/// else started where it is enabled.
+/// else started where it is enabled. Neither waits: the waiting units are
+/// ordered after the service that runs this.
 pub fn wake(unit: &str) {
     if systemctl(&["is-active", "--quiet", "--", unit]).is_some() {
         if systemctl(&["show", "--property=CanReload", "--value", "--", unit]).as_deref()
             == Some("yes")
-            && systemctl(&["reload", "--", unit]).is_none()
+            && systemctl(&["reload", "--no-block", "--", unit]).is_none()
         {
             eprintln!("phonewave-encryption: could not reload {unit}");
         }
