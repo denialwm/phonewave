@@ -134,8 +134,14 @@ Server = file://$out/repo"
       [ -n "$dev_access" ] || rm -f "$out/repo"/droidloom-gapps-*
     done
   fi
-  [ -n "$published" ] ||
+  if [ -z "$published" ]; then
     repo-add -q "$out/repo/phonewave.db.tar.zst" "$out/repo/"*.pkg.tar.zst
+    # A recipe built again at the same version has a new checksum, and pacman
+    # calls the old copy in its cache corrupted: this repository's packages
+    # are local, so none stays there.
+    local file
+    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+  fi
 
   cat > "$out/pacman.conf" <<EOF
 [options]
