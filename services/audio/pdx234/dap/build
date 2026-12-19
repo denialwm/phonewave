@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Run the vendor's unmodified ARM64 effect and its own license validation.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+src=$(realpath "${1:?private DAP directory}")
+dst=$(realpath -m "${2:?tail directory}")/pdx234-dap
+cc=${CROSS_COMPILE:-aarch64-linux-gnu-}gcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$src"
+sha256sum --quiet -c "$here/runtime.sha256"
+install -d "$dst"
+while read -r _ name; do
+    [[ $name == dax-default.xml ]] || install -m644 "$name" "$dst/"
+done < "$here/runtime.sha256"
+cd "$work"
+X="$src/dax-default.xml" python3 -B "$here/preset.py"
+"$cc" -I. -nostdlib -O2 -fPIE -pie -Wl,--hash-style=both,-z,now,-z,relro,--allow-shlib-undefined,--dynamic-linker=/system/bin/linker64 \
+    -o "$dst/bridge" "$here/bridge.c" -L"$dst" -lswdap -lc -lm
+# Point the compiler at a Linux AArch64 sysroot with ALSA headers and libs.
+opts=()
+if [[ -n ${PHONEWAVE_SYSROOT:-} ]]; then
+    opts+=(--sysroot="$PHONEWAVE_SYSROOT" -B"$PHONEWAVE_SYSROOT/usr/lib/")
+fi
+"$cc" "${opts[@]}" -O2 -fPIC -DPIC -Wall -Werror -shared -Wl,-z,defs,-z,now,-z,relro \
+    -o "$dst/pcm.so" "$here/pcm.c" -lasound
+chmod 755 "$dst/linker64" "$dst/bridge"
+install -m755 "$here/dolby" "$dst/dolby"
+unit=$dst/../systemd/system/pdx234-audio.service.d
+mkdir -p "$unit"
+cat > "$unit/dap.conf" <<'UNIT'
+[Service]
+ExecStartPre=/usr/bin/ln -sfnT /usr/lib/modules/%v/pdx234-dap /run/pdx234-dap
+ExecStopPost=/usr/bin/rm -f /run/pdx234-dap
+UNIT
