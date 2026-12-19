@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Registration only. Discovery starts on demand through the Linux NFC API.
+set -euo pipefail
+cd "/usr/lib/modules/$(uname -r)/libexec"
+of=/sys/firmware/devicetree/base/soc@0/geniqup@ac0000/i2c@a80000/nfc@28
+for _ in {1..80}; do
+    for node in /sys/bus/i2c/devices/*-0028; do
+        if [[ -c /dev/tee0 && -e $node/of_node && $node/of_node -ef $of ]]; then
+            dev=$node
+            break 2
+        fi
+    done
+    sleep 0.2
+done
+[[ -n ${dev:-} && $(tr -d '\0' <"$of/compatible") == sony,pdx234-sn-nci ]]
+if [[ -L $dev/driver ]]; then
+    [[ $(basename "$(readlink "$dev/driver")") == pdx234_nci ]]
+    exit
+fi
+./nfc-owner
+modprobe nci
+insmod ./pdx234_nci.ko
+for _ in {1..20}; do
+    if [[ -L $dev/driver ]]; then
+        [[ $(basename "$(readlink "$dev/driver")") == pdx234_nci ]]
+        exit
+    fi
+    sleep .1
+done
+exit 1
