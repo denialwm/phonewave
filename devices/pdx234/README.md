@@ -2,9 +2,22 @@
 
 Experimental support for **XQ-DQ72, Customized TW, 67.2.A.3.178**. This is
 the userspace companion to [linux-perpetua #142](https://github.com/denialwm/linux-perpetua/pull/142).
-See [Features](../../FEATURES.md#pdx234-sony-xperia-1-v-sm8550) for earlier
-on-device results and outstanding tests. This packaging has only been
-checked on the build host.
+See [Features](../../FEATURES.md#pdx234-sony-xperia-1-v-sm8550) for the results
+on development images and the integrated build.
+
+## On-device validation
+
+On 2026-12-19 the XQ-DQ72 booted Denial 0.7.5 on slot B with the kernel
+from linux-perpetua #142 at `a9bd7410e`. The integration image used an
+embedded initramfs, the existing slot's boot header and rollback index,
+and the rebuilt userspace components mounted from the boot tail. The
+test retained the installed root filesystem. The unmodified image from
+`build-boot.sh` and the shared init_boot path still need a boot test.
+
+The owner confirmed fingerprint unlock with the optional ET617/QTEE
+stack. A typed credential is still required for the first unlock after
+boot. The test also confirmed a 1644 × 3840 output at about 120 Hz,
+main and ultrawide JPEG capture, and an HTTPS request over Wi-Fi.
 
 ## Build on the host
 
@@ -134,6 +147,10 @@ access, payments and wallet integration are unsupported.
 - The s2idle override requires the expected wake sources and respects
   local sleep policy. The boot helper restores UPower's 75/80 thresholds
   only for an existing opt-in when the end threshold has reset to 100.
+  On this handset the driver can read back 0/80. With a zero start value,
+  `qcom_battmgr_threshold_follow()` uses the end value minus five percentage
+  points. Accepting this readback allowed the restore service to finish
+  and slot B to be marked successful. The full charge cycle was tested on B2.
 - The CS35L45 service opens the internal TA partition read-only. It reads
   record headers and six audio fields, verifies both calibration triplets
   and checks the protection DSPs with muted PCM. UCM exposes the speakers
@@ -166,7 +183,9 @@ the effect against the ARM64 reference and check the off switch.
 The topology compiler reports unresolved endpoints for
 `RX_CODEC_DMA_RX_0 Playback`, `Senary MI2S Playback` and
 `VA_CODEC_DMA_TX_0 Capture`. The binary matches the development topology
-byte for byte. Repeat playback and capture tests with this UCM profile.
+byte for byte. The integrated build passed muted playback and restored
+the original microphone route after selecting the video input. Audible
+playback and live recording with this profile remain unverified.
 
 Cellular service and GNSS are unavailable. MPSS can stop responding about
 312 seconds after boot. The profile leaves dmail out. System rotation has
