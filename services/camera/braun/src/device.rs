@@ -41,9 +41,21 @@ impl Drop for Mapping {
 
 /// A frame the driver handed over; it goes back with the next `frame`.
 pub struct Frame<'a> {
+    pub sequence: u32,
+    pub(crate) lens: Option<&'a File>,
     pub index: usize,
     pub data: &'a [u8],
     pub stride: usize,
+}
+
+impl Frame<'_> {
+    // The buffer remains dequeued while the independent lens moves.
+    pub fn focus(&self, position: u32) -> io::Result<()> {
+        let lens = self
+            .lens
+            .ok_or_else(|| io::Error::other("DW9841 unavailable"))?;
+        v4l2::set(lens, cid::FOCUS_ABSOLUTE, position as i32)
+    }
 }
 
 pub struct Device {
@@ -155,7 +167,12 @@ impl Device {
         }
 
         let mut request = RequestBuffers {
-            count: BUFFERS,
+            // Allow extra dequeue latency during an IMX650 lens/preview change.
+            count: if crate::camera::xperia() && camera.id == "imx650" {
+                8
+            } else {
+                BUFFERS
+            },
             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             memory: v4l2::MEMORY_MMAP,
             flags: req_flags,
@@ -214,8 +231,11 @@ impl Device {
             });
             device.queue(index)?;
         }
-        let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
-        ioctl(&device.video, v4l2::VIDIOC_STREAMON, &mut kind)?;
+        // The IMX650 shares its capture queue with the renderer. Import
+        // the buffers before starting its 60 Hz stream, including on switch.
+        if !crate::camera::xperia() || device.camera.id != "imx650" {
+            device.stream_on()?;
+        }
         Ok(device)
     }
 
@@ -246,6 +266,27 @@ impl Device {
         ioctl(&self.video, v4l2::VIDIOC_QBUF, &mut buffer)
     }
 
+    // No buffer may be in use by the preview renderer when called. STREAMOFF
+    // returns the entire queue. Keep the DMA-BUF mappings imported by Vulkan.
+    pub(crate) fn pause_preview(&mut self) -> io::Result<()> {
+        let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
+        ioctl(&self.video, v4l2::VIDIOC_STREAMOFF, &mut kind)?;
+        self.held = None;
+        Ok(())
+    }
+
+    pub(crate) fn restart_preview(&mut self) -> io::Result<()> {
+        for index in 0..self.buffers.len() {
+            self.queue(index as u32)?;
+        }
+        self.stream_on()
+    }
+
+    pub(crate) fn stream_on(&self) -> io::Result<()> {
+        let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
+        ioctl(&self.video, v4l2::VIDIOC_STREAMON, &mut kind)
+    }
+
     /// Waits up to a second for the next frame.
     pub fn frame(&mut self) -> io::Result<Frame<'_>> {
         self.dequeue(false)
@@ -266,8 +307,18 @@ impl Device {
             events: libc::POLLIN,
             revents: 0,
         };
+        let timeout = if crate::camera::xperia()
+            && drain
+            && matches!(
+                self.camera.id.as_str(),
+                "imx563" | "imx888" | "imx650" | "imx663"
+            ) {
+            400
+        } else {
+            1000
+        };
         // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -281,6 +332,7 @@ impl Device {
         let mut buffer = self.buffer(0, &mut planes);
         ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
         let mut index = buffer.index;
+        let mut sequence = buffer.sequence;
         if drain {
             for _ in 0..self.buffers.len() {
                 poll.revents = 0;
@@ -292,6 +344,7 @@ impl Device {
                 let mut next = self.buffer(0, &mut planes);
                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
                 index = next.index;
+                sequence = next.sequence;
             }
         }
         self.held = Some(index);
@@ -301,6 +354,8 @@ impl Device {
         // queued again until the frame is dropped by the next `frame`.
         let data = unsafe { std::slice::from_raw_parts(mapping.data, size.min(mapping.length)) };
         Ok(Frame {
+            sequence,
+            lens: self.lens.as_ref(),
             index: index as usize,
             data,
             stride: self.stride,
@@ -335,7 +390,34 @@ impl Device {
         }
     }
 
-    /// Moves the lens; returns once the motor has taken the position.
+    /// Set the calibrated native IMX650 focal length, in hundredths of a millimetre.
+    pub fn focal_length(&self, native: i32) -> io::Result<()> {
+        if self.camera.id != "imx650" || !(1022..=1450).contains(&native) {
+            return Err(io::Error::other("invalid zoom request"));
+        }
+        let lens = self
+            .lens
+            .as_ref()
+            .ok_or_else(|| io::Error::other("DW9841 missing"))?;
+        v4l2::set(lens, 0x009a_090d, native) // V4L2_CID_ZOOM_ABSOLUTE
+    }
+
+    pub fn focus_ready(&mut self) -> io::Result<bool> {
+        if !crate::camera::xperia() || self.camera.id != "imx650" {
+            return Ok(true);
+        }
+        let Some(lens) = &self.lens else {
+            return Ok(true);
+        };
+        match v4l2::value(lens, 0x009a_091e)? {
+            // V4L2_CID_AUTO_FOCUS_STATUS
+            2 => Ok(true),
+            1 => Ok(false),
+            _ => Err(io::Error::other("DW9841 focus position not confirmed")),
+        }
+    }
+
+    /// Submit a focus goal. IMX650 continues dequeuing during movement.
     pub fn focus(&self, position: u32) -> io::Result<()> {
         match &self.lens {
             Some(lens) => v4l2::set(lens, cid::FOCUS_ABSOLUTE, position as i32),

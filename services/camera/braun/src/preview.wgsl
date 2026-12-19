@@ -33,6 +33,7 @@ struct Params {
 //   [0..256]: 256-bin highlight histogram
 //   [256..1024]: 16x12 zones, 4 u32s each: [r_q16, g_q16, b_q16, count]
 //   [1024]: total luminance scaled by 512
+//   [1025..1028]: near-white before/after, fully clipped cells
 @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
@@ -87,6 +88,19 @@ fn shading_at(cell_x: u32, cell_y: u32, cells_x: u32, cells_y: u32) -> vec3<f32>
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
     return v * digital / (vec3<f32>(1.0) + (digital - 1.0) * max(v, vec3<f32>(0.0)));
+}
+
+fn preview_highlights(rgb: vec3<f32>, raw: vec3<f32>, clip: f32) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    let t = clamp((vec3<f32>(clip) - raw) / 24.0, vec3<f32>(0.0), one);
+    let valid = t * t * (vec3<f32>(3.0) - 2.0 * t);
+    let estimate = dot(rgb, valid) / max(dot(valid, one), 1e-6);
+    let fully_clipped = 1.0 - max(max(valid.r, valid.g), valid.b);
+    let hi = max(max(rgb.r, rgb.g), rgb.b);
+    let lo = min(min(rgb.r, rgb.g), rgb.b);
+    let neutral = clamp((lo / max(hi, 1e-6) - 0.25) / 0.30, 0.0, 1.0);
+    let recovered = rgb + max(vec3<f32>(estimate) - rgb, vec3<f32>(0.0)) * (one - valid) * neutral;
+    return recovered + (vec3<f32>(TONE_RANGE) - recovered) * fully_clipped;
 }
 
 fn tone_lookup(v: f32) -> u32 {
@@ -199,7 +213,8 @@ fn main(
             }
         }
 
-        if brightest > knee {
+        let imx563 = (flags & 8u) != 0u;
+        if brightest > knee && !imx563 {
             let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
             let cr = r0 >= knee;
             let cg = g1 >= knee || g2 >= knee;
@@ -218,6 +233,9 @@ fn main(
             rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
         }
 
+        if imx563 && brightest > knee {
+            rgb = preview_highlights(rgb, vec3<f32>(r0, min(g1, g2), b0), clip);
+        }
         let cr_out = dot(params.ccm0.xyz, rgb);
         let cg_out = dot(params.ccm1.xyz, rgb);
         let cb_out = dot(params.ccm2.xyz, rgb);
