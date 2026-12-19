@@ -25,8 +25,8 @@
 # device tree; busybox and dropbearmulti from the vault's
 # image/initramfs-bin/; the rescue's fastboot, image/fastboot/fastboot.c,
 # built static with the kernel's Terminus 16x32 font from linux-perpetua's
-# lib/fonts; and key-held.c beside it, which tells the early userspace that
-# a volume key asks for the rescue.
+# lib/fonts; key-held.c beside it, which tells the early userspace that
+# a volume key asks for the rescue; and splash.c, the boot animation.
 #
 # The ABL decompresses legacy-lz4 ramdisks and passes the vendor_boot ramdisk
 # followed by this one, so this /init is the one that runs. The header is a
@@ -102,6 +102,8 @@ aarch64-linux-gnu-gcc "${ccflags[@]}" -static -O2 -pthread -Wall -Wextra -Werror
   -o "$root/bin/fastboot" "$here/fastboot/fastboot.c"
 aarch64-linux-gnu-gcc "${ccflags[@]}" -static -O2 -Wall -Wextra -Werror \
   -o "$root/bin/key-held" "$here/fastboot/key-held.c"
+aarch64-linux-gnu-gcc "${ccflags[@]}" -static -O2 -Wall -Wextra -Werror \
+  -o "$root/bin/splash" "$here/fastboot/splash.c" -lm
 (cd "$root" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --reproducible --quiet) > "$work/ramdisk.cpio"
 lz4 -q -l -12 --favor-decSpeed "$work/ramdisk.cpio" "$work/ramdisk.cpio.lz4"
 if [ -n "$ramdisk" ]; then
