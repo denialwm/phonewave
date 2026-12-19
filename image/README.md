@@ -58,7 +58,9 @@ An SSH public key goes in the same way:
 The fastboot appends it to `flashed/authorized_keys` in the installed root,
 and `phonewave-system/flashed-keys` gives it to the phone's person as an
 authorized key: as the phone next starts where it has an account, else when
-setup makes one (`first-user`). An image without `--dev-access` holds no key,
+setup makes one (`first-user`). It goes to
+`/etc/ssh/authorized_keys.d/USER`, outside the home, which stays encrypted
+until the lock PIN: SSH works on a phone still locked after a restart. An image without `--dev-access` holds no key,
 so this is how its user gets SSH.
 
 This fastboot writes only those two partitions and the `boot` and

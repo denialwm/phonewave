@@ -1,6 +1,8 @@
 #!/bin/sh
 # Gives the SSH public keys the rescue's fastboot stored in the root
-# (`fastboot flash ssh-key FILE`) to the phone's person, as authorized keys.
+# (`fastboot flash ssh-key FILE`) to the phone's person, as authorized keys in
+# /etc/ssh/authorized_keys.d/USER: outside the home, which stays encrypted
+# until the lock PIN, so they work on a locked phone too (10-phone.conf).
 # install-flashed runs it as the phone starts and first-user when setup makes
 # the account: keys flashed before the phone has an account wait for it.
 set -eu
@@ -12,13 +14,13 @@ user=$(getent passwd | awk -F: -v min="${uid_min:-1000}" -v max="${uid_max:-6000
   '$3 >= min && $3 <= max { print $1 }')
 # No account yet, or more than one: the keys stay where they are.
 [ -n "$user" ] && [ "$(echo "$user" | wc -l)" = 1 ] || exit 0
-home=$(getent passwd "$user" | cut -d: -f6)
-install -d -m 700 -o "$user" -g "$(id -gn "$user")" "$home/.ssh"
-touch "$home/.ssh/authorized_keys"
+authorized=/etc/ssh/authorized_keys.d/$user
+install -d -m 755 /etc/ssh/authorized_keys.d
+touch "$authorized"
 while IFS= read -r key; do
   [ -n "$key" ] || continue
-  grep -qxF -- "$key" "$home/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
+  grep -qxF -- "$key" "$authorized" || printf '%s\n' "$key" >> "$authorized"
 done < "$keys"
-chown "$user:$(id -gn "$user")" "$home/.ssh/authorized_keys"
-chmod 600 "$home/.ssh/authorized_keys"
+chown "$user:$(id -gn "$user")" "$authorized"
+chmod 600 "$authorized"
 rm -f "$keys"
