@@ -10,11 +10,12 @@
  *   crescent away, to black.
  *
  * The early userspace starts it first, in the background, and it outlives
- * the switch to the installed root: it holds /dev and /sys/class/vtconsole
- * open as directories, which follow their mounts there, and /run, where
- * /run/boot-animation is a FIFO anyone may write to, locked while the logo
- * shows. It draws on whatever /dev/fb0 is, the bootloader's framebuffer
- * and then the display driver's, with the text console taken off it.
+ * the switch to the installed root: it holds /dev, /run and
+ * /sys/class/vtconsole open as directories, which follow their mounts
+ * there. /run/boot-animation is a FIFO anyone may write to, locked while
+ * the logo shows. It draws on whatever /dev/fb0 is, the bootloader's
+ * framebuffer and then the display driver's, with the text console taken
+ * off it.
  *
  * Anything written to /run/boot-animation plays the end: Denial's launcher,
  * denial-session, writes to it just before Denial starts and lets Denial go
@@ -163,7 +164,7 @@ static struct {
 	uint16_t probe_rgb[3];
 } fb = { .fd = -1 };
 
-static int dev = -1, vtcon = -1, consoled;
+static int dev = -1, run = -1, vtcon = -1, consoled;
 static volatile sig_atomic_t stop;
 
 static void fail(const char *what)
@@ -694,20 +695,20 @@ static int leave(void)
 /* /run/boot-animation, a FIFO anyone may write to to ask for the end,
  * locked while the logo shows. Open for reading and writing, it never
  * blocks and never sees end of file. */
-#define REQUESTS "/run/boot-animation"
+#define REQUESTS "boot-animation"
 
 static int showing(void)
 {
-	unlink(REQUESTS);
-	int fd = mkfifo(REQUESTS, 0666) || chmod(REQUESTS, 0666) ? -1 :
-		open(REQUESTS, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	unlinkat(run, REQUESTS, 0);
+	int fd = mkfifoat(run, REQUESTS, 0666) || fchmodat(run, REQUESTS, 0666, 0) ? -1 :
+		openat(run, REQUESTS, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
 	if (fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB))
 		return fd;
-	perror("boot-animation: " REQUESTS);
+	perror("boot-animation: /run/" REQUESTS);
 	if (fd >= 0)
 		close(fd);
-	unlink(REQUESTS);
+	unlinkat(run, REQUESTS, 0);
 	return -1;
 }
 
@@ -723,7 +724,7 @@ static int asked(int requests)
 static void shown(int requests)
 {
 	if (requests >= 0) {
-		unlink(REQUESTS);
+		unlinkat(run, REQUESTS, 0);
 		close(requests);
 	}
 }
@@ -742,9 +743,10 @@ int main(void)
 
 	sigaction(SIGTERM, &term, NULL);
 	dev = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	run = open("/run", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	vtcon = open("/sys/class/vtconsole", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (dev < 0 || vtcon < 0)
-		fail("no /dev or /sys/class/vtconsole");
+	if (dev < 0 || run < 0 || vtcon < 0)
+		fail("no /dev, /run or /sys/class/vtconsole");
 	parse();
 	int requests = showing();
 
