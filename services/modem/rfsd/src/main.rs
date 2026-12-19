@@ -81,11 +81,16 @@ impl Conf {
     }
 
     fn read() -> Result<Conf, String> {
-        let release = fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map_err(|e| format!("kernel release: {e}"))?;
-        let path = PathBuf::from("/usr/lib/modules")
-            .join(release.trim())
-            .join("rfsd.conf");
+        let path = if let Some(dir) = env::var_os("CREDENTIALS_DIRECTORY") {
+            PathBuf::from(dir).join("rfsd.conf")
+        } else {
+            // Direct invocation outside the sandboxed systemd service.
+            let release = fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map_err(|e| format!("kernel release: {e}"))?;
+            PathBuf::from("/usr/lib/modules")
+                .join(release.trim())
+                .join("rfsd.conf")
+        };
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Conf::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }

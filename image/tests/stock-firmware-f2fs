@@ -1,0 +1,36 @@
+#!/bin/sh
+# Exercise the multi-partition path with fake sysfs and a recording mount.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/tail/firmware"
+for part in modem_a modem_b efs modem_userdata vendor; do
+	mkdir -p "$work/block/$part"
+	echo "PARTNAME=$part" > "$work/block/$part/uevent"
+done
+cat > "$work/bin/mount" <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$record"
+case "$2:$5" in
+erofs:/dev/vendor|ext4:/dev/modem_?|f2fs:/dev/efs|f2fs:/dev/modem_userdata) exit 0 ;;
+*) exit 1 ;;
+esac
+MOCK
+chmod +x "$work/bin/mount"
+sed -e "s|/sys/class/block|$work/block|g" -e "s|mnt=/run/stock-firmware|mnt=$work/mnt|" \
+	"$here/../stock-firmware" > "$work/stock-firmware"
+export record=$work/log PATH="$work/bin:$PATH"
+for slot in _a _b; do
+	cp "$here/../../devices/cheetah/boot/tail/stock-firmware.conf" "$work/tail/"
+	echo 'mounts="$mounts vendor=vendor"' >> "$work/tail/stock-firmware.conf"
+	: > "$record"
+	sh "$work/stock-firmware" "$work/tail" "$slot"
+	grep -Fxq -- "-t ext4 -o ro,noload /dev/modem$slot $work/mnt/modem" "$record"
+	grep -Fxq -- "-t erofs -o ro /dev/vendor $work/mnt/vendor" "$record"
+	for part in efs modem_userdata; do
+		grep -Fxq -- "-t f2fs -o ro,norecovery,nodev,nosuid,noexec /dev/$part $work/mnt/$part" "$record"
+	done
+	test "$(wc -l < "$record")" -eq 5
+done
+echo "stock-firmware: both slots and read-only mounts pass"

@@ -7,7 +7,7 @@
 //! A call already up (dmail restarted) is adopted as it is.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use super::msg::{self, DataCall, id};
@@ -83,6 +83,9 @@ pub struct Data {
     /// them (None until it was told).
     dns: Vec<IpAddr>,
     dns_default: Option<bool>,
+    /// The addresses dmail put on a CPIF data netdev, to take off on drop.
+    addr4: Option<Ipv4Addr>,
+    addr6: Option<Ipv6Addr>,
 }
 
 impl Data {
@@ -107,6 +110,8 @@ impl Data {
             retry_at: None,
             dns: Vec::new(),
             dns_default: None,
+            addr4: None,
+            addr6: None,
         })
     }
 
@@ -149,6 +154,9 @@ impl Data {
                 }
             }
         };
+        // This S5300 firmware answers SET_PDN_IP_ADDRESS with SIT
+        // UNDEFINED_CMD (error 0x16). The stock-tested path configures the
+        // AP-side rmnet from the SETUP_DATA_CALL response without sending it.
         let mtu = self.link_up(&call).map_err(Failure::Link)?;
         self.call = Some(DataCall {
             mtu,
@@ -200,16 +208,47 @@ impl Data {
     /// Makes the link and configures it from the call: IPv4 as a /32, IPv6
     /// as a /64, a default route for each (in the MMS table, for the MMS
     /// call), no addresses of the kernel's own. Returns the MTU set.
-    fn link_up(&self, call: &DataCall) -> io::Result<u16> {
-        let (nl, link) = (&self.netlink, self.link);
-        // The link is dmail's alone: whatever is left of it is stale.
-        self.drop_link();
-        nl.add_wwan(PARENT, link, self.cid.into())?;
-        nl.no_ipv6_addresses(link)?;
+    fn link_up(&mut self, call: &DataCall) -> io::Result<u16> {
         let mtu = match call.mtu {
             0 => MTU_DEFAULT,
             mtu => mtu.min(MTU_MAX),
         };
+        if let Some(link) = self.cpif_link() {
+            // CPIF made the data netdev of this call's mux; dmail only
+            // configures it (and takes its own addresses off again on
+            // drop).
+            let nl = &self.netlink;
+            nl.no_ipv6_addresses(&link)?;
+            nl.set_up(&link, Some(mtu.into()))?;
+            if let Some(a) = call.ipv4 {
+                nl.add_address(&link, a, 32)?;
+                self.addr4 = Some(a);
+            }
+            if let Some(a) = call.ipv6 {
+                nl.add_address6(&link, a, 64)?;
+                self.addr6 = Some(a);
+            }
+            match self.table {
+                Some(table) => {
+                    nl.add_table_routes(&link, table)?;
+                    nl.oif_rule(true, &link, table, MMS_RULE_PRIORITY)?;
+                }
+                None => {
+                    if call.ipv4.is_some() {
+                        nl.add_default_route(&link, ROUTE_METRIC)?;
+                    }
+                    if call.ipv6.is_some() {
+                        nl.add_default_route6(&link, ROUTE_METRIC)?;
+                    }
+                }
+            }
+            return Ok(mtu);
+        }
+        // The link is dmail's alone: whatever is left of it is stale.
+        self.drop_link();
+        let (nl, link) = (&self.netlink, self.link);
+        nl.add_wwan(PARENT, link, self.cid.into())?;
+        nl.no_ipv6_addresses(link)?;
         nl.set_up(link, Some(mtu.into()))?;
         if let Some(a) = call.ipv4 {
             nl.add_address(link, a, 32)?;
@@ -234,7 +273,65 @@ impl Data {
         Ok(mtu)
     }
 
-    pub fn drop_link(&self) {
+    /// The netdev carrying this call: CPIF's `rmnet<cid-1>` when the modem
+    /// driver made it, else dmail's own wwan link.
+    pub fn link_name(&self) -> String {
+        self.cpif_link().unwrap_or_else(|| self.link.to_string())
+    }
+
+    /// The netdev CPIF made for this call's mux, if this is a CPIF modem.
+    /// Stock names CID 1 `rmnet0`, CID 2 `rmnet1`, etc.; the netdev is the
+    /// driver's, not dmail's to make or delete.
+    fn cpif_link(&self) -> Option<String> {
+        if !std::path::Path::new("/sys/devices/platform/cpif").exists() {
+            return None;
+        }
+        let name = cpif_link_name(self.cid)?;
+        std::path::Path::new(&format!("/sys/class/net/{name}"))
+            .exists()
+            .then_some(name)
+    }
+
+    pub fn drop_link(&mut self) {
+        if let Some(link) = self.cpif_link() {
+            if let Some(a) = self.addr4.take()
+                && let Err(e) = self.netlink.del_address(&link, a, 32)
+                && e.raw_os_error() != Some(libc::ENOENT)
+            {
+                log(format!("removing {a} from {link}: {e}"));
+            }
+            if let Some(a) = self.addr6.take()
+                && let Err(e) = self.netlink.del_address6(&link, a, 64)
+                && e.raw_os_error() != Some(libc::ENOENT)
+            {
+                log(format!("removing {a} from {link}: {e}"));
+            }
+            match self.table {
+                Some(table) => {
+                    if let Err(e) = self.netlink.del_table_routes(&link, table) {
+                        log(format!("removing {link}'s routes: {e}"));
+                    }
+                    if let Err(e) = self
+                        .netlink
+                        .oif_rule(false, &link, table, MMS_RULE_PRIORITY)
+                    {
+                        log(format!("removing {link}'s rules: {e}"));
+                    }
+                }
+                None => {
+                    if let Err(e) = self.netlink.del_default_route(&link, ROUTE_METRIC) {
+                        log(format!("removing {link}'s IPv4 route: {e}"));
+                    }
+                    if let Err(e) = self.netlink.del_default_route6(&link, ROUTE_METRIC) {
+                        log(format!("removing {link}'s IPv6 route: {e}"));
+                    }
+                }
+            }
+            if let Err(e) = self.netlink.set_down(&link) {
+                log(format!("bringing {link} down: {e}"));
+            }
+            return;
+        }
         let link = self.link;
         if let Some(table) = self.table
             && let Err(e) = self.netlink.oif_rule(false, link, table, MMS_RULE_PRIORITY)
@@ -326,6 +423,10 @@ impl Data {
     }
 }
 
+fn cpif_link_name(cid: u8) -> Option<String> {
+    cid.checked_sub(1).map(|index| format!("rmnet{index}"))
+}
+
 impl Drop for Data {
     /// The modem gone or dmail stopping: the link goes, the call stays with
     /// the CP (adopted on the next start, if the CP is still up).
@@ -370,5 +471,13 @@ mod tests {
         c.ipv4 = Some(Ipv4Addr::new(100, 64, 0, 9));
         assert_eq!(shown_address(&c), "100.64.0.9/32");
         assert_eq!(shown_address(&DataCall::default()), "");
+    }
+
+    #[test]
+    fn maps_sit_cid_to_cpif_rmnet_index() {
+        assert_eq!(cpif_link_name(1).as_deref(), Some("rmnet0"));
+        assert_eq!(cpif_link_name(2).as_deref(), Some("rmnet1"));
+        assert_eq!(cpif_link_name(30).as_deref(), Some("rmnet29"));
+        assert_eq!(cpif_link_name(0), None);
     }
 }

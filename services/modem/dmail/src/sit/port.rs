@@ -119,6 +119,7 @@ pub struct Port {
     queued: async_channel::Sender<(u16, Vec<u8>)>,
     indications: async_channel::Receiver<(u16, Vec<u8>)>,
     gone: Cell<bool>,
+    cpif: bool,
 }
 
 impl Port {
@@ -136,6 +137,7 @@ impl Port {
             queued,
             indications,
             gone: Cell::new(false),
+            cpif: Path::new("/sys/devices/platform/cpif").exists(),
         })
     }
 
@@ -147,7 +149,17 @@ impl Port {
                 return Error::Gone;
             }
             let n = match self.dev.read_with(|f| (&*f).read(&mut buf)).await {
-                Ok(0) => return self.went_away(),
+                // CPIF (the S5300) answers an empty queue with a zero-length
+                // read after a short wait, not with EAGAIN: that is no frame
+                // yet, not the port ending. The port ending is ENODEV/EIO.
+                // Yield before asking again: the zero read is ready at once,
+                // and looping on it would keep this future from ever polling
+                // the request's timeout.
+                Ok(0) if !self.cpif => return self.went_away(),
+                Ok(0) => {
+                    Timer::after(Duration::from_millis(20)).await;
+                    continue;
+                }
                 Ok(n) => n,
                 Err(e) if removed(&e) => return self.went_away(),
                 Err(e) => return Error::Io(e),
