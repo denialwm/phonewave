@@ -1,0 +1,10 @@
+[Unit]
+Description=Xperia 1 V torch access for the video group
+DefaultDependencies=no
+Before=systemd-udevd.service systemd-udev-trigger.service sysinit.target
+ConditionPathIsReadWrite=/run
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/install -Dm644 /usr/lib/modules/%v/libexec/71-pdx234-torch.rules /run/udev/rules.d/71-pdx234-torch.rules
+RemainAfterExit=yes

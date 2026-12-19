@@ -1,0 +1,13 @@
+[Unit]
+Description=Enable tested suspend-to-idle on Xperia 1 V
+After=pdx234-display.service
+Before=denial.service
+Requires=pdx234-display.service
+ConditionPathExists=/sys/class/rtc/rtc0/wakealarm
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/modules/%v/libexec/enable-sleep start
+ExecStop=/usr/lib/modules/%v/libexec/enable-sleep stop
+TimeoutStartSec=10

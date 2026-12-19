@@ -1,0 +1,43 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Phonewave ships a global suspend opt-out. Opt in only on this booted device.
+set -euo pipefail
+export PATH=/usr/bin:/bin
+cfg=/run/systemd/sleep.conf.d/90-pdx234.conf
+if [[ $1 == stop ]];then
+    if [[ -f $cfg ]] && grep -Fxq '# pdx234-sleep' "$cfg"; then unlink "$cfg"; fi
+    exit 0
+fi
+[[ $1 == start ]]
+[[ $(tr -d '\0' </proc/device-tree/model) == 'Sony Xperia 1 V' ]]
+# Phonewave r56 ships the default under a new name. If its boot tail
+# already provides the replacement, leave the kernel-specific policy intact.
+if [[ -f /usr/lib/systemd/sleep.conf.d/70-phone-sleep.conf ]]; then
+    [[ ! -e /run/systemd/sleep.conf.d/70-phone-sleep.conf ]] || exit 0
+elif [[ ! -f /usr/lib/systemd/sleep.conf.d/70-phone-no-sleep.conf ]]; then
+    echo "Missing Phonewave sleep policy" >&2
+    exit 1
+fi
+grep -qw freeze /sys/power/state
+grep -qw s2idle /sys/power/mem_sleep
+grep -qx enabled /sys/class/rtc/rtc0/device/power/wakeup
+grep -qx enabled /sys/bus/platform/devices/*pwrkey*/power/wakeup
+[[ -e /sys/class/rtc/rtc0/wakealarm && -e /run/pdx234-display/panel/enabled ]]
+# Defer to explicit administrative overrides.
+for f in /etc/systemd/sleep.conf /etc/systemd/sleep.conf.d/*.conf; do
+    if [[ -f $f ]] && grep -Eq '^[[:space:]]*(AllowSuspend|SuspendState|MemorySleepMode)[[:space:]]*=' "$f";then
+        echo "Local sleep policy present"
+        exit 0
+    fi
+done
+mkdir -p /run/systemd/sleep.conf.d
+[[ ! -e $cfg ]]
+umask 022
+set -C
+cat >"$cfg" <<'EOF'
+# pdx234-sleep
+[Sleep]
+AllowSuspend=yes
+SuspendState=freeze
+MemorySleepMode=s2idle
+EOF

@@ -1,0 +1,18 @@
+#!/bin/bash
+set -eu
+sid=$(loginctl show-seat seat0 -p ActiveSession --value)
+[[ $sid =~ ^[a-zA-Z0-9_-]+$ ]] || exit 0
+prop() { loginctl show-session "$sid" --value -p "$1"; }
+[[ $(prop Active) == yes && $(prop LockedHint) == no && $(prop Remote) == no ]] || exit 0
+uid=$(prop User)
+[[ $uid =~ ^[0-9]+$ && $uid -ge 1000 && $uid -lt 60000 ]] || exit 0
+[[ $(systemctl show denial.service -p User --value) == "$(id -nu "$uid")" ]] || exit 0
+runtime=/run/user/$uid
+for socket in "$runtime"/wayland-[0-9]*; do
+    [[ -S $socket && $(stat -c%u "$socket") == "$uid" ]] || continue
+    # The first local Wayland socket owned by this user wins.
+    # shellcheck disable=SC2093
+    exec /usr/bin/runuser -u "$(id -nu "$uid")" -- env XDG_RUNTIME_DIR="$runtime" \
+        WAYLAND_DISPLAY="$(basename "$socket")" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+        XDG_SESSION_TYPE=wayland /usr/lib/denial-apps/camera
+done

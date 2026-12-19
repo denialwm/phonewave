@@ -1,0 +1,8 @@
+[Unit]
+Description=Launch Camera from the Xperia shutter button
+After=systemd-logind.service
+
+[Service]
+ExecStart=/usr/lib/modules/%v/libexec/shutter /usr/lib/modules/%v/libexec/open-camera
+Restart=on-failure
+RestartSec=5

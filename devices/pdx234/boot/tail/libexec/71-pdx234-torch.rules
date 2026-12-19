@@ -1,0 +1,2 @@
+# Grant the same torch control as phonewave 70-phone-session.rules, only for this board.
+SUBSYSTEM=="leds", KERNEL=="white:flash-0", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
