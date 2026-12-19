@@ -1,0 +1,13 @@
+[Unit]
+Description=Xperia 1 V NFC controller registration (radio initially off)
+After=systemd-udevd.service local-fs.target
+ConditionPathExists=/sys/firmware/devicetree/base/soc@0/geniqup@ac0000/i2c@a80000/nfc@28
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/modules/%v/libexec/nfc-register
+RemainAfterExit=yes
+TimeoutStartSec=30s
+ProtectHome=yes
+UMask=0077
+LimitCORE=0

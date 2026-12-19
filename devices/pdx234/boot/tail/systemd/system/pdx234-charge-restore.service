@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the saved Xperia charge limit
+After=local-fs.target systemd-udev-trigger.service
+Before=upower.service
+ConditionPathExists=/var/lib/upower/charging-threshold-status
+
+[Service]
+Type=oneshot
+TimeoutStartSec=7
+ExecStart=/usr/lib/modules/%v/libexec/restore-charge-limit

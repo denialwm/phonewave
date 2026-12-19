@@ -881,8 +881,15 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
-        let flags =
-            u32::from(camera.mirror) | (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2);
+        let imx563 = crate::camera::xperia()
+            && matches!(
+                camera.id.as_str(),
+                "imx563" | "imx888" | "imx650" | "imx663"
+            );
+        let flags = (u32::from(imx563) << 3)
+            | u32::from(camera.mirror)
+            | (u32::from(is_mtk) << 1)
+            | (u32::from(has_shading) << 2);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {

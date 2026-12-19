@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+[[ $EUID -ne 0 && $HOME = /* ]] || exit 2
+file="$HOME/.config/pdx234-dap-off"
+case "${1-status}" in
+    off) mkdir -p "$HOME/.config"; touch "$file";;
+    on) if [[ -f $file ]]; then unlink "$file";fi;;
+    status) ;;
+    *) echo 'Usage: dolby [on|off|status]';exit 2;;
+esac
+if [[ -e $file || -e /run/pdx234-dap-off ]];then
+    echo 'Speaker DAP disabled on next stream'
+else
+    echo 'Speaker DAP enabled on next stream'
+fi

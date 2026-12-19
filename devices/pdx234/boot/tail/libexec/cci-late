@@ -1,0 +1,17 @@
+#!/bin/bash
+# Retry Linux probing once for a timed-out, unbound Xperia camera controller.
+set -eu
+base=/sys/bus/platform
+[[ $(tr -d '\0' </proc/device-tree/model) == 'Sony Xperia 1 V' ]] || exit 0
+[[ -L /sys/bus/i2c/devices/16-0075/driver && -L $base/devices/acb7000.isp/driver ]] || exit 0
+for node in ac15000.cci ac16000.cci;do
+    dev=$base/devices/$node
+    [[ -d $dev && ! -L $dev/driver ]] || continue
+    grep -azFxq 'qcom,sm8550-cci' "$dev/of_node/compatible" || continue
+    journalctl -b -k -o cat --no-pager -g 'i2c-qcom-cci.*failed with error -110' |
+        grep -Fxq "i2c-qcom-cci $node: probe with driver i2c-qcom-cci failed with error -110" || continue
+    [[ ! -L $dev/driver ]] || continue
+    mkdir "/run/pdx234-probe-$node" || continue
+    echo "late CCI probe $node"
+    printf '%s\n' "$node" > "$base/drivers_probe" || echo "late probe failed $node"
+done

@@ -44,25 +44,34 @@ impl Service {
     fn cameras(&self) -> Vec<HashMap<String, OwnedValue>> {
         session::cameras(false)
             .iter()
-            .map(|camera| {
-                let (width, height) = camera.upright();
-                let mut description = HashMap::from([
-                    ("id".to_string(), owned(camera.id.as_str())),
-                    ("name".to_string(), owned(camera.name.as_str())),
-                    ("facing".to_string(), owned(camera.facing.name())),
-                    (
-                        "role".to_string(),
-                        owned(camera.role.map_or("", |role| role.name())),
-                    ),
-                    ("width".to_string(), owned(width)),
-                    ("height".to_string(), owned(height)),
-                    ("lens".to_string(), owned(camera.lens.is_some())),
-                    ("tuned".to_string(), owned(camera.tuned)),
-                ]);
-                if let Some(zoom) = camera.zoom {
-                    description.insert("zoom".to_string(), owned(f64::from(zoom)));
+            .flat_map(|camera| {
+                let mut options = vec![(camera.id.as_str(), camera.zoom.map(f64::from))];
+                if crate::camera::xperia() && camera.id == "imx650" && camera.lens.is_some() {
+                    options = session::PRESETS
+                        .iter()
+                        .map(|&(id, _, label)| (id, Some(label)))
+                        .collect();
                 }
-                description
+                options.into_iter().map(move |(id, magnification)| {
+                    let (width, height) = camera.upright();
+                    let mut description = HashMap::from([
+                        ("id".to_string(), owned(id)),
+                        ("name".to_string(), owned(camera.name.as_str())),
+                        ("facing".to_string(), owned(camera.facing.name())),
+                        (
+                            "role".to_string(),
+                            owned(camera.role.map_or("", |role| role.name())),
+                        ),
+                        ("width".to_string(), owned(width)),
+                        ("height".to_string(), owned(height)),
+                        ("lens".to_string(), owned(camera.lens.is_some())),
+                        ("tuned".to_string(), owned(camera.tuned)),
+                    ]);
+                    if let Some(zoom) = magnification {
+                        description.insert("zoom".to_string(), owned(zoom));
+                    }
+                    description
+                })
             })
             .collect()
     }

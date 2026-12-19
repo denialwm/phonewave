@@ -1,0 +1,14 @@
+[Unit]
+Description=Retry cold-boot CCI probe on Xperia 1 V
+After=systemd-udev-trigger.service pdx234-display.service systemd-journald.service
+Before=braun.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=8
+ExecStart=/usr/lib/modules/%v/libexec/cci-late
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run /sys/bus/platform/drivers_probe
+NoNewPrivileges=yes

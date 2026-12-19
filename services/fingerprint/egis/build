@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Cross-build the ET617 worker, QTEE listeners and Gatekeeper adapter.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$here/../../..
+# shellcheck source=../../../devices/pdx234/boot/qtee-build
+source "$top/devices/pdx234/boot/qtee-build"
+vault=$(realpath "$1")
+tail=$(realpath "$2")
+lib=$tail/libexec
+g=$here/../goodix
+src=$deps/sony16-src
+t=$deps/minkipc/listeners/libtimeservice
+fs=$deps/minkipc/listeners/libfsservice
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+(cd "$src" && sha256sum --quiet -c "$here/hal/sony.sha256")
+echo "9aef680c7d7032c3a205585825eb94f02b071729e2c7fa9bb15ee69c17228495  $vault/egisap.mbn" | sha256sum --quiet -c -
+cp -a "$here/tail/." "$tail/"
+install -Dm644 "$vault/egisap.mbn" "$tail/firmware/sony/pdx234/egisap.mbn"
+printf '%s\n' secure-storage=goodix >> "$tail/phone.conf"
+cd "$work"
+mkdir -p cxx gp fs linux
+cp "$PHONEWAVE_KERNEL/include/uapi/linux/tee_fp.h" linux/
+python3 -B "$here/hal/prepare.py" "$src" .
+sed '/^#include <stdatomic.h>/d' "$q/include/qcomtee_object.h" > cxx/qcomtee_object.h
+inc=(-I. -I"$here/hal" -I"$here" -I"$src" -I"$g" -I"$q/include")
+"${cc[@]}" "${inc[@]}" -c "${objects[@]}" "$here/irq-wait.c" "$here/live/authorization.c"
+common=(UsefulBuf.o credentials_obj.o ieee754.o mem_obj.o qcbor_decode.o qcbor_encode.o qcbor_err_to_str.o qcomtee_object.o)
+cxx=("${CXX:-${prefix}g++}" -std=c++20 -Os -ffunction-sections -fdata-sections -fvisibility=hidden
+    -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Icxx "${inc[@]}" -include memory -include bridge.h
+    -include egistec/bix/BixProtocol.h -DPDX_WORKER '-DFP_TZ_TRANSPORT="mink"'
+    '-DFP_TZ_FIRMWARE_PATH="/run/phonewave-fingerprint/tail/firmware/sony/pdx234/egisap.mbn"')
+"${cxx[@]}" -c "$here/live/worker.cpp" "$here/hal/linux-device.cpp" "$src/sensor/CancelToken.cpp" \
+    BixSensor.cpp BixTrustlet.cpp KeymasterTrustlet.cpp LinuxMink.cpp LinuxTrustlet.cpp
+"${CXX:-${prefix}g++}" "${link[@]}" ./*.o -o "$lib/egis-qtee-worker"
+python3 -B "$here/gatekeeper/generate.py" "$here/../gatekeeper" sony.c
+"${cc[@]}" -I"$here/gatekeeper" -I"$here/../gatekeeper" '-DGATEKEEPER_STATE_DIRECTORY="/var/lib/pdx234-gatekeeper"' \
+    "$here/../gatekeeper/gatekeeper-worker.c" sony.c "${common[@]}" "${link[@]}" -o "$lib/pdx234-gatekeeper-worker"
+[[ $(git hash-object "$t/atime.c") == c63dbfab585523416ea1cb4e35bc0c719fa98363 ]]
+[[ $(git hash-object "$t/time_msg.h") == 819d6f33df5a038fdfb8eade55b27d45605581de ]]
+sed -e '/^#include "CListenerCBO.h"/,/^static Object cbo = Object_NULL;/d' \
+    -e '/^int init(void)$/,/^int smci_dispatch(void \*buf, size_t buf_len)$/ { /^int smci_dispatch/!d; }' "$t/atime.c" > handlers.c
+"${cc[@]}" -DPDX_NOTIFY -I"$t" "$here/time/wall.c" handlers.c "${common[@]}" "${link[@]}" -lm -o "$lib/egis-wall"
+for kind in gp fs; do
+    python3 -B "$here/unlock/$kind/generate.py" "$g" "$kind"
+done
+grep -Fq /run/persist/data gp/service.c
+shared=(-I"$here/unlock/gp" -I"$fs/gpfs" -I"$fs/cmn" -pthread)
+"${cc[@]}" "${shared[@]}" -U_GNU_SOURCE -I"$g" gp/service.c "$g/secure-storage.c" "${common[@]}" "${link[@]}" -o "$lib/egis-storage"
+"${cc[@]}" "${shared[@]}" -I"$here/time" -I"$fs/fs" -DPDX_NOTIFY fs/fs.c "${common[@]}" "${link[@]}" -o "$lib/egis-fs"
+sha256sum "$lib/egis-storage" | awk '{print $1"  egis-storage"}' > "$lib/egis-storage.sha256"
+"$here/progress/build" "$work/progress" "$lib/egis-fprintd"

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+p=$PHONEWAVE_DEPENDENCIES
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tar -xOf "$p/fprintd_1.94.5.orig.tar.bz2" fprintd-v1.94.5/src/device.c > "$tmp/stock.c"
+patch -s -o "$tmp/fixed.c" "$tmp/stock.c" < stages.patch
+read -ra gio <<< "$(pkg-config --cflags --libs gio-2.0)"
+for version in stock fixed;do
+    src=$tmp/stock.c
+    if [[ $version = fixed ]];then src=$tmp/fixed.c;fi
+    python3 - "$src" "$tmp/handlers.h" <<'PY'
+from pathlib import Path
+import sys,re
+s=Path(sys.argv[1]).read_text()
+parts=re.findall(r'^static [^\n]+\n(?:report_identify_stage|on_nr_enroll_stages_changed|enroll_result_to_name|enroll_progress_cb|enroll_identify_cb) \(.*?^\}',s,re.M|re.S)
+assert len(parts)==4+int('report_identify_stage' in s)
+Path(sys.argv[2]).write_text('\n'.join(parts))
+PY
+    gcc -std=c11 -Wall -Werror -I"$tmp" -I"${FPRINT_INCLUDE:-/usr/include/libfprint-2}" test.c -o "$tmp/test" "${gio[@]}"
+    "$tmp/test" "$version"
+done

@@ -1,0 +1,12 @@
+[Unit]
+Description=Xperia speaker media volume ceiling
+After=pipewire-pulse.socket
+ConditionUser=!root
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /usr/lib/modules/%v/libexec/speaker-limit
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX

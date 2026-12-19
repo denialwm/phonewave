@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Offline checks. The service scripts below run with synthetic inputs.
+set -euo pipefail
+cd "$(dirname "$0")"/../../..
+here=devices/pdx234
+tail=$here/boot/tail
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+for t in "$here"/tests/*.py services/audio/pdx234/test_calibration.py; do
+    python3 -B "$t"
+done
+cc -Wall -Wextra -Werror "$here/nfc/test_owner.c" -o "$work/owner"
+"$work/owner"
+(cd "$here/nfc" && python3 -B -m unittest test_nfc)
+shellcheck -x -P SCRIPTDIR "$here"/nfc/{build,nfc-register} services/audio/pdx234/dap/{build,dolby,check} services/fingerprint/egis/{check,progress/check,build,progress/build,tail/libexec/pdx234-gk-check} services/audio/pdx234/test-ucm
+cc -Wall -Wextra -Werror -DTEST services/camera/pdx234/shutter.c -o "$work/shutter"
+"$work/shutter"
+shellcheck "$here/boot/build-boot.sh" "$tail"/libexec/{enable-sleep,select-output,restore-charge-limit,cci-late} \
+    services/audio/pdx234/install-limit services/camera/pdx234/open-camera
+python3 -B - "$here" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+import tomllib
+
+here = Path(sys.argv[1])
+tail = here / "boot/tail"
+assert tomllib.loads((here / "device.toml").read_text())["codename"] == "pdx234"
+assert {p.stem for p in (tail / "braun").glob("*.toml")} == {"imx563", "imx650", "imx663", "imx888"}
+for link in (tail / "systemd/system").glob("*.wants/*"):
+    assert link.is_symlink() and link.resolve(strict=True).is_relative_to(tail.resolve())
+fw = runpy.run_path(str(here / "boot/firmware.py"))
+blob = fw["board_file"](b"board", b"regdb")
+assert blob.startswith(b"QCA-ATH12K-BOARD" + bytes(1))
+assert blob.count(fw["BOARD"]) == 2
+assert len(blob) % 4 == 0
+ucm = Path("services/audio/ucm/ucm2/Qualcomm/sm8550/Xperia-PDX234/HiFi.conf").read_text()
+assert ucm.index('Path "/run/pdx234-speaker-ready"') < ucm.index('SectionDevice."Speaker"')
+assert ucm.index("If.SpeakerReady") < ucm.index("If.SonyDAP")
+assert 'False.Define.SpeakerPCM "hw:${CardId},0"' in ucm
+assert 'PlaybackPCM "${var:SpeakerPCM}"' in ucm
+PY
+services/audio/pdx234/test-ucm
+image/tests/phonewave-tail
+image/tests/phonewave-system-programs

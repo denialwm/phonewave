@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The controller has no module alias. Only load it after the QTEE check.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=../boot/qtee-build
+source "$here/../boot/qtee-build"
+kernel=${PDX234_KERNEL_BUILD:?set PDX234_KERNEL_BUILD to the matching kernel output tree}
+release=$(realpath "$1")
+tail=$(realpath "$2")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cmp "$kernel/Module.symvers" "$release/artifacts/Module.symvers"
+cmp "$kernel/.config" "$release/artifacts/kernel.config"
+install -m644 "$here/pdx234_nci.c" "$work/"
+echo 'obj-m := pdx234_nci.o' > "$work/Kbuild"
+make -s -C "$kernel" ARCH=arm64 CROSS_COMPILE="$prefix" M="$work" modules
+rel=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' "$release/manifest.json")
+[[ $(modinfo -F vermagic "$work/pdx234_nci.ko") == "$rel "* ]]
+[[ -z $(modinfo -F alias "$work/pdx234_nci.ko") ]]
+install -m644 "$work/pdx234_nci.ko" "$tail/libexec/"
+"${cc[@]}" -Wall -Wextra -Werror -c "$here/owner.c" -o "$work/owner.o"
+"${cc[@]}" "${link[@]}" "$work/owner.o" "${objects[@]}" -lm -o "$tail/libexec/nfc-owner"
+install -m755 "$here/nfc-register" "$tail/libexec/"
+install -m644 "$here/discover.py" "$tail/libexec/nfc-presence.py"
+install -m644 "$here/pdx234-nfc.service" "$tail/systemd/system/"
+ln -s ../pdx234-nfc.service "$tail/systemd/system/multi-user.target.wants/"
