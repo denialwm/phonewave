@@ -348,7 +348,10 @@ EOF
   size=$(du -s -B1M "$root" | cut -f1)
   size=$((size + size / 4 + 256))
   rm -f "$out/userdata.raw" "$out/userdata.img"
-  mkfs.ext4 -q -F -i 8192 -U "$uuid" -d "$root" "$out/userdata.raw" "${size}M"
+  # The person's folders are encrypted from the first start: fscrypt needs
+  # `encrypt`, and the inline engine's IVs need inode numbers that never move.
+  mkfs.ext4 -q -F -i 8192 -O encrypt,stable_inodes -U "$uuid" -d "$root" \
+    "$out/userdata.raw" "${size}M"
   img2simg "$out/userdata.raw" "$out/userdata.img"
   rm "$out/userdata.raw"
 }

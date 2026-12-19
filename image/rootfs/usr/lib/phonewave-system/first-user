@@ -12,7 +12,8 @@
 # PIN, six digits or empty for none, the second: never arguments others could
 # read. Status 3: the phone already has an account; 2: what setup gave was
 # refused; 1: the account was not made; 4: made, but a phone setting (name,
-# time zone, language) failed; 5: made, but the PIN was not set.
+# time zone, language, the folders' encryption) failed; 5: made, but the PIN
+# was not set.
 #
 # The account, password included, is made in one step: if any part fails,
 # nothing of it stays and setup can try again. It refuses once a person's
@@ -122,6 +123,30 @@ if [ -n "$pin" ]; then
     echo "the PIN was not set: $reply" >&2
     status=5
   fi
+fi
+# The person's folders are encrypted from the start, as on any phone: the
+# key is sealed with the PIN, in TrustZone where the phone's tail names it,
+# or with nothing while the PIN is off, and then unlocks at boot by itself.
+# A PIN set later seals it. Both folders hold only what setup put there, so
+# the move is instant and nothing of the plain copies is kept.
+encrypt_folders() {
+  local root features secret= droidloom=/var/lib/droidloom/users/$uid
+  root=$(findmnt -no SOURCE /) || return 1
+  features=$(tune2fs -l "$root" | sed -n 's/^Filesystem features:[[:space:]]*//p') || return 1
+  # An image made before fscrypt was on: a mounted root takes the features.
+  if [[ " $features " != *" encrypt "* || " $features " != *" stable_inodes "* ]]; then
+    tune2fs -O encrypt,stable_inodes "$root" >/dev/null || return 1
+  fi
+  [ "$status" = 5 ] || secret=$pin
+  printf '%s\n%s\n' "$secret" "$secret" |
+    phonewave-encryption setup --no-recovery-key || return 1
+  install -d -m 755 "$droidloom" || return 1
+  phonewave-encryption migrate "$home" "$droidloom" >/dev/null || return 1
+  phonewave-encryption finish "$home" "$droidloom" >/dev/null || return 1
+}
+if ! encrypt_folders; then
+  echo "the person's folders were not encrypted" >&2
+  status=${status/0/4}
 fi
 if [ -n "$phone_name" ]; then
   hostnamectl hostname "$phone_name" || status=${status/0/4}
