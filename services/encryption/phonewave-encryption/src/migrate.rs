@@ -554,14 +554,44 @@ pub enum Moved {
     Done,
 }
 
-/// Moves the plain folder `directory` under the key.
-pub fn migrate(directory: &Path, state: &State) -> io::Result<Moved> {
-    let (directory, identifier) = checked(directory, state)?;
+/// Moves the plain folders under the key, calling `report` for each. The
+/// services that use any of them stop once, before the first copy, and start
+/// again after the last, so none of them writes into a folder being copied.
+pub fn migrate(
+    directories: &[PathBuf],
+    state: &State,
+    mut report: impl FnMut(&Path, Moved),
+) -> io::Result<()> {
+    let mut pending = Vec::new();
+    for directory in directories {
+        let (directory, identifier) = checked(directory, state)?;
+        match prepare(&directory, &identifier)? {
+            Some(found) => report(&directory, found),
+            None => pending.push((directory, identifier)),
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let folders: Vec<&Path> = pending.iter().map(|(folder, _)| folder.as_path()).collect();
+    let stopped = stop_users(&folders)?;
+    for (directory, identifier) in &pending {
+        move_folder(directory, identifier)?;
+        report(directory, Moved::Done);
+    }
+    drop(stopped);
+    Ok(())
+}
+
+/// What an earlier run left of `directory`'s move: Some when there is
+/// nothing to copy, None when the folder is plain and ready to move.
+fn prepare(directory: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<Option<Moved>> {
+    let identifier = *identifier;
     let (staging, plain) = (
-        sibling(&directory, ".encrypting"),
-        sibling(&directory, ".plain"),
+        sibling(directory, ".encrypting"),
+        sibling(directory, ".plain"),
     );
-    match fscrypt::policy(&directory)? {
+    match fscrypt::policy(directory)? {
         Some(found) if found == identifier => {
             if exists(&staging) && fscrypt::policy(&staging)?.is_none() {
                 if exists(&plain) {
@@ -572,9 +602,9 @@ pub fn migrate(directory: &Path, state: &State) -> io::Result<Moved> {
                 }
                 fs::rename(&staging, &plain)?;
                 sync_parent(&plain)?;
-                return Ok(Moved::Resumed);
+                return Ok(Some(Moved::Resumed));
             }
-            return Ok(Moved::Already);
+            return Ok(Some(Moved::Already));
         }
         Some(_) => return Err(io::Error::other("encrypted under another key")),
         None => {}
@@ -596,9 +626,18 @@ pub fn migrate(directory: &Path, state: &State) -> io::Result<Moved> {
         println!("removing the copy an earlier run left");
         fs::remove_dir_all(&staging)?;
     }
-    let stopped = stop_users(&[&directory])?;
-    let needed = disk_usage(&directory)? + SPARE_BYTES;
-    let free = free_bytes(&directory)?;
+    Ok(None)
+}
+
+/// Copies the plain folder `directory` into an encrypted one, checks the
+/// copy and swaps the two, while nothing uses it.
+fn move_folder(directory: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()> {
+    let (staging, plain) = (
+        sibling(directory, ".encrypting"),
+        sibling(directory, ".plain"),
+    );
+    let needed = disk_usage(directory)? + SPARE_BYTES;
+    let free = free_bytes(directory)?;
     if free < needed {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -609,12 +648,12 @@ pub fn migrate(directory: &Path, state: &State) -> io::Result<Moved> {
             ),
         ));
     }
-    let original = fs::symlink_metadata(&directory)?;
+    let original = fs::symlink_metadata(directory)?;
     fs::DirBuilder::new().mode(0o700).create(&staging)?;
     std::os::unix::fs::chown(&staging, Some(original.uid()), Some(original.gid()))?;
-    fscrypt::set_policy(&staging, &identifier)?;
+    fscrypt::set_policy(&staging, identifier)?;
     println!("copying {}", directory.display());
-    let mut source = directory.clone().into_os_string();
+    let mut source = directory.as_os_str().to_owned();
     source.push("/.");
     let status = Command::new("cp")
         .args(["-a", "--"])
@@ -625,18 +664,17 @@ pub fn migrate(directory: &Path, state: &State) -> io::Result<Moved> {
         return Err(io::Error::other("cp failed; the original is untouched"));
     }
     sync_filesystem(&staging)?;
-    let checked = compare(&directory, &staging)?;
+    let checked = compare(directory, &staging)?;
     println!(
         "checked {} entries, {} MiB, every one the same",
         checked.entries,
         checked.bytes >> 20
     );
-    exchange(&staging, &directory)?;
-    sync_parent(&directory)?;
+    exchange(&staging, directory)?;
+    sync_parent(directory)?;
     fs::rename(&staging, &plain)?;
     sync_parent(&plain)?;
-    drop(stopped);
-    Ok(Moved::Done)
+    Ok(())
 }
 
 /// Deletes the plain original of a moved folder, then trims the freed blocks.

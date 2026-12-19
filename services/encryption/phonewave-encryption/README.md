@@ -80,11 +80,12 @@ phonewave-encryption migrate /home/NAME /var/lib/droidloom/users
 phonewave-encryption finish /home/NAME /var/lib/droidloom/users
 ```
 
-`migrate` stops the services that use the folder, copies it with `cp -a`
-into an encrypted `D.encrypting` beside it, compares every entry of the copy
-with the original (type, mode, owner, times, size, contents, link targets,
-extended attributes, hard links), swaps the two in one `renameat2`, keeps the
-original as `D.plain` and starts the services again. A run stopped anywhere
+`migrate` stops the services that use any of the folders, then for each
+folder `D` copies it with `cp -a` into an encrypted `D.encrypting` beside
+it, compares every entry of the copy with the original (type, mode, owner,
+times, size, contents, link targets, extended attributes, hard links), swaps
+the two in one `renameat2` and keeps the original as `D.plain`; the services
+start again after the last folder. A run stopped anywhere
 leaves `D` whole, and the next run picks up where it stopped. The service
 that opened a login session with PAM, such as Denial's, stops with its
 session; any other login in the folder, such as a shell over SSH, is not

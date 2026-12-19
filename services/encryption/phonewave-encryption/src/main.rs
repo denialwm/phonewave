@@ -296,10 +296,11 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 .ok_or("not set up: run setup first")?;
             // Out of every folder this moves.
             std::env::set_current_dir("/").map_err(text)?;
-            for folder in folders(rest)? {
-                let shown = folder.display();
-                match command {
-                    "migrate" => match migrate::migrate(&folder, &state).map_err(text)? {
+            let folders = folders(rest)?;
+            if command == "migrate" {
+                return migrate::migrate(&folders, &state, |folder, moved| {
+                    let shown = folder.display();
+                    match moved {
                         Moved::Already => println!("{shown}: already encrypted"),
                         Moved::Resumed => {
                             println!("{shown}: encrypted; the original is {shown}.plain")
@@ -307,7 +308,13 @@ fn run(arguments: &[String]) -> Result<(), String> {
                         Moved::Done => println!(
                             "{shown}: encrypted; the original stays as {shown}.plain until `finish {shown}`"
                         ),
-                    },
+                    }
+                })
+                .map_err(text);
+            }
+            for folder in folders {
+                let shown = folder.display();
+                match command {
                     "finish" => {
                         migrate::finish(&folder, &state).map_err(text)?;
                         println!("{shown}: no plain copy left");
