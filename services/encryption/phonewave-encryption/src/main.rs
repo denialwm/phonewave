@@ -162,11 +162,15 @@ fn answer(service: &mut Service, stream: &mut UnixStream) -> io::Result<()> {
             }
             reply
         }
-        None => Reply {
-            status: -libc::EINVAL,
-            wait_ms: 0,
-            flags: service.flags(),
-        },
+        None => {
+            let (flags, pin_length) = service.status();
+            Reply {
+                status: -libc::EINVAL,
+                wait_ms: 0,
+                flags,
+                pin_length,
+            }
+        }
     };
     stream.write_all(&reply.encode())
 }
@@ -210,22 +214,25 @@ fn secret(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(line)
 }
 
-fn describe(flags: u32) -> String {
+fn describe(flags: u32, pin_length: u32) -> String {
     if flags & SET_UP == 0 {
         return "not set up".into();
     }
-    let mut words = vec![if flags & UNLOCKED != 0 {
-        "unlocked"
-    } else {
-        "locked"
-    }];
+    let mut words = vec![
+        if flags & UNLOCKED != 0 {
+            "unlocked"
+        } else {
+            "locked"
+        }
+        .to_owned(),
+    ];
     words.push(if flags & HAS_PIN != 0 {
-        "PIN on"
+        format!("a {pin_length}-digit PIN")
     } else {
-        "PIN off"
+        "PIN off".to_owned()
     });
     if flags & HELD != 0 {
-        words.push("key held");
+        words.push("key held".to_owned());
     }
     words.join(", ")
 }
@@ -233,7 +240,7 @@ fn describe(flags: u32) -> String {
 fn outcome(reply: Reply) -> Result<(), String> {
     match reply.status {
         0 => {
-            println!("{}", describe(reply.flags));
+            println!("{}", describe(reply.flags, reply.pin_length));
             Ok(())
         }
         status if status == -libc::EACCES => Err("wrong PIN".into()),

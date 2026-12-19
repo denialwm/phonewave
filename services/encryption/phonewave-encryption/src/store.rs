@@ -50,6 +50,9 @@ pub struct State {
     pub failures: u32,
     /// Wall-clock milliseconds of the last wrong PIN.
     pub failed_at_ms: u64,
+    /// Digits in the PIN, for the lock screen.
+    #[serde(default)]
+    pub pin_length: u32,
 }
 
 /// Android's software Gatekeeper's schedule: a 30 s wait after every fifth
@@ -239,7 +242,12 @@ impl Store {
         result
     }
 
-    pub fn new_state(identifier: &[u8; IDENTIFIER_SIZE], filesystem: &Path, key: Sealed) -> State {
+    pub fn new_state(
+        identifier: &[u8; IDENTIFIER_SIZE],
+        filesystem: &Path,
+        key: Sealed,
+        pin_length: u32,
+    ) -> State {
         State {
             version: STATE_VERSION,
             identifier: identifier.to_vec(),
@@ -247,6 +255,7 @@ impl Store {
             key,
             failures: 0,
             failed_at_ms: 0,
+            pin_length,
         }
     }
 }
@@ -318,7 +327,7 @@ mod tests {
         let store = Store::at(directory.path().join("state-folder"));
         assert!(store.load().unwrap().is_none());
         let sealed = cheap(&[5u8; KEY_SIZE], &[7u8; IDENTIFIER_SIZE], b"000000");
-        let state = Store::new_state(&[7u8; IDENTIFIER_SIZE], Path::new("/"), sealed);
+        let state = Store::new_state(&[7u8; IDENTIFIER_SIZE], Path::new("/"), sealed, 6);
         store.save(&state).unwrap();
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded.identifier().unwrap(), [7u8; IDENTIFIER_SIZE]);
@@ -337,6 +346,7 @@ mod tests {
             &[0u8; IDENTIFIER_SIZE],
             Path::new("/"),
             cheap(&[0u8; KEY_SIZE], &[0u8; IDENTIFIER_SIZE], b"1"),
+            1,
         );
         state.failures = 5;
         state.failed_at_ms = 1_000_000;

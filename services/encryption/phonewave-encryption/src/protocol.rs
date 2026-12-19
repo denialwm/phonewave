@@ -3,7 +3,8 @@
 //!
 //! Request: `PWEN1\0\0\0`, op u32, first secret's length u32, second's u32,
 //! zero u32, then the secrets. Reply: `PWER1\0\0\0`, status i32 (0 or a
-//! negative errno), wait in ms u32, flags u32, zero u32. All little endian.
+//! negative errno), wait in ms u32, flags u32, the PIN's length u32. All
+//! little endian.
 
 use std::io::{self, Read};
 
@@ -109,6 +110,9 @@ pub struct Reply {
     pub status: i32,
     pub wait_ms: u32,
     pub flags: u32,
+    /// Digits in the PIN, 0 while it is off: the lock screen draws one slot
+    /// per digit before the home it would read it from is unlocked.
+    pub pin_length: u32,
 }
 
 impl Reply {
@@ -118,14 +122,16 @@ impl Reply {
         bytes[8..12].copy_from_slice(&self.status.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.wait_ms.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.pin_length.to_le_bytes());
         bytes
     }
 
     pub fn decode(bytes: &[u8; REPLY_SIZE]) -> Option<Self> {
-        (&bytes[..8] == b"PWER1\0\0\0" && u32_at(bytes, 20) == 0).then(|| Self {
+        (&bytes[..8] == b"PWER1\0\0\0").then(|| Self {
             status: u32_at(bytes, 8) as i32,
             wait_ms: u32_at(bytes, 12),
             flags: u32_at(bytes, 16),
+            pin_length: u32_at(bytes, 20),
         })
     }
 }

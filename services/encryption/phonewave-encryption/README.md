@@ -32,8 +32,8 @@ up to a day. The count is kept on disk.
 request per connection: a 24-byte header, `PWEN1\0\0\0`, the op, the two
 secrets' lengths and a zero, all `u32` little endian, then the secrets. The
 reply is 24 bytes: `PWER1\0\0\0`, the status (0 or a negative errno), the
-wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held) and a
-zero.
+wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held) and the
+PIN's length, which the lock screen needs before it can read its own record.
 
 | Op | Secrets | Does |
 |---|---|---|

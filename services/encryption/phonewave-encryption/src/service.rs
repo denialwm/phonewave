@@ -55,6 +55,7 @@ fn reply(status: i32) -> Reply {
         status,
         wait_ms: 0,
         flags: 0,
+        pin_length: 0,
     }
 }
 
@@ -123,9 +124,10 @@ impl Service {
         self.mark(true)
     }
 
-    pub fn flags(&self) -> u32 {
+    /// The flags and the PIN's length every reply carries.
+    pub fn status(&self) -> (u32, u32) {
         let Ok(Some(state)) = self.store.load() else {
-            return 0;
+            return (0, 0);
         };
         let mut flags = SET_UP;
         if Self::present(&state).unwrap_or(false) {
@@ -137,7 +139,7 @@ impl Service {
         if self.held.is_some() {
             flags |= HELD;
         }
-        flags
+        (flags, if state.key.pin { state.pin_length } else { 0 })
     }
 
     /// Opens the key with `secret`, counting a wrong one.
@@ -152,7 +154,7 @@ impl Service {
             return Ok(Err(Reply {
                 status: -libc::EAGAIN,
                 wait_ms: waiting.min(u64::from(u32::MAX)) as u32,
-                flags: 0,
+                ..reply(-libc::EAGAIN)
             }));
         }
         if let Some(key) = store::open(&state.key, &state.identifier, secret)? {
@@ -169,7 +171,7 @@ impl Service {
         Ok(Err(Reply {
             status: -libc::EACCES,
             wait_ms: state.remaining_ms(now_ms).min(u64::from(u32::MAX)) as u32,
-            flags: 0,
+            ..reply(-libc::EACCES)
         }))
     }
 
@@ -180,6 +182,7 @@ impl Service {
         secret: &[u8],
     ) -> io::Result<Reply> {
         state.key = store::seal(key, &state.identifier, secret)?;
+        state.pin_length = secret.len() as u32;
         state.failures = 0;
         state.failed_at_ms = 0;
         self.store.save(&state)?;
@@ -208,6 +211,7 @@ impl Service {
             &identifier,
             &filesystem,
             store::seal(&key, &identifier, secret)?,
+            secret.len() as u32,
         );
         self.store.save(&state)?;
         self.held = Some(Held::new(&key));
@@ -253,7 +257,7 @@ impl Service {
                 },
             },
         };
-        answer.flags = self.flags();
+        (answer.flags, answer.pin_length) = self.status();
         Ok(answer)
     }
 }
