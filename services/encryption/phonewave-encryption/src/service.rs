@@ -1,5 +1,7 @@
-//! The service: it unlocks the key at boot or with the PIN, keeps it for
-//! the rest of the boot, and seals it again when the PIN changes.
+//! The service: it unlocks the key at boot or with the PIN (through TrustZone
+//! Gatekeeper and KeyMint where available), keeps it for the rest of the boot,
+//! seals it again when the PIN changes, and supports an optional 48-digit
+//! recovery key independent of TrustZone.
 
 use std::fs;
 use std::io;
@@ -8,8 +10,11 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use crate::fscrypt::{self, IDENTIFIER_SIZE, KEY_SIZE};
-use crate::protocol::{HAS_PIN, HELD, Op, Reply, Request, SET_UP, UNLOCKED};
-use crate::store::{self, State, Store};
+use crate::protocol::{
+    HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, Reply, Request, SET_UP, UNLOCKED,
+};
+use crate::store::{self, KeyMintLayer, State, Store};
+use crate::tee::{self, NONCE_SIZE, TeeError, TeeProvider, UnixTee};
 use crate::{mount_point, random};
 
 /// Exists while the phone has the key's folders but not the key: Denial and
@@ -44,10 +49,53 @@ pub trait Caller {
     fn password_matches(&self, password: &[u8]) -> Result<bool, String>;
 }
 
-pub struct Service {
+/// Filesystem fscrypt operations, abstracted so unit tests run without root.
+pub trait FscryptOps {
+    fn key_present(
+        &self,
+        filesystem: &Path,
+        identifier: &[u8; IDENTIFIER_SIZE],
+    ) -> io::Result<bool>;
+    fn add_key(&self, filesystem: &Path, key: &[u8; KEY_SIZE])
+    -> io::Result<[u8; IDENTIFIER_SIZE]>;
+    fn remove_key(&self, filesystem: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()>;
+    fn probe(&self, directory: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()>;
+}
+
+pub struct KernelFscrypt;
+
+impl FscryptOps for KernelFscrypt {
+    fn key_present(
+        &self,
+        filesystem: &Path,
+        identifier: &[u8; IDENTIFIER_SIZE],
+    ) -> io::Result<bool> {
+        fscrypt::key_present(filesystem, identifier)
+    }
+
+    fn add_key(
+        &self,
+        filesystem: &Path,
+        key: &[u8; KEY_SIZE],
+    ) -> io::Result<[u8; IDENTIFIER_SIZE]> {
+        fscrypt::add_key(filesystem, key)
+    }
+
+    fn remove_key(&self, filesystem: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()> {
+        fscrypt::remove_key(filesystem, identifier)
+    }
+
+    fn probe(&self, directory: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()> {
+        probe(directory, identifier)
+    }
+}
+
+pub struct Service<T: TeeProvider = UnixTee, F: FscryptOps = KernelFscrypt> {
     store: Store,
     marker: PathBuf,
     held: Option<Held>,
+    tee: T,
+    fscrypt: F,
 }
 
 fn reply(status: i32) -> Reply {
@@ -59,19 +107,41 @@ fn reply(status: i32) -> Reply {
     }
 }
 
-impl Service {
+fn reply_from_tee(error: &TeeError) -> Reply {
+    let (status, wait_ms) = tee::error_to_reply(error);
+    Reply {
+        status,
+        wait_ms,
+        ..reply(status)
+    }
+}
+
+impl Service<UnixTee, KernelFscrypt> {
     pub fn new(store: Store, marker: impl Into<PathBuf>) -> Self {
+        Self::with_backends(store, marker, UnixTee::default(), KernelFscrypt)
+    }
+}
+
+struct SealedResult {
+    sealed: store::Sealed,
+    created_blob: Option<Vec<u8>>,
+}
+
+impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
+    pub fn with_backends(store: Store, marker: impl Into<PathBuf>, tee: T, fscrypt: F) -> Self {
         Self {
             store,
             marker: marker.into(),
             held: None,
+            tee,
+            fscrypt,
         }
     }
 
-    fn present(state: &State) -> io::Result<bool> {
+    fn present(&self, state: &State) -> io::Result<bool> {
         let identifier = state.identifier()?;
         for filesystem in &state.filesystems {
-            if !fscrypt::key_present(filesystem, &identifier)? {
+            if !self.fscrypt.key_present(filesystem, &identifier)? {
                 return Ok(false);
             }
         }
@@ -96,7 +166,7 @@ impl Service {
     fn release(&mut self, state: &State, key: &[u8; KEY_SIZE]) -> io::Result<()> {
         let identifier = state.identifier()?;
         for filesystem in &state.filesystems {
-            if fscrypt::add_key(filesystem, key)? != identifier {
+            if self.fscrypt.add_key(filesystem, key)? != identifier {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "the sealed key is not the folders' key",
@@ -113,10 +183,10 @@ impl Service {
         let Some(state) = self.store.load()? else {
             return self.mark(false);
         };
-        if Self::present(&state)? {
+        if self.present(&state)? {
             return self.mark(false);
         }
-        if !state.key.pin {
+        if !state.key.pin && state.key.keymint.is_none() {
             if let Some(key) = store::open(&state.key, &state.identifier, b"")? {
                 return self.release(&state, &key);
             }
@@ -130,7 +200,7 @@ impl Service {
             return (0, 0);
         };
         let mut flags = SET_UP;
-        if Self::present(&state).unwrap_or(false) {
+        if self.present(&state).unwrap_or(false) {
             flags |= UNLOCKED;
         }
         if state.key.pin {
@@ -139,11 +209,17 @@ impl Service {
         if self.held.is_some() {
             flags |= HELD;
         }
+        if state.recovery.is_some() {
+            flags |= HAS_RECOVERY;
+        }
+        if state.key.keymint.is_some() {
+            flags |= HARDWARE_KEYMINT;
+        }
         (flags, if state.key.pin { state.pin_length } else { 0 })
     }
 
-    /// Opens the key with `secret`, counting a wrong one.
-    fn prove(
+    /// Opens a software-sealed key with `secret`, counting a wrong one.
+    fn prove_software(
         &self,
         state: &mut State,
         secret: &[u8],
@@ -175,18 +251,227 @@ impl Service {
         }))
     }
 
+    /// Unwraps a KeyMint + Argon2id sealed key using a fresh Gatekeeper token.
+    /// Automatically upgrades the KeyMint key blob if the TA reports
+    /// `KEY_REQUIRES_UPGRADE` (`-ESTALE`).
+    fn open_keymint(
+        &self,
+        state: &mut State,
+        gk_pin: &[u8],
+        argon_pin: &[u8],
+    ) -> io::Result<Result<Zeroizing<[u8; KEY_SIZE]>, Reply>> {
+        let Some(km) = state.key.keymint.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing keymint metadata",
+            ));
+        };
+        let nonce: [u8; NONCE_SIZE] = km
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid keymint nonce"))?;
+        // Verify with TrustZone Gatekeeper before opening a KeyMint decrypt
+        // operation:
+        // 1. Wrong PINs are counted and throttled by Gatekeeper directly without
+        //    opening a KeyMint operation.
+        // 2. On Qualcomm keymaster64 (SM8550), BEGIN(DECRYPT) on a USER_SECURE_ID
+        //    key requires Gatekeeper to have unlocked the user's in-TEE secret at
+        //    least once since boot; otherwise BEGIN returns -26.
+        let verified = match self.tee.gatekeeper_verify(0, gk_pin) {
+            Ok(verified) => verified,
+            Err(error) => {
+                if !matches!(error, TeeError::AuthRejected | TeeError::Throttled(_)) {
+                    eprintln!("phonewave-encryption: {error}");
+                }
+                return Ok(Err(reply_from_tee(&error)));
+            }
+        };
+        if verified.sid != km.sid {
+            eprintln!(
+                "phonewave-encryption: Gatekeeper secure ID does not match sealed KeyMint key (use recovery key or reset PIN)"
+            );
+            return Ok(Err(reply(-libc::ENODEV)));
+        }
+
+        let aad = store::keymint_associated(&state.identifier);
+
+        let opened =
+            match self
+                .tee
+                .keymint_open(&km.key_blob, &nonce, &aad, &state.key.sealed, gk_pin)
+            {
+                Ok(inner) => Ok(inner),
+                Err(TeeError::KeyRequiresUpgrade) => match self
+                    .tee
+                    .keymint_upgrade_key(&km.key_blob)
+                {
+                    Ok(Some(upgraded)) => {
+                        if let Some(layer) = state.key.keymint.as_mut() {
+                            layer.key_blob = upgraded.clone();
+                        }
+                        self.store.save(state)?;
+                        self.tee
+                            .keymint_open(&upgraded, &nonce, &aad, &state.key.sealed, gk_pin)
+                    }
+                    Ok(None) => Err(TeeError::KeyRequiresUpgrade),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+
+        let inner_ct = match opened {
+            Ok(inner) => inner,
+            Err(error) => {
+                eprintln!("phonewave-encryption: {error}");
+                return Ok(Err(reply_from_tee(&error)));
+            }
+        };
+
+        match store::open_inner(&state.key, &state.identifier, &inner_ct, argon_pin)? {
+            Some(key) => {
+                if state.failures != 0 {
+                    state.failures = 0;
+                    state.failed_at_ms = 0;
+                    self.store.save(state)?;
+                }
+                Ok(Ok(key))
+            }
+            None => Ok(Err(reply(-libc::EACCES))),
+        }
+    }
+
+    /// Seals `key` under Argon2id(`secret`), wrapped in KeyMint AES-256-GCM
+    /// bound to TrustZone Gatekeeper whenever `secret` is non-empty and the
+    /// hardware TEE sockets are available.
+    ///
+    /// Returns `(sealed, generated_blob)` where `generated_blob` is `Some`
+    /// only when a brand-new KeyMint key blob was generated for cleanup if
+    /// saving the state file fails.
+    fn seal_for_secret(
+        &self,
+        key: &[u8; KEY_SIZE],
+        identifier: &[u8],
+        secret: &[u8],
+        existing_km: Option<&KeyMintLayer>,
+    ) -> io::Result<Result<SealedResult, Reply>> {
+        if secret.is_empty() || !self.tee.available() {
+            return Ok(Ok(SealedResult {
+                sealed: store::seal(key, identifier, secret)?,
+                created_blob: None,
+            }));
+        }
+
+        let verified = match self.tee.gatekeeper_verify(0, secret) {
+            Ok(verified) => verified,
+            Err(error) => {
+                if !matches!(error, TeeError::AuthRejected | TeeError::Throttled(_)) {
+                    eprintln!("phonewave-encryption: {error}");
+                }
+                return Ok(Err(reply_from_tee(&error)));
+            }
+        };
+        let active_sid = verified.sid;
+
+        let (mut key_blob, generated_new) = match existing_km {
+            Some(km) if km.sid == active_sid => (km.key_blob.clone(), false),
+            _ => match self.tee.keymint_generate_key(active_sid) {
+                Ok(blob) => (blob, true),
+                Err(error) => {
+                    eprintln!("phonewave-encryption: {error}");
+                    return Ok(Err(reply_from_tee(&error)));
+                }
+            },
+        };
+
+        let mut inner = store::seal(key, identifier, secret)?;
+        let aad = store::keymint_associated(identifier);
+
+        let wrapped = match self
+            .tee
+            .keymint_seal(&key_blob, &aad, &inner.sealed, secret)
+        {
+            Ok(pair) => Ok(pair),
+            Err(TeeError::KeyRequiresUpgrade) if !generated_new => {
+                match self.tee.keymint_upgrade_key(&key_blob) {
+                    Ok(Some(upgraded)) => {
+                        key_blob = upgraded;
+                        self.tee
+                            .keymint_seal(&key_blob, &aad, &inner.sealed, secret)
+                    }
+                    Ok(None) => Err(TeeError::KeyRequiresUpgrade),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+
+        let (km_nonce, outer_ct) = match wrapped {
+            Ok(pair) => pair,
+            Err(error) => {
+                if generated_new {
+                    let _ = self.tee.keymint_delete_key(&key_blob);
+                }
+                if !matches!(error, TeeError::AuthRejected | TeeError::Throttled(_)) {
+                    eprintln!("phonewave-encryption: {error}");
+                }
+                return Ok(Err(reply_from_tee(&error)));
+            }
+        };
+
+        inner.sealed = outer_ct;
+        inner.keymint = Some(KeyMintLayer {
+            sid: active_sid,
+            key_blob: key_blob.clone(),
+            nonce: km_nonce.to_vec(),
+        });
+        let created_blob = generated_new.then_some(key_blob);
+        Ok(Ok(SealedResult {
+            sealed: inner,
+            created_blob,
+        }))
+    }
+
     fn reseal(
         &mut self,
         mut state: State,
         key: &[u8; KEY_SIZE],
         secret: &[u8],
     ) -> io::Result<Reply> {
-        state.key = store::seal(key, &state.identifier, secret)?;
+        let old_blob = state.key.keymint.as_ref().map(|km| km.key_blob.clone());
+        let SealedResult {
+            sealed,
+            created_blob,
+        } = match self.seal_for_secret(
+            key,
+            &state.identifier,
+            secret,
+            state.key.keymint.as_ref(),
+        )? {
+            Ok(result) => result,
+            Err(refused) => return Ok(refused),
+        };
+        let new_blob = sealed.keymint.as_ref().map(|km| km.key_blob.clone());
+        if old_blob.is_none() && new_blob.is_some() {
+            // Preserve the pre-TrustZone software seal until confirmed after reboot.
+            self.store.backup_pre_tee()?;
+        }
+        state.key = sealed;
         state.pin_length = secret.len() as u32;
         state.failures = 0;
         state.failed_at_ms = 0;
-        self.store.save(&state)?;
-        if !Self::present(&state)? || self.held.is_none() {
+        if let Err(error) = self.store.save(&state) {
+            if let Some(blob) = created_blob {
+                let _ = self.tee.keymint_delete_key(&blob);
+            }
+            return Err(error);
+        }
+        if let Some(old) = old_blob {
+            if new_blob.as_deref() != Some(old.as_slice()) {
+                let _ = self.tee.keymint_delete_key(&old);
+            }
+        }
+        if !self.present(&state)? || self.held.is_none() {
             self.release(&state, key)?;
         }
         Ok(reply(0))
@@ -202,20 +487,159 @@ impl Service {
         fs::create_dir_all(self.store.directory())?;
         let filesystem = mount_point(self.store.directory())?;
         let key = Zeroizing::new(random::<KEY_SIZE>()?);
-        let identifier = fscrypt::add_key(&filesystem, &key)?;
-        if let Err(error) = probe(self.store.directory(), &identifier) {
-            let _ = fscrypt::remove_key(&filesystem, &identifier);
+        let identifier = self.fscrypt.add_key(&filesystem, &key)?;
+        if let Err(error) = self.fscrypt.probe(self.store.directory(), &identifier) {
+            let _ = self.fscrypt.remove_key(&filesystem, &identifier);
             return Err(error);
         }
-        let state = Store::new_state(
-            &identifier,
-            &filesystem,
-            store::seal(&key, &identifier, secret)?,
-            secret.len() as u32,
-        );
-        self.store.save(&state)?;
+        let SealedResult {
+            sealed,
+            created_blob,
+        } = match self.seal_for_secret(&key, &identifier, secret, None)? {
+            Ok(result) => result,
+            Err(refused) => {
+                let _ = self.fscrypt.remove_key(&filesystem, &identifier);
+                return Ok(refused);
+            }
+        };
+        let state = Store::new_state(&identifier, &filesystem, sealed, secret.len() as u32);
+        if let Err(error) = self.store.save(&state) {
+            if let Some(blob) = created_blob {
+                let _ = self.tee.keymint_delete_key(&blob);
+            }
+            let _ = self.fscrypt.remove_key(&filesystem, &identifier);
+            return Err(error);
+        }
         self.held = Some(Held::new(&key));
         self.mark(false)?;
+        Ok(reply(0))
+    }
+
+    fn recover(&mut self, mut state: State, input: &[u8], now_ms: u64) -> io::Result<Reply> {
+        let Some(recovery) = state.recovery.as_ref() else {
+            return Ok(reply(-libc::ENOENT));
+        };
+        let waiting = state.remaining_ms(now_ms);
+        if waiting > 0 {
+            return Ok(Reply {
+                status: -libc::EAGAIN,
+                wait_ms: waiting.min(u64::from(u32::MAX)) as u32,
+                ..reply(-libc::EAGAIN)
+            });
+        }
+        let opened = match store::normalize_recovery_key(input) {
+            Some(digits) => store::open_recovery(recovery, &state.identifier, &digits)?,
+            None => None,
+        };
+        if let Some(key) = opened {
+            if state.failures != 0 {
+                state.failures = 0;
+                state.failed_at_ms = 0;
+                self.store.save(&state)?;
+            }
+            self.release(&state, &key)?;
+            return Ok(reply(0));
+        }
+        state.failures = state.failures.saturating_add(1);
+        state.failed_at_ms = now_ms;
+        self.store.save(&state)?;
+        Ok(Reply {
+            status: -libc::EACCES,
+            wait_ms: state.remaining_ms(now_ms).min(u64::from(u32::MAX)) as u32,
+            ..reply(-libc::EACCES)
+        })
+    }
+
+    fn reseal_tee(
+        &mut self,
+        caller: &dyn Caller,
+        mut state: State,
+        pin: &[u8],
+        now_ms: u64,
+    ) -> io::Result<Reply> {
+        if caller.uid() != 0 {
+            return Ok(reply(-libc::EPERM));
+        }
+        if pin.is_empty() {
+            return Ok(reply(-libc::EINVAL));
+        }
+        if !self.tee.available() {
+            return Ok(reply(-libc::ENODEV));
+        }
+        let key = if state.key.keymint.is_none() {
+            // Migrating an existing software seal: prove the PIN against it
+            // (or accept empty secret when PIN was off) before resealing.
+            let secret: &[u8] = if state.key.pin { pin } else { b"" };
+            match self.prove_software(&mut state, secret, now_ms)? {
+                Ok(key) => key,
+                Err(refused) => return Ok(refused),
+            }
+        } else if let Some(held) = self.held.as_ref() {
+            // Already unlocked (e.g. via recovery key after TrustZone loss):
+            // root may reseal the held key under a fresh Gatekeeper + KeyMint key.
+            Zeroizing::new(**held.0)
+        } else {
+            match self.open_keymint(&mut state, pin, pin)? {
+                Ok(key) => key,
+                Err(refused) => return Ok(refused),
+            }
+        };
+
+        // Keep the pre-TrustZone seal intact until explicitly confirmed after reboot.
+        self.store.backup_pre_tee()?;
+
+        let old_blob = state.key.keymint.as_ref().map(|km| km.key_blob.clone());
+        let SealedResult {
+            sealed,
+            created_blob,
+        } = match self.seal_for_secret(&key, &state.identifier, pin, None)? {
+            Ok(result) => result,
+            Err(refused) => return Ok(refused),
+        };
+        let new_blob = sealed.keymint.as_ref().map(|km| km.key_blob.clone());
+        state.key = sealed;
+        state.pin_length = pin.len() as u32;
+        state.failures = 0;
+        state.failed_at_ms = 0;
+        if let Err(error) = self.store.save(&state) {
+            if let Some(blob) = created_blob {
+                let _ = self.tee.keymint_delete_key(&blob);
+            }
+            return Err(error);
+        }
+        if let Some(old) = old_blob {
+            if new_blob.as_deref() != Some(old.as_slice()) {
+                let _ = self.tee.keymint_delete_key(&old);
+            }
+        }
+        if !self.present(&state)? || self.held.is_none() {
+            self.release(&state, &key)?;
+        }
+        Ok(reply(0))
+    }
+
+    fn set_recovery(
+        &mut self,
+        caller: &dyn Caller,
+        mut state: State,
+        input: &[u8],
+    ) -> io::Result<Reply> {
+        if caller.uid() != 0 {
+            return Ok(reply(-libc::EPERM));
+        }
+        if input.is_empty() {
+            state.recovery = None;
+            self.store.save(&state)?;
+            return Ok(reply(0));
+        }
+        let Some(key) = self.held.as_ref().map(|held| Zeroizing::new(**held.0)) else {
+            return Ok(reply(-libc::ENOKEY));
+        };
+        let Some(digits) = store::normalize_recovery_key(input) else {
+            return Ok(reply(-libc::EINVAL));
+        };
+        state.recovery = Some(store::seal_recovery(&key, &state.identifier, &digits)?);
+        self.store.save(&state)?;
         Ok(reply(0))
     }
 
@@ -229,33 +653,64 @@ impl Service {
         let mut answer = match request.op {
             Op::Status => reply(0),
             Op::Setup => self.setup(caller, &request.first)?,
-            Op::Unlock | Op::Change | Op::Reset => match self.store.load()? {
-                None => reply(-libc::ENOENT),
-                Some(mut state) => match request.op {
-                    Op::Unlock => match self.prove(&mut state, &request.first, now_ms)? {
-                        Ok(key) => {
-                            self.release(&state, &key)?;
-                            reply(0)
-                        }
-                        Err(refused) => refused,
-                    },
-                    Op::Change => match self.prove(&mut state, &request.first, now_ms)? {
-                        Ok(key) => self.reseal(state, &key, &request.second)?,
-                        Err(refused) => refused,
-                    },
-                    _ => match self.held.as_ref().map(|held| Zeroizing::new(**held.0)) {
-                        None => reply(-libc::ENOKEY),
-                        Some(key) => match caller.password_matches(&request.first) {
-                            Ok(true) => self.reseal(state, &key, &request.second)?,
-                            Ok(false) => reply(-libc::EACCES),
-                            Err(error) => {
-                                eprintln!("phonewave-encryption: {error}");
-                                reply(-libc::EIO)
+            Op::Unlock | Op::Change | Op::Reset | Op::Recover | Op::ResealTee | Op::SetRecovery => {
+                match self.store.load()? {
+                    None => reply(-libc::ENOENT),
+                    Some(mut state) => match request.op {
+                        Op::Unlock => {
+                            let opened = if state.key.keymint.is_some() {
+                                self.open_keymint(&mut state, &request.first, &request.first)?
+                            } else {
+                                self.prove_software(&mut state, &request.first, now_ms)?
+                            };
+                            match opened {
+                                Ok(key) => {
+                                    self.release(&state, &key)?;
+                                    reply(0)
+                                }
+                                Err(refused) => refused,
                             }
-                        },
+                        }
+                        Op::Change => {
+                            let opened = if state.key.keymint.is_some() {
+                                // When hardware Gatekeeper is active, Denial updates Gatekeeper
+                                // to `second` (under the same SID) before calling Change, so
+                                // Gatekeeper verifies `second` while Argon2id verifies `first`.
+                                // If `second` is empty (PIN off), Gatekeeper still holds `first`.
+                                let gk_pin = if request.second.is_empty() {
+                                    &request.first
+                                } else {
+                                    &request.second
+                                };
+                                self.open_keymint(&mut state, gk_pin, &request.first)?
+                            } else {
+                                self.prove_software(&mut state, &request.first, now_ms)?
+                            };
+                            match opened {
+                                Ok(key) => self.reseal(state, &key, &request.second)?,
+                                Err(refused) => refused,
+                            }
+                        }
+                        Op::Reset => {
+                            match self.held.as_ref().map(|held| Zeroizing::new(**held.0)) {
+                                None => reply(-libc::ENOKEY),
+                                Some(key) => match caller.password_matches(&request.first) {
+                                    Ok(true) => self.reseal(state, &key, &request.second)?,
+                                    Ok(false) => reply(-libc::EACCES),
+                                    Err(error) => {
+                                        eprintln!("phonewave-encryption: {error}");
+                                        reply(-libc::EIO)
+                                    }
+                                },
+                            }
+                        }
+                        Op::Recover => self.recover(state, &request.first, now_ms)?,
+                        Op::ResealTee => self.reseal_tee(caller, state, &request.first, now_ms)?,
+                        Op::SetRecovery => self.set_recovery(caller, state, &request.first)?,
+                        Op::Status | Op::Setup => unreachable!(),
                     },
-                },
-            },
+                }
+            }
         };
         (answer.flags, answer.pin_length) = self.status();
         Ok(answer)
@@ -283,4 +738,474 @@ fn probe(directory: &Path, identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()>
     })();
     let _ = fs::remove_dir_all(&probe);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
+
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    use crate::tee::{HAT_SIZE, VerifiedToken};
+
+    struct TestCaller {
+        uid: u32,
+        password: Vec<u8>,
+    }
+
+    impl Caller for TestCaller {
+        fn uid(&self) -> u32 {
+            self.uid
+        }
+
+        fn password_matches(&self, password: &[u8]) -> Result<bool, String> {
+            Ok(password == self.password.as_slice())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockFscryptState {
+        keys: HashMap<[u8; IDENTIFIER_SIZE], [u8; KEY_SIZE]>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockFscrypt(Rc<RefCell<MockFscryptState>>);
+
+    impl MockFscrypt {
+        fn id_for(key: &[u8; KEY_SIZE]) -> [u8; IDENTIFIER_SIZE] {
+            let mut id = [0u8; IDENTIFIER_SIZE];
+            id.copy_from_slice(&key[..IDENTIFIER_SIZE]);
+            id
+        }
+
+        fn clear_keys(&self) {
+            self.0.borrow_mut().keys.clear();
+        }
+    }
+
+    impl FscryptOps for MockFscrypt {
+        fn key_present(
+            &self,
+            _filesystem: &Path,
+            identifier: &[u8; IDENTIFIER_SIZE],
+        ) -> io::Result<bool> {
+            Ok(self.0.borrow().keys.contains_key(identifier))
+        }
+
+        fn add_key(
+            &self,
+            _filesystem: &Path,
+            key: &[u8; KEY_SIZE],
+        ) -> io::Result<[u8; IDENTIFIER_SIZE]> {
+            let id = Self::id_for(key);
+            self.0.borrow_mut().keys.insert(id, *key);
+            Ok(id)
+        }
+
+        fn remove_key(
+            &self,
+            _filesystem: &Path,
+            identifier: &[u8; IDENTIFIER_SIZE],
+        ) -> io::Result<()> {
+            self.0.borrow_mut().keys.remove(identifier);
+            Ok(())
+        }
+
+        fn probe(&self, _directory: &Path, _identifier: &[u8; IDENTIFIER_SIZE]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MockTeeInner {
+        available: bool,
+        gk_pin: Vec<u8>,
+        gk_sid: u64,
+        gk_failures: u32,
+        /// SIDs unlocked in TEE RAM since boot (models Qualcomm keymaster64's
+        /// per-user secret table populated by Gatekeeper enroll/verify).
+        unlocked_sids: HashSet<u64>,
+        next_blob_id: u32,
+        /// blob_bytes -> (sid, aes_key, needs_upgrade)
+        blobs: HashMap<Vec<u8>, (u64, [u8; 32], bool)>,
+        deleted_blobs: Vec<Vec<u8>>,
+        upgraded_count: usize,
+    }
+
+    #[derive(Clone)]
+    struct MockTee(Rc<RefCell<MockTeeInner>>);
+
+    impl MockTee {
+        fn new(pin: &[u8], sid: u64) -> Self {
+            Self(Rc::new(RefCell::new(MockTeeInner {
+                available: true,
+                gk_pin: pin.to_vec(),
+                gk_sid: sid,
+                gk_failures: 0,
+                unlocked_sids: HashSet::new(),
+                next_blob_id: 1,
+                blobs: HashMap::new(),
+                deleted_blobs: Vec::new(),
+                upgraded_count: 0,
+            })))
+        }
+
+        fn reboot(&self) {
+            self.0.borrow_mut().unlocked_sids.clear();
+        }
+
+        fn change_gk_pin(&self, new_pin: &[u8]) {
+            let mut inner = self.0.borrow_mut();
+            inner.gk_pin = new_pin.to_vec();
+            inner.gk_failures = 0;
+            let sid = inner.gk_sid;
+            inner.unlocked_sids.insert(sid);
+        }
+
+        fn reset_gk_pin(&self, new_pin: &[u8], new_sid: u64) {
+            let mut inner = self.0.borrow_mut();
+            inner.gk_pin = new_pin.to_vec();
+            inner.gk_sid = new_sid;
+            inner.gk_failures = 0;
+            inner.unlocked_sids.insert(new_sid);
+        }
+
+        fn wipe_tee(&self) {
+            let mut inner = self.0.borrow_mut();
+            inner.blobs.clear();
+            inner.unlocked_sids.clear();
+            inner.gk_sid += 1000;
+            inner.gk_pin = b"lost".to_vec();
+        }
+
+        fn mark_all_blobs_stale(&self) {
+            for entry in self.0.borrow_mut().blobs.values_mut() {
+                entry.2 = true;
+            }
+        }
+    }
+
+    impl TeeProvider for MockTee {
+        fn available(&self) -> bool {
+            self.0.borrow().available
+        }
+
+        fn gatekeeper_verify(&self, challenge: u64, pin: &[u8]) -> Result<VerifiedToken, TeeError> {
+            let mut inner = self.0.borrow_mut();
+            if inner.gk_failures >= 5 {
+                return Err(TeeError::Throttled(30_000));
+            }
+            if pin != inner.gk_pin.as_slice() {
+                inner.gk_failures += 1;
+                if inner.gk_failures >= 5 {
+                    return Err(TeeError::Throttled(30_000));
+                }
+                return Err(TeeError::AuthRejected);
+            }
+            inner.gk_failures = 0;
+            let sid = inner.gk_sid;
+            inner.unlocked_sids.insert(sid);
+            let mut hat = Zeroizing::new([0u8; HAT_SIZE]);
+            hat[1..9].copy_from_slice(&challenge.to_le_bytes());
+            hat[9..17].copy_from_slice(&inner.gk_sid.to_le_bytes());
+            hat[25..29].copy_from_slice(&[0, 0, 0, 1]);
+            hat[37] = 0x42;
+            Ok(VerifiedToken {
+                sid: inner.gk_sid,
+                token: hat,
+            })
+        }
+
+        fn keymint_generate_key(&self, sid: u64) -> Result<Vec<u8>, TeeError> {
+            let mut inner = self.0.borrow_mut();
+            let id = inner.next_blob_id;
+            inner.next_blob_id += 1;
+            let blob = format!("km-blob-{id}").into_bytes();
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&id.to_le_bytes());
+            key[4..12].copy_from_slice(&sid.to_le_bytes());
+            inner.blobs.insert(blob.clone(), (sid, key, false));
+            Ok(blob)
+        }
+
+        fn keymint_upgrade_key(&self, key_blob: &[u8]) -> Result<Option<Vec<u8>>, TeeError> {
+            let mut inner = self.0.borrow_mut();
+            let Some(&(sid, key, stale)) = inner.blobs.get(key_blob) else {
+                return Err(TeeError::Failed("unknown blob".into()));
+            };
+            if !stale {
+                return Ok(None);
+            }
+            let id = inner.next_blob_id;
+            inner.next_blob_id += 1;
+            let upgraded = format!("km-upgraded-{id}").into_bytes();
+            inner.blobs.insert(upgraded.clone(), (sid, key, false));
+            inner.upgraded_count += 1;
+            Ok(Some(upgraded))
+        }
+
+        fn keymint_delete_key(&self, key_blob: &[u8]) -> Result<(), TeeError> {
+            let mut inner = self.0.borrow_mut();
+            inner.blobs.remove(key_blob);
+            inner.deleted_blobs.push(key_blob.to_vec());
+            Ok(())
+        }
+
+        fn keymint_seal(
+            &self,
+            key_blob: &[u8],
+            aad: &[u8],
+            plaintext: &[u8],
+            pin: &[u8],
+        ) -> Result<([u8; NONCE_SIZE], Vec<u8>), TeeError> {
+            let (sid, key, stale, unlocked) = {
+                let inner = self.0.borrow();
+                let &(sid, key, stale) = inner
+                    .blobs
+                    .get(key_blob)
+                    .ok_or_else(|| TeeError::Failed("unknown blob".into()))?;
+                (sid, key, stale, inner.unlocked_sids.contains(&sid))
+            };
+            if !unlocked {
+                return Err(TeeError::AuthRejected);
+            }
+            if stale {
+                return Err(TeeError::KeyRequiresUpgrade);
+            }
+            let verified = self.gatekeeper_verify(77, pin)?;
+            if verified.sid != sid {
+                return Err(TeeError::AuthRejected);
+            }
+            let nonce = random::<NONCE_SIZE>().unwrap();
+            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: plaintext,
+                        aad,
+                    },
+                )
+                .unwrap();
+            Ok((nonce, ct))
+        }
+
+        fn keymint_open(
+            &self,
+            key_blob: &[u8],
+            nonce: &[u8; NONCE_SIZE],
+            aad: &[u8],
+            ciphertext: &[u8],
+            pin: &[u8],
+        ) -> Result<Zeroizing<Vec<u8>>, TeeError> {
+            let (sid, key, stale, unlocked) = {
+                let inner = self.0.borrow();
+                let &(sid, key, stale) = inner
+                    .blobs
+                    .get(key_blob)
+                    .ok_or_else(|| TeeError::Failed("unknown blob".into()))?;
+                (sid, key, stale, inner.unlocked_sids.contains(&sid))
+            };
+            if !unlocked {
+                return Err(TeeError::AuthRejected);
+            }
+            if stale {
+                return Err(TeeError::KeyRequiresUpgrade);
+            }
+            let verified = self.gatekeeper_verify(88, pin)?;
+            if verified.sid != sid {
+                return Err(TeeError::AuthRejected);
+            }
+            let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+            let pt = cipher
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|_| TeeError::BadCiphertext)?;
+            Ok(Zeroizing::new(pt))
+        }
+    }
+
+    fn req(op: Op, first: &[u8], second: &[u8]) -> Request {
+        Request {
+            op,
+            first: Zeroizing::new(first.to_vec()),
+            second: Zeroizing::new(second.to_vec()),
+        }
+    }
+
+    #[test]
+    fn reseal_unlock_upgrade_change_reset_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let marker = dir.path().join("locked");
+        let fs = MockFscrypt::default();
+        let tee = MockTee::new(b"123456", 0xaa11bb22cc33dd44);
+        let root = TestCaller {
+            uid: 0,
+            password: b"account-pw".to_vec(),
+        };
+        let user = TestCaller {
+            uid: 1000,
+            password: b"account-pw".to_vec(),
+        };
+
+        // 1. Seed a legacy v1 software-only state (matching aston before migration).
+        let disk_key = [0x5au8; KEY_SIZE];
+        let id = fs.add_key(Path::new("/"), &disk_key).unwrap();
+        let sw_sealed = store::seal_with(&disk_key, &id, b"123456", 64, 1).unwrap();
+        let store = Store::at(&state_dir);
+        store
+            .save(&Store::new_state(&id, Path::new("/"), sw_sealed, 6))
+            .unwrap();
+
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        svc.start().unwrap();
+        assert_eq!(svc.status().0 & HARDWARE_KEYMINT, 0);
+
+        // 2. Reseal in place under TrustZone KeyMint + Gatekeeper; wrong PIN rejected.
+        let r = svc
+            .handle(&req(Op::ResealTee, b"000000", b""), &root, 1000)
+            .unwrap();
+        assert_eq!(r.status, -libc::EACCES);
+        assert!(!Store::at(&state_dir).has_pre_tee_backup());
+
+        let r = svc
+            .handle(&req(Op::ResealTee, b"123456", b""), &root, 2000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert_ne!(r.flags & HARDWARE_KEYMINT, 0);
+        assert_ne!(r.flags & HELD, 0);
+        assert!(Store::at(&state_dir).has_pre_tee_backup());
+
+        // 3. Configure optional 48-digit recovery key.
+        let recovery_key = store::generate_recovery_key().unwrap();
+        let r = svc
+            .handle(
+                &req(Op::SetRecovery, recovery_key.as_bytes(), b""),
+                &root,
+                3000,
+            )
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert_ne!(r.flags & HAS_RECOVERY, 0);
+
+        // 4. Simulate cold reboot: clear fscrypt keys AND TEE in-RAM auth table.
+        fs.clear_keys();
+        tee.reboot();
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        svc.start().unwrap();
+        assert!(marker.exists());
+        assert_eq!(svc.status().0 & UNLOCKED, 0);
+
+        // Wrong PINs rejected and throttled by TEE.
+        for _ in 0..4 {
+            let r = svc
+                .handle(&req(Op::Unlock, b"999999", b""), &user, 4000)
+                .unwrap();
+            assert_eq!(r.status, -libc::EACCES);
+        }
+        let r = svc
+            .handle(&req(Op::Unlock, b"999999", b""), &user, 4000)
+            .unwrap();
+        assert_eq!(r.status, -libc::EAGAIN);
+        assert_eq!(r.wait_ms, 30_000);
+
+        // Clear mock throttle, mark blob stale to test automatic KeyMint UPGRADE_KEY!
+        tee.0.borrow_mut().gk_failures = 0;
+        tee.mark_all_blobs_stale();
+        let r = svc
+            .handle(&req(Op::Unlock, b"123456", b""), &user, 5000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert!(!marker.exists());
+        assert_ne!(r.flags & UNLOCKED, 0);
+        assert_eq!(tee.0.borrow().upgraded_count, 1);
+
+        // 5. PIN change: Denial updates Gatekeeper first (same SID), then calls Change.
+        tee.change_gk_pin(b"654321");
+        // Wrong old PIN fails Argon2id even though Gatekeeper accepted new PIN.
+        let r = svc
+            .handle(&req(Op::Change, b"111111", b"654321"), &user, 6000)
+            .unwrap();
+        assert_eq!(r.status, -libc::EACCES);
+        let r = svc
+            .handle(&req(Op::Change, b"123456", b"654321"), &user, 6000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+
+        // 6. Account-password reset: Gatekeeper gets a new SID, Reset creates a new KeyMint
+        // key for the new SID and deletes the old KeyMint key blob.
+        tee.reset_gk_pin(b"777777", 0x9988776655443322);
+        let r = svc
+            .handle(&req(Op::Reset, b"wrong-pw", b"777777"), &user, 7000)
+            .unwrap();
+        assert_eq!(r.status, -libc::EACCES);
+        let r = svc
+            .handle(&req(Op::Reset, b"account-pw", b"777777"), &user, 7000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert!(!tee.0.borrow().deleted_blobs.is_empty());
+
+        // Cold reboot and verify new PIN unlocks.
+        fs.clear_keys();
+        tee.reboot();
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        svc.start().unwrap();
+        assert_eq!(
+            svc.handle(&req(Op::Unlock, b"777777", b""), &user, 8000)
+                .unwrap()
+                .status,
+            0
+        );
+
+        // 7. Simulate TrustZone state wipe after reboot: PIN unlock fails,
+        // 48-digit recovery key unlocks without touching TrustZone!
+        fs.clear_keys();
+        tee.wipe_tee();
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        svc.start().unwrap();
+        assert_ne!(
+            svc.handle(&req(Op::Unlock, b"777777", b""), &user, 9000)
+                .unwrap()
+                .status,
+            0
+        );
+        let r = svc
+            .handle(&req(Op::Recover, recovery_key.as_bytes(), b""), &root, 9000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert!(!marker.exists());
+        assert_ne!(r.flags & UNLOCKED, 0);
+        assert_ne!(r.flags & HELD, 0);
+
+        // Re-enroll fresh Gatekeeper identity and reseal held key under TrustZone.
+        tee.reset_gk_pin(b"246810", 0x1122334455667788);
+        let r = svc
+            .handle(&req(Op::ResealTee, b"246810", b""), &root, 10_000)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        fs.clear_keys();
+        tee.reboot();
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        svc.start().unwrap();
+        assert_eq!(
+            svc.handle(&req(Op::Unlock, b"246810", b""), &user, 11_000)
+                .unwrap()
+                .status,
+            0
+        );
+    }
 }

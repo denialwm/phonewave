@@ -3,17 +3,19 @@
 //! The person's folders use fscrypt v2 under one 64-byte key, AES-256-XTS
 //! for contents and AES-256-CTS for names, with inode and block numbers as
 //! the IV so the UFS inline crypto engine does the work. The key lives only
-//! sealed: AES-256-GCM under an Argon2id hash of the lock PIN, in root's
-//! state folder. Until the PIN is typed after boot the folders stay
-//! encrypted and a marker in `/run` says so; the PIN releases the key to the
-//! filesystem, and the service keeps it until shutdown so a PIN set again
-//! with the account password can seal it anew.
+//! sealed: AES-256-GCM under an Argon2id hash of the lock PIN, wrapped in a
+//! hardware KeyMint AES-256-GCM key bound to TrustZone Gatekeeper where the
+//! phone provides both, in root's state folder. Until the PIN is typed after
+//! boot the folders stay encrypted and a marker in `/run` says so; the PIN
+//! releases the key to the filesystem, and the service keeps it until
+//! shutdown so a PIN set again with the account password can seal it anew.
 
 pub mod fscrypt;
 pub mod migrate;
 pub mod protocol;
 pub mod service;
 pub mod store;
+pub mod tee;
 
 use std::io;
 use std::os::unix::fs::MetadataExt;

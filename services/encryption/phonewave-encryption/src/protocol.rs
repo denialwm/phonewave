@@ -19,8 +19,12 @@ pub const SET_UP: u32 = 1;
 pub const UNLOCKED: u32 = 2;
 pub const HAS_PIN: u32 = 4;
 /// The service holds the key since this boot's unlock, so the account
-/// password can set a new PIN.
+/// password can set a new PIN or configure a recovery key.
 pub const HELD: u32 = 8;
+/// An independent 48-digit recovery key seal is configured.
+pub const HAS_RECOVERY: u32 = 16;
+/// The active PIN seal is wrapped under TrustZone KeyMint + Gatekeeper.
+pub const HARDWARE_KEYMINT: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -34,6 +38,12 @@ pub enum Op {
     Reset = 4,
     /// The first PIN: only root, only once.
     Setup = 5,
+    /// Unlocks with the 48-digit recovery key without touching TrustZone.
+    Recover = 6,
+    /// Reseals an existing key under TrustZone KeyMint + Gatekeeper (root only).
+    ResealTee = 7,
+    /// Sets or removes (empty first) the optional 48-digit recovery key (root only).
+    SetRecovery = 8,
 }
 
 impl Op {
@@ -44,6 +54,9 @@ impl Op {
             3 => Self::Change,
             4 => Self::Reset,
             5 => Self::Setup,
+            6 => Self::Recover,
+            7 => Self::ResealTee,
+            8 => Self::SetRecovery,
             _ => return None,
         })
     }
@@ -73,7 +86,8 @@ pub fn read_request(stream: &mut impl Read) -> io::Result<Option<Request>> {
         && second <= SECRET_MAX
         && match op {
             Op::Status => first == 0 && second == 0,
-            Op::Unlock | Op::Setup => second == 0,
+            Op::Unlock | Op::Setup | Op::SetRecovery => second == 0,
+            Op::Recover | Op::ResealTee => first != 0 && second == 0,
             Op::Change => true,
             Op::Reset => first != 0,
         };

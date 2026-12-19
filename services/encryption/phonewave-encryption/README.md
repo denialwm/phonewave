@@ -18,17 +18,33 @@ screen before anyone types the PIN.
 `phonewave-encryption.service` runs as root from before the person's
 session to shutdown. The key lives only sealed, in
 `/var/lib/phonewave-encryption`: AES-256-GCM under an Argon2id hash of the
-lock PIN (128 MiB, four passes). At boot the folders stay encrypted and
-`/run/phonewave-encryption/locked` says so; Denial and the session's
-services read it before they touch the home. The PIN releases the key to
-the filesystem, the marker goes, and the service keeps the key until
-shutdown, so a PIN set again with the account password seals it anew. With
-the PIN off the key is sealed with the empty secret and unlocks at boot by
-itself.
+lock PIN (128 MiB, four passes), wrapped in a TrustZone KeyMint AES-256-GCM
+key bound to Gatekeeper (`/run/phonewave-keymint/disk.sock` and
+`/run/gatekeeper/worker.sock`) where the phone provides both. At boot the
+folders stay encrypted and `/run/phonewave-encryption/locked` says so; Denial
+and the session's services read it before they touch the home. The PIN
+releases the key to the filesystem, the marker goes, and the service keeps
+the key until shutdown, so a PIN set again with the account password seals it
+anew. With the PIN off the key is sealed with the empty secret and unlocks at
+boot by itself.
 
-Wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
+Where hardware Gatekeeper and KeyMint are active, wrong PINs are rejected and
+throttled by TrustZone directly, and KeyMint requires a fresh Gatekeeper
+Hardware Auth Token bound to each operation handle. On software-only phones,
+wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
 every fifth up to ten, after each one up to thirty, then doubling every ten,
 up to a day. The count is kept on disk.
+
+## Recovery key (optional)
+
+Because a dual-booted Android or firmware update can wipe TrustZone Gatekeeper
+or KeyMint state, `setup`, `reseal-tee`, and `recovery-key` offer an optional
+48-digit recovery key (eight 6-digit groups, ~159 bits of entropy). It stores
+an independent Argon2id + AES-256-GCM seal of the 64-byte fscrypt key in
+`/var/lib/phonewave-encryption/state` without TrustZone. Move the recovery key
+off the phone and never leave a copy on the phone. If TrustZone state is lost,
+`phonewave-encryption recover` unlocks the folders with the 48-digit key so
+they can be resealed under a fresh PIN.
 
 ## Before the PIN
 
@@ -59,7 +75,8 @@ On a phone installed before a unit gained the second `WantedBy`,
 request per connection: a 24-byte header, `PWEN1\0\0\0`, the op, the two
 secrets' lengths and a zero, all `u32` little endian, then the secrets. The
 reply is 24 bytes: `PWER1\0\0\0`, the status (0 or a negative errno), the
-wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held) and the
+wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held,
+16 recovery key set, 32 TrustZone KeyMint) and the
 PIN's length, which the lock screen needs before it can read its own record.
 
 | Op | Secrets | Does |
@@ -69,6 +86,9 @@ PIN's length, which the lock screen needs before it can read its own record.
 | 3, change | the current PIN, the new one | seals the key with the new PIN; an empty PIN is the PIN off |
 | 4, reset | the caller's account password, the new PIN | seals the key with the new PIN, while the key is held; PAM's `login` stack checks the password |
 | 5, setup | the first PIN | makes the key; root only, once |
+| 6, recover | the 48-digit recovery key | unlocks without TrustZone |
+| 7, reseal-tee | the PIN | reseals an existing key under TrustZone KeyMint, keeping `state.pre-tee`; root only |
+| 8, set-recovery | the 48-digit recovery key (or empty to remove) | sets or removes the optional recovery seal while the key is held; root only |
 
 Statuses: `-EACCES` a wrong PIN or password, `-EAGAIN` wait, `-ENOENT` not
 set up, `-ENOKEY` the key is not held for a reset, `-EEXIST` already set up,

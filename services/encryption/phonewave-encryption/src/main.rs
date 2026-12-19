@@ -1,6 +1,6 @@
 //! `phonewave-encryption serve` is the service; the other commands are
-//! root's tools. PINs come on stdin, one a line, never through argv, the
-//! environment or the journal.
+//! root's tools. PINs and recovery keys come on stdin, one a line, never
+//! through argv, the environment or the journal.
 
 mod pam;
 
@@ -13,18 +13,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use phonewave_encryption::migrate::{self, Moved};
 use phonewave_encryption::protocol::{
-    self, HAS_PIN, HELD, Op, REPLY_SIZE, Reply, SET_UP, UNLOCKED,
+    self, HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, REPLY_SIZE, Reply, SET_UP, UNLOCKED,
 };
 use phonewave_encryption::service::{Caller, LOCKED_MARKER, Service};
-use phonewave_encryption::store::Store;
+use phonewave_encryption::store::{self, Store};
 use phonewave_encryption::{SOCKET, STATE_DIRECTORY};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: phonewave-encryption serve
        phonewave-encryption status
-       phonewave-encryption setup             (the PIN on stdin)
+       phonewave-encryption setup [--recovery-key | --no-recovery-key]
        phonewave-encryption unlock            (the PIN on stdin)
        phonewave-encryption change            (the current PIN, then the new one, on stdin)
+       phonewave-encryption reseal-tee [--recovery-key | --no-recovery-key]
+                                              (reseals the existing key under TrustZone KeyMint)
+       phonewave-encryption confirm-tee       (deletes state.pre-tee after a verified reboot unlock)
+       phonewave-encryption recover           (unlocks with the 48-digit recovery key on stdin)
+       phonewave-encryption recovery-key [--remove]
+                                              (generates or removes the optional recovery key)
        phonewave-encryption migrate FOLDER... (moves plain folders under the key)
        phonewave-encryption finish FOLDER...  (deletes the plain originals)
        phonewave-encryption rollback FOLDER   (puts the plain original back)";
@@ -141,8 +147,8 @@ fn serve() -> io::Result<()> {
 }
 
 fn answer(service: &mut Service, stream: &mut UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let peer = Peer::of(stream)?;
     let reply = match protocol::read_request(stream)? {
         Some(request) => {
@@ -177,10 +183,17 @@ fn answer(service: &mut Service, stream: &mut UnixStream) -> io::Result<()> {
 
 fn call(op: Op, first: &[u8], second: &[u8]) -> io::Result<Reply> {
     let mut stream = UnixStream::connect(SOCKET)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(&protocol::request(op, first, second))?;
     let mut bytes = [0u8; REPLY_SIZE];
     stream.read_exact(&mut bytes)?;
     Reply::decode(&bytes).ok_or_else(|| io::Error::other("an invalid reply"))
+}
+
+fn stdin_is_tty() -> bool {
+    // SAFETY: descriptor 0 is always stdin.
+    unsafe { libc::isatty(0) == 1 }
 }
 
 /// One secret line from stdin, without echo on a terminal.
@@ -214,6 +227,68 @@ fn secret(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(line)
 }
 
+fn ask_yes_no(question: &str) -> io::Result<bool> {
+    eprint!("{question} [y/N]: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryChoice {
+    Ask,
+    Yes,
+    No,
+}
+
+fn parse_recovery_flag(args: &[String]) -> Result<RecoveryChoice, String> {
+    match args {
+        [] => Ok(RecoveryChoice::Ask),
+        [flag] if flag == "--recovery-key" => Ok(RecoveryChoice::Yes),
+        [flag] if flag == "--no-recovery-key" => Ok(RecoveryChoice::No),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn maybe_create_recovery_key(choice: RecoveryChoice) -> Result<(), String> {
+    let want = match choice {
+        RecoveryChoice::Yes => true,
+        RecoveryChoice::No => false,
+        RecoveryChoice::Ask => {
+            if !stdin_is_tty() {
+                eprintln!(
+                    "No recovery key generated (non-interactive). Run `phonewave-encryption recovery-key` while unlocked to create one."
+                );
+                return Ok(());
+            }
+            ask_yes_no(
+                "Do you want a recovery key generated to recover your encrypted folders if TrustZone state is lost (for example, Android on another slot wiping Gatekeeper or firmware resetting KeyMint)?",
+            )
+            .map_err(|e| e.to_string())?
+        }
+    };
+    if !want {
+        return Ok(());
+    }
+    create_and_print_recovery_key()
+}
+
+fn create_and_print_recovery_key() -> Result<(), String> {
+    let key = store::generate_recovery_key().map_err(|e| e.to_string())?;
+    let reply = call(Op::SetRecovery, key.as_bytes(), &[]).map_err(|e| e.to_string())?;
+    if reply.status != 0 {
+        return outcome(reply);
+    }
+    println!("\nRecovery key (48 digits):");
+    println!("  {}", key.as_str());
+    println!(
+        "\nMove this recovery key off the phone now (write it down or save it on another device).\nDo not leave a copy on the phone. It will not be shown again."
+    );
+    Ok(())
+}
+
 fn describe(flags: u32, pin_length: u32) -> String {
     if flags & SET_UP == 0 {
         return "not set up".into();
@@ -231,8 +306,17 @@ fn describe(flags: u32, pin_length: u32) -> String {
     } else {
         "PIN off".to_owned()
     });
+    if flags & HARDWARE_KEYMINT != 0 {
+        words.push("TrustZone KeyMint".to_owned());
+    }
+    if flags & HAS_RECOVERY != 0 {
+        words.push("recovery key set".to_owned());
+    }
     if flags & HELD != 0 {
         words.push("key held".to_owned());
+    }
+    if Store::at(STATE_DIRECTORY).has_pre_tee_backup() {
+        words.push("pre-TEE backup kept".to_owned());
     }
     words.join(", ")
 }
@@ -243,14 +327,22 @@ fn outcome(reply: Reply) -> Result<(), String> {
             println!("{}", describe(reply.flags, reply.pin_length));
             Ok(())
         }
-        status if status == -libc::EACCES => Err("wrong PIN".into()),
+        status if status == -libc::EACCES => Err("wrong PIN or recovery key".into()),
         status if status == -libc::EAGAIN => Err(format!(
-            "too many wrong PINs: wait {} s",
+            "too many wrong attempts: wait {} s",
             reply.wait_ms.div_ceil(1000)
         )),
-        status if status == -libc::ENOENT => Err("not set up".into()),
+        status if status == -libc::ENOENT => {
+            Err("not set up (or no recovery key configured)".into())
+        }
         status if status == -libc::EEXIST => Err("already set up".into()),
-        status if status == -libc::EPERM => Err("only root sets it up".into()),
+        status if status == -libc::EPERM => Err("only root may run this operation".into()),
+        status if status == -libc::ENOKEY => {
+            Err("the encryption key is not held in memory (unlock first)".into())
+        }
+        status if status == -libc::ENODEV => {
+            Err("TrustZone KeyMint or Gatekeeper socket is not available".into())
+        }
         status => Err(io::Error::from_raw_os_error(-status).to_string()),
     }
 }
@@ -269,26 +361,75 @@ fn run(arguments: &[String]) -> Result<(), String> {
     match command {
         "serve" => serve().map_err(text),
         "status" => outcome(call(Op::Status, &[], &[]).map_err(text)?),
-        "setup" | "unlock" => {
+        "setup" => {
+            let choice = parse_recovery_flag(rest)?;
             let pin = secret("PIN").map_err(text)?;
-            if command == "setup" {
-                let again = secret("PIN again").map_err(text)?;
-                if *pin != *again {
-                    return Err("the PINs differ".into());
-                }
+            let again = secret("PIN again").map_err(text)?;
+            if *pin != *again {
+                return Err("the PINs differ".into());
             }
-            let op = if command == "setup" {
-                Op::Setup
-            } else {
-                Op::Unlock
-            };
-            outcome(call(op, &pin, &[]).map_err(text)?)
+            let reply = call(Op::Setup, &pin, &[]).map_err(text)?;
+            outcome(reply)?;
+            if reply.flags & HARDWARE_KEYMINT != 0 || choice == RecoveryChoice::Yes {
+                maybe_create_recovery_key(choice)?;
+            }
+            Ok(())
+        }
+        "unlock" => {
+            let pin = secret("PIN").map_err(text)?;
+            outcome(call(Op::Unlock, &pin, &[]).map_err(text)?)
         }
         "change" => {
             let current = secret("current PIN").map_err(text)?;
             let desired = secret("new PIN").map_err(text)?;
             outcome(call(Op::Change, &current, &desired).map_err(text)?)
         }
+        "reseal-tee" => {
+            let choice = parse_recovery_flag(rest)?;
+            let pin = secret("PIN").map_err(text)?;
+            let reply = call(Op::ResealTee, &pin, &[]).map_err(text)?;
+            outcome(reply)?;
+            eprintln!(
+                "Pre-TEE backup kept at {STATE_DIRECTORY}/state.pre-tee until you run `phonewave-encryption confirm-tee` after a reboot unlock."
+            );
+            maybe_create_recovery_key(choice)
+        }
+        "confirm-tee" => {
+            if !rest.is_empty() {
+                return Err(USAGE.into());
+            }
+            let reply = call(Op::Status, &[], &[]).map_err(text)?;
+            if reply.status != 0 {
+                return outcome(reply);
+            }
+            if reply.flags & HARDWARE_KEYMINT == 0 || reply.flags & UNLOCKED == 0 {
+                return Err(
+                    "refusing to delete pre-TEE backup: the phone must be unlocked with a TrustZone KeyMint seal first"
+                        .into(),
+                );
+            }
+            if Store::at(STATE_DIRECTORY)
+                .remove_pre_tee_backup()
+                .map_err(text)?
+            {
+                println!("removed {STATE_DIRECTORY}/state.pre-tee");
+            } else {
+                println!("no pre-TEE backup present");
+            }
+            Ok(())
+        }
+        "recover" => {
+            if !rest.is_empty() {
+                return Err(USAGE.into());
+            }
+            let recovery = secret("48-digit recovery key").map_err(text)?;
+            outcome(call(Op::Recover, &recovery, &[]).map_err(text)?)
+        }
+        "recovery-key" => match rest {
+            [] => create_and_print_recovery_key(),
+            [flag] if flag == "--remove" => outcome(call(Op::SetRecovery, &[], &[]).map_err(text)?),
+            _ => Err(USAGE.into()),
+        },
         "migrate" | "finish" | "rollback" => {
             let state = Store::at(STATE_DIRECTORY)
                 .load()
