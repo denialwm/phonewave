@@ -167,6 +167,15 @@ its own (it read 1971 in December 2026), and the device tree grants no
 (services/clock/rtc-offset), which keeps the difference in
 `/var/lib/rtc-offset` and puts the clock right at boot, before NTP answers.
 
+## USB power
+
+The DWC3 controller, its Qualcomm glue and the HS PHY forbid runtime PM, so
+with no cable attached they stayed powered, and the PHY kept the RPMh XO clock
+on through suspend. The tail's `phone.conf` names all three in
+`runtime-pm-auto=`. It needs the kernel's Type-C port (linux-perpetua #201),
+which tells the controller the cable is gone, and the glue's resume fix
+(#203), without which USB does not come back after a suspend.
+
 ## Notes
 
 - The battery gauge is voltage-derived: the percentage is an estimate, not a
