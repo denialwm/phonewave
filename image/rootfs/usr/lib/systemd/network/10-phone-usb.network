@@ -18,7 +18,10 @@ PoolSize=1
 EmitRouter=no
 EmitDNS=no
 
-# The computer's connection, when it shares one, below Wi-Fi.
+# The computer's connection, when it shares one: below Wi-Fi (600) and
+# mobile data (dmail, 10000), so a computer that does not share never takes
+# the phone's internet away. Above Wi-Fi without internet, which
+# NetworkManager pushes up by 20000.
 [Route]
 Gateway=10.77.71.1
-Metric=2048
+Metric=15000
