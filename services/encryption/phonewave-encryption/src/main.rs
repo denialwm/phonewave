@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use phonewave_encryption::migrate::{self, Moved};
 use phonewave_encryption::protocol::{
-    self, HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, REPLY_SIZE, Reply, SET_UP, UNLOCKED,
+    self, HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, REPLY_SIZE, Reply, SET_UP, TRUSTZONE,
+    UNLOCKED,
 };
 use phonewave_encryption::service::{Caller, LOCKED_MARKER, Service};
 use phonewave_encryption::store::{self, Store};
@@ -22,8 +23,10 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: phonewave-encryption serve
        phonewave-encryption status
-       phonewave-encryption setup [--recovery-key | --no-recovery-key]
-                                              (status 3: TrustZone did not take the key)
+       phonewave-encryption setup [--without-trustzone] [--recovery-key | --no-recovery-key]
+                                              (status 3: TrustZone did not take the key;
+                                              4: the phone has no TrustZone, and it was
+                                              neither confirmed nor --without-trustzone)
        phonewave-encryption unlock            (the PIN on stdin)
        phonewave-encryption change            (the current PIN, then the new one, on stdin)
        phonewave-encryption reseal-tee [--recovery-key | --no-recovery-key]
@@ -254,6 +257,17 @@ fn parse_recovery_flag(args: &[String]) -> Result<RecoveryChoice, String> {
     }
 }
 
+/// Asked at a terminal: without TrustZone the PIN alone seals the key.
+fn confirm_without_trustzone() -> Result<bool, String> {
+    if !stdin_is_tty() {
+        return Ok(false);
+    }
+    ask_yes_no(
+        "This phone has no TrustZone, or no driver for it, to keep the key: the PIN alone would seal it, and someone who has the phone and time could find the PIN by trying. Set it up anyway?",
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn maybe_create_recovery_key(choice: RecoveryChoice) -> Result<(), String> {
     let want = match choice {
         RecoveryChoice::Yes => true,
@@ -367,7 +381,25 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "serve" => serve().map_err(text),
         "status" => outcome(call(Op::Status, &[], &[]).map_err(text)?),
         "setup" => {
-            let choice = parse_recovery_flag(rest)?;
+            let without_trustzone = rest.iter().any(|flag| flag == "--without-trustzone");
+            let recovery: Vec<String> = rest
+                .iter()
+                .filter(|flag| *flag != "--without-trustzone")
+                .cloned()
+                .collect();
+            let choice = parse_recovery_flag(&recovery)?;
+            let status = call(Op::Status, &[], &[]).map_err(text)?;
+            if status.flags & SET_UP != 0 {
+                return Err("already set up".into());
+            }
+            if status.flags & TRUSTZONE == 0 && !without_trustzone && !confirm_without_trustzone()?
+            {
+                // Its own status, so the phone's setup can ask the person.
+                eprintln!(
+                    "phonewave-encryption: this phone has no TrustZone to keep the key: nothing was set up"
+                );
+                std::process::exit(4);
+            }
             let pin = secret("PIN").map_err(text)?;
             let again = secret("PIN again").map_err(text)?;
             if *pin != *again {

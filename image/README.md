@@ -309,7 +309,10 @@ its setup instead of the lock screen. No "configured" flag.
   the tail names it, or with none. The image's root has the ext4 features
   fscrypt needs; an older root gets them there. A failure leaves the folders
   plain (status 6 where TrustZone did not take the key, else 1), and setup
-  asks whether to try again or go on without encryption.
+  asks whether to try again or go on without encryption. On a phone without
+  TrustZone (status 8) setup warns that nothing keeps the key securely and
+  asks first; agreed, `--encrypt --without-trustzone` seals it with the PIN
+  alone.
 - With a PIN, setup offers a recovery key (skippable): `first-user
   --recovery-key` makes it once and prints it, and setup shows it until the
   person goes on. Skipped, none is made.

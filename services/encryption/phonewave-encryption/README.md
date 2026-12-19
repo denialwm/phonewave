@@ -20,7 +20,10 @@ sets it up with the PIN chosen there, or with none, and moves the new
 account's home and its Droidloom folder under the key while they hold only
 what setup put there. Where the phone has TrustZone and it does not take the
 key, `setup` makes nothing (status 3) and the phone's setup asks the person
-whether to go on without encryption.
+whether to go on without encryption. Where it has none, or no driver for it,
+`setup` makes nothing either (status 4) until the person agrees to the PIN
+alone (`--without-trustzone`, or yes at a terminal): the phone's setup warns
+and asks first.
 
 `phonewave-encryption.service` runs as root from before the person's
 session to shutdown. The key lives only sealed, in
@@ -92,7 +95,8 @@ request per connection: a 24-byte header, `PWEN1\0\0\0`, the op, the two
 secrets' lengths and a zero, all `u32` little endian, then the secrets. The
 reply is 24 bytes: `PWER1\0\0\0`, the status (0 or a negative errno), the
 wait in ms, the flags (1 set up, 2 unlocked, 4 PIN on, 8 key held,
-16 recovery key set, 32 TrustZone KeyMint) and the
+16 recovery key set, 32 TrustZone KeyMint, 64 TrustZone on this phone, set
+up or not) and the
 PIN's length, which the lock screen needs before it can read its own record.
 
 | Op | Secrets | Does |

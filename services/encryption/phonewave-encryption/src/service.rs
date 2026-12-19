@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::fscrypt::{self, IDENTIFIER_SIZE, KEY_SIZE};
 use crate::protocol::{
-    HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, Reply, Request, SET_UP, UNLOCKED,
+    HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, Reply, Request, SET_UP, TRUSTZONE, UNLOCKED,
 };
 use crate::store::{self, KeyMintLayer, State, Store};
 use crate::tee::{self, NONCE_SIZE, TeeError, TeeProvider, UnixTee};
@@ -247,10 +247,11 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
 
     /// The flags and the PIN's length every reply carries.
     pub fn status(&self) -> (u32, u32) {
+        let trustzone = if self.tee.available() { TRUSTZONE } else { 0 };
         let Ok(Some(state)) = self.store.load() else {
-            return (0, 0);
+            return (trustzone, 0);
         };
-        let mut flags = SET_UP;
+        let mut flags = SET_UP | trustzone;
         if self.present(&state).unwrap_or(false) {
             flags |= UNLOCKED;
         }
@@ -1349,6 +1350,9 @@ mod tests {
         let mut svc =
             Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
         assert_eq!(check(&mut svc).status, -libc::ENOENT);
+        // TrustZone is said before anything is set up: setup asks without it.
+        let r = svc.handle(&req(Op::Status, b"", b""), &user, 0).unwrap();
+        assert_eq!(r.flags, TRUSTZONE);
         let r = svc
             .handle(&req(Op::Setup, b"123456", b""), &root, 0)
             .unwrap();
@@ -1368,6 +1372,8 @@ mod tests {
         // password keeps the TrustZone seal rather than the PIN alone.
         tee.0.borrow_mut().available = false;
         assert_eq!(check(&mut svc).status, -libc::ENODEV);
+        let r = svc.handle(&req(Op::Status, b"", b""), &user, 0).unwrap();
+        assert_eq!(r.flags & TRUSTZONE, 0);
         let before = fs::read(state_dir.join("state")).unwrap();
         let r = svc
             .handle(&req(Op::Reset, b"account-pw", b"777777"), &user, 0)

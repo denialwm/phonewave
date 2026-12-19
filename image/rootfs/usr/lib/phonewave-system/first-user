@@ -4,7 +4,7 @@
 #
 #   first-user USERNAME FULL_NAME PHONE_NAME LANGUAGE TIME_ZONE < password, PIN
 #   first-user --zone TIME_ZONE
-#   first-user --encrypt < PIN
+#   first-user --encrypt [--without-trustzone] < PIN
 #   first-user --recovery-key
 #   first-user --fingerprint
 #   first-user --start
@@ -25,9 +25,11 @@
 # folder under phonewave-encryption's key, sealed with the PIN on standard
 # input (the account's lock PIN, empty while it has none), in TrustZone where
 # the phone's tail names it. Status 0: encrypted; 6: TrustZone did not take
-# the key; 7: the phone has no encryption; 1: it failed. After 6 or 1 the
-# folders stay plain, and setup asks the person whether to go on without
-# encryption or run it again. --recovery-key then makes the key's recovery
+# the key; 8: the phone has no TrustZone, so the PIN alone would seal it; 7:
+# the phone has no encryption; 1: it failed. After 6, 8 or 1 the folders stay
+# plain, and setup asks the person whether to go on without encryption or
+# run it again, after 8 with --without-trustzone, which seals with the PIN
+# alone. --recovery-key then makes the key's recovery
 # key, once, and prints its 48 digits; nothing keeps them.
 # --fingerprint then runs deniald's fingerprint session for
 # that account, its PIN the key as in Settings. --start runs denial.service
@@ -39,10 +41,11 @@ fail() { echo "$1" >&2; exit "${2:-1}"; }
 # The person's folders under phonewave-encryption's key, sealed with PIN.
 # Both hold only what setup put there, so the move is instant and nothing of
 # the plain copies is kept. Ends with phonewave-encryption setup's status
-# where that failed (3: TrustZone did not take the key), else 1. Run again,
-# it goes on where it stopped.
+# where that failed (3: TrustZone did not take the key; 4: no TrustZone, and
+# the third argument is not --without-trustzone), else 1. Run again, it goes
+# on where it stopped.
 encrypt() {
-  local user=$1 pin=$2 uid home droidloom root features
+  local user=$1 pin=$2 without_trustzone=$3 uid home droidloom root features
   uid=$(id -u "$user") || return 1
   home=$(getent passwd "$user" | cut -d: -f6) || return 1
   droidloom=/var/lib/droidloom/users/$uid
@@ -54,7 +57,7 @@ encrypt() {
   fi
   if [ "$(phonewave-encryption status)" = "not set up" ]; then
     printf '%s\n%s\n' "$pin" "$pin" |
-      phonewave-encryption setup --no-recovery-key >/dev/null || return $?
+      phonewave-encryption setup $without_trustzone --no-recovery-key >/dev/null || return $?
   fi
   install -d -m 755 "$droidloom" || return 1
   phonewave-encryption migrate "$home" "$droidloom" >/dev/null || return 1
@@ -88,16 +91,20 @@ case ${1-} in
     exit 0
     ;;
   --encrypt)
+    without_trustzone=${2-}
+    [[ -z $without_trustzone || $without_trustzone == --without-trustzone ]] ||
+      fail "usage: first-user --encrypt [--without-trustzone] < PIN" 2
     uid=$(people)
     [[ $uid =~ ^[0-9]+$ ]] || fail "the phone has no single account" 2
     command -v phonewave-encryption >/dev/null || exit 7
     IFS= read -r pin || true
     [[ -z $pin || $pin =~ ^[0-9]{6}$ ]] || fail "the PIN is not six digits" 2
     status=0
-    encrypt "$(id -nu "$uid")" "$pin" || status=$?
+    encrypt "$(id -nu "$uid")" "$pin" "$without_trustzone" || status=$?
     case $status in
       0) exit 0 ;;
       3) fail "TrustZone did not take the key: the folders stay plain" 6 ;;
+      4) fail "the phone has no TrustZone to keep the key: the folders stay plain" 8 ;;
       *) fail "the folders were not encrypted" ;;
     esac
     ;;

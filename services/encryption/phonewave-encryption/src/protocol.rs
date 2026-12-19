@@ -25,6 +25,9 @@ pub const HELD: u32 = 8;
 pub const HAS_RECOVERY: u32 = 16;
 /// The active PIN seal is wrapped under TrustZone KeyMint + Gatekeeper.
 pub const HARDWARE_KEYMINT: u32 = 32;
+/// The phone has TrustZone KeyMint and Gatekeeper this boot, set up or not:
+/// without it a PIN seals the key alone.
+pub const TRUSTZONE: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
