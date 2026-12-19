@@ -96,6 +96,14 @@ pub struct Service<T: TeeProvider = UnixTee, F: FscryptOps = KernelFscrypt> {
     held: Option<Held>,
     tee: T,
     fscrypt: F,
+    /// This boot's ID, to tell a later boot from this one.
+    boot: String,
+}
+
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|id| id.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn reply(status: i32) -> Reply {
@@ -135,6 +143,49 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             held: None,
             tee,
             fscrypt,
+            boot: boot_id(),
+        }
+    }
+
+    #[cfg(test)]
+    fn on_boot(mut self, boot: &str) -> Self {
+        self.boot = boot.to_owned();
+        self
+    }
+
+    /// The PIN unlocked the key through TrustZone: once that happens in a
+    /// later boot than the move into TrustZone, the seal from before the move
+    /// is no longer needed.
+    fn confirm_tee(&self, state: &mut State) -> io::Result<()> {
+        if !self.store.has_pre_tee_backup()
+            || state.pre_tee_boot.as_deref() == Some(self.boot.as_str())
+        {
+            return Ok(());
+        }
+        self.store.remove_pre_tee_backup()?;
+        state.pre_tee_boot = None;
+        self.store.save(state)?;
+        eprintln!(
+            "phonewave-encryption: TrustZone unlocked the key after a restart; the seal from before is gone"
+        );
+        Ok(())
+    }
+
+    /// A key sealed with the PIN alone moves into TrustZone at an unlock,
+    /// as Denial moves the PIN into Gatekeeper: Gatekeeper must already hold
+    /// that PIN. The unlock stands whatever happens here.
+    fn move_to_tee(&mut self, state: State, key: &[u8; KEY_SIZE], pin: &[u8]) {
+        match self.reseal(state, key, pin) {
+            Ok(done) if done.status == 0 => {
+                eprintln!("phonewave-encryption: the key moved into TrustZone");
+            }
+            Ok(refused) => eprintln!(
+                "phonewave-encryption: the key stays sealed with the PIN alone for now (status {})",
+                refused.status
+            ),
+            Err(error) => eprintln!(
+                "phonewave-encryption: the key stays sealed with the PIN alone for now: {error}"
+            ),
         }
     }
 
@@ -463,6 +514,7 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
         if old_blob.is_none() && new_blob.is_some() {
             // Preserve the pre-TrustZone software seal until confirmed after reboot.
             self.store.backup_pre_tee()?;
+            state.pre_tee_boot = Some(self.boot.clone());
         }
         state.key = sealed;
         state.pin_length = secret.len() as u32;
@@ -505,9 +557,18 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             created_blob,
         } = match self.seal_for_secret(&key, &identifier, secret, None)? {
             Ok(result) => result,
+            // Encryption is on from the first start: where TrustZone does not
+            // take the key now, the PIN alone seals it, and a later unlock
+            // moves it into TrustZone.
             Err(refused) => {
-                let _ = self.fscrypt.remove_key(&filesystem, &identifier);
-                return Ok(refused);
+                eprintln!(
+                    "phonewave-encryption: TrustZone refused the first seal (status {}); sealed with the PIN alone",
+                    refused.status
+                );
+                SealedResult {
+                    sealed: store::seal(&key, &identifier, secret)?,
+                    created_blob: None,
+                }
             }
         };
         let state = Store::new_state(&identifier, &filesystem, sealed, secret.len() as u32);
@@ -593,8 +654,10 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             }
         };
 
-        // Keep the pre-TrustZone seal intact until explicitly confirmed after reboot.
+        // Keep the pre-TrustZone seal intact until TrustZone unlocks the key
+        // in a later boot.
         self.store.backup_pre_tee()?;
+        state.pre_tee_boot = Some(self.boot.clone());
 
         let old_blob = state.key.keymint.as_ref().map(|km| km.key_blob.clone());
         let SealedResult {
@@ -700,7 +763,8 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
                     None => reply(-libc::ENOENT),
                     Some(mut state) => match request.op {
                         Op::Unlock => {
-                            let opened = if state.key.keymint.is_some() {
+                            let in_tee = state.key.keymint.is_some();
+                            let opened = if in_tee {
                                 self.open_keymint(&mut state, &request.first, &request.first)?
                             } else {
                                 self.prove_software(&mut state, &request.first, now_ms)?
@@ -708,6 +772,13 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
                             match opened {
                                 Ok(key) => {
                                     self.release(&state, &key)?;
+                                    if in_tee {
+                                        if let Err(error) = self.confirm_tee(&mut state) {
+                                            eprintln!("phonewave-encryption: {error}");
+                                        }
+                                    } else if state.key.pin && self.tee.available() {
+                                        self.move_to_tee(state, &key, &request.first);
+                                    }
                                     reply(0)
                                 }
                                 Err(refused) => refused,
@@ -1306,5 +1377,72 @@ mod tests {
         assert_eq!(r.status, -libc::ENODEV);
         assert_ne!(r.flags & HARDWARE_KEYMINT, 0);
         assert_eq!(fs::read(state_dir.join("state")).unwrap(), before);
+    }
+
+    #[test]
+    fn a_pin_seal_moves_into_trustzone_and_the_old_one_goes_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let marker = dir.path().join("locked");
+        let fs = MockFscrypt::default();
+        let tee = MockTee::new(b"123456", 0x7ee5_7ee5);
+        let user = TestCaller {
+            uid: 1000,
+            password: b"account-pw".to_vec(),
+        };
+        // A key sealed with the PIN alone, from before TrustZone.
+        let disk_key = [0x3cu8; KEY_SIZE];
+        let id = fs.add_key(Path::new("/"), &disk_key).unwrap();
+        let sealed = store::seal_with(&disk_key, &id, b"123456", 64, 1).unwrap();
+        let store = Store::at(&state_dir);
+        store
+            .save(&Store::new_state(&id, Path::new("/"), sealed, 6))
+            .unwrap();
+        let unlock = |boot: &str| {
+            fs.clear_keys();
+            let mut svc =
+                Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone())
+                    .on_boot(boot);
+            svc.start().unwrap();
+            svc.handle(&req(Op::Unlock, b"123456", b""), &user, 0)
+                .unwrap()
+        };
+
+        // The unlock moves the key into TrustZone and keeps the seal from before.
+        let r = unlock("one");
+        assert_eq!(r.status, 0);
+        assert_ne!(r.flags & HARDWARE_KEYMINT, 0);
+        assert!(store.has_pre_tee_backup());
+
+        // TrustZone opening it in the same boot proves nothing about a restart.
+        assert_eq!(unlock("one").status, 0);
+        assert!(store.has_pre_tee_backup());
+
+        // After a restart it does, and the seal from before goes.
+        tee.reboot();
+        assert_eq!(unlock("two").status, 0);
+        assert!(!store.has_pre_tee_backup());
+        assert!(store.load().unwrap().unwrap().pre_tee_boot.is_none());
+    }
+
+    #[test]
+    fn the_first_seal_takes_the_pin_alone_when_trustzone_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let marker = dir.path().join("locked");
+        // Gatekeeper holds another PIN.
+        let tee = MockTee::new(b"999999", 0x5e7_05e7);
+        let root = TestCaller {
+            uid: 0,
+            password: b"account-pw".to_vec(),
+        };
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee, MockFscrypt::default());
+        let r = svc
+            .handle(&req(Op::Setup, b"123456", b""), &root, 0)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert_eq!(r.flags & HARDWARE_KEYMINT, 0);
+        assert_ne!(r.flags & UNLOCKED, 0);
     }
 }

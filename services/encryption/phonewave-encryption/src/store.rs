@@ -94,6 +94,10 @@ pub struct State {
     /// Optional independent recovery seal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoverySealed>,
+    /// The boot in which the key moved into TrustZone: `state.pre-tee`, the
+    /// seal before, goes once TrustZone unlocks it in a later boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_tee_boot: Option<String>,
 }
 
 /// Android's software Gatekeeper's schedule: a 30 s wait after every fifth
@@ -489,6 +493,7 @@ impl Store {
             failed_at_ms: 0,
             pin_length,
             recovery: None,
+            pre_tee_boot: None,
         }
     }
 }

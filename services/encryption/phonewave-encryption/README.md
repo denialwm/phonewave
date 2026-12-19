@@ -15,6 +15,10 @@ screen before anyone types the PIN.
 
 ## How it works
 
+It is on from the first start: the phone's setup (`first-user`) sets it up
+with the PIN chosen there, or with none, and moves the new account's home and
+its Droidloom folder under the key while they hold only what setup put there.
+
 `phonewave-encryption.service` runs as root from before the person's
 session to shutdown. The key lives only sealed, in
 `/var/lib/phonewave-encryption`: AES-256-GCM under an Argon2id hash of the
@@ -32,7 +36,13 @@ Where hardware Gatekeeper and KeyMint are active, wrong PINs are rejected and
 throttled by TrustZone directly, and KeyMint requires a fresh Gatekeeper
 Hardware Auth Token bound to each operation handle. A key sealed in TrustZone
 stays there: when KeyMint is missing, a new PIN is refused rather than
-sealing the key with the PIN alone. On software-only phones,
+sealing the key with the PIN alone.
+
+A key sealed with the PIN alone, on a phone set up before its TrustZone
+was on or whose TrustZone refused the first seal, moves into TrustZone at
+the next PIN unlock once Gatekeeper holds that PIN, as Denial moves the PIN
+into Gatekeeper. The seal from before stays as `state.pre-tee` until the PIN
+unlocks the key through TrustZone in a later boot, then goes by itself. On software-only phones,
 wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
 every fifth up to ten, after each one up to thirty, then doubling every ten,
 up to a day. The count is kept on disk.

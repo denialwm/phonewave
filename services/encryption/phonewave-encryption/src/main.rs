@@ -27,7 +27,8 @@ const USAGE: &str = "usage: phonewave-encryption serve
        phonewave-encryption change            (the current PIN, then the new one, on stdin)
        phonewave-encryption reseal-tee [--recovery-key | --no-recovery-key]
                                               (reseals the existing key under TrustZone KeyMint)
-       phonewave-encryption confirm-tee       (deletes state.pre-tee after a verified reboot unlock)
+       phonewave-encryption confirm-tee       (deletes state.pre-tee now; a TrustZone unlock
+                                              after a restart deletes it by itself)
        phonewave-encryption recover           (unlocks with the 48-digit recovery key on stdin)
        phonewave-encryption recovery-key [--remove]
                                               (generates or removes the optional recovery key)
@@ -390,7 +391,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
             let reply = call(Op::ResealTee, &pin, &[]).map_err(text)?;
             outcome(reply)?;
             eprintln!(
-                "Pre-TEE backup kept at {STATE_DIRECTORY}/state.pre-tee until you run `phonewave-encryption confirm-tee` after a reboot unlock."
+                "The seal from before is kept at {STATE_DIRECTORY}/state.pre-tee until the PIN unlocks the phone through TrustZone after a restart (or `phonewave-encryption confirm-tee`)."
             );
             maybe_create_recovery_key(choice)
         }
