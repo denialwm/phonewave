@@ -34,9 +34,6 @@ Environment=DENIAL_SHELL_PROFILE=mobile
 Environment=DENIAL_CPU_PLACEMENT=1
 Environment=DENIAL_UI_CPU_MIN=1024
 Environment=DENIAL_RENDER_AHEAD=1
-# The boot animation plays its end before the session takes the screen;
-# as root, since the animation is root's.
-ExecStartPre=+/usr/lib/phonewave-system/boot-animation-end
 # Denial's launcher finds the screen's GPU and the output configuration.
 ExecStart=/usr/bin/denial-session
 AmbientCapabilities=CAP_SYS_NICE

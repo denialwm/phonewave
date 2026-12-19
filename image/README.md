@@ -87,10 +87,10 @@ The early userspace starts the boot animation first
 screen's own size, the bootloader's and then the display driver's, with the
 text console off it. It has a start, a loop that runs while the phone
 starts, and an end to black, and it runs on after the switch to the
-installed root. `denial.service` asks for the end first
-(`phonewave-system/boot-animation-end`, at most two seconds), and the
-animation leaves once Denial holds the display; the console stays off until
-the next start. Two minutes without Denial play the end too and give the
+installed root. Denial's launcher, `denial-session`, asks for the end just
+before Denial starts, through the FIFO `/run/boot-animation`, and waits
+for it at most two seconds; the animation leaves once Denial holds the
+display, and the console stays off until the next start. Two minutes without Denial play the end too and give the
 console back; the rescue stops it at once, before drawing its own screen.
 
 ## The builder

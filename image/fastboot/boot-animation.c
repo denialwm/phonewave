@@ -11,15 +11,17 @@
  *
  * The early userspace starts it first, in the background, and it outlives
  * the switch to the installed root: it holds /dev and /sys/class/vtconsole
- * open as directories, which follow their mounts there, and keeps its PID
- * in /run/boot-animation, locked while the logo shows. It draws on
- * whatever /dev/fb0 is, the bootloader's framebuffer and then the display
- * driver's, with the text console taken off it.
+ * open as directories, which follow their mounts there, and /run, where
+ * /run/boot-animation is a FIFO anyone may write to, locked while the logo
+ * shows. It draws on whatever /dev/fb0 is, the bootloader's framebuffer
+ * and then the display driver's, with the text console taken off it.
  *
- * SIGUSR1 plays the end: phonewave-system's boot-animation-end sends it as
- * Denial starts, and lets Denial go once the lock is free. It then waits
- * for a DRM master to hold the display, Denial through logind, and leaves
- * the console off. Two minutes without Denial play the end too. SIGTERM,
+ * Anything written to /run/boot-animation plays the end: Denial's launcher,
+ * denial-session, writes to it just before Denial starts and lets Denial go
+ * once the lock is free. The FIFO is gone once the end has played; the
+ * animation then waits for a DRM master to hold the display, Denial through
+ * logind, and leaves the console off. Two minutes without Denial play the
+ * end too. SIGTERM,
  * from the rescue before it draws its own screen, stops it at once. A DRM
  * master that takes the display without asking stops it within a quarter
  * second. Whenever it leaves with no DRM master holding the display, the
@@ -38,6 +40,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -161,7 +164,7 @@ static struct {
 } fb = { .fd = -1 };
 
 static int dev = -1, vtcon = -1, consoled;
-static volatile sig_atomic_t stop, ending;
+static volatile sig_atomic_t stop;
 
 static void fail(const char *what)
 {
@@ -688,17 +691,41 @@ static int leave(void)
 	return 0;
 }
 
-/* /run/boot-animation, locked while the logo shows, with the PID to ask
- * for the end. */
+/* /run/boot-animation, a FIFO anyone may write to to ask for the end,
+ * locked while the logo shows. Open for reading and writing, it never
+ * blocks and never sees end of file. */
+#define REQUESTS "/run/boot-animation"
+
 static int showing(void)
 {
-	char pid[16];
-	int fd = open("/run/boot-animation", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	int length = snprintf(pid, sizeof pid, "%d\n", (int)getpid());
+	unlink(REQUESTS);
+	int fd = mkfifo(REQUESTS, 0666) || chmod(REQUESTS, 0666) ? -1 :
+		open(REQUESTS, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
-	if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) || write(fd, pid, length) != length)
-		perror("boot-animation: /run/boot-animation");
-	return fd;
+	if (fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB))
+		return fd;
+	perror("boot-animation: " REQUESTS);
+	if (fd >= 0)
+		close(fd);
+	unlink(REQUESTS);
+	return -1;
+}
+
+/* 1 once something asked for the end. */
+static int asked(int requests)
+{
+	char request[64];
+
+	return requests >= 0 && read(requests, request, sizeof request) > 0;
+}
+
+/* Off the screen: the FIFO goes, and whoever waits on the lock goes on. */
+static void shown(int requests)
+{
+	if (requests >= 0) {
+		unlink(REQUESTS);
+		close(requests);
+	}
 }
 
 static void on_term(int sig)
@@ -707,33 +734,30 @@ static void on_term(int sig)
 	stop = 1;
 }
 
-static void on_end(int sig)
-{
-	(void)sig;
-	ending = 1;
-}
-
 int main(void)
 {
-	struct sigaction term = { .sa_handler = on_term }, end = { .sa_handler = on_end };
+	struct sigaction term = { .sa_handler = on_term };
 	int64_t begun = now_ns(), first = -1, end_at = -1, held_since = -1, next = begun;
-	int gave_up = 0, last = 0;
+	int ending = 0, gave_up = 0, last = 0;
 
 	sigaction(SIGTERM, &term, NULL);
-	sigaction(SIGUSR1, &end, NULL);
 	dev = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	vtcon = open("/sys/class/vtconsole", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (dev < 0 || vtcon < 0)
 		fail("no /dev or /sys/class/vtconsole");
 	parse();
-	int lock = showing();
+	int requests = showing();
 
 	/* The start, and the loop until the end is asked for or two minutes
 	 * pass; then the end, to black. Nothing shown yet: nothing to end. */
 	while (!last) {
 		int64_t now = now_ns();
-		if (stop)
+		if (stop) {
+			shown(requests);
 			return leave();
+		}
+		if (!ending)
+			ending = asked(requests);
 		if (!ending && now - begun > GIVE_UP_NS)
 			ending = gave_up = 1;
 		if (ending && end_at < 0)
@@ -745,8 +769,10 @@ int main(void)
 			 * moment; Denial keeps it. */
 			if (held_since < 0)
 				held_since = now;
-			if (now - held_since > 250000000)
+			if (now - held_since > 250000000) {
+				shown(requests);
 				return 0;
+			}
 		} else if (h == 0) {
 			held_since = -1;
 			if (first >= 0 || !last) {
@@ -768,7 +794,7 @@ int main(void)
 	}
 
 	/* Off the screen: Denial may take it now. */
-	flock(lock, LOCK_UN);
+	shown(requests);
 	if (gave_up)
 		return leave();
 	for (int64_t until = now_ns() + WAIT_NS; !stop && now_ns() < until;) {
