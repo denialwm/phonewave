@@ -44,6 +44,10 @@ pub enum Op {
     ResealTee = 7,
     /// Sets or removes (empty first) the optional 48-digit recovery key (root only).
     SetRecovery = 8,
+    /// No secrets: whether the key can be sealed now the way the next PIN
+    /// would seal it. Asked before Gatekeeper changes the PIN, which a
+    /// TrustZone seal has to follow in the same boot.
+    Check = 9,
 }
 
 impl Op {
@@ -57,6 +61,7 @@ impl Op {
             6 => Self::Recover,
             7 => Self::ResealTee,
             8 => Self::SetRecovery,
+            9 => Self::Check,
             _ => return None,
         })
     }
@@ -85,7 +90,7 @@ pub fn read_request(stream: &mut impl Read) -> io::Result<Option<Request>> {
         && first <= SECRET_MAX
         && second <= SECRET_MAX
         && match op {
-            Op::Status => first == 0 && second == 0,
+            Op::Status | Op::Check => first == 0 && second == 0,
             Op::Unlock | Op::Setup | Op::SetRecovery => second == 0,
             Op::Recover | Op::ResealTee => first != 0 && second == 0,
             Op::Change => true,

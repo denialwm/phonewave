@@ -355,6 +355,14 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
         secret: &[u8],
         existing_km: Option<&KeyMintLayer>,
     ) -> io::Result<Result<SealedResult, Reply>> {
+        if !secret.is_empty() && existing_km.is_some() && !self.tee.available() {
+            // A key sealed in TrustZone never falls back to the PIN alone
+            // because KeyMint did not start this boot.
+            eprintln!(
+                "phonewave-encryption: the key is sealed in TrustZone, but KeyMint is not here"
+            );
+            return Ok(Err(reply(-libc::ENODEV)));
+        }
         if secret.is_empty() || !self.tee.available() {
             return Ok(Ok(SealedResult {
                 sealed: store::seal(key, identifier, secret)?,
@@ -618,6 +626,34 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
         Ok(reply(0))
     }
 
+    /// Whether the next PIN could seal the key now: where TrustZone is
+    /// here, KeyMint makes and drops a key bound to the seal's secure user
+    /// ID. A PIN set with the account password gives Gatekeeper a new ID, and
+    /// the seal must follow it before the phone restarts, so Denial asks this
+    /// before Gatekeeper changes anything.
+    fn check(&self, state: &State) -> Reply {
+        if !self.tee.available() {
+            return reply(if state.key.keymint.is_some() {
+                -libc::ENODEV
+            } else {
+                0
+            });
+        }
+        // The probe key is never used; any non-zero ID makes the TA build a
+        // real key when the seal is not in TrustZone yet.
+        let sid = state.key.keymint.as_ref().map_or(1, |km| km.sid);
+        match self.tee.keymint_generate_key(sid) {
+            Ok(blob) => {
+                let _ = self.tee.keymint_delete_key(&blob);
+                reply(0)
+            }
+            Err(error) => {
+                eprintln!("phonewave-encryption: KeyMint cannot seal now: {error}");
+                reply_from_tee(&error)
+            }
+        }
+    }
+
     fn set_recovery(
         &mut self,
         caller: &dyn Caller,
@@ -653,7 +689,13 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
         let mut answer = match request.op {
             Op::Status => reply(0),
             Op::Setup => self.setup(caller, &request.first)?,
-            Op::Unlock | Op::Change | Op::Reset | Op::Recover | Op::ResealTee | Op::SetRecovery => {
+            Op::Unlock
+            | Op::Change
+            | Op::Reset
+            | Op::Recover
+            | Op::ResealTee
+            | Op::SetRecovery
+            | Op::Check => {
                 match self.store.load()? {
                     None => reply(-libc::ENOENT),
                     Some(mut state) => match request.op {
@@ -707,6 +749,7 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
                         Op::Recover => self.recover(state, &request.first, now_ms)?,
                         Op::ResealTee => self.reseal_tee(caller, state, &request.first, now_ms)?,
                         Op::SetRecovery => self.set_recovery(caller, state, &request.first)?,
+                        Op::Check => self.check(&state),
                         Op::Status | Op::Setup => unreachable!(),
                     },
                 }
@@ -833,6 +876,7 @@ mod tests {
         blobs: HashMap<Vec<u8>, (u64, [u8; 32], bool)>,
         deleted_blobs: Vec<Vec<u8>>,
         upgraded_count: usize,
+        fail_generate: bool,
     }
 
     #[derive(Clone)]
@@ -850,6 +894,7 @@ mod tests {
                 blobs: HashMap::new(),
                 deleted_blobs: Vec::new(),
                 upgraded_count: 0,
+                fail_generate: false,
             })))
         }
 
@@ -921,6 +966,11 @@ mod tests {
 
         fn keymint_generate_key(&self, sid: u64) -> Result<Vec<u8>, TeeError> {
             let mut inner = self.0.borrow_mut();
+            if inner.fail_generate {
+                return Err(TeeError::Failed(
+                    "generate_key failed: status=-5 km=-49".into(),
+                ));
+            }
             let id = inner.next_blob_id;
             inner.next_blob_id += 1;
             let blob = format!("km-blob-{id}").into_bytes();
@@ -1207,5 +1257,54 @@ mod tests {
                 .status,
             0
         );
+    }
+
+    #[test]
+    fn check_and_no_fallback_from_trustzone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let marker = dir.path().join("locked");
+        let fs = MockFscrypt::default();
+        let tee = MockTee::new(b"123456", 0x51d0_51d0);
+        let root = TestCaller {
+            uid: 0,
+            password: b"account-pw".to_vec(),
+        };
+        let user = TestCaller {
+            uid: 1000,
+            password: b"account-pw".to_vec(),
+        };
+        let check = |svc: &mut Service<MockTee, MockFscrypt>| {
+            svc.handle(&req(Op::Check, b"", b""), &user, 0).unwrap()
+        };
+        let mut svc =
+            Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
+        assert_eq!(check(&mut svc).status, -libc::ENOENT);
+        let r = svc
+            .handle(&req(Op::Setup, b"123456", b""), &root, 0)
+            .unwrap();
+        assert_eq!(r.status, 0);
+        assert_ne!(r.flags & HARDWARE_KEYMINT, 0);
+
+        // KeyMint can seal: the probe key goes again.
+        assert_eq!(check(&mut svc).status, 0);
+        assert_eq!(tee.0.borrow().blobs.len(), 1);
+
+        // KeyMint fails: Denial hears it before Gatekeeper changes.
+        tee.0.borrow_mut().fail_generate = true;
+        assert_eq!(check(&mut svc).status, -libc::EIO);
+        tee.0.borrow_mut().fail_generate = false;
+
+        // KeyMint did not start this boot: a PIN set with the account
+        // password keeps the TrustZone seal rather than the PIN alone.
+        tee.0.borrow_mut().available = false;
+        assert_eq!(check(&mut svc).status, -libc::ENODEV);
+        let before = fs::read(state_dir.join("state")).unwrap();
+        let r = svc
+            .handle(&req(Op::Reset, b"account-pw", b"777777"), &user, 0)
+            .unwrap();
+        assert_eq!(r.status, -libc::ENODEV);
+        assert_ne!(r.flags & HARDWARE_KEYMINT, 0);
+        assert_eq!(fs::read(state_dir.join("state")).unwrap(), before);
     }
 }

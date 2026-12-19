@@ -30,7 +30,9 @@ boot by itself.
 
 Where hardware Gatekeeper and KeyMint are active, wrong PINs are rejected and
 throttled by TrustZone directly, and KeyMint requires a fresh Gatekeeper
-Hardware Auth Token bound to each operation handle. On software-only phones,
+Hardware Auth Token bound to each operation handle. A key sealed in TrustZone
+stays there: when KeyMint is missing, a new PIN is refused rather than
+sealing the key with the PIN alone. On software-only phones,
 wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
 every fifth up to ten, after each one up to thirty, then doubling every ten,
 up to a day. The count is kept on disk.
@@ -89,10 +91,11 @@ PIN's length, which the lock screen needs before it can read its own record.
 | 6, recover | the 48-digit recovery key | unlocks without TrustZone |
 | 7, reseal-tee | the PIN | reseals an existing key under TrustZone KeyMint, keeping `state.pre-tee`; root only |
 | 8, set-recovery | the 48-digit recovery key (or empty to remove) | sets or removes the optional recovery seal while the key is held; root only |
+| 9, check | none | whether the key could be sealed now as the next PIN would seal it: KeyMint makes and drops a key; Denial asks before Gatekeeper changes the PIN |
 
 Statuses: `-EACCES` a wrong PIN or password, `-EAGAIN` wait, `-ENOENT` not
-set up, `-ENOKEY` the key is not held for a reset, `-EEXIST` already set up,
-`-EPERM` not root.
+set up, `-ENODEV` TrustZone is needed and missing, `-ENOKEY` the key is not
+held for a reset, `-EEXIST` already set up, `-EPERM` not root.
 
 ## Moving folders under the key
 

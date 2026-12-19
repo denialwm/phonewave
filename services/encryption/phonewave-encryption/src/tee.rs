@@ -3,7 +3,7 @@
 //! `SO_PEERCRED`, and all PINs, tokens and plaintext buffers are zeroized.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
@@ -566,7 +566,3 @@ impl TeeProvider for NoTee {
 pub fn hardware_available() -> bool {
     UnixTee::default().available()
 }
-
-/// Probe helper: ensures `io::Error` doesn't go unused if callers need it.
-#[allow(dead_code)]
-fn _io_check(_: io::Error) {}
