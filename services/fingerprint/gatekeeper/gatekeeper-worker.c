@@ -2,8 +2,9 @@
 /* One private request per root child; PINs and tokens never use argv or logs.
  * The phone has one PIN: root remembers its secure ID and handle, refuses a
  * second first enrollment, and takes only that handle. A PIN enrolled before
- * root kept it is adopted when it first verifies. Removing the state file
- * lets a new PIN be enrolled. */
+ * root kept it is adopted when it first verifies. Root may also verify against
+ * its stored enrollment directly (h = 0, sid = 0), and an account password
+ * checked through PAM (op = 4) resets the PIN under a fresh enrollment. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -18,9 +19,14 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef GATEKEEPER_PAM
+#include <dlfcn.h>
+#include <pwd.h>
+#endif
 
 #define HEADER_SIZE 48u
 #define REPLY_SIZE 40u
@@ -93,15 +99,22 @@ static int write_private(int fd, const void *data, size_t size)
     return 0;
 }
 
-static int validate_request(const uint8_t header[HEADER_SIZE])
+static int validate_request_for(const uint8_t header[HEADER_SIZE], uid_t peer_uid)
 {
     uint32_t op = get32(header + 8), h = get32(header + 32), p = get32(header + 36), n = get32(header + 40);
     uint64_t challenge = get64(header + 16), sid = get64(header + 24);
     if (memcmp(header, "NXGK1\0\0\0", 8) || get32(header + 12) || get32(header + 44) ||
-        op < 1 || op > 3 || h > GATEKEEPER_HANDLE_MAX || p > GATEKEEPER_PASSWORD_MAX || n > GATEKEEPER_PASSWORD_MAX ||
-        (op == 1 && (h || p || !n || challenge || sid)) ||
-        (op == 2 && (!h || !p || !n || challenge || !sid)) ||
-        (op == 3 && (!h || !p || n || !sid))) return -EINVAL;
+        op < 1 || op > 4 || h > GATEKEEPER_HANDLE_MAX || p > GATEKEEPER_PASSWORD_MAX || n > GATEKEEPER_PASSWORD_MAX)
+        return -EINVAL;
+    if (op == 1 && (h || p || !n || challenge || sid)) return -EINVAL;
+    if (op == 2 && (!h || !p || !n || challenge || !sid)) return -EINVAL;
+    if (op == 3) {
+        int stored = (!h && !sid);
+        if (!p || n) return -EINVAL;
+        if (stored && peer_uid != 0) return -EINVAL;
+        if (!stored && (!h || !sid)) return -EINVAL;
+    }
+    if (op == 4 && (h || !p || !n || challenge || sid)) return -EINVAL;
     return 0;
 }
 
@@ -164,10 +177,128 @@ static int state_admits(uint32_t op, int kept, const struct enrollment *e,
 {
     if (kept < 0) return kept;
     if (op == 1) return kept ? -EEXIST : 0;
+    if (op == 4) return 0;
+    if (op == 3 && !handle_size && !sid) return kept ? 0 : -ENOENT;
     if (kept && (sid != e->sid || handle_size != e->handle_size ||
         memcmp(handle, e->handle, handle_size))) return -ESTALE;
     return 0;
 }
+
+#ifdef GATEKEEPER_PAM
+struct gw_pam_message { int msg_style; const char *msg; };
+struct gw_pam_response { char *resp; int resp_retcode; };
+struct gw_pam_conv {
+    int (*conv)(int, const struct gw_pam_message **, struct gw_pam_response **, void *);
+    void *appdata_ptr;
+};
+
+#define GW_PAM_SUCCESS 0
+#define GW_PAM_BUF_ERR 5
+#define GW_PAM_AUTH_ERR 7
+#define GW_PAM_CRED_INSUFFICIENT 8
+#define GW_PAM_AUTHINFO_UNAVAIL 9
+#define GW_PAM_USER_UNKNOWN 10
+#define GW_PAM_MAXTRIES 11
+#define GW_PAM_CONV_ERR 19
+#define GW_PAM_PROMPT_ECHO_OFF 1
+#define GW_PAM_PROMPT_ECHO_ON 2
+#define GW_PAM_TTY 3
+#define GW_PAM_SILENT 0x8000
+#define GW_PAM_DISALLOW_NULL_AUTHTOK 0x0001
+
+static int gw_pam_converse(int num_msg, const struct gw_pam_message **msg,
+    struct gw_pam_response **resp, void *appdata)
+{
+    if (num_msg < 1 || num_msg > 32 || !msg || !resp || !appdata) return GW_PAM_CONV_ERR;
+    struct gw_pam_response *replies = calloc((size_t)num_msg, sizeof(*replies));
+    if (!replies) return GW_PAM_BUF_ERR;
+    for (int i = 0; i < num_msg; i++) {
+        if (!msg[i]) continue;
+        if (msg[i]->msg_style == GW_PAM_PROMPT_ECHO_OFF) {
+            replies[i].resp = strdup((const char *)appdata);
+            if (!replies[i].resp) {
+                for (int j = 0; j < i; j++) free(replies[j].resp);
+                free(replies);
+                return GW_PAM_BUF_ERR;
+            }
+        } else if (msg[i]->msg_style == GW_PAM_PROMPT_ECHO_ON) {
+            for (int j = 0; j < i; j++) free(replies[j].resp);
+            free(replies);
+            return GW_PAM_CONV_ERR;
+        }
+    }
+    *resp = replies;
+    return GW_PAM_SUCCESS;
+}
+
+static int pam_check_peer(uid_t peer_uid, const uint8_t *password, size_t password_size,
+    struct gatekeeper_result *result)
+{
+    result->stage = "pam";
+    if (!password || !password_size || password_size > GATEKEEPER_PASSWORD_MAX ||
+        memchr(password, 0, password_size)) {
+        result->service_status = -1;
+        return -EACCES;
+    }
+
+    struct passwd pwd;
+    struct passwd *pwd_res = NULL;
+    char pwbuf[4096];
+    if (getpwuid_r(peer_uid, &pwd, pwbuf, sizeof(pwbuf), &pwd_res) != 0 ||
+        !pwd_res || !pwd.pw_name || !pwd.pw_name[0]) {
+        result->service_status = -1;
+        return -EACCES;
+    }
+
+    void *lib = dlopen("libpam.so.0", RTLD_NOW);
+    if (!lib) return -EIO;
+    typedef int (*start_fn)(const char *, const char *, const struct gw_pam_conv *, void **);
+    typedef int (*step_fn)(void *, int);
+    typedef int (*set_item_fn)(void *, int, const void *);
+    start_fn p_start = (start_fn)dlsym(lib, "pam_start");
+    step_fn p_end = (step_fn)dlsym(lib, "pam_end");
+    step_fn p_auth = (step_fn)dlsym(lib, "pam_authenticate");
+    step_fn p_acct = (step_fn)dlsym(lib, "pam_acct_mgmt");
+    set_item_fn p_set = (set_item_fn)dlsym(lib, "pam_set_item");
+    if (!p_start || !p_end || !p_auth || !p_acct || !p_set) return -EIO;
+
+    char pw_cstr[GATEKEEPER_PASSWORD_MAX + 1];
+    memcpy(pw_cstr, password, password_size);
+    pw_cstr[password_size] = '\0';
+
+    struct gw_pam_conv conv = { .conv = gw_pam_converse, .appdata_ptr = pw_cstr };
+    void *handle = NULL;
+    int r = p_start("login", pwd.pw_name, &conv, &handle);
+    int ret = -EIO;
+    if (r == GW_PAM_SUCCESS && handle) {
+        (void)p_set(handle, GW_PAM_TTY, "phonewave-gatekeeper");
+        r = p_auth(handle, GW_PAM_DISALLOW_NULL_AUTHTOK);
+        if (r == GW_PAM_SUCCESS)
+            r = p_acct(handle, GW_PAM_SILENT);
+        (void)p_end(handle, r);
+        if (r == GW_PAM_SUCCESS) {
+            ret = 0;
+        } else if (r == GW_PAM_AUTH_ERR || r == GW_PAM_USER_UNKNOWN ||
+                   r == GW_PAM_MAXTRIES || r == GW_PAM_CRED_INSUFFICIENT ||
+                   r == GW_PAM_AUTHINFO_UNAVAIL) {
+            result->service_status = -1;
+            ret = -EACCES;
+        } else {
+            ret = -EIO;
+        }
+    }
+    gatekeeper_clear(pw_cstr, sizeof(pw_cstr));
+    return ret;
+}
+#else
+static int pam_check_peer(uid_t peer_uid, const uint8_t *password, size_t password_size,
+    struct gatekeeper_result *result)
+{
+    (void)peer_uid; (void)password; (void)password_size;
+    result->stage = "pam";
+    return -ENOSYS;
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -177,6 +308,15 @@ int main(int argc, char **argv)
         fstat(STDIN_FILENO, &in_stat) || fstat(STDOUT_FILENO, &out_stat) ||
         !(S_ISFIFO(in_stat.st_mode) || S_ISSOCK(in_stat.st_mode)) ||
         !(S_ISFIFO(out_stat.st_mode) || S_ISSOCK(out_stat.st_mode))) return 2;
+    uid_t peer_uid = (uid_t)-1;
+    if (S_ISSOCK(in_stat.st_mode)) {
+        struct ucred peer = {.pid = 0, .uid = (uid_t)-1, .gid = (gid_t)-1};
+        socklen_t peer_len = sizeof(peer);
+        if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return 2;
+        peer_uid = peer.uid;
+    } else {
+        peer_uid = getuid();
+    }
     signal(SIGPIPE, SIG_IGN);
     int records = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
     if (records < 0) return 2;
@@ -198,8 +338,14 @@ int main(int argc, char **argv)
     if (!ret) ret = read_private(header, sizeof(header), deadline);
     uint32_t op = get32(header + 8), h = get32(header + 32), p = get32(header + 36), n = get32(header + 40);
     uint64_t challenge = get64(header + 16);
-    if (!ret) ret = validate_request(header);
+    if (!ret) ret = validate_request_for(header, peer_uid);
     if (!ret) ret = read_private(secrets->body, (size_t)h + p + n, deadline);
+    if (!ret && op == 4) {
+        if (!S_ISSOCK(in_stat.st_mode))
+            ret = -EPERM;
+        else
+            ret = pam_check_peer(peer_uid, secrets->body, p, &result);
+    }
     int directory = -1, lock = -1, kept = 0;
     if (!ret) {
         directory = open(STATE_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -213,9 +359,15 @@ int main(int argc, char **argv)
     if (!ret) ret = gatekeeper_backend_open(&backend);
     if (!ret) {
         secrets->current.uid = GATEKEEPER_NATIVE_UID;
-        secrets->current.secure_user_id = get64(header + 24);
-        secrets->current.handle_size = h;
-        memcpy(secrets->current.handle, secrets->body, h);
+        if (op == 3 && !h && !get64(header + 24)) {
+            secrets->current.secure_user_id = secrets->kept.sid;
+            secrets->current.handle_size = secrets->kept.handle_size;
+            memcpy(secrets->current.handle, secrets->kept.handle, secrets->kept.handle_size);
+        } else {
+            secrets->current.secure_user_id = get64(header + 24);
+            secrets->current.handle_size = h;
+            memcpy(secrets->current.handle, secrets->body, h);
+        }
         if (op == 3) {
             ret = gatekeeper_backend_verify(backend, &secrets->current, challenge,
                 secrets->body + h, p, secrets->token, &result);
@@ -224,14 +376,15 @@ int main(int argc, char **argv)
             if (!ret) { payload = secrets->token; payload_size = GATEKEEPER_HAT_SIZE; sid = secrets->current.secure_user_id; }
         } else {
             ret = gatekeeper_backend_enroll(backend, GATEKEEPER_NATIVE_UID,
-                op == 1 ? NULL : &secrets->current, secrets->body + h, p,
+                op == 2 ? &secrets->current : NULL,
+                op == 2 ? secrets->body + h : NULL, op == 2 ? p : 0,
                 secrets->body + h + p, n, &secrets->next, &result);
-            /* An initial enrollment is usable only if the returned credential
+            /* A fresh enrollment is usable only if the returned credential
              * verifies with the PIN that produced it. Keep both in locked memory. */
-            if (!ret && op == 1) {
+            if (!ret && (op == 1 || op == 4)) {
                 ret = gatekeeper_backend_verify(backend, &secrets->next, 0,
                     secrets->body + h + p, n, secrets->token, &result);
-                fprintf(stderr, "Gatekeeper initial enrollment verification result=%d service=%d stage=%s\n",
+                fprintf(stderr, "Gatekeeper enrollment verification result=%d service=%d stage=%s\n",
                     ret, result.service_status, result.stage ? result.stage : "unknown");
                 gatekeeper_clear(secrets->token, sizeof(secrets->token));
             }

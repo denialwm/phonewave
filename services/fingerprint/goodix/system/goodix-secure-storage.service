@@ -8,7 +8,7 @@
 [Unit]
 Description=Goodix protected-file storage and RPMB callbacks
 RequiresMountsFor=/run/persist
-Before=fprintd.service
+Before=fprintd.service phonewave-encryption.service qcom-qti-keymint-setup.service
 Wants=phonewave-fingerprint-calibration.service
 After=phonewave-fingerprint-calibration.service
 
@@ -17,8 +17,10 @@ Type=notify
 NotifyAccess=main
 User=root
 ExecStart=/usr/lib/phonewave-fingerprint/goodix-secure-storage
-StateDirectory=goodix-secure-storage phonewave-fingerprint/templates
+StateDirectory=goodix-secure-storage phonewave-fingerprint/templates phonewave-fingerprint/secure-cache
 StateDirectoryMode=0700
+RuntimeDirectory=goodix-secure-storage
+RuntimeDirectoryMode=0755
 UMask=0077
 TimeoutStartSec=15
 TimeoutStopSec=5

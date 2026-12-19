@@ -135,23 +135,41 @@ build() {
     -DGOODIX_HEADER_SIZE=28 -DGOODIX_FIRMWARE_SIZE=11280424 \
     "$_src"/goodix/{goodix-service-worker,goodix-sz-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-sz-worker"
-  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
-    -Iquic-teec/libqcomtee/src \
+  # Gatekeeper workers link dynamically against the phone's C library so
+  # op=4 (reset) can dlopen libpam.so.0 on demand.
+  local gk_cc=(aarch64-linux-gnu-gcc --sysroot="$sysroot" -B"$sysroot/usr/lib"
+    -Wl,-rpath-link,"$sysroot/usr/lib" -std=gnu11 -DGATEKEEPER_PAM -O2 -g)
+  local gk_qdeps=(-DUSE_QCBOR -I"$include" -Iquic-teec/libqcomtee/include -Iquic-teec/libqcomtee/src -Iqcbor/inc)
+  objects=()
+  for f in libqcomtee/src/qcomtee_object.c libqcomtee/src/objects/credentials_obj.c \
+      libqcomtee/src/objects/mem_obj.c; do
+    "${gk_cc[@]}" "${gk_qdeps[@]}" -fPIC -c "quic-teec/$f" -o "$out/dyn-$(basename "$f").o"
+    objects+=("$out/dyn-$(basename "$f").o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcomtee-dyn.a" "${objects[@]}"
+  objects=()
+  for f in UsefulBuf ieee754 qcbor_encode qcbor_decode qcbor_err_to_str; do
+    "${gk_cc[@]}" "${gk_qdeps[@]}" -fPIC -c "qcbor/src/$f.c" -o "$out/dyn-$f.o"
+    objects+=("$out/dyn-$f.o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcbor-dyn.a" "${objects[@]}"
+
+  "${gk_cc[@]}" -Wall -Wextra -Werror -pthread "${gk_qdeps[@]}" \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/goodix-gatekeeper"' "$_src/gatekeeper/gatekeeper-worker.c" \
     "$_src"/goodix/{gatekeeper-qcomtee,gatekeeper,keymaster-shared-secret,keymaster-qti}.c \
-    "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-gatekeeper-worker"
-  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    "$out/libqcomtee-dyn.a" "$out/libqcbor-dyn.a" -ldl -o "$out/goodix-gatekeeper-worker"
+  "${gk_cc[@]}" -Wall -Wextra -Werror \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trusty-gatekeeper"' \
-    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trusty}.c -o "$out/trusty-gatekeeper-worker"
-  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trusty}.c -ldl -o "$out/trusty-gatekeeper-worker"
+  "${gk_cc[@]}" -Wall -Wextra -Werror \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/trustonic-gatekeeper"' \
-    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trustonic}.c -o "$out/trustonic-gatekeeper-worker"
-  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-trustonic}.c -ldl -o "$out/trustonic-gatekeeper-worker"
+  "${gk_cc[@]}" -Wall -Wextra -Werror \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/beanpod-gatekeeper"' \
-    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-beanpod}.c -o "$out/beanpod-gatekeeper-worker"
-  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-beanpod}.c -ldl -o "$out/beanpod-gatekeeper-worker"
+  "${gk_cc[@]}" -Wall -Wextra -Werror -I"$include" \
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/qseecom-gatekeeper"' \
-    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-qseecom}.c -o "$out/qseecom-gatekeeper-worker"
+    "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-qseecom}.c -ldl -o "$out/qseecom-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread \
     -I"$include" -I"$_src/goodix" -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
     "$_src/gatekeeper/qseecom-secure-storage.c" "$_src/goodix/secure-storage.c" \
@@ -214,9 +232,14 @@ build() {
   for t in test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
+  "${cc[@]}" "$_src/goodix/test_secure_storage.c" "$_src/goodix/secure-storage.c" -o "$tests/test_secure_storage"
   for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
+  rm -rf "$tests/secure-storage-fixture"
+  mkdir -p "$tests/secure-storage-fixture"
+  ASAN_OPTIONS=detect_leaks=0 "$tests/test_secure_storage" "$tests/secure-storage-fixture" > /dev/null
+  rm -rf "$tests/secure-storage-fixture"
 }
 
 package_libfprint-phonewave() {

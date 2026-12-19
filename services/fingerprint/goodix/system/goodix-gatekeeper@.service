@@ -17,6 +17,8 @@ LimitMEMLOCK=1M
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
+# PAM counts wrong account passwords there, for a reset.
+ReadWritePaths=-/run/faillock
 # The enrolled PIN's secure ID and handle; removing it allows a new PIN.
 StateDirectory=goodix-gatekeeper
 StateDirectoryMode=0700

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "secure-storage.h"
 #include <assert.h>
 #include <errno.h>
@@ -148,5 +150,28 @@ int main(int argc,char **argv)
         assert(new.st_uid==1000 && new.st_gid==1000 && (new.st_mode&0777)==0640);
         puts("PASS: root service preserves Android ownership and permissions");
     }
+    /* QTEE TIME_SERVICE_ID (0x0b) listener replies. */
+    uint8_t tbuf[64];
+    for(size_t n=0;n<44;n++)assert(secure_time(tbuf,n)==-EINVAL);
+    assert(secure_time(NULL,sizeof(tbuf))==-EINVAL);
+    for(unsigned i=0;i<2;i++){
+        uint32_t c=i?0x305u:0x302u;
+        memset(tbuf,0xaa,sizeof(tbuf));put(tbuf,c);
+        assert(!secure_time(tbuf,sizeof(tbuf)));
+        assert(get(tbuf)==c && get(tbuf+4)>1700000000u && get(tbuf+8)<1000000000u && get(tbuf+12)==0);
+        assert(tbuf[16]==0);
+    }
+    memset(tbuf,0xaa,sizeof(tbuf));put(tbuf,0x303u);
+    assert(!secure_time(tbuf,sizeof(tbuf)));
+    assert(get(tbuf)==0x303u && (int32_t)get(tbuf+24)>=124 && get(tbuf+40)==0);
+    memset(tbuf,0xaa,sizeof(tbuf));put(tbuf,0x304u);
+    assert(!secure_time(tbuf,sizeof(tbuf)));
+    uint64_t ms=(uint64_t)get(tbuf+4)|((uint64_t)get(tbuf+8)<<32);
+    assert(get(tbuf)==0x304u && ms>1700000000000ULL);
+    memset(tbuf,0xaa,sizeof(tbuf));put(tbuf,0x306u);
+    assert(!secure_time(tbuf,sizeof(tbuf)) && get(tbuf)==0x306u && get(tbuf+4)==0);
+    memset(tbuf,0xaa,sizeof(tbuf));put(tbuf,0x999u);
+    assert(!secure_time(tbuf,sizeof(tbuf)) && get(tbuf)==0x999u && (int32_t)get(tbuf+4)==-1);
+    puts("PASS: QTEE time service replies for UTC, systime, ms, end and unknown commands");
     free(rpmb);free(memory);close(s.base);close(s.persist);close(s.data);return 0;
 }

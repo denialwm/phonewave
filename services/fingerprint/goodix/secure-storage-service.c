@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* One owner for GPFS and read-only RPMB. No credential requests or key bytes
  * enter this daemon's interface; callbacks carry opaque encrypted storage. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "qcomtee_object.h"
 #include "qcomtee_object_types.h"
 #include "secure-storage.h"
@@ -37,9 +39,12 @@ static int invoke(struct qcomtee_object *o,const char *name,uint32_t op,struct q
     if(ret || service)fprintf(stderr,"secure storage %s transport=%d service=%d\n",name,ret,(int32_t)service);
     return ret || service?-EIO:0;
 }
-/* Reuse the confined Goodix template path handling; it never resolves a
+/* Reuse the confined Goodix and UFF template path handlers; neither resolves a
  * protected SFS path or writes factory calibration. Registration stays here. */
 #include "goodix-storage.h"
+#include "../uff/uff-template-names.h"
+#define UFF_GP_NO_WRAPPER
+#include "../uff/uff-gp-storage.h"
 static volatile sig_atomic_t stopping;
 static void stop(int sig){(void)sig;stopping=1;}
 struct service;
@@ -52,9 +57,10 @@ struct listener {
 };
 struct service {
     struct qcomtee_object *root,*env,*registration;
-    struct listener *listeners[2];
+    struct listener *listeners[3];
     struct secure_store store;
     struct goodix_storage goodix;
+    int uff_cache,gpfs_marker;
     int rpmb,lock;
     bool authenticated;
 };
@@ -74,12 +80,12 @@ static int rpmb_io(void *opaque,unsigned opcode,void *data,uint32_t n)
         int ret=ioctl(s->rpmb,SG_IO,&io);
         if(!ret && !io.device_status && !io.transport_status && !io.driver_status && !io.info &&
             (opcode==0xb5?!io.dout_resid:!io.din_resid))return 0;
-        /* UFS reports UNIT ATTENTION once after boot. Retry that rejected
-         * read request once; never retry an authenticated storage write. */
+        /* UFS reports UNIT ATTENTION (CHECK CONDITION, sense key 6) after boot
+         * or suspend/resume and aborts the command before executing it. Retry
+         * once when the target reports that unexecuted UNIT ATTENTION. */
         unsigned key=(sense[0]&0x7f)==0x72?sense[1]&15:sense[2]&15;
-        bool read_only=opcode==0xa2 || (n==512 && ((uint8_t *)data)[510]==0 &&
-            (((uint8_t *)data)[511]==2 || ((uint8_t *)data)[511]==4));
-        if(ret || !read_only || key!=6 || io.transport_status || attempt)return ret?-errno:-EIO;
+        if(ret || io.device_status!=2 || io.response_len<3 || key!=6 ||
+            io.transport_status || attempt)return ret?-errno:-EIO;
     }
     return -EIO;
 }
@@ -91,9 +97,12 @@ static qcomtee_result_t dispatch(struct qcomtee_object *o,qcomtee_op_t op,struct
     struct listener *l=container_of(o,struct listener,callback);struct service *s=l->service;
     uint8_t *memory=qcomtee_memory_object_addr(l->memory);int ret;char name[80];
     if(l->id==0x2000)ret=s->authenticated?secure_rpmb_authenticated(memory,l->size,rpmb_io,s):secure_rpmb(memory,l->size,rpmb_io,s);
+    else if(l->id==0x0b)ret=secure_time(memory,l->size);
     else if(storage_name((char *)memory+4,name)>=0){
         struct goodix_listener compatible={.memory=l->memory,.storage=&s->goodix,.size=l->size,.id=l->id};
         ret=storage_gp(&compatible);
+    }else if(s->uff_cache>=0 && gp_name((char *)memory+4,name)==0){
+        ret=uff_gp_handle(s->uff_cache,memory,l->size);
     }else ret=secure_gpfs(&s->store,memory,l->size);
     p[0].ubuf.addr=NULL;p[0].ubuf.size=0;l->is64=1;
     p[1].ubuf.addr=&l->is64;p[1].ubuf.size=4;
@@ -131,7 +140,7 @@ int main(int argc,char **argv)
     if(argc!=1 || geteuid() || prctl(PR_SET_DUMPABLE,0))return 2;
     umask(077);struct sigaction action={.sa_handler=stop};
     sigemptyset(&action.sa_mask);sigaction(SIGTERM,&action,NULL);sigaction(SIGINT,&action,NULL);signal(SIGPIPE,SIG_IGN);
-    struct service s={.store={.base=-1,.persist=-1,.data=-1},.goodix={.calibration=-1,.store=-1},.rpmb=-1,.lock=-1};int ret=1;
+    struct service s={.store={.base=-1,.persist=-1,.data=-1},.goodix={.calibration=-1,.store=-1},.uff_cache=-1,.gpfs_marker=-1,.rpmb=-1,.lock=-1};int ret=1;
     /* Fixed deployment paths: the daemon cannot be directed at arbitrary
      * partitions or a different private credential store through argv/env. */
     s.lock=open("/var/lib/goodix-secure-storage/listener.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
@@ -148,8 +157,10 @@ int main(int argc,char **argv)
     else s.store.persist=private_directory("/var/lib/goodix-secure-storage/persist");
     s.store.data=private_directory("/var/lib/goodix-secure-storage/data");
     s.goodix.store=private_directory("/var/lib/phonewave-fingerprint/templates");
+    s.uff_cache=private_directory("/var/lib/phonewave-fingerprint/secure-cache");
     s.goodix.calibration=storage_open_dir("/var/lib/phonewave-fingerprint/calibration",0);
-    if(s.store.persist<0 || s.store.data<0 || s.goodix.store<0 || s.goodix.calibration<0)goto done;
+    if(s.store.persist<0 || s.store.data<0 || s.goodix.store<0 || s.uff_cache<0 ||
+       (s.goodix.calibration<0 && errno!=ENOENT))goto done;
     s.rpmb=open("/dev/bsg/0:0:0:49476",O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     if(s.rpmb<0 || fstat(s.rpmb,&st) || !S_ISCHR(st.st_mode))goto done;
     s.root=qcomtee_object_root_init("/dev/tee0",ioctl,NULL,NULL);if(!s.root)goto done;
@@ -157,11 +168,16 @@ int main(int argc,char **argv)
     struct qcomtee_param reg[]={in(identity,sizeof(identity)),newobj()};
     if(invoke(s.root,"register actual root identity",1,reg,2))goto done;
     s.env=reg[1].object;uint32_t id=87;
-    struct qcomtee_param open[]={in(&id,4),newobj()};if(invoke(s.env,"open listener registration",0,open,2))goto done;
-    s.registration=open[1].object;
-    for(unsigned i=0;i<2;i++){
+    struct qcomtee_param open_reg[]={in(&id,4),newobj()};if(invoke(s.env,"open listener registration",0,open_reg,2))goto done;
+    s.registration=open_reg[1].object;
+    const struct { uint32_t id; size_t size; } defs[3]={
+        {0x7000u,GPFILE_SERVICE_BUF_LEN},
+        {0x2000u,20040u},
+        {0x0bu,20u*1024u},
+    };
+    for(unsigned i=0;i<3;i++){
         struct listener *l=calloc(1,sizeof(*l));if(!l)goto done;
-        l->id=i?0x2000:0x7000;l->size=i?20040:GPFILE_SERVICE_BUF_LEN;l->service=&s;
+        l->id=defs[i].id;l->size=defs[i].size;l->service=&s;
         if(qcomtee_object_cb_init(&l->callback,&ops,s.root)){free(l);goto done;}
         s.listeners[i]=l;if(qcomtee_memory_object_alloc(l->size,s.root,&l->memory))goto done;
         memset(qcomtee_memory_object_addr(l->memory),0,l->size);qcomtee_object_refs_inc(&l->callback);
@@ -171,6 +187,14 @@ int main(int argc,char **argv)
         fprintf(stderr,"secure storage listener=%#x transport=%d service=%d\n",l->id,r,(int32_t)status);
         if(r || status)goto done;
     }
+    /* Signal to uff-worker that QTEE GPFS (0x7000) is already owned and
+     * serving /denial-fingerprint/uff/ under secure-cache. Hold an exclusive
+     * flock so a stale file after a crash can never fool uff-worker. */
+    if(!mkdir("/run/goodix-secure-storage",0755) || errno==EEXIST){
+        s.gpfs_marker=open("/run/goodix-secure-storage/gpfs",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+        if(s.gpfs_marker<0 || fstat(s.gpfs_marker,&st) || !S_ISREG(st.st_mode) ||
+           st.st_uid || (st.st_mode&077) || flock(s.gpfs_marker,LOCK_EX|LOCK_NB))goto done;
+    }else goto done;
     if(ready())goto done;
     fprintf(stderr,"Secure storage ready: %s\n",s.authenticated?
         "canonical protected-file commit and authenticated RPMB; key programming denied":
@@ -178,11 +202,12 @@ int main(int argc,char **argv)
     ret=0;while(!stopping)if(qcomtee_object_process_one(s.root)){if(!stopping)ret=1;break;}
  done:
     if(ret)fprintf(stderr,"secure storage startup/transport failure errno=%d\n",errno);
+    if(s.gpfs_marker>=0){unlink("/run/goodix-secure-storage/gpfs");close(s.gpfs_marker);}
     if(s.registration)qcomtee_object_refs_dec(s.registration);
-    for(unsigned i=0;i<2;i++)if(s.listeners[i])qcomtee_object_refs_dec(&s.listeners[i]->callback);
+    for(unsigned i=0;i<3;i++)if(s.listeners[i])qcomtee_object_refs_dec(&s.listeners[i]->callback);
     if(s.env)qcomtee_object_refs_dec(s.env);
     if(s.root)qcomtee_object_refs_dec(s.root);
-    int fds[]={s.lock,s.rpmb,s.store.base,s.store.persist,s.store.data,s.goodix.store,s.goodix.calibration};
+    int fds[]={s.lock,s.rpmb,s.store.base,s.store.persist,s.store.data,s.goodix.store,s.goodix.calibration,s.uff_cache};
     for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
     return ret;
 }

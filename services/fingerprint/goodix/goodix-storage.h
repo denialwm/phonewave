@@ -104,6 +104,7 @@ static int storage_openat(struct goodix_storage *s,const char *path,int flags)
     int writing=(flags&O_ACCMODE)!=O_RDONLY || (flags&(O_CREAT|O_TRUNC));
     if (!where && writing) {errno=EROFS;return -1;}
     int dir=where?s->store:s->calibration;
+    if (dir<0) {errno=ENOENT;return -1;}
     int fd=openat(dir,name,(flags&~(O_TRUNC|O_CREAT|O_EXCL))|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd>=0 && (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) {close(fd);errno=EEXIST;return -1;}
     if (fd<0 && errno==ENOENT && where && (flags&O_CREAT)) {

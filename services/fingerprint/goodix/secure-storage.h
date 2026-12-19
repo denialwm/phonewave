@@ -16,4 +16,7 @@ int secure_rpmb(void *, size_t, secure_rpmb_io, void *);
 /* Authenticated-write mode must use canonical persist backing files,
  * never the private diagnostic overlay. It still rejects key programming. */
 int secure_rpmb_authenticated(void *, size_t, secure_rpmb_io, void *);
+/* QTEE TIME_SERVICE_ID (0x0b) listener callback: supplies UTC and broken-down
+ * system time from CLOCK_REALTIME (needed by keymaster64 key generation). */
+int secure_time(void *, size_t);
 #endif

@@ -18,6 +18,7 @@ LimitMEMLOCK=1M
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
+ReadWritePaths=-/run/faillock
 # The enrolled PIN's secure ID and handle; removing it allows a new PIN.
 StateDirectory=trusty-gatekeeper
 StateDirectoryMode=0700

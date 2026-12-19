@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "secure-storage.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 #undef MSGV
 #undef MSGD
@@ -270,5 +273,62 @@ int secure_rpmb_authenticated(void *memory,size_t size,secure_rpmb_io io,void *c
         status,count,batch,(unsigned)result[510]<<8|result[511],(unsigned)result[508]<<8|result[509]);
     if(frames){erase(frames,len);free(frames);}
     erase(result,sizeof(result));erase(read_result,sizeof(read_result));
+    return 0;
+}
+
+static void put64(uint8_t *p,uint64_t n)
+{for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(n>>(8*i));}
+
+/* QTEE TIME_SERVICE_ID (0x0b) wire protocol matching Qualcomm's time_msg.h
+ * (minkipc/listeners/libtimeservice). Packed little-endian replies in place. */
+int secure_time(void *memory,size_t size)
+{
+    if(!memory || size<44)return -EINVAL;
+    uint8_t *b=memory;
+    uint32_t cmd=u32(b);
+    memset(b,0,size);
+    put32(b,cmd);
+    if(cmd==0x302u || cmd==0x305u){
+        struct timespec ts={0,0};
+        int err=clock_gettime(CLOCK_REALTIME,&ts);
+        if(!err && ts.tv_sec>=0 && (uint64_t)ts.tv_sec<=UINT32_MAX &&
+           ts.tv_nsec>=0 && ts.tv_nsec<1000000000L){
+            put32(b+4,(uint32_t)ts.tv_sec);
+            put32(b+8,(uint32_t)ts.tv_nsec);
+            put32(b+12,0);
+        }else{
+            put32(b+12,(uint32_t)-1);
+        }
+        return 0;
+    }
+    if(cmd==0x303u){
+        struct timespec ts={0,0};
+        struct tm gm;
+        if(!clock_gettime(CLOCK_REALTIME,&ts) && gmtime_r(&ts.tv_sec,&gm)){
+            int32_t fields[9]={gm.tm_sec,gm.tm_min,gm.tm_hour,gm.tm_mday,
+                gm.tm_mon,gm.tm_year,gm.tm_wday,gm.tm_yday,gm.tm_isdst};
+            for(unsigned i=0;i<9;i++)put32(b+4+i*4,(uint32_t)fields[i]);
+            put32(b+40,0);
+        }else{
+            put32(b+40,(uint32_t)-1);
+        }
+        return 0;
+    }
+    if(cmd==0x304u){
+        struct timespec ts={0,0};
+        if(!clock_gettime(CLOCK_REALTIME,&ts) && ts.tv_sec>=0 &&
+           ts.tv_nsec>=0 && ts.tv_nsec<1000000000L){
+            uint64_t ms=(uint64_t)ts.tv_sec*1000u+(uint64_t)ts.tv_nsec/1000000u;
+            put64(b+4,ms);
+        }else{
+            put64(b+4,UINT64_MAX);
+        }
+        return 0;
+    }
+    if(cmd==0x306u){
+        put32(b+4,0);
+        return 0;
+    }
+    put32(b+4,(uint32_t)-1);
     return 0;
 }
