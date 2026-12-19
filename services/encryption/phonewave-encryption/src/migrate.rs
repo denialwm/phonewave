@@ -304,11 +304,13 @@ struct Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        let unmasked = Command::new("systemctl")
-            .args(["unmask", "--runtime", "--quiet", "--"])
-            .args(&self.masked)
-            .status();
-        if self.masked.is_empty() || unmasked.is_ok_and(|status| status.success()) {
+        let unmasked = self.masked.is_empty()
+            || Command::new("systemctl")
+                .args(["unmask", "--runtime", "--quiet", "--"])
+                .args(&self.masked)
+                .status()
+                .is_ok_and(|status| status.success());
+        if unmasked {
             if let Err(error) = systemctl("start", &self.units) {
                 eprintln!("phonewave-encryption: {error}; start them by hand");
             }
