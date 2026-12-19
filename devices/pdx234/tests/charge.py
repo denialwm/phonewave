@@ -36,6 +36,18 @@ with TemporaryDirectory() as tmp:
     start.write_text("60")
     end.write_text("70")
     expect(60, 70)
+    # Firmware readback can differ from the last successful sysfs write.
+    for first, last, valid in ((0, 80, True), (60, 80, False), (0, 100, False)):
+        start.write_text("95")
+        end.write_text("100")
+        simulated = script.replace('actual=$(cat "$start")', f"actual={first}").replace(
+            'limit=$(cat "$end")', f"limit={last}"
+        )
+        (root / "hook").write_text(simulated)
+        result = run(["bash", root / "hook"])
+        assert (result.returncode == 0) == valid
+        assert int(start.read_text()) == 75 and int(end.read_text()) == 80
+    (root / "hook").write_text(script)
     dt.write_text("another,board\0")
     start.write_text("95")
     end.write_text("100")

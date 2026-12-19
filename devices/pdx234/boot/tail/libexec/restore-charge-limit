@@ -12,8 +12,7 @@ grep -Fxq ' CHARGE_LIMIT=75,80' "$hwdb" || exit 0
 start=$bat/charge_control_start_threshold
 end=$bat/charge_control_end_threshold
 for _ in {1..40}; do
-    if [[ -w $start && -w $end ]]; then
-        current=$(cat "$end")
+    if [[ -w $start && -w $end ]] && current=$(cat "$end" 2>/dev/null); then
         case $current in
             100) printf '80\n' > "$end" ;;
             80)  exit 0 ;;
@@ -21,7 +20,13 @@ for _ in {1..40}; do
         esac
         [[ $(cat "$end") == 80 ]]
         printf '75\n' > "$start"
-        [[ $(cat "$start") == 75 && $(cat "$end") == 80 ]]
+        # Sony can report zero even after a successful start write. With
+        # no explicit start, qcom_battmgr_threshold_follow() resumes below
+        # end - CHARGE_CTRL_DELTA_SOC (80 - 5). Verify the end in both cases.
+        actual=$(cat "$start")
+        limit=$(cat "$end")
+        echo "Charge thresholds read back as $actual/$limit"
+        [[ $limit == 80 && ( $actual == 75 || $actual == 0 ) ]]
         exit 0
     fi
     sleep .1
