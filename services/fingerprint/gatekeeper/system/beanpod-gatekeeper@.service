@@ -22,3 +22,6 @@ StateDirectory=beanpod-gatekeeper
 StateDirectoryMode=0700
 DevicePolicy=closed
 DeviceAllow=/dev/tee0 rw
+# PAM checks a reset's account password as root, the owner of /etc/shadow:
+# no capability needed.
+CapabilityBoundingSet=

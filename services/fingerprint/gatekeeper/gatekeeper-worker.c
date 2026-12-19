@@ -300,6 +300,14 @@ static int pam_check_peer(uid_t peer_uid, const uint8_t *password, size_t passwo
 }
 #endif
 
+/* A wrong PIN or password, and the wait after too many, are answers the
+ * request asked for: the unit ends cleanly once the reply is out. A reply
+ * that could not be sent, or a request the TEE could not serve, fails it. */
+static int exit_status(int ret, int sent)
+{
+    return !sent && (!ret || ret == -EACCES || ret == -EAGAIN) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -408,5 +416,5 @@ int main(int argc, char **argv)
     gatekeeper_clear(secrets, sizeof(*secrets)); munlock(secrets, sizeof(*secrets)); free(secrets);
     gatekeeper_clear(header, sizeof(header)); gatekeeper_clear(reply, sizeof(reply));
     close(records);
-    return ret || sent ? 1 : 0;
+    return exit_status(ret, sent);
 }

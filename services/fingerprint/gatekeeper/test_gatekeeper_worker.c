@@ -116,6 +116,11 @@ int main(void)
     assert(!unlinkat(directory, "enrollment", 0) && !unlinkat(directory, "lock", 0));
     close(directory); assert(!rmdir(state));
 
-    puts("Gatekeeper worker: private framing, bounds, cancellation, broken-pipe cleanup and the kept enrollment passed");
+    /* A wrong PIN or a wait is an answer; a TEE failure or a lost reply is not. */
+    assert(!exit_status(0, 0) && !exit_status(-EACCES, 0) && !exit_status(-EAGAIN, 0));
+    assert(exit_status(-EIO, 0) && exit_status(-EREMOTEIO, 0) && exit_status(-ENOENT, 0));
+    assert(exit_status(0, -EPIPE) && exit_status(-EACCES, -EPIPE));
+
+    puts("Gatekeeper worker: private framing, bounds, cancellation, broken-pipe cleanup, the kept enrollment and exit statuses passed");
     return 0;
 }
