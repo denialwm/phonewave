@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Build the daemon in the same ARM64 cross environment as libfprint-phonewave.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$1
+binary=$2
+pkg=$PHONEWAVE_DEPENDENCIES/fprintd_1.94.5.orig.tar.bz2
+cross=${PDX234_FPRINT_CROSS:?set PDX234_FPRINT_CROSS to the ARM64 Meson cross file}
+echo "597466f61fdd5bd1d8af4fe96d982eb07528d28e915200ad789279ed7d8dfb6d  $pkg" | sha256sum --quiet -c -
+mkdir -p "$out/src"
+tar -xjf "$pkg" --strip-components=1 -C "$out/src"
+patch -s -p1 -d "$out/src" < "$here/stages.patch"
+export PKG_CONFIG_FDO_SYSROOT_RULES=1
+unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS
+meson setup --cross-file "$cross" --prefix=/usr --sysconfdir=/etc --localstatedir=/var --libexecdir=lib \
+    --libdir=lib --buildtype=release --wrap-mode=nodownload -Db_pie=true -Dpam=false -Dman=false \
+    -Dsystemd=false "$out/build" "$out/src"
+ninja -C "$out/build" -j 3 src/fprintd
+"${CROSS_COMPILE:-aarch64-linux-gnu-}strip" -o "$binary" "$out/build/src/fprintd"
+chmod 755 "$binary"
+readelf -h "$binary" | grep -q "Machine:.*AArch64"

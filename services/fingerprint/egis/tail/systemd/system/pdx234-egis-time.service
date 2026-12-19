@@ -1,0 +1,19 @@
+[Unit]
+Description=Xperia fingerprint QTEE wall time listener
+Requires=goodix-secure-storage.service
+After=goodix-secure-storage.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=notify
+ExecStartPre=/usr/lib/modules/%v/libexec/pdx234-gk-check mounted
+ExecStart=/usr/lib/modules/%v/libexec/egis-wall
+TimeoutStartSec=5s
+TimeoutStopSec=2s
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw

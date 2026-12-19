@@ -1,0 +1,48 @@
+--- a/src/device.c
++++ b/src/device.c
+@@ -307,6 +307,15 @@
+     }
+ }
+
++/* The UFF helper returns immediately on an empty gallery. Identification
++ * still runs before every enrollment, but it never captures a new sample. */
++static gboolean
++report_identify_stage (FpDevice *device)
++{
++  return g_strcmp0 (fp_device_get_driver (device), "uff") != 0 ||
++         g_strcmp0 (fp_device_get_device_id (device), "pdx234-egis") != 0;
++}
++
+ static void
+ on_nr_enroll_stages_changed (FprintDevice *rdev,
+                              GParamSpec   *spec,
+@@ -317,8 +326,8 @@
+
+   nr_enroll_stages = fp_device_get_nr_enroll_stages (device);
+
+-  /* One extra step for our internal identification. */
+-  if (fp_device_has_feature (device, FP_DEVICE_FEATURE_IDENTIFY))
++  if (fp_device_has_feature (device, FP_DEVICE_FEATURE_IDENTIFY) &&
++      report_identify_stage (device))
+     nr_enroll_stages += 1;
+
+   g_debug ("Device %s enroll stages changed to %d",
+@@ -1866,7 +1875,7 @@
+
+   g_debug ("enroll_stage_cb: result %s", name);
+
+-  /* NOTE: We add one more step internally, but we can ignore that here. */
++  /* Report the final stage only when enrollment has completed. */
+   if (completed_stages < fp_device_get_nr_enroll_stages (dev))
+     g_signal_emit (rdev, signals[SIGNAL_ENROLL_STATUS], 0, name, FALSE);
+ }
+@@ -2159,7 +2168,8 @@
+         }
+     }
+
+-  g_signal_emit (rdev, signals[SIGNAL_ENROLL_STATUS], 0, "enroll-stage-passed", FALSE);
++  if (report_identify_stage (priv->dev))
++    g_signal_emit (rdev, signals[SIGNAL_ENROLL_STATUS], 0, "enroll-stage-passed", FALSE);
+
+   /* We are good and can start to enroll. */
+   enroll_start (rdev);
