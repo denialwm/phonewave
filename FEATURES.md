@@ -508,8 +508,7 @@ last.
 [Board notes](devices/pdx234/) for XQ-DQ72 on Sony 67.2.A.3.178.
 This is a 2026-12-19 review of earlier development builds. The new
 Phonewave packaging has only been built on the host. “dev” covers
-multiple builds, B2 is the charging build. Separate components are
-identified below.
+multiple builds, B2 is the charging build. Fingerprint, Dolby and NFC are optional build features.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
@@ -523,13 +522,13 @@ identified below.
 | Haptics | partial | by 2026-12-19, dev, probe | CS40L25A short pulse. Notification feedback unverified. |
 | Storage | partial | by 2026-12-19, dev, probe | UFS. microSDXC and external disk I/O untested. |
 | USB device | works | by 2026-12-19, dev, probe | USB networking and reboot to fastboot. |
-| USB host | works | by 2026-12-19, dev, user | Hub and α6700 UVC preview at 720p30, 1080p30/60, 4K15/30 in a separate viewer. r8152 enumerates, traffic untested. |
+| USB host | works | by 2026-12-19, dev, user | Hub and α6700 UVC preview at 720p30, 1080p30/60, 4K15/30 in the [separate viewer](https://github.com/denialwm/denial-apps/pull/15). r8152 enumerates, traffic untested. |
 | Video out (USB-C) | works | by 2026-12-19, dev, user | 4K60 DisplayPort in both orientations. Audio and repeated hotplug untested. |
 | Charging | works | 2026-12-19, B2, probe/user | USB PPS input peaked at 25.03 W during a 29–40% run. User confirmed automatic stop at 80%. Qi untested. |
 | Battery | works | 2026-12-19, B2, probe/user | Capacity and plugged-in indication with charging inhibited. |
 | Wi-Fi | works | by 2026-12-19, dev, probe | WCN7850 association and HTTPS after resume. |
 | Bluetooth | works | by 2026-12-19, dev, user | Discovery and Android pairing survive reboot. Audio profiles untested. |
-| Speakers | partial | by 2026-12-19, dev, user | Both channels played independently and together. Muted route checks only after the last audio changes. Retest without the proprietary effect. |
+| Speakers | partial | by 2026-12-19, dev, user | Both channels played independently and together. Muted route checks only after the last audio changes. Recheck both the direct and optional Dolby paths. |
 | Microphones | partial | by 2026-12-19, dev, probe | Test tone on three paths and 48 kHz stereo recording. Retest the packaged routes. |
 | Headphone jack | partial | by 2026-12-19, dev, probe | Insertion, removal and route switching. Listening, headset mic and buttons unverified. |
 | Mobile data | broken | by 2026-12-19, dev, probe | MPSS can stop responding around 312 s. Cellular service unavailable on both slots. dmail omitted. |
@@ -538,13 +537,13 @@ identified below.
 | Call audio | broken |  | No usable call path. |
 | VoLTE | broken | by 2026-12-19, dev, probe | Initial IMS registration did not persist. |
 | GNSS | broken | by 2026-12-19, dev, probe | Satellite reports seen. No sustained LOC service after MPSS stalls. |
-| NFC | partial | by 2026-12-19, dev, user | NFC-F detection and removal, including after resume, with a separate controller module. No tag applications tested. |
+| NFC | partial | by 2026-12-19, dev, user | NFC-F detection and removal, including after resume, with the optional external NCI module. No tag applications tested. |
 | Camera | partial | by 2026-12-19, dev, user | IMX888 and IMX563 focus and 16-frame photos, IMX650 optical zoom 3.54–5.21×, IMX663 upright preview and stills. Video mic switching missing. |
 | Video decode | works | by 2026-12-19, dev, probe | Iris on synthetic 1080p/4K frames, H.264, HEVC, VP9 and AV1. Long playback and HDR untested. |
 | Rotation | broken | by 2026-12-19, dev, user | System rotation can freeze mid-animation even without a USB camera. Keep it off. |
 | Light and proximity | works | by 2026-12-19, dev, probe | ADSP events on cover and uncover. |
 | Compass and gyroscope | works | by 2026-12-19, dev, probe | Orientation and gyro reports. Absolute heading accuracy unverified. |
-| Fingerprint | partial | by 2026-12-19, dev, user | ET617 enrolment, rejection, lit-screen unlock and persistence with separate secure services. Those services are absent here. |
+| Fingerprint | partial | by 2026-12-19, dev, user | ET617 enrolment, rejection, lit-screen unlock and persistence with the optional QTEE stack. A typed first unlock is required. Screen-off unlock unavailable. |
 | Suspend | works | by 2026-12-19, dev, user | s2idle timer and unplugged power-key wake. Overnight drain untested. |
 | Cooling | untested |  | No sustained thermal test. |
 | Denial | works | 2026-12-19, B2, probe/user | 0.7.5 desktop. The rotation issue above remains. |

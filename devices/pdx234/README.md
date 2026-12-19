@@ -46,6 +46,86 @@ are separate requirements. The development kernel used for build checks
 had an embedded initramfs. Booting with the shared init_boot still needs
 validation. Replacing userdata erases the previous installation.
 
+## Optional components
+
+Use a space-separated list in `PDX234_FEATURES`. An unset list builds
+the base image. A requested component with missing inputs fails the build.
+Keep the private inputs, build directories and outputs outside this checkout.
+Use absolute paths.
+
+```sh
+export PHONEWAVE_DEPENDENCIES=/path/to/dependencies
+export PHONEWAVE_SYSROOT=/path/to/arch-arm64-root
+export PDX234_KERNEL_BUILD=/path/to/perpetua-output
+export PDX234_FPRINT_CROSS=/path/to/arm64-meson.ini
+export PDX234_FEATURES="fingerprint dap nfc"
+image/pack fingerprint-phonewave braun alsa-ucm-phonewave
+devices/pdx234/boot/build-boot.sh /path/to/release /path/to/new/boot.img
+```
+
+For both QTEE clients populate `$PHONEWAVE_DEPENDENCIES` with the
+`quic-teec` and `QCBOR` source directories at the revisions in the
+[Phonewave recipe](../../image/recipes/fingerprint-phonewave/PKGBUILD).
+Use the same case as above. The fingerprint option also needs `minkipc`
+at the recipe revision. The dependencies are read locally.
+
+### fingerprint
+
+Install the rebuilt `fingerprint-phonewave` and `libfprint-phonewave`
+packages, plus fprintd in the target root. Provide the following inputs.
+
+- `$PHONEWAVE_DEPENDENCIES/sony16-src` is the
+  [Sony fingerprint HAL](https://github.com/sonyxperiadev/vendor-sony-oss-fingerprint/tree/0c8fd35ee1c706d4f29a66c5631bc8cebb48ea97).
+  The build checks its [source manifest](../../services/fingerprint/egis/hal/sony.sha256)
+  and prepares Linux sources in a temporary directory.
+- `$PHONEWAVE_DEPENDENCIES/fprintd_1.94.5.orig.tar.bz2` is the upstream
+  release archive as packaged by Debian. Use the Meson cross file from
+  the fingerprint recipe with the target libfprint, GLib and Polkit development
+  files available. The C++ compiler must support C++20 and static linking.
+- `$PHONEWAVE_VAULT/pdx234/fingerprint/egisap.mbn` is the signed stock
+  vendor firmware from `/vendor/firmware/egisap.mbn`.
+
+The side reader uses the `egistec,et603` control interface and checks for
+ET617. The boot tail selects hardware contact, a UFF worker, the QTEE
+Gatekeeper socket, wall clock and two storage listeners. The fprintd
+override excludes the duplicate check from progress only for
+`uff/pdx234-egis`. The duplicate check itself stays enabled.
+
+**Persistent PIN state**
+
+PIN setup can commit protected files to persist and
+advance authenticated RPMB state. Restoring a boot image cannot roll that
+back. The storage service does not program an RPMB key. Sensor templates
+stay in the handset's private service directory. The first unlock after
+boot still needs a typed credential.
+
+### dap
+
+Place the unmodified ARM64 files in
+`$PHONEWAVE_VAULT/pdx234/dap/` under the basenames in
+[runtime.sha256](../../services/audio/pdx234/dap/runtime.sha256).
+They come from the matching system, system_ext and vendor lib64 trees,
+vendor soundfx, the Android runtime APEX (linker64 and Bionic), and
+vendor's `etc/dolby/dax-default.xml`. The builder needs ALSA headers and
+libasound for the target. It compiles the Music speaker preset locally.
+
+Only the protected speaker route uses the effect. Headphones stay direct.
+The bridge checks the vendor license before processing. If setup or
+processing fails, the PCM returns to direct samples. Run
+`/run/pdx234-dap/dolby off` or `on` as the desktop user before opening
+a new stream. This build leaves out the test handset's channel correction.
+
+### nfc
+
+Provide the matching configured kernel output tree and `Module.symvers`
+in the release artifacts. The [external NCI module](nfc/pdx234_nci.c)
+has no autoload alias. The oneshot service verifies the exact DT node and
+queries QTEE ownership before loading it. Registration leaves RF off.
+An administrator can request two seconds of NFC-F presence detection with
+`sudo python3 -I -B "/usr/lib/modules/$(uname -r)/libexec/nfc-presence.py"`.
+This reports a target event only. Card data exchange, secure element
+access, payments and wallet integration are unsupported.
+
 ## Board integration
 
 - The boot tail selects the connected 1644×3840 DSI panel at scale 4,
@@ -69,6 +149,20 @@ Run `devices/pdx234/tests/check` with a host C compiler and ShellCheck,
 then `make -C services/camera/braun check`. The first command uses fixtures
 and the shared Phonewave image tests. Neither command needs a phone.
 
+For the optional components run these checks on the host with the above
+dependencies, Clang, GLib development files and matching libfprint headers.
+Set `FPRINT_INCLUDE` if the latter are outside `/usr/include/libfprint-2`.
+
+```sh
+services/fingerprint/egis/check
+services/fingerprint/egis/progress/check
+services/audio/pdx234/dap/check
+```
+
+The last test uses an ALSA file sink. Supply a locally built
+`pdx234-dap` directory as its argument and set `QEMU_AARCH64` to compare
+the effect against the ARM64 reference and check the off switch.
+
 The topology compiler reports unresolved endpoints for
 `RX_CODEC_DMA_RX_0 Playback`, `Senary MI2S Playback` and
 `VA_CODEC_DMA_TX_0 Capture`. The binary matches the development topology
@@ -81,7 +175,6 @@ Keep auto-rotation off for now. A coloured rectangle can appear beside
 the SONY logo before Linux takes over and disappears on the desktop.
 The cause is unconfirmed and no persistent display effect was observed.
 
-The separate ET617 secure storage and fingerprint stack, NFC controller
-module, proprietary Dolby processing, USB viewfinder and recording apps
-are outside this draft. The stock files, per-unit data, development remote
-access and test images are excluded.
+The [Sony USB viewer and Xperia video recorder](https://github.com/denialwm/denial-apps/pull/15)
+are separate applications. Stock binaries, individual calibration, biometric
+data, development remote access and images are excluded from this repository.
