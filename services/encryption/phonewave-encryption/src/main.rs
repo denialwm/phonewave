@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 const USAGE: &str = "usage: phonewave-encryption serve
        phonewave-encryption status
        phonewave-encryption setup [--recovery-key | --no-recovery-key]
+                                              (status 3: TrustZone did not take the key)
        phonewave-encryption unlock            (the PIN on stdin)
        phonewave-encryption change            (the current PIN, then the new one, on stdin)
        phonewave-encryption reseal-tee [--recovery-key | --no-recovery-key]
@@ -344,6 +345,9 @@ fn outcome(reply: Reply) -> Result<(), String> {
         status if status == -libc::ENODEV => {
             Err("TrustZone KeyMint or Gatekeeper socket is not available".into())
         }
+        status if status == -libc::EKEYREJECTED => {
+            Err("TrustZone did not take the key: nothing was set up".into())
+        }
         status => Err(io::Error::from_raw_os_error(-status).to_string()),
     }
 }
@@ -370,6 +374,13 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 return Err("the PINs differ".into());
             }
             let reply = call(Op::Setup, &pin, &[]).map_err(text)?;
+            if reply.status == -libc::EKEYREJECTED {
+                // Its own status, so the phone's setup can ask the person.
+                eprintln!(
+                    "phonewave-encryption: TrustZone did not take the key: nothing was set up"
+                );
+                std::process::exit(3);
+            }
             outcome(reply)?;
             if reply.flags & HARDWARE_KEYMINT != 0 || choice == RecoveryChoice::Yes {
                 maybe_create_recovery_key(choice)?;

@@ -303,11 +303,16 @@ its setup instead of the lock screen. No "configured" flag.
 - `first-user --zone TIME_ZONE`, as setup's time zone step ends, sets the
   zone and its country as the one the Wi-Fi radios follow, before setup's
   Wi-Fi step looks for networks.
-- `first-user` then encrypts the account's home and its Droidloom folder
-  (`/var/lib/droidloom/users/UID`) with `phonewave-encryption`, its key
-  sealed with that PIN, in TrustZone where the tail names it, or with none.
-  The image's root has the ext4 features fscrypt needs; an older root gets
-  them there. A failure leaves the folders plain and ends with status 4.
+- `first-user --encrypt` then encrypts the account's home and its
+  Droidloom folder (`/var/lib/droidloom/users/UID`) with
+  `phonewave-encryption`, its key sealed with that PIN, in TrustZone where
+  the tail names it, or with none. The image's root has the ext4 features
+  fscrypt needs; an older root gets them there. A failure leaves the folders
+  plain (status 6 where TrustZone did not take the key, else 1), and setup
+  asks whether to try again or go on without encryption.
+- With a PIN, setup offers a recovery key (skippable): `first-user
+  --recovery-key` makes it once and prints it, and setup shows it until the
+  person goes on. Skipped, none is made.
 - With a PIN and a fingerprint reader, setup then offers a fingerprint
   (skippable): `first-user --fingerprint` runs deniald's fingerprint session
   for the new account, opened by its PIN.

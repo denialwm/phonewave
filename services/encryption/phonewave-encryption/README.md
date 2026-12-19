@@ -15,9 +15,12 @@ screen before anyone types the PIN.
 
 ## How it works
 
-It is on from the first start: the phone's setup (`first-user`) sets it up
-with the PIN chosen there, or with none, and moves the new account's home and
-its Droidloom folder under the key while they hold only what setup put there.
+It is on from the first start: the phone's setup (`first-user --encrypt`)
+sets it up with the PIN chosen there, or with none, and moves the new
+account's home and its Droidloom folder under the key while they hold only
+what setup put there. Where the phone has TrustZone and it does not take the
+key, `setup` makes nothing (status 3) and the phone's setup asks the person
+whether to go on without encryption.
 
 `phonewave-encryption.service` runs as root from before the person's
 session to shutdown. The key lives only sealed, in
@@ -39,13 +42,14 @@ stays there: when KeyMint is missing, a new PIN is refused rather than
 sealing the key with the PIN alone.
 
 A key sealed with the PIN alone, on a phone set up before its TrustZone
-was on or whose TrustZone refused the first seal, moves into TrustZone at
-the next PIN unlock once Gatekeeper holds that PIN, as Denial moves the PIN
-into Gatekeeper. The seal from before stays as `state.pre-tee` until the PIN
-unlocks the key through TrustZone in a later boot, then goes by itself. On software-only phones,
-wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
-every fifth up to ten, after each one up to thirty, then doubling every ten,
-up to a day. The count is kept on disk.
+was on, moves into TrustZone at the next PIN unlock once Gatekeeper holds
+that PIN, as Denial moves the PIN into Gatekeeper. The seal from before
+stays as `state.pre-tee` until the PIN unlocks the key through TrustZone in
+a later boot, then goes by itself.
+
+On software-only phones, wrong PINs wait as Android's software Gatekeeper
+makes them wait: 30 s after every fifth up to ten, after each one up to
+thirty, then doubling every ten, up to a day. The count is kept on disk.
 
 ## Recovery key (optional)
 
@@ -97,15 +101,16 @@ PIN's length, which the lock screen needs before it can read its own record.
 | 2, unlock | the PIN | releases the key |
 | 3, change | the current PIN, the new one | seals the key with the new PIN; an empty PIN is the PIN off |
 | 4, reset | the caller's account password, the new PIN | seals the key with the new PIN, while the key is held; PAM's `login` stack checks the password |
-| 5, setup | the first PIN | makes the key; root only, once |
+| 5, setup | the first PIN | makes the key; root only, once; nothing where TrustZone does not take it |
 | 6, recover | the 48-digit recovery key | unlocks without TrustZone |
 | 7, reseal-tee | the PIN | reseals an existing key under TrustZone KeyMint, keeping `state.pre-tee`; root only |
 | 8, set-recovery | the 48-digit recovery key (or empty to remove) | sets or removes the optional recovery seal while the key is held; root only |
 | 9, check | none | whether the key could be sealed now as the next PIN would seal it: KeyMint makes and drops a key; Denial asks before Gatekeeper changes the PIN |
 
 Statuses: `-EACCES` a wrong PIN or password, `-EAGAIN` wait, `-ENOENT` not
-set up, `-ENODEV` TrustZone is needed and missing, `-ENOKEY` the key is not
-held for a reset, `-EEXIST` already set up, `-EPERM` not root.
+set up, `-ENODEV` TrustZone is needed and missing, `-EKEYREJECTED`
+TrustZone did not take the first seal, `-ENOKEY` the key is not held for a
+reset, `-EEXIST` already set up, `-EPERM` not root.
 
 ## Moving folders under the key
 

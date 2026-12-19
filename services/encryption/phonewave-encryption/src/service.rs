@@ -557,18 +557,16 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             created_blob,
         } = match self.seal_for_secret(&key, &identifier, secret, None)? {
             Ok(result) => result,
-            // Encryption is on from the first start: where TrustZone does not
-            // take the key now, the PIN alone seals it, and a later unlock
-            // moves it into TrustZone.
+            // Where the phone has TrustZone and it does not take the key,
+            // nothing is set up: the PIN alone is no seal to call
+            // encryption on such a phone, and the person decides.
             Err(refused) => {
                 eprintln!(
-                    "phonewave-encryption: TrustZone refused the first seal (status {}); sealed with the PIN alone",
+                    "phonewave-encryption: TrustZone refused the first seal (status {})",
                     refused.status
                 );
-                SealedResult {
-                    sealed: store::seal(&key, &identifier, secret)?,
-                    created_blob: None,
-                }
+                let _ = self.fscrypt.remove_key(&filesystem, &identifier);
+                return Ok(reply(-libc::EKEYREJECTED));
             }
         };
         let state = Store::new_state(&identifier, &filesystem, sealed, secret.len() as u32);
@@ -1426,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_seal_takes_the_pin_alone_when_trustzone_refuses() {
+    fn the_first_seal_is_refused_when_trustzone_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
         let marker = dir.path().join("locked");
@@ -1436,13 +1434,14 @@ mod tests {
             uid: 0,
             password: b"account-pw".to_vec(),
         };
-        let mut svc =
-            Service::with_backends(Store::at(&state_dir), &marker, tee, MockFscrypt::default());
+        let fscrypt = MockFscrypt::default();
+        let mut svc = Service::with_backends(Store::at(&state_dir), &marker, tee, fscrypt.clone());
         let r = svc
             .handle(&req(Op::Setup, b"123456", b""), &root, 0)
             .unwrap();
-        assert_eq!(r.status, 0);
-        assert_eq!(r.flags & HARDWARE_KEYMINT, 0);
-        assert_ne!(r.flags & UNLOCKED, 0);
+        assert_eq!(r.status, -libc::EKEYREJECTED);
+        assert_eq!(r.flags & SET_UP, 0);
+        assert!(fscrypt.0.borrow().keys.is_empty());
+        assert!(Store::at(&state_dir).load().unwrap().is_none());
     }
 }
