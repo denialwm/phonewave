@@ -85,8 +85,10 @@ into an encrypted `D.encrypting` beside it, compares every entry of the copy
 with the original (type, mode, owner, times, size, contents, link targets,
 extended attributes, hard links), swaps the two in one `renameat2`, keeps the
 original as `D.plain` and starts the services again. A run stopped anywhere
-leaves `D` whole, and the next run picks up where it stopped. A login
-session in the folder, such as a shell, is not stopped: close it first.
+leaves `D` whole, and the next run picks up where it stopped. The service
+that opened a login session with PAM, such as Denial's, stops with its
+session; any other login in the folder, such as a shell over SSH, is not
+stopped: close it first.
 `finish` deletes `D.plain` and trims the freed blocks; `rollback` puts it
 back and keeps the encrypted folder as `D.encrypted`.
 

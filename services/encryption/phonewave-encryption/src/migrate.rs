@@ -124,6 +124,58 @@ fn unit(pid: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn output(program: &str, arguments: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(arguments).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The service that opened a login session with PAM, such as a phone's
+/// `denial.service` with `PAMName=login`: its processes live in the
+/// session's scope, and the service's main process leads the session. A
+/// session nobody's service leads, such as a shell over SSH, has none.
+fn session_service(scope: &str) -> Option<String> {
+    let session = scope.strip_prefix("session-")?.strip_suffix(".scope")?;
+    let leader = output(
+        "loginctl",
+        &["show-session", session, "--property=Leader", "--value"],
+    )?;
+    let leader = leader.trim();
+    let services = output(
+        "systemctl",
+        &[
+            "list-units",
+            "--type=service",
+            "--state=active",
+            "--no-legend",
+            "--plain",
+        ],
+    )?;
+    let names: Vec<&str> = services
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let mut arguments = vec!["show", "--property=Id", "--property=MainPID"];
+    arguments.extend(&names);
+    let shown = output("systemctl", &arguments)?;
+    shown.split("\n\n").find_map(|block| {
+        let mut id = None;
+        let mut main = None;
+        for line in block.lines() {
+            if let Some(value) = line.strip_prefix("Id=") {
+                id = Some(value);
+            } else if let Some(value) = line.strip_prefix("MainPID=") {
+                main = Some(value);
+            }
+        }
+        (main == Some(leader) && leader != "0")
+            .then(|| id.map(str::to_owned))
+            .flatten()
+    })
+}
+
 /// A folder as the processes' mount tables name it: its filesystem's device
 /// and its path inside that filesystem.
 struct Target {
@@ -252,14 +304,24 @@ impl Drop for Stopped {
     }
 }
 
-/// Stops the services that use the folders. A login session or a process
-/// outside any service is not stopped: the move refuses instead.
+/// Stops the services that use the folders, the one that opened a login
+/// session with PAM included. Another login session or a process outside
+/// any service is not stopped: the move refuses instead.
 fn stop_users(directories: &[&Path]) -> io::Result<Stopped> {
     let found = users(directories)?;
     let mut units = BTreeSet::new();
     let mut refused = Vec::new();
+    let mut sessions = HashMap::new();
     for user in &found {
-        match &user.unit {
+        let unit = match &user.unit {
+            Some(scope) if scope.starts_with("session-") && scope.ends_with(".scope") => sessions
+                .entry(scope.clone())
+                .or_insert_with(|| session_service(scope))
+                .clone()
+                .or_else(|| user.unit.clone()),
+            other => other.clone(),
+        };
+        match &unit {
             Some(unit) if unit.ends_with(".service") => {
                 units.insert(unit.clone());
             }
@@ -286,7 +348,15 @@ fn stop_users(directories: &[&Path]) -> io::Result<Stopped> {
     }
     systemctl("stop", &units)?;
     let stopped = Stopped(units);
-    let left = users(directories)?;
+    // A session's other processes leave once its leader has: give them time.
+    let mut left = users(directories)?;
+    for _ in 0..20 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        left = users(directories)?;
+    }
     if !left.is_empty() {
         let names: Vec<String> = left
             .iter()
