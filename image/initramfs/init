@@ -37,8 +37,8 @@ mkdir -p /dev/pts /sys/kernel/config /sys/fs/pstore
 mount -t tmpfs -o mode=0755 tmpfs /run
 mount -t configfs configfs /sys/kernel/config
 exec </dev/null >>/dev/kmsg 2>&1
-splash &
-splash=$!
+boot-animation &
+animation=$!
 # The phone: its codename from the board's compatible (motorola,roadstr),
 # its name from the model, and USB addresses that stay the same across boots,
 # one pair per codename.
@@ -81,7 +81,7 @@ part() {
 rescue() {
 	mark "rescue: $*"
 	# It gives the console back as it stops; fastboot takes the screen.
-	kill $splash 2>/dev/null && wait $splash
+	kill $animation 2>/dev/null && wait $animation
 	touch /run/rescue
 	mkdir -p $g/functions/ffs.fastboot /dev/usb-ffs/fastboot
 	ln -s $g/functions/ffs.fastboot $g/configs/c.1/ffs.fastboot

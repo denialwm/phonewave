@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: MIT
 /*
- * The boot animation every phone shows: the Denial logo, drawn from the
- * early userspace until Denial takes the screen. The crescent sweeps in
- * from its upper tip, the two strokes follow from their outer ends, and
- * then a light runs along the crescent while the phone starts.
+ * The boot animation every phone shows: the Denial logo, from the early
+ * userspace until Denial takes the screen, in three parts.
+ * - Start: the crescent grows from its upper tip with a light at its head,
+ *   and the two strokes follow from their outer ends.
+ * - Loop: the light runs along the crescent again and again while the
+ *   phone starts.
+ * - End: the strokes run out through their tips and the light sweeps the
+ *   crescent away, to black.
  *
  * The early userspace starts it first, in the background, and it outlives
  * the switch to the installed root: it holds /dev and /sys/class/vtconsole
- * open as directories, which follow their mounts there. It draws on
+ * open as directories, which follow their mounts there, and keeps its PID
+ * in /run/boot-animation, locked while the logo shows. It draws on
  * whatever /dev/fb0 is, the bootloader's framebuffer and then the display
- * driver's, with the text console taken off it, and stops
- * - once a DRM master holds the display, Denial through logind: the last
- *   frame stays until Denial's first, and the console stays off;
- * - on SIGTERM, which the rescue sends before it draws its own screen, or
- *   after two minutes without a DRM master: the console comes back.
+ * driver's, with the text console taken off it.
  *
- * Usage: splash
+ * SIGUSR1 plays the end: phonewave-system's boot-animation-end sends it as
+ * Denial starts, and lets Denial go once the lock is free. It then waits
+ * for a DRM master to hold the display, Denial through logind, and leaves
+ * the console off. Two minutes without Denial play the end too. SIGTERM,
+ * from the rescue before it draws its own screen, stops it at once. A DRM
+ * master that takes the display without asking stops it within a quarter
+ * second. Whenever it leaves with no DRM master holding the display, the
+ * console comes back.
+ *
+ * Usage: boot-animation
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,28 +98,42 @@ static const struct {
 	  "C124.919 273.278 124.601 274.07 124.541 274.902Z" },
 };
 
-/* When each piece grows, in seconds from the first frame, and how soft
- * its growing edge is, as a share of its length. */
+/* Each piece's part in the start and in the end: when it grows, from the
+ * first frame, and when it runs out, from the end's first frame, in
+ * seconds, and how it eases; and how soft its moving edge is, as a share
+ * of its length. The strokes speed away in the end; the crescent eases
+ * in and out both ways. */
+enum { EASE_OUT, EASE_IN_OUT, EASE_IN };
 static const struct {
-	float start, length, soft;
-	int smooth;	/* eases in as well as out */
-} grow[PIECES] = {
-	{ 0.10f, 1.05f, 0.05f, 1 },	/* crescent */
-	{ 0.72f, 0.62f, 0.08f, 0 },	/* upper stroke */
-	{ 0.90f, 0.62f, 0.08f, 0 },	/* lower stroke */
+	float soft;
+	struct {
+		float start, length;
+		int ease;
+	} grow, leave;
+} part[PIECES] = {
+	/* crescent */
+	{ 0.05f, { 0.10f, 1.05f, EASE_IN_OUT }, { 0.15f, 0.75f, EASE_IN_OUT } },
+	/* upper stroke */
+	{ 0.08f, { 0.72f, 0.62f, EASE_OUT }, { 0.00f, 0.40f, EASE_IN } },
+	/* lower stroke */
+	{ 0.08f, { 0.90f, 0.62f, EASE_OUT }, { 0.08f, 0.40f, EASE_IN } },
 };
-/* A light rides the crescent's growing tip, and then runs along it again
- * every PERIOD for SWEEP seconds, mixing up to STRENGTH of white into the
- * lavender. */
-#define LIGHT_FIRST 1.9f
-#define LIGHT_PERIOD 2.4f
-#define LIGHT_SWEEP 1.5f
-#define LIGHT_WIDTH 0.10f
-#define LIGHT_STRENGTH 0.55f
+/* The light on the crescent: at its growing head in the start; round it
+ * every LOOP seconds from the moment it is whole, fading out as the end
+ * begins; and at the edge that sweeps it away in the end. It mixes up to
+ * STRENGTH of white into the lavender, WIDTH of the crescent's length
+ * either side of its centre. */
+#define LOOP 1.8f
+#define LIGHT_WIDTH 0.11f
+#define LIGHT_STRENGTH 0.65f
+#define END_S 0.90f
 /* Steps along a piece the frame tables hold. */
 #define STEPS 1024
 #define FRAME_NS (1000000000L / 60)
+/* Without Denial: the end after two minutes. After the end: how long
+ * Denial may take to hold the display before the console comes back. */
 #define GIVE_UP_NS (120 * 1000000000LL)
+#define WAIT_NS (30 * 1000000000LL)
 
 static struct piece {
 	uint8_t rgb[3];
@@ -136,11 +161,11 @@ static struct {
 } fb = { .fd = -1 };
 
 static int dev = -1, vtcon = -1, consoled;
-static volatile sig_atomic_t stop;
+static volatile sig_atomic_t stop, ending;
 
 static void fail(const char *what)
 {
-	fprintf(stderr, "splash: %s\n", what);
+	fprintf(stderr, "boot-animation: %s\n", what);
 	exit(1);
 }
 
@@ -438,31 +463,64 @@ static float smoothstep(float v)
 	return v * v * (3 - 2 * v);
 }
 
-/* The frame at t seconds from the first, into fb.band. */
-static void render(float t)
+static float ease(float v, int how)
+{
+	v = clamp01(v);
+	switch (how) {
+	case EASE_IN:
+		return v * v * v;
+	case EASE_IN_OUT:
+		return v < 0.5f ? 4 * v * v * v : 1 - powf(2 - 2 * v, 3) / 2;
+	default:
+		return 1 - powf(1 - v, 3);
+	}
+}
+
+/* The frame t seconds from the first, and e seconds into the end (below 0
+ * before it), into fb.band. */
+static void render(float t, float e)
 {
 	static uint16_t shown[PIECES][STEPS], light[PIECES][STEPS];
 	unsigned n = fb.size;
 
 	for (int p = 0; p < npieces; p++) {
-		float g = clamp01((t - grow[p].start) / grow[p].length), soft = grow[p].soft;
-		g = grow[p].smooth ? (g < 0.5f ? 4 * g * g * g : 1 - powf(2 - 2 * g, 3) / 2) :
-				     1 - powf(1 - g, 3);
-		float front = g * (1 + soft), centre = -1, strength = 0;
-		if (p == 0 && g > 0 && g < 1) {
-			centre = front - soft;
-			strength = LIGHT_STRENGTH * (1 - g * g);
-		} else if (p == 0 && t > LIGHT_FIRST) {
-			float phase = fmodf(t - LIGHT_FIRST, LIGHT_PERIOD) / LIGHT_SWEEP;
-			if (phase < 1) {
-				centre = -0.2f + 1.4f * (0.5f - 0.5f * cosf((float)M_PI * phase));
-				strength = LIGHT_STRENGTH;
+		float soft = part[p].soft;
+		float g = ease((t - part[p].grow.start) / part[p].grow.length, part[p].grow.ease);
+		float x = e < 0 ? 0 : ease((e - part[p].leave.start) / part[p].leave.length,
+					   part[p].leave.ease);
+		/* Shown between the edge that sweeps it away and the growing one. */
+		float in = g * (1 + soft), out = x * (1 + soft);
+		float centre[3] = { 0, 0, 0 }, strength[3] = { 0, 0, 0 };
+		if (p == 0) {
+			/* At the growing head, fading out at the far tip. */
+			centre[0] = in - soft;
+			strength[0] = g < 1 ? LIGHT_STRENGTH * (1 - smoothstep((g - 0.85f) / 0.15f)) : 0;
+			/* Round the crescent from the moment it is whole. */
+			float loop = t - part[0].grow.start - part[0].grow.length;
+			if (loop > 0) {
+				/* Half steady, half eased: on the crescent two
+				 * thirds of the time, slower through its tips. */
+				float phase = fmodf(loop, LOOP) / LOOP;
+				float eased = 0.5f - 0.5f * cosf((float)M_PI * phase);
+				centre[1] = -0.15f + 1.3f * (phase + eased) / 2;
+				strength[1] = LIGHT_STRENGTH * (e < 0 ? 1 : 1 - smoothstep(e / 0.2f));
+			}
+			/* At the edge that sweeps it away. */
+			if (x > 0 && x < 1) {
+				centre[2] = out;
+				strength[2] = LIGHT_STRENGTH * (1 - smoothstep((x - 0.85f) / 0.15f));
 			}
 		}
 		for (int q = 0; q < STEPS; q++) {
-			float at = (q + 0.5f) / STEPS, u = (at - centre) / LIGHT_WIDTH;
-			shown[p][q] = (uint16_t)(256 * smoothstep((front - at) / soft));
-			light[p][q] = (uint16_t)(256 * strength * expf(-u * u));
+			float at = (q + 0.5f) / STEPS, l = 0;
+			shown[p][q] = (uint16_t)(256 * smoothstep((in - at) / soft) *
+						 (1 - smoothstep((out - at) / soft)));
+			for (int k = 0; k < 3; k++)
+				if (strength[k] > 0) {
+					float u = (at - centre[k]) / LIGHT_WIDTH;
+					l = fmaxf(l, strength[k] * expf(-u * u));
+				}
+			light[p][q] = (uint16_t)(256 * l);
 		}
 	}
 	for (unsigned y = 0; y < n; y++) {
@@ -487,7 +545,7 @@ static void render(float t)
 	}
 }
 
-#ifndef SPLASH_PREVIEW
+#ifndef BOOT_ANIMATION_PREVIEW
 
 /* The text console on the framebuffer, on or off. */
 static void console(int on)
@@ -509,7 +567,7 @@ static void console(int on)
 		fd = openat(vtcon, path, O_WRONLY | O_CLOEXEC);
 		if (fd >= 0) {
 			if (write(fd, on ? "1" : "0", 1) < 0 && on)
-				perror("splash: console");
+				perror("boot-animation: console");
 			close(fd);
 		}
 	}
@@ -604,29 +662,84 @@ static int64_t now_ns(void)
 	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static void wait_until(int64_t at)
+{
+	struct timespec ts = { at / 1000000000LL, at % 1000000000LL };
+	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+}
+
+/* 1 while a DRM master holds the display, 0 while none does, -1 while
+ * there is no framebuffer to ask. */
+static int master(void)
+{
+	int h = fb.fd >= 0 || !attach() ? held() : -1;
+
+	if (h < 0)
+		forget();
+	return h;
+}
+
+/* The console back, unless a DRM master holds the display or there is no
+ * telling. */
+static int leave(void)
+{
+	if (consoled && master() == 0)
+		console(1);
+	return 0;
+}
+
+/* /run/boot-animation, locked while the logo shows, with the PID to ask
+ * for the end. */
+static int showing(void)
+{
+	char pid[16];
+	int fd = open("/run/boot-animation", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	int length = snprintf(pid, sizeof pid, "%d\n", (int)getpid());
+
+	if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) || write(fd, pid, length) != length)
+		perror("boot-animation: /run/boot-animation");
+	return fd;
+}
+
 static void on_term(int sig)
 {
 	(void)sig;
 	stop = 1;
 }
 
+static void on_end(int sig)
+{
+	(void)sig;
+	ending = 1;
+}
+
 int main(void)
 {
-	struct sigaction sa = { .sa_handler = on_term };
-	int64_t begun = now_ns(), first = -1, held_since = -1, next = begun;
+	struct sigaction term = { .sa_handler = on_term }, end = { .sa_handler = on_end };
+	int64_t begun = now_ns(), first = -1, end_at = -1, held_since = -1, next = begun;
+	int gave_up = 0, last = 0;
 
-	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGTERM, &term, NULL);
+	sigaction(SIGUSR1, &end, NULL);
 	dev = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	vtcon = open("/sys/class/vtconsole", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (dev < 0 || vtcon < 0)
 		fail("no /dev or /sys/class/vtconsole");
 	parse();
+	int lock = showing();
 
-	while (!stop) {
+	/* The start, and the loop until the end is asked for or two minutes
+	 * pass; then the end, to black. Nothing shown yet: nothing to end. */
+	while (!last) {
 		int64_t now = now_ns();
-		if (now - begun > GIVE_UP_NS)
-			break;
-		int h = fb.fd >= 0 || !attach() ? held() : -1;
+		if (stop)
+			return leave();
+		if (!ending && now - begun > GIVE_UP_NS)
+			ending = gave_up = 1;
+		if (ending && end_at < 0)
+			end_at = now;
+		last = end_at >= 0 && (first < 0 || now - end_at >= (int64_t)(END_S * 1e9f));
+		int h = master();
 		if (h > 0) {
 			/* Something that only looks at the card holds it a
 			 * moment; Denial keeps it. */
@@ -636,26 +749,34 @@ int main(void)
 				return 0;
 		} else if (h == 0) {
 			held_since = -1;
-			if ((!fb.taken && take()) ||
-			    (render(first < 0 ? 0 : (now - first) / 1e9f),
-			     put(fb.band, fb.y0, fb.size)))
-				h = -1;
-			else if (first < 0)
-				first = now;
+			if (first >= 0 || !last) {
+				if ((!fb.taken && take()) ||
+				    (render(first < 0 ? 0 : (now - first) / 1e9f,
+					    end_at < 0 ? -1 : (now - end_at) / 1e9f),
+				     put(fb.band, fb.y0, fb.size)))
+					forget();
+				else if (first < 0)
+					first = now;
+			}
 		}
-		if (h < 0) {
-			/* No framebuffer, or it went: wait for the next. */
-			forget();
+		if (fb.fd < 0)
 			next = now + 50000000;
-		} else if ((next += FRAME_NS) < now) {
+		else if ((next += FRAME_NS) < now)
 			next = now + FRAME_NS;
-		}
-		struct timespec ts = { next / 1000000000LL, next % 1000000000LL };
-		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+		if (!last)
+			wait_until(next);
 	}
-	if (consoled)
-		console(1);
-	return 0;
+
+	/* Off the screen: Denial may take it now. */
+	flock(lock, LOCK_UN);
+	if (gave_up)
+		return leave();
+	for (int64_t until = now_ns() + WAIT_NS; !stop && now_ns() < until;) {
+		if (master() > 0)
+			return 0;
+		wait_until(now_ns() + 50000000);
+	}
+	return leave();
 }
 
 #endif

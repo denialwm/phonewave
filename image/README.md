@@ -82,13 +82,16 @@ each image; built with `--dev-access`, the rescue's SSH lets in root's keys
 from every phone's vault, and without, nobody. The rescue draws its screen
 only where the device tree describes the bootloader's framebuffer.
 
-The early userspace starts the boot animation first (`fastboot/splash.c`):
-the logo, drawn on the framebuffer at the screen's own size, the bootloader's
-and then the display driver's, with the text console off it. It runs on
-after the switch to the installed root and stops once a DRM master holds the
-display, which is Denial; the last frame stays until Denial's first, and the
-console stays off until the next start. The rescue stops it before drawing,
-and so does two minutes without Denial; both give the console back.
+The early userspace starts the boot animation first
+(`fastboot/boot-animation.c`): the logo, drawn on the framebuffer at the
+screen's own size, the bootloader's and then the display driver's, with the
+text console off it. It has a start, a loop that runs while the phone
+starts, and an end to black, and it runs on after the switch to the
+installed root. `denial.service` asks for the end first
+(`phonewave-system/boot-animation-end`, at most two seconds), and the
+animation leaves once Denial holds the display; the console stays off until
+the next start. Two minutes without Denial play the end too and give the
+console back; the rescue stops it at once, before drawing its own screen.
 
 ## The builder
 
