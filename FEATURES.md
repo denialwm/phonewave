@@ -81,7 +81,7 @@ last.
 | Touch | works | user | Synaptics TouchComm |
 | Keys | works | 2026-10-28, devices-73, user | |
 | Haptics | works | 2026-10-28, devices-73, user | hapticd |
-| Storage | works | | UFS |
+| Storage | works | 2026-12-19, devices-570, user | UFS. The home and Droidloom's data are encrypted with fscrypt (`phonewave-encryption`), unlocked by the lock PIN at boot; Denial starts locked and opens the shell after the PIN. File contents go through `blk-crypto-fallback`, not the ICE, although sda advertises AES-256-XTS with 64-bit DUNs and raw keys |
 | USB device | works | probe | SSH over USB |
 | USB host | ? | | |
 | Video out (USB-C) | none | 2026-10-21, user | |
