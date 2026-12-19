@@ -1,0 +1,9 @@
+# The key opened the phone's encrypted folders in this boot: the service
+# that makes the file, phonewave-encryption, runs what waited for them. It
+# pulls this unit in (phonewave-encryption.service.wants), so a phone that
+# updates the package needs nothing enabled.
+[Unit]
+Description=The phone's encrypted folders open
+
+[Path]
+PathExists=/run/phonewave-encryption/unlocked

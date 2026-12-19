@@ -1,0 +1,11 @@
+# What waited for the key: the phone's own folders that keep the person's
+# data move under it where they are still plain, the units that keep their
+# data there start or reload, and journald writes to /var/log/journal again.
+[Unit]
+Description=What waited for the phone's encrypted folders
+After=phonewave-encryption.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/phonewave-encryption unlocked

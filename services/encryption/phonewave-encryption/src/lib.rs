@@ -12,6 +12,7 @@
 
 pub mod fscrypt;
 pub mod migrate;
+pub mod protect;
 pub mod protocol;
 pub mod service;
 pub mod store;

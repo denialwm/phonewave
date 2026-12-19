@@ -21,6 +21,10 @@ use crate::{mount_point, random};
 /// the session's services read it before they touch the person's home.
 pub const LOCKED_MARKER: &str = "/run/phonewave-encryption/locked";
 
+/// Made beside the locked marker once the key opens the folders in this
+/// boot: `phonewave-encryption-unlocked.path` then runs what waited for them.
+pub const UNLOCKED_NAME: &str = "unlocked";
+
 /// The key in memory, kept out of swap.
 struct Held(Box<Zeroizing<[u8; KEY_SIZE]>>);
 
@@ -225,7 +229,13 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             }
         }
         self.held = Some(Held::new(key));
-        self.mark(false)
+        self.mark(false)?;
+        self.opened()
+    }
+
+    /// Says the key opened the folders, for what waits for them.
+    fn opened(&self) -> io::Result<()> {
+        fs::write(self.marker.with_file_name(UNLOCKED_NAME), b"")
     }
 
     /// At start: unlocks by itself while the PIN is off, else marks the home
@@ -235,7 +245,8 @@ impl<T: TeeProvider, F: FscryptOps> Service<T, F> {
             return self.mark(false);
         };
         if self.present(&state)? {
-            return self.mark(false);
+            self.mark(false)?;
+            return self.opened();
         }
         if !state.key.pin && state.key.keymint.is_none() {
             if let Some(key) = store::open(&state.key, &state.identifier, b"")? {
@@ -1166,6 +1177,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
         let marker = dir.path().join("locked");
+        let unlocked = dir.path().join(UNLOCKED_NAME);
         let fs = MockFscrypt::default();
         let tee = MockTee::new(b"123456", 0xaa11bb22cc33dd44);
         let root = TestCaller {
@@ -1221,10 +1233,13 @@ mod tests {
         // 4. Simulate cold reboot: clear fscrypt keys AND TEE in-RAM auth table.
         fs.clear_keys();
         tee.reboot();
+        assert!(unlocked.exists());
+        std::fs::remove_file(&unlocked).unwrap();
         let mut svc =
             Service::with_backends(Store::at(&state_dir), &marker, tee.clone(), fs.clone());
         svc.start().unwrap();
         assert!(marker.exists());
+        assert!(!unlocked.exists());
         assert_eq!(svc.status().0 & UNLOCKED, 0);
 
         // Wrong PINs rejected and throttled by TEE.
@@ -1248,6 +1263,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status, 0);
         assert!(!marker.exists());
+        assert!(unlocked.exists());
         assert_ne!(r.flags & UNLOCKED, 0);
         assert_eq!(tee.0.borrow().upgraded_count, 1);
 

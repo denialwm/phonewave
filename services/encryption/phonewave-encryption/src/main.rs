@@ -8,10 +8,11 @@ use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use phonewave_encryption::migrate::{self, Moved};
+use phonewave_encryption::protect;
 use phonewave_encryption::protocol::{
     self, HARDWARE_KEYMINT, HAS_PIN, HAS_RECOVERY, HELD, Op, REPLY_SIZE, Reply, SET_UP, TRUSTZONE,
     UNLOCKED,
@@ -38,7 +39,13 @@ const USAGE: &str = "usage: phonewave-encryption serve
                                               (generates or removes the optional recovery key)
        phonewave-encryption migrate FOLDER... (moves plain folders under the key)
        phonewave-encryption finish FOLDER...  (deletes the plain originals)
-       phonewave-encryption rollback FOLDER   (puts the plain original back)";
+       phonewave-encryption rollback FOLDER   (puts the plain original back)
+       phonewave-encryption protect           (moves the phone's own folders that keep the
+                                              person's data, as packages name them in
+                                              /usr/lib/phonewave-encryption/folders.d, under
+                                              the key; the key must be held)
+       phonewave-encryption unlocked          (what waited for the key, once it opens the
+                                              folders: phonewave-encryption-unlocked.service)";
 
 struct Peer {
     uid: u32,
@@ -373,6 +380,33 @@ fn folders(arguments: &[String]) -> Result<Vec<PathBuf>, String> {
     Ok(arguments.iter().map(PathBuf::from).collect())
 }
 
+/// One move of the phone's own folders at a time: setup's and an unlock's.
+fn protect_lock() -> Result<std::fs::File, String> {
+    let path = Path::new(SOCKET).with_file_name("protect.lock");
+    let file =
+        std::fs::File::create(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // SAFETY: a valid descriptor; flock takes scalar arguments.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(file)
+}
+
+/// Moves the folders packages name under the key; the ones left say why.
+fn protect_folders(state: &store::State) -> Result<Vec<protect::Folder>, String> {
+    std::env::set_current_dir("/").map_err(|error| error.to_string())?;
+    let folders = protect::load(Path::new(protect::FOLDERS)).map_err(|error| error.to_string())?;
+    let _lock = protect_lock()?;
+    let left = protect::protect(&folders, state).map_err(|error| error.to_string())?;
+    if !left.is_empty() {
+        eprintln!(
+            "phonewave-encryption: {} folders stay plain until a later unlock",
+            left.len()
+        );
+    }
+    Ok(folders)
+}
+
 fn run(arguments: &[String]) -> Result<(), String> {
     let text = |error: io::Error| error.to_string();
     let command = arguments.first().map(String::as_str).unwrap_or_default();
@@ -510,6 +544,38 @@ fn run(arguments: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            Ok(())
+        }
+        "protect" => {
+            if !rest.is_empty() {
+                return Err(USAGE.into());
+            }
+            let state = Store::at(STATE_DIRECTORY)
+                .load()
+                .map_err(text)?
+                .ok_or("not set up: run setup first")?;
+            protect_folders(&state).map(|_| ())
+        }
+        "unlocked" => {
+            if !rest.is_empty() {
+                return Err(USAGE.into());
+            }
+            let Some(state) = Store::at(STATE_DIRECTORY).load().map_err(text)? else {
+                return Ok(());
+            };
+            if Path::new(LOCKED_MARKER).exists() {
+                return Ok(());
+            }
+            // The units start whatever the moves did: each folder that
+            // could not move is still readable, as plain.
+            let folders = protect_folders(&state).unwrap_or_else(|error| {
+                eprintln!("phonewave-encryption: {error}");
+                protect::load(Path::new(protect::FOLDERS)).unwrap_or_default()
+            });
+            for unit in protect::units(&folders) {
+                protect::wake(unit);
+            }
+            protect::flush_journal();
             Ok(())
         }
         _ => Err(USAGE.into()),

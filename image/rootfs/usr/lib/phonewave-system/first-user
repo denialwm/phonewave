@@ -40,8 +40,10 @@ fail() { echo "$1" >&2; exit "${2:-1}"; }
 
 # The person's folders under phonewave-encryption's key, sealed with PIN.
 # Both hold only what setup put there, so the move is instant and nothing of
-# the plain copies is kept. Ends with phonewave-encryption setup's status
-# where that failed (3: TrustZone did not take the key; 4: no TrustZone, and
+# the plain copies is kept. The phone's own folders that keep the person's
+# data, such as the Wi-Fi networks and the journal, follow (protect); one
+# that cannot move now moves at a later unlock, so it fails nothing here.
+# Ends with phonewave-encryption setup's status where that failed (3: TrustZone did not take the key; 4: no TrustZone, and
 # the third argument is not --without-trustzone), else 1. Run again, it goes
 # on where it stopped.
 encrypt() {
@@ -62,6 +64,7 @@ encrypt() {
   install -d -m 755 "$droidloom" || return 1
   phonewave-encryption migrate "$home" "$droidloom" >/dev/null || return 1
   phonewave-encryption finish "$home" "$droidloom" >/dev/null || return 1
+  phonewave-encryption protect >/dev/null || true
 }
 
 [ "$(id -u)" = 0 ] || fail "first-user runs as root"

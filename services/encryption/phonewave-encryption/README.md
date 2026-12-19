@@ -10,8 +10,9 @@ inline crypto engine does the work where the root filesystem is mounted
 2026-12-19 needs `inlinecrypt` added to the root's options in its own
 `/etc/fstab` before the key is first added, or the contents go through
 `blk-crypto-fallback` in software until the next boot after the change.
-The rest of the system stays plain, so the phone boots and shows its lock
-screen before anyone types the PIN.
+The phone's own folders that keep the person's data go under the same key
+(see "The phone's own folders"); the rest of the system stays plain, so the
+phone boots and shows its lock screen before anyone types the PIN.
 
 ## How it works
 
@@ -87,6 +88,37 @@ WantedBy=default.target graphical-session.target
 
 On a phone installed before a unit gained the second `WantedBy`,
 `systemctl --global reenable UNIT` once.
+
+## The phone's own folders
+
+Beside the home, the system keeps the person's data in folders of its own:
+the journal, where Android's log goes too, the Wi-Fi networks and their
+passwords, the Bluetooth pairings, the fingerprints' list and the messages.
+They go under the key with the home. A package names its folders in
+`/usr/lib/phonewave-encryption/folders.d/*.conf`, a folder a line, then the
+units that keep their data in it:
+
+```text
+/var/lib/bluetooth bluetooth.service
+```
+
+The phone's setup moves them right after the home (`phonewave-encryption
+protect`, which a person can also run by hand), and every unlock after a
+start moves those still plain, such as a newer package's. A folder in use
+outside a service waits for a later unlock.
+
+Their services wait for the PIN: NetworkManager, BlueZ and fprintd carry
+`ConditionPathExists=!/run/phonewave-encryption/locked` and start once
+`phonewave-encryption-unlocked.path` sees `/run/phonewave-encryption/unlocked`,
+which the service writes when the PIN releases the key. Its
+`phonewave-encryption unlocked` moves what is still plain, starts each named
+unit that is enabled, reloads the ones that already run, and has journald
+flush this boot's lines from `/run` to the encrypted journal. So after a
+restart the phone joins Wi-Fi only after the PIN; SSH over USB works all
+along. dmail runs before the PIN, since calls and messages come then: it
+seals what comes in and takes it into its store when reloaded (its
+DESIGN.md, "Locked phone"). A boot that never sees the PIN keeps its journal
+in `/run` only.
 
 ## The unlock socket
 
