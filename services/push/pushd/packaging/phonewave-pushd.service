@@ -1,6 +1,10 @@
 [Unit]
 Description=UnifiedPush v2 distributor for Phonewave
 After=network-online.target
+# Its registrations live in the home. While an encrypted home waits for its
+# PIN the login skips it, and the graphical session, which starts after the
+# PIN, brings it up.
+ConditionPathExists=!/run/phonewave-encryption/locked
 
 [Service]
 Type=dbus
@@ -10,4 +14,4 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=default.target graphical-session.target

@@ -6,8 +6,8 @@ The person's folders, such as their home and Droidloom's Android data, are
 encrypted with fscrypt: one v2 key, AES-256-XTS for contents and
 AES-256-CTS for names, with the inode and block numbers as the IV so the UFS
 inline crypto engine does the work where the root filesystem is mounted
-`inlinecrypt`. The rest of the system stays plain, so the phone boots, rings
-and shows its lock screen before anyone types the PIN.
+`inlinecrypt`. The rest of the system stays plain, so the phone boots and
+shows its lock screen before anyone types the PIN.
 
 ## How it works
 
@@ -25,6 +25,29 @@ itself.
 Wrong PINs wait as Android's software Gatekeeper makes them wait: 30 s after
 every fifth up to ten, after each one up to thirty, then doubling every ten,
 up to a day. The count is kept on disk.
+
+## Before the PIN
+
+Denial starts on its defaults and shows only the time and a PIN pad; the
+PIN goes to this service, and Denial then reads the home and runs the whole
+shell without restarting. The graphical session's services (Droidloom, the
+portals, the calls manager, notifiers, the input method) start with the
+session target, which Denial starts after the PIN, once the user manager
+has reloaded and can see the person's own units; PipeWire's session manager
+restarts then to read their volumes and devices.
+
+A user service the login starts that reads the home waits the same way:
+
+```ini
+[Unit]
+ConditionPathExists=!/run/phonewave-encryption/locked
+
+[Install]
+WantedBy=default.target graphical-session.target
+```
+
+On a phone installed before a unit gained the second `WantedBy`,
+`systemctl --global reenable UNIT` once.
 
 ## The unlock socket
 
