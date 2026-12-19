@@ -1,11 +1,18 @@
-# Disk-key KeyMint backends (services/keymint/disk-keymint) for MediaTek TEEs.
+# Disk-key KeyMint backends (services/keymint/disk-keymint) for Beanpod and
+# Qualcomm QTI numbered-CBOR (SM8550) TEEs.
 # Build: image/pack phonewave-keymint
 pkgname=phonewave-keymint
-pkgdesc='Disk-key KeyMint backends and boot setup for MediaTek TEEs'
+pkgdesc='Disk-key KeyMint backends, boot setup, and worker socket'
 url='https://github.com/denialwm/phonewave'
 license=(LGPL-2.1-or-later)
+_teec=736419e25a2036aac3292a10a93e394a90750ca3
+_qcbor=a3fce5f34d7b30f12d7b9161185171c6fe137737
 _src=$startdir/../../../services/keymint/disk-keymint
+_goodix=$startdir/../../../services/fingerprint/goodix
 . "$startdir/../recipe.sh"
+source=("quic-teec::git+https://github.com/qualcomm/quic-teec.git#commit=$_teec"
+        "qcbor::git+https://github.com/laurencelundblade/QCBOR.git#commit=$_qcbor")
+sha256sums=(SKIP SKIP)
 
 build() {
   unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
@@ -14,34 +21,96 @@ build() {
   mkdir -p "$out" "$include/linux"
   cp "$sysroot/usr/include/linux/tee.h" "$include/linux/"
 
-  local cc=(aarch64-linux-gnu-gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -g -static)
+  local cc=(aarch64-linux-gnu-gcc -std=gnu11 -D_GNU_SOURCE -O2 -g)
+  local strict=(-Wall -Wextra -Werror -static)
   local deps=(-I"$include" -I"$_src")
 
-  "${cc[@]}" "${deps[@]}" \
+  # Beanpod (Microtrust iSEE) binaries.
+  "${cc[@]}" "${strict[@]}" "${deps[@]}" \
     "$_src/keymint-setup.c" "$_src/keymint-beanpod.c" \
     "$_src/km-messages.c" "$_src/keymint-config.c" \
     -o "$out/beanpod-keymint-setup"
 
-  "${cc[@]}" "${deps[@]}" \
+  "${cc[@]}" "${strict[@]}" "${deps[@]}" \
+    "$_src/keymint-disk-worker.c" "$_src/keymint-beanpod.c" \
+    "$_src/km-messages.c" \
+    -o "$out/beanpod-keymint-disk-worker"
+
+  "${cc[@]}" "${strict[@]}" "${deps[@]}" \
     "$_src/keymint-selftest.c" "$_src/keymint-beanpod.c" \
     "$_src/selftest-gk-beanpod.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
     -o "$out/beanpod-keymint-selftest"
 
-  # Host ASan/UBSan tests of the wire encodings, allowlist, and config parser.
+  # Qualcomm libqcomtee + QCBOR static archives for QTI keymaster64 backend.
+  local qdeps=(-DUSE_QCBOR -I"$include" -Iquic-teec/libqcomtee/include -Iquic-teec/libqcomtee/src -Iqcbor/inc)
+  local f objects=()
+  for f in libqcomtee/src/qcomtee_object.c libqcomtee/src/objects/credentials_obj.c \
+      libqcomtee/src/objects/mem_obj.c; do
+    "${cc[@]}" "${qdeps[@]}" -c "quic-teec/$f" -o "$out/$(basename "$f").o"
+    objects+=("$out/$(basename "$f").o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcomtee.a" "${objects[@]}"
+
+  objects=()
+  for f in UsefulBuf ieee754 qcbor_encode qcbor_decode qcbor_err_to_str; do
+    "${cc[@]}" "${qdeps[@]}" -c "qcbor/src/$f.c" -o "$out/$f.o"
+    objects+=("$out/$f.o")
+  done
+  aarch64-linux-gnu-ar qcs "$out/libqcbor.a" "${objects[@]}"
+
+  # Qualcomm QTI SM8550 (numbered-CBOR keymaster64) binaries.
+  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
+    "$_src/keymint-setup.c" "$_src/keymint-qcom-qti.c" \
+    "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
+    -o "$out/qcom-qti-keymint-setup"
+
+  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
+    "$_src/keymint-disk-worker.c" "$_src/keymint-qcom-qti.c" \
+    "$_src/km-qti-messages.c" "$_src/km-messages.c" \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
+    -o "$out/qcom-qti-keymint-disk-worker"
+
+  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" -I"$_goodix" \
+    "$_src/keymint-selftest.c" "$_src/keymint-qcom-qti.c" \
+    "$_src/selftest-gk-qcom.c" "$_goodix/keymaster-qti.c" \
+    "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
+    -o "$out/qcom-qti-keymint-selftest"
+
+  # Host ASan/UBSan tests of the wire encodings, allowlists, config parser,
+  # and root-only disk-key worker protocol.
   gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer -I"$_src" \
     "$_src/test_km_messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
     -o "$out/test_km_messages"
   ASAN_OPTIONS=detect_leaks=0 "$out/test_km_messages" > /dev/null
+
+  gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -I"$_src" -Iqcbor/inc \
+    "$_src/test_km_qti.c" "$_src/km-qti-messages.c" "$_src/km-messages.c" \
+    qcbor/src/{UsefulBuf,ieee754,qcbor_encode,qcbor_decode,qcbor_err_to_str}.c \
+    -lm -o "$out/test_km_qti"
+  ASAN_OPTIONS=detect_leaks=0 "$out/test_km_qti" > /dev/null
+
+  gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+    -DKEYMINT_DISK_WORKER_NO_MAIN -I"$_src" \
+    "$_src/test_disk_worker.c" "$_src/keymint-disk-worker.c" \
+    -o "$out/test_disk_worker"
+  ASAN_OPTIONS=detect_leaks=0 "$out/test_disk_worker" > /dev/null
 }
 
 package() {
-  install -Dm755 "$srcdir/build/beanpod-keymint-setup" \
-    "$pkgdir/usr/lib/phonewave-keymint/beanpod-keymint-setup"
-  install -Dm755 "$srcdir/build/beanpod-keymint-selftest" \
-    "$pkgdir/usr/lib/phonewave-keymint/beanpod-keymint-selftest"
-  install -Dm644 "$_src/system/beanpod-keymint-setup.service" \
-    "$pkgdir/usr/lib/systemd/system/beanpod-keymint-setup.service"
+  local b u
+  for b in beanpod-keymint-setup beanpod-keymint-disk-worker beanpod-keymint-selftest \
+           qcom-qti-keymint-setup qcom-qti-keymint-disk-worker qcom-qti-keymint-selftest; do
+    install -Dm755 "$srcdir/build/$b" "$pkgdir/usr/lib/phonewave-keymint/$b"
+  done
+  for u in beanpod-keymint-setup.service beanpod-keymint-disk.socket beanpod-keymint-disk@.service \
+           qcom-qti-keymint-setup.service qcom-qti-keymint-disk.socket qcom-qti-keymint-disk@.service; do
+    install -Dm644 "$_src/system/$u" "$pkgdir/usr/lib/systemd/system/$u"
+  done
   install -Dm644 "$_src/system/tail-units" \
     "$pkgdir/usr/lib/phonewave/tail-units/phonewave-keymint"
 }

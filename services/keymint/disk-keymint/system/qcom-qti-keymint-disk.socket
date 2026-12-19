@@ -1,0 +1,18 @@
+# Root-only disk-key KeyMint socket for phonewave-encryption.
+# Never binds /run/keymint/worker.sock, so Droidloom ignores it.
+[Unit]
+Description=Disk-key KeyMint requests (Qualcomm QTI)
+Before=phonewave-encryption.service
+
+[Socket]
+ListenStream=/run/phonewave-keymint/disk.sock
+DirectoryMode=0700
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

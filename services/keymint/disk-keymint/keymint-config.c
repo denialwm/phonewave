@@ -299,6 +299,16 @@ int keymint_config_load(struct keymint_boot_config *cfg)
 				return ret;
 		} else if (ret != -ENOENT) {
 			return ret;
+		} else {
+			ret = read_small_file("/etc/phonewave/keymint.conf", &text);
+			if (ret == 0) {
+				ret = keymint_config_parse_conf(text, cfg);
+				free(text);
+				if (ret)
+					return ret;
+			} else if (ret != -ENOENT) {
+				return ret;
+			}
 		}
 	}
 

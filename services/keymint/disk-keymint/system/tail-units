@@ -1,2 +1,5 @@
-# Disk-key KeyMint boot setup, from the boot tail's phone.conf.
+# Disk-key KeyMint boot setup and worker socket, from the boot tail's phone.conf.
 keymint=beanpod	multi-user.target.wants	beanpod-keymint-setup.service
+keymint=beanpod	sockets.target.wants	beanpod-keymint-disk.socket
+keymint=qcom-qti	multi-user.target.wants	qcom-qti-keymint-setup.service
+keymint=qcom-qti	sockets.target.wants	qcom-qti-keymint-disk.socket

@@ -3,6 +3,7 @@ Description=Configure Beanpod KeyMint and check shared auth-token HMAC
 Documentation=https://github.com/denialwm/phonewave/tree/main/services/keymint/disk-keymint
 Requires=beanpod-daemon.service
 After=beanpod-daemon.service
+Before=phonewave-encryption.service
 
 [Service]
 Type=oneshot

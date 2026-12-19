@@ -1,8 +1,9 @@
 # Disk-key KeyMint backends
 
-TEE-agnostic KeyMint backend interface (`keymint-backend.h`) and per-TEE
-clients for standard disk encryption, where TrustZone releases the disk key
-only after Gatekeeper verifies the lock PIN.
+TEE-agnostic KeyMint backend interface (`keymint-backend.h`), per-TEE
+clients, and the root-only socket worker (`/run/phonewave-keymint/disk.sock`)
+for standard disk encryption, where TrustZone releases the disk key only
+after Gatekeeper verifies the lock PIN.
 
 ## Interface
 
@@ -23,9 +24,15 @@ All other KeyMint commands (`DeleteAllKeys`, `DestroyAttestationIds`,
 `DeviceLocked`, RKP/attestation ops, unknown opcodes) and forbidden tags
 (`RollbackResistance`, `RollbackResistant`, `StorageKey`, `BootloaderOnly`,
 `EarlyBootOnly`, `NoAuthRequired`, `AuthTimeout`) are refused by
-`km-messages.c`.
+`km-messages.c` and `km-qti-messages.c`.
 
-These backends do not bind `/run/keymint/worker.sock`, so Droidloom does not
+`keymint-disk-worker.c` exposes `keymint-backend.h` on a root-only (`0600`,
+`SO_PEERCRED uid == 0`) AF_UNIX socket at `/run/phonewave-keymint/disk.sock`
+for `phonewave-encryption`. One connection holds one backend session across
+`BEGIN -> Gatekeeper VERIFY -> FINISH` and aborts any open operation handle
+automatically on disconnect or error.
+
+These backends never bind `/run/keymint/worker.sock`, so Droidloom does not
 treat this narrow disk-key subset as a full Android KeyMint service.
 
 ## Backends
@@ -34,20 +41,26 @@ treat this narrow disk-key subset as a full Android KeyMint service.
   to the stock signed Beanpod KeyMint TA (`c09c9c5d-aa50-4b78-b0e4-6eda61556c3a`)
   over `/dev/tee0` using AOSP `system/keymaster` (`android_keymaster_messages`)
   framing. `beanpod-keymint-setup.service` runs at boot after
-  `beanpod-daemon.service`. Boot versions come from
-  `/usr/lib/modules/<release>/keymint.conf` when present, falling back to
-  `/run/stock-firmware/vendor/build.prop`.
+  `beanpod-daemon.service`, and `beanpod-keymint-disk.socket` activates
+  `beanpod-keymint-disk-worker`.
+- **Qualcomm QTI (`keymint=qcom-qti` in `phone.conf`)**: `keymint-qcom-qti.c`
+  talks to the already-loaded `keymaster64` TA on SM8550 over `/dev/tee0`
+  (`libqcomtee`) using Qualcomm's numbered-CBOR dialect (`km-qti-messages.c`).
+  `qcom-qti-keymint-setup.service` runs at boot after
+  `goodix-secure-storage.service`, and `qcom-qti-keymint-disk.socket`
+  activates `qcom-qti-keymint-disk-worker`.
+
+Boot versions come from `/usr/lib/modules/<release>/keymint.conf` when
+present, falling back to `/run/stock-firmware/vendor/build.prop`.
 
 ## Tests
 
-Host encoding and allowlist tests:
+Host ASan/UBSan tests (`test_km_messages`, `test_km_qti`, `test_disk_worker`)
+run automatically during `phonewave/image/pack phonewave-keymint`.
 
-```sh
-python3 test_km_messages.py
-```
-
-On-device verification (Beanpod):
+On-device verification:
 
 ```sh
 /usr/lib/phonewave-keymint/beanpod-keymint-selftest
+/usr/lib/phonewave-keymint/qcom-qti-keymint-selftest
 ```
