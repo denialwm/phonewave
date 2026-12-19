@@ -6,8 +6,12 @@ The person's folders, such as their home and Droidloom's Android data, are
 encrypted with fscrypt: one v2 key, AES-256-XTS for contents and
 AES-256-CTS for names, with the inode and block numbers as the IV so the UFS
 inline crypto engine does the work where the root filesystem is mounted
-`inlinecrypt`. The rest of the system stays plain, so the phone boots and
-shows its lock screen before anyone types the PIN.
+`inlinecrypt`. The image's fstab mounts it so; an install made before
+2026-12-19 needs `inlinecrypt` added to the root's options in its own
+`/etc/fstab` before the key is first added, or the contents go through
+`blk-crypto-fallback` in software until the next boot after the change.
+The rest of the system stays plain, so the phone boots and shows its lock
+screen before anyone types the PIN.
 
 ## How it works
 

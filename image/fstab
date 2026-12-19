@@ -1,4 +1,7 @@
 # The image is packed to its content; systemd grows it to the whole
 # partition on the first mount. image/build fills in the filesystem's UUID,
 # so the same image works on the denial partition and on userdata.
-UUID=@ROOT_UUID@ / ext4 defaults,noatime,x-systemd.growfs 0 1
+# inlinecrypt: fscrypt's file contents go through the storage's inline
+# crypto engine where the phone has one, and through software where not.
+# Without it fscrypt takes the software path even on an engine.
+UUID=@ROOT_UUID@ / ext4 defaults,noatime,inlinecrypt,x-systemd.growfs 0 1
