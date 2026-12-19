@@ -4,10 +4,11 @@
  * userspace until Denial takes the screen, in three parts.
  * - Start: the crescent grows from its upper tip with a light at its head,
  *   and the two strokes follow from their outer ends.
- * - Loop: the light runs along the crescent again and again while the
- *   phone starts.
+ * - Loop: while the phone starts, the crescent's tail runs round to its
+ *   far tip, its head runs round again from the upper tip, and it rests
+ *   whole; the strokes stay.
  * - End: the strokes run out through their tips and the light sweeps the
- *   crescent away, to black.
+ *   crescent away from its tail, to black.
  *
  * The early userspace starts it first, in the background, and it outlives
  * the switch to the installed root: it holds /dev, /run and
@@ -50,6 +51,14 @@
  * piece, which grows from the point its outline starts at: the crescent's
  * upper tip and each stroke's outer end. */
 #define CANVAS 1024.0f
+/* The crescent sweeps round the centre of its outer arc, clockwise from
+ * its upper tip, at SWEEP_FROM degrees (y down), through SWEEP_SPAN to
+ * its left tip: how far along it a pixel is, is how far round. The
+ * strokes run along themselves. */
+#define SWEEP_X 512.0f
+#define SWEEP_Y 545.0f
+#define SWEEP_FROM -84.0f
+#define SWEEP_SPAN 268.0f
 #define PIECES 3
 static const struct {
 	uint8_t rgb[3];
@@ -106,7 +115,7 @@ static const struct {
  * first frame, and when it runs out, from the end's first frame, in
  * seconds, and how it eases; and how soft its moving edge is, as a share
  * of its length. The strokes speed away in the end; the crescent eases
- * in and out both ways. */
+ * in and out both ways, its edges sharp. */
 enum { EASE_OUT, EASE_IN_OUT, EASE_IN };
 static const struct {
 	float soft;
@@ -116,23 +125,29 @@ static const struct {
 	} grow, leave;
 } part[PIECES] = {
 	/* crescent */
-	{ 0.05f, { 0.10f, 1.05f, EASE_IN_OUT }, { 0.15f, 0.75f, EASE_IN_OUT } },
+	{ 0.003f, { 0.10f, 1.05f, EASE_IN_OUT }, { 0.15f, 0.75f, EASE_IN_OUT } },
 	/* upper stroke */
 	{ 0.08f, { 0.72f, 0.62f, EASE_OUT }, { 0.00f, 0.40f, EASE_IN } },
 	/* lower stroke */
 	{ 0.08f, { 0.90f, 0.62f, EASE_OUT }, { 0.08f, 0.40f, EASE_IN } },
 };
-/* The light on the crescent: at its growing head in the start; round it
- * every LOOP seconds from the moment it is whole, fading out as the end
- * begins; and at the edge that sweeps it away in the end. It mixes up to
- * STRENGTH of white into the lavender, WIDTH of the crescent's length
- * either side of its centre. */
-#define LOOP 1.8f
+/* The loop, every LOOP seconds from the moment the crescent is whole:
+ * its tail runs round to the far tip until UNSWEEP of the loop, its head
+ * runs round again from the upper tip until RESWEEP, both easing in and
+ * out, and it rests whole for the rest. The end lets the part under way
+ * finish, and starts no other. */
+#define LOOP 2.1f
+#define UNSWEEP 0.42f
+#define RESWEEP 0.86f
+/* The light on the crescent: at its growing head in the start, and at the
+ * edge that sweeps it away in the end. It mixes up to STRENGTH of white
+ * into the lavender, WIDTH of the crescent's length either side of its
+ * centre. */
 #define LIGHT_WIDTH 0.11f
 #define LIGHT_STRENGTH 0.65f
 #define END_S 0.90f
 /* Steps along a piece the frame tables hold. */
-#define STEPS 1024
+#define STEPS 4096
 #define FRAME_NS (1000000000L / 60)
 /* Without Denial: the end after two minutes. After the end: how long
  * Denial may take to hold the display before the console comes back. */
@@ -379,6 +394,11 @@ static void distances(int piece, float *dist)
 	}
 }
 
+static float clamp01(float v)
+{
+	return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
 static uint32_t channel(unsigned v, const struct fb_bitfield *f)
 {
 	if (!f->length)
@@ -442,7 +462,19 @@ static void layout(void)
 			}
 		}
 	}
-	for (int p = 0; p < npieces; p++) {
+	/* The crescent: how far round. */
+	for (size_t i = 0; i < all; i++)
+		if (fb.owner[i] == 1) {
+			float x = (i % n + 0.5f) * CANVAS / n - SWEEP_X;
+			float y = (i / n + 0.5f) * CANVAS / n - SWEEP_Y;
+			float round = atan2f(y, x) * 180 / (float)M_PI;
+			/* The gap between the tips, opposite the middle. */
+			if (round < SWEEP_FROM + SWEEP_SPAN - 360 + (360 - SWEEP_SPAN) / 2)
+				round += 360;
+			fb.along[i] = (uint16_t)(clamp01((round - SWEEP_FROM) / SWEEP_SPAN) * 65535 + 0.5f);
+		}
+	/* The strokes: how far along. */
+	for (int p = 1; p < npieces; p++) {
 		float most = 0;
 		distances(p, work);
 		for (size_t i = 0; i < all; i++)
@@ -454,11 +486,6 @@ static void layout(void)
 					(uint16_t)(work[i] / most * 65535 + 0.5f) : 65535;
 	}
 	free(work);
-}
-
-static float clamp01(float v)
-{
-	return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
 static float smoothstep(float v)
@@ -480,6 +507,19 @@ static float ease(float v, int how)
 	}
 }
 
+/* The crescent in the loop, loop seconds after it is whole: shown from
+ * lo to hi along it. */
+static void chase(float loop, float *lo, float *hi)
+{
+	float phase = loop > 0 ? fmodf(loop, LOOP) / LOOP : 1;
+
+	*lo = 0, *hi = 1;
+	if (phase < UNSWEEP)
+		*lo = ease(phase / UNSWEEP, EASE_IN_OUT);
+	else if (phase < RESWEEP)
+		*hi = ease((phase - UNSWEEP) / (RESWEEP - UNSWEEP), EASE_IN_OUT);
+}
+
 /* The frame t seconds from the first, and e seconds into the end (below 0
  * before it), into fb.band. */
 static void render(float t, float e)
@@ -492,34 +532,42 @@ static void render(float t, float e)
 		float g = ease((t - part[p].grow.start) / part[p].grow.length, part[p].grow.ease);
 		float x = e < 0 ? 0 : ease((e - part[p].leave.start) / part[p].leave.length,
 					   part[p].leave.ease);
-		/* Shown between the edge that sweeps it away and the growing one. */
-		float in = g * (1 + soft), out = x * (1 + soft);
-		float centre[3] = { 0, 0, 0 }, strength[3] = { 0, 0, 0 };
+		float lo = 0, hi = 1;
+		if (p == 0) {
+			/* The loop goes on into the end only to finish the
+			 * part under way: no loop if the end came first. */
+			float whole = part[0].grow.start + part[0].grow.length;
+			float loop = t - whole;
+			if (e >= 0) {
+				float began = t - e - whole;
+				float cycle = floorf(began / LOOP) * LOOP;
+				float phase = (began - cycle) / LOOP;
+				float until = phase < UNSWEEP ? UNSWEEP : phase < RESWEEP ? RESWEEP : 0.999f;
+				loop = began <= 0 ? 0 : fminf(loop, cycle + until * LOOP);
+			}
+			chase(loop, &lo, &hi);
+		}
+		/* Shown between the edge that sweeps it away, the tail, and
+		 * the growing one, the head. */
+		float head = fminf(g, hi) * (1 + soft), tail = fmaxf(lo, x) * (1 + soft);
+		float centre[2] = { 0, 0 }, strength[2] = { 0, 0 };
 		if (p == 0) {
 			/* At the growing head, fading out at the far tip. */
-			centre[0] = in - soft;
+			centre[0] = head - soft;
 			strength[0] = g < 1 ? LIGHT_STRENGTH * (1 - smoothstep((g - 0.85f) / 0.15f)) : 0;
-			/* Round the crescent from the moment it is whole. */
-			float loop = t - part[0].grow.start - part[0].grow.length;
-			if (loop > 0) {
-				/* Half steady, half eased: on the crescent two
-				 * thirds of the time, slower through its tips. */
-				float phase = fmodf(loop, LOOP) / LOOP;
-				float eased = 0.5f - 0.5f * cosf((float)M_PI * phase);
-				centre[1] = -0.15f + 1.3f * (phase + eased) / 2;
-				strength[1] = LIGHT_STRENGTH * (e < 0 ? 1 : 1 - smoothstep(e / 0.2f));
-			}
-			/* At the edge that sweeps it away. */
-			if (x > 0 && x < 1) {
-				centre[2] = out;
-				strength[2] = LIGHT_STRENGTH * (1 - smoothstep((x - 0.85f) / 0.15f));
+			/* At the tail as the end sweeps it away. */
+			if (e >= 0) {
+				centre[1] = tail;
+				strength[1] = LIGHT_STRENGTH *
+					smoothstep((e - part[0].leave.start) / 0.2f) *
+					(1 - smoothstep((tail / (1 + soft) - 0.85f) / 0.15f));
 			}
 		}
 		for (int q = 0; q < STEPS; q++) {
 			float at = (q + 0.5f) / STEPS, l = 0;
-			shown[p][q] = (uint16_t)(256 * smoothstep((in - at) / soft) *
-						 (1 - smoothstep((out - at) / soft)));
-			for (int k = 0; k < 3; k++)
+			shown[p][q] = (uint16_t)(256 * smoothstep((head - at) / soft) *
+						 (1 - smoothstep((tail - at) / soft)));
+			for (int k = 0; k < 2; k++)
 				if (strength[k] > 0) {
 					float u = (at - centre[k]) / LIGHT_WIDTH;
 					l = fmaxf(l, strength[k] * expf(-u * u));
