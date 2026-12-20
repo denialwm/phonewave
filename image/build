@@ -175,9 +175,17 @@ EOF
   [ -n "$published" ] && flags+=(--published)
   [ -n "$dev_access" ] && flags+=(--dev-access)
   [ -n "$setup" ] && flags+=(--setup)
+  local status=0
   PHONEWAVE_CACHE=$cache PHONEWAVE_VAULT=$vault PHONEWAVE_QEMU=$qemu \
     unshare --map-auto --map-root-user --mount --pid --fork --mount-proc \
-    "$0" --inside "${flags[@]}"
+    "$0" --inside "${flags[@]}" || status=$?
+  # Nor after: pacman copies them into its cache as it installs, and a later
+  # --published build would meet them under the published files' names and
+  # call them corrupted.
+  if [ -z "$published" ]; then
+    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+  fi
+  [ "$status" = 0 ] || exit "$status"
 
   # The init_boot every phone shares.
   "$here/init-boot" "$out/init_boot.img" ${dev_access:+--dev-access}
