@@ -241,46 +241,77 @@ fn contact_area(profile: &Path) -> Result<String> {
         field("y")?
     ))
 }
-/// The Denial on the screen, its runtime folder and its one Wayland socket.
-/// It runs as whoever owns it: setup's account until setup restarts it as
-/// the account it made, though the service names that account already.
-/// The presentation client pins its peer to exactly this process.
-fn compositor() -> Result<(i32, u32, String, String)> {
-    let out = Command::new("systemctl")
-        .args([
-            "show",
-            "denial.service",
-            "--property=MainPID",
-            "--property=ActiveState",
-        ])
+/// A property of seat0 or of one of its sessions, as logind reports it.
+fn logind(args: &[&str]) -> Result<String> {
+    let out = Command::new("loginctl")
+        .args(args)
+        .arg("--value")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| "Denial service unavailable")?;
-    let text = String::from_utf8(out.stdout).map_err(|_| "Denial service unavailable")?;
-    let fields: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
-    let main: i32 = fields
-        .get("MainPID")
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(0);
-    require(
-        out.status.success() && main > 0 && fields.get("ActiveState") == Some(&"active"),
-        "Denial service unavailable",
-    )?;
-    let executable = |pid: i32| fs::read_link(format!("/proc/{pid}/exe")).ok();
-    let deniald = Path::new("/usr/bin/deniald");
-    // The service runs deniald itself or a session script whose one deniald
-    // child is Denial. Its PAM session moves both out of the service cgroup.
-    let denial: Vec<i32> = if executable(main).as_deref() == Some(deniald) {
-        vec![main]
-    } else {
-        fs::read_to_string(format!("/proc/{main}/task/{main}/children"))
-            .map_err(|_| "Denial process unavailable")?
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .filter(|&p| executable(p).as_deref() == Some(deniald))
-            .collect()
+        .map_err(|_| "Denial session unavailable")?;
+    require(out.status.success(), "Denial session unavailable")?;
+    let text = String::from_utf8(out.stdout).map_err(|_| "Denial session unavailable")?;
+    Ok(text.trim().to_string())
+}
+/// The processes right below PID, from every one of its threads.
+fn children(pid: i32) -> Vec<i32> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
     };
+    tasks
+        .filter_map(|t| t.ok())
+        .filter_map(|t| fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| {
+            c.split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect::<Vec<i32>>()
+        })
+        .collect()
+}
+/// The processes below ROOT, ROOT included, that are the target, without
+/// looking below a target: a compositor nested in Denial is not another one.
+fn shallowest(
+    root: i32,
+    target: impl Fn(i32) -> bool,
+    children: impl Fn(i32) -> Vec<i32>,
+) -> Vec<i32> {
+    let (mut found, mut queue, mut seen) = (Vec::new(), vec![root], 0);
+    while let Some(pid) = queue.pop() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        if target(pid) {
+            found.push(pid);
+        } else {
+            queue.extend(children(pid));
+        }
+    }
+    found
+}
+/// The Denial on the screen, its runtime folder and its one Wayland socket.
+/// The screen is seat0's active session, whether denial.service or a greeter
+/// started it; Denial is the one deniald below the session's leader (the
+/// service's or the greeter's process, then a session script). It runs as
+/// whoever owns it: setup's account until setup restarts it as the account
+/// it made. The presentation client pins its peer to exactly this process.
+fn compositor() -> Result<(i32, u32, String, String)> {
+    let session = logind(&["show-seat", "seat0", "--property=ActiveSession"])?;
+    require(
+        !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "Denial session unavailable",
+    )?;
+    let leader: i32 = logind(&["show-session", &session, "--property=Leader"])?
+        .parse()
+        .map_err(|_| "Denial session unavailable")?;
+    require(leader > 0, "Denial session unavailable")?;
+    let deniald = Path::new("/usr/bin/deniald");
+    let denial = shallowest(
+        leader,
+        |pid| fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref() == Some(deniald),
+        children,
+    );
     require(denial.len() == 1, "Denial process unavailable")?;
     let pid = denial[0];
     let uid = fs::metadata(format!("/proc/{pid}"))
@@ -1288,6 +1319,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn denial_is_the_shallowest_deniald_below_the_leader() {
+        // 1 greeter worker, 2 session script, 3 Denial, 5 a Denial nested in it
+        let tree = |pid| match pid {
+            1 => vec![2, 4],
+            2 => vec![3],
+            3 => vec![5],
+            _ => vec![],
+        };
+        let deniald = |pid| pid == 3 || pid == 5;
+        assert_eq!(shallowest(1, deniald, tree), vec![3]);
+        // denial.service running deniald itself
+        assert_eq!(shallowest(3, deniald, tree), vec![3]);
+        // no Denial in the session, or two side by side
+        assert!(shallowest(4, deniald, tree).is_empty());
+        let two = shallowest(1, |pid| pid == 2 || pid == 4, tree);
+        assert_eq!(two.len(), 2);
+    }
     #[test]
     fn contact_requires_clean_withdrawal() {
         let mut c = Contact::new();

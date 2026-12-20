@@ -39,5 +39,7 @@ factory calibration stays on the phone: `calibration` copies persist's
 before fprintd first opens the sensor. Templates stay in the TEE's storage
 under `/var/lib/phonewave-fingerprint/secure-cache`.
 
-The helper finds the compositor through `denial.service`: its `User` is the
-phone's user, and the presentation client accepts only that user's Denial.
+The helper finds the compositor through logind: seat0's active session,
+whether `denial.service` or a greeter started Denial, and the one `deniald`
+below that session's leader. The presentation client accepts only that
+Denial.
