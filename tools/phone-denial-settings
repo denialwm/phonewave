@@ -2,13 +2,23 @@
 # Put Settings, built from the denial-apps and gpui checkouts as they
 # are on disk, over the Settings on a phone: for a change that Denial's
 # settings/SOURCE_LOCK.json does not name yet.
-#   phone-denial-settings HOST
+#   phone-denial-settings HOST [--polkit]
 # Builds it for AArch64 the way Denial does (denial/tools/denial-settings),
 # with the test profile, and replaces /usr/lib/denial-apps/settings by
 # rename: a Settings that is open keeps running the old one until it is
-# closed. pacman -U or -Syu of the denial package puts its own back.
+# closed. With --polkit it puts the Polkit program from the same build in
+# place of /usr/lib/denial-apps/polkit instead: the dialogs denial-portal
+# starts take it at once, the running agent and its password prompt at
+# the agent's next start. pacman -U or -Syu of the denial package puts its
+# own back.
 set -euo pipefail
-host=${1:?usage: phone-denial-settings HOST}
+usage='usage: phone-denial-settings HOST [--polkit]'
+host=${1:?$usage}
+case ${2-} in
+  '') name=settings ;;
+  --polkit) name=polkit ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 export DENIAL_TARGET_ARCH=aarch64 DENIAL_ARM64_SYSROOT=$root/cross/alarm-sysroot
 # Never link against a root older than the live Arch Linux ARM repositories.
@@ -20,23 +30,32 @@ export DENIAL_PC_BUILD_ROOT=${XDG_CACHE_HOME:-$HOME/.cache}/denial/pc-build-aarc
 export DENIAL_SETTINGS_SOURCE_ROOT=${DENIAL_SETTINGS_SOURCE_ROOT:-$root} DENIAL_BUILD_JOBS=$(($(nproc) - 2))
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 "$root/denial/tools/denial-settings" build
-program=$("$root/denial/tools/denial-settings" path)
+if [ "$name" = polkit ]; then
+  program=$("$root/denial/tools/denial-settings" polkit-path)
+else
+  program=$("$root/denial/tools/denial-settings" path)
+fi
 sum=$(sha256sum "$program" | cut -d' ' -f1)
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 # The SSH user is root on some phones and the owner on others.
 as_root='if [ "$(id -u)" = 0 ]; then exec "$@"; else exec sudo -n "$@"; fi'
-copy=/tmp/denial-settings
+copy=/tmp/denial-$name
 ssh "${ssh_options[@]}" "$host" "cat > $copy" <"$program"
-ssh "${ssh_options[@]}" "$host" sh -c "'$as_root'" sh sh -s -- "$sum" "$copy" <<'REMOTE'
+# ssh joins its arguments into one command line: none of them has a space.
+ssh "${ssh_options[@]}" "$host" sh -c "'$as_root'" sh sh -s -- "$sum" "$copy" "$name" <<'REMOTE'
 set -eu
-installed=/usr/lib/denial-apps/settings
+installed=/usr/lib/denial-apps/$3
+case $3 in
+  polkit) label='The Polkit program' next='Portal dialogs use it now.' ;;
+  *) label=Settings next='Close Settings and open it again.' ;;
+esac
 trap 'rm -f "$2"' EXIT
 [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$1" ] ||
   { echo "STOP: the copy on the phone is not the program that was built" >&2; exit 1; }
 [ -x "$installed" ] ||
-  { echo "STOP: this phone has no Settings to replace; install the packages" >&2; exit 1; }
+  { echo "STOP: this phone has no $label to replace; install the packages" >&2; exit 1; }
 install -m 755 "$2" "$installed.new"
 mv -f "$installed.new" "$installed"
 sync
-echo "PASS: Settings $(sha256sum "$installed" | cut -c1-12) installed. Close Settings and open it again."
+echo "PASS: $label $(sha256sum "$installed" | cut -c1-12) installed. $next"
 REMOTE
