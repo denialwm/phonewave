@@ -306,3 +306,18 @@ mod tests {
         assert_eq!((status.primary, status.secondary), (Some(2), Some(1)));
     }
 }
+
+/// EF_GID1 under ADF_USIM. Only the first group byte selects these profiles.
+pub(crate) async fn group_prefix(uim: &Client) -> Result<Option<u8>, Error> {
+    let mut file = 0x6f3eu16.to_le_bytes().to_vec();
+    file.push(ADF_USIM_PATH.len() as u8);
+    file.extend_from_slice(&ADF_USIM_PATH);
+    let msg = Message::request(READ_TRANSPARENT)
+        .with(0x01, [SESSION_PRIMARY_GW, 0])
+        .with(0x02, file)
+        .with(0x03, [0, 0, 1, 0]);
+    Ok(match uim.call(msg, TIMEOUT).await?.tlv(0x11) {
+        Some([1, 0, first]) => Some(*first),
+        _ => None,
+    })
+}

@@ -187,9 +187,15 @@ pub fn end_reason(msg: &Message) -> EndReason {
 /// Starts an IPv4 session on `apn`. Returns the outcome, the session handle on
 /// success, and the network's reasons on failure.
 pub async fn start(wds: &Client, apn: &str) -> Result<(Result<u32, Error>, EndReason), Error> {
-    let msg = Message::request(WDS_START_NETWORK)
-        .with(0x14, apn.as_bytes())
-        .with(0x19, [IPV4]);
+    start_with_carrier(wds, apn, None).await
+}
+
+pub(crate) async fn start_with_carrier(
+    wds: &Client,
+    apn: &str,
+    carrier: Option<&Carrier>,
+) -> Result<(Result<u32, Error>, EndReason), Error> {
+    let msg = start_message(apn, carrier);
     let reply = wds.request(msg, START_TIMEOUT).await?;
     let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
         Some(&[a, b, c, d]) => Ok(u32::from_le_bytes([a, b, c, d])),
@@ -293,5 +299,65 @@ mod tests {
         let (status, why) = parse_status(&msg).unwrap();
         assert_eq!(status, Status::Disconnected);
         assert_eq!((why.reason, why.verbose), (Some(2), Some((3, 0x21))));
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Carrier {
+    mcc: u16,
+    mnc: Vec<u16>,
+    group: u8,
+    pub apn: String,
+    user: String,
+    password: String,
+}
+
+impl Carrier {
+    pub fn load() -> Option<Self> {
+        let path = std::env::var_os("DMAIL_INTERNET_PROFILE")?;
+        toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn matches(&self, network: (u16, u16), group: Option<u8>) -> bool {
+        network.0 == self.mcc && self.mnc.contains(&network.1) && group == Some(self.group)
+    }
+}
+
+fn start_message(apn: &str, carrier: Option<&Carrier>) -> Message {
+    let msg = Message::request(WDS_START_NETWORK)
+        .with(0x14, apn.as_bytes())
+        .with(0x19, [IPV4]);
+    match carrier {
+        Some(c) if apn == c.apn => msg
+            .with(0x16, [2])
+            .with(0x17, c.user.as_bytes())
+            .with(0x18, c.password.as_bytes()),
+        _ => msg,
+    }
+}
+
+#[test]
+fn grouped_internet_only() {
+    let c: Carrier =
+        toml::from_str("mcc=999\nmnc=[5,6]\ngroup=12\napn='example'\nuser='a'\npassword='b'")
+            .unwrap();
+    assert!(c.matches((999, 5), Some(12)));
+    assert!(!c.matches((999, 7), Some(12)));
+    assert!(!c.matches((998, 5), Some(12)));
+    assert!(!c.matches((999, 5), None));
+    assert!(!c.matches((999, 5), Some(13)));
+    let msg = start_message("example", Some(&c));
+    assert_eq!(msg.tlv(0x16), Some(&[2][..]));
+    assert_eq!(msg.tlv(0x17), Some(&b"a"[..]));
+    assert_eq!(msg.tlv(0x18), Some(&b"b"[..]));
+    for normal in [
+        start_message("other", Some(&c)),
+        start_message("example", None),
+    ] {
+        for id in 0x16..=0x18 {
+            assert!(normal.tlv(id).is_none());
+        }
+        assert_eq!(normal.tlv(0x19), Some(&[4][..]));
     }
 }
