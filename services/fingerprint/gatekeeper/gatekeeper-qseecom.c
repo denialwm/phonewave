@@ -4,7 +4,7 @@
  * GK_NEW_ENROLL (0x21001) and GK_NEW_VERIFY (0x21002). Older builds (the
  * Pixel 5a's) take GK_ENROLL (0x1001) and GK_VERIFY (0x1002) with fixed
  * offset/length words instead; a phone whose keymaster64 is one of those
- * sets QSEECOM_GATEKEEPER_LAYOUT=offsets in the worker's environment. */
+ * runs the worker with --layout offsets. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -196,11 +196,13 @@ static int qseecom_exchange(struct gatekeeper_backend *b,
 	return 0;
 }
 
-int gatekeeper_backend_open(struct gatekeeper_backend **backend)
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
 {
 	if (!backend)
 		return -EINVAL;
 	*backend = NULL;
+	if (layout && strcmp(layout, "offsets"))
+		return -EINVAL;
 
 	int fd = open(QSEECOM_GK_DEVICE, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
@@ -225,7 +227,6 @@ int gatekeeper_backend_open(struct gatekeeper_backend **backend)
 	}
 	b->fd = fd;
 	b->app_id = lk.app_id;
-	const char *layout = getenv("QSEECOM_GATEKEEPER_LAYOUT");
 	b->offsets = layout && !strcmp(layout, "offsets");
 	b->exchange = qseecom_exchange;
 	*backend = b;

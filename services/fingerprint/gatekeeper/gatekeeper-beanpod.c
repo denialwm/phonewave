@@ -84,8 +84,9 @@ static int password_valid(const uint8_t *p, size_t size)
 	return p && size > 0 && size <= BEANPOD_GK_PW_MAX;
 }
 
-int gatekeeper_backend_open(struct gatekeeper_backend **backend)
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
 {
+	(void)layout;
 	if (!backend)
 		return -EINVAL;
 	*backend = NULL;
