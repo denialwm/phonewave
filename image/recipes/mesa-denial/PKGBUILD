@@ -24,7 +24,9 @@ _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           panvk-add-Valhall-v9-JM-support.patch
           panvk-run-on-Valhall-v11.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-pkgrel=6
+# 7: libdisplay-info 0.4 (libdisplay-info.so.4); 6 linked .so.3, so Turnip
+# and PanVK stopped loading once pacman took the new one.
+pkgrel=7
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -173,7 +175,9 @@ package_mesa-denial() {
 
 package_vulkan-freedreno-denial() {
   pkgdesc="Open-source Vulkan driver for Adreno GPUs"
-  depends=(expat glibc libdisplay-info libdrm libgcc libstdc++ libx11 libxcb
+  # makepkg pins libdisplay-info.so to the soname it links, so a new
+  # libdisplay-info waits for a rebuild instead of leaving no Vulkan driver.
+  depends=(expat glibc libdisplay-info.so libdrm libgcc libstdc++ libx11 libxcb
            libxshmfence spirv-tools systemd-libs vulkan-icd-loader
            vulkan-mesa-implicit-layers-denial wayland xcb-util-keysyms zlib zstd)
   provides=("vulkan-freedreno=$pkgver" vulkan-driver)
@@ -184,7 +188,9 @@ package_vulkan-freedreno-denial() {
 
 package_vulkan-panfrost-denial() {
   pkgdesc="Open-source Vulkan driver for Mali GPUs"
-  depends=(expat glibc libdisplay-info libdrm libgcc libstdc++ libx11 libxcb
+  # makepkg pins libdisplay-info.so to the soname it links, so a new
+  # libdisplay-info waits for a rebuild instead of leaving no Vulkan driver.
+  depends=(expat glibc libdisplay-info.so libdrm libgcc libstdc++ libx11 libxcb
            libxshmfence spirv-tools systemd-libs vulkan-icd-loader
            vulkan-mesa-implicit-layers-denial wayland xcb-util-keysyms zlib zstd)
   provides=("vulkan-panfrost=$pkgver" vulkan-driver)
