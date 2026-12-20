@@ -1,0 +1,27 @@
+# QSEECOM RPMB (0x2000) listener callbacks over /dev/qseecom_app for a phone
+# whose keymaster64 keeps its store in RPMB and whose protected-file service
+# (GPFS 0x7000) belongs to its fingerprint driver. Commits authenticated RPMB
+# writes and always refuses key programming. Never touches persist.
+[Unit]
+Description=QSEECOM RPMB listener callbacks
+Before=fprintd.service
+ConditionPathExists=/dev/qseecom_app
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+ExecStart=/usr/lib/phonewave-fingerprint/qseecom-secure-storage --rpmb-only
+StateDirectory=qseecom-secure-storage
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=15
+TimeoutStopSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -226,16 +226,17 @@ the phone's Gatekeeper, which runs inside the keymaster64 application the
 bootloader loads. It is reached through `/dev/qseecom_app`, as on vili,
 and `phone.conf` turns on:
 
-- `qseecom-secure-storage.service`, which the tail's drop-in starts with
-  `--rpmb-only`: keymaster64 keeps its store in RPMB (listener `0x2000`),
-  and the GPFS listener stays with the fingerprint driver. Nothing writes
-  persist, so the tail mounts it read-only (`run-persist.mount.d`). Key
-  programming is refused, so the RPMB key stock Android on slot A set is
-  never touched.
-- `qseecom-gatekeeper.socket`, the PIN provider at
-  `/run/gatekeeper/worker.sock`. This keymaster64 takes the older
-  offset/length Gatekeeper commands (0x1001/0x1002) rather than vili's
-  CBOR ones; the tail's drop-in sets `QSEECOM_GATEKEEPER_LAYOUT=offsets`.
+- `secure-storage=qseecom-rpmb` turns on
+  `qseecom-secure-storage-rpmb.service`, which runs
+  `qseecom-secure-storage --rpmb-only`: keymaster64 keeps its store in RPMB
+  (listener `0x2000`), and the GPFS listener stays with the fingerprint
+  driver. Nothing writes persist, so the tail mounts it read-only
+  (`run-persist.mount.d`). Key programming is refused, so the RPMB key stock
+  Android on slot A set is never touched.
+- `gatekeeper=qseecom-offsets` turns on `qseecom-gatekeeper-offsets.socket`,
+  the PIN provider at `/run/gatekeeper/worker.sock`. This keymaster64 takes
+  the older offset/length Gatekeeper commands (0x1001/0x1002) rather than
+  vili's CBOR ones, so its unit starts the worker with `--layout offsets`.
 
 Adding a finger follows every other phone with a hardware provider:
 Denial's settings ask for the PIN, and deniald's one-enrollment broker on

@@ -158,8 +158,9 @@ static int secure_call(struct gatekeeper_backend *b)
 	return 0;
 }
 
-int gatekeeper_backend_open(struct gatekeeper_backend **backend)
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
 {
+	(void)layout;
 	*backend = NULL;
 	int fd = open(TRUSTONIC_DEVICE, O_RDWR | O_CLOEXEC);
 	if (fd < 0)

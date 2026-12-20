@@ -204,7 +204,7 @@ int main(void)
 	answer_size = 4;
 	assert(gatekeeper_backend_verify(&b, &cur, 0, pin, 4, token, &r) == -EPROTO);
 
-	/* The offset/length layout (QSEECOM_GATEKEEPER_LAYOUT=offsets). */
+	/* The offset/length layout (--layout offsets). */
 	b.offsets = true;
 	make_handle(h, 0x0102030405060708ULL);
 	offsets_reply(0, h, sizeof(h));

@@ -14,9 +14,11 @@ tee=trustonic	multi-user.target.wants	trustonic-daemon.service
 secure-storage=goodix	multi-user.target.wants	goodix-secure-storage.service
 secure-storage=goodix	fprintd.service.requires	goodix-secure-storage.service
 secure-storage=qseecom	multi-user.target.wants	qseecom-secure-storage.service
+secure-storage=qseecom-rpmb	multi-user.target.wants	qseecom-secure-storage-rpmb.service
 # The Gatekeeper that checks the PIN, from phone.conf.
 gatekeeper=beanpod	sockets.target.wants	beanpod-gatekeeper.socket
 gatekeeper=goodix	sockets.target.wants	goodix-gatekeeper.socket
 gatekeeper=qseecom	sockets.target.wants	qseecom-gatekeeper.socket
+gatekeeper=qseecom-offsets	sockets.target.wants	qseecom-gatekeeper-offsets.socket
 gatekeeper=trustonic	sockets.target.wants	trustonic-gatekeeper.socket
 gatekeeper=trusty	sockets.target.wants	trusty-gatekeeper.socket

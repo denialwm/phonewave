@@ -287,7 +287,7 @@ package_fingerprint-phonewave() {
     "$_src/gf3626/system/gf3626-resident.service" \
     -t "$pkgdir/usr/lib/systemd/system"
   # Trusty's, Trustonic's, Beanpod's, and QSEECOM's PIN providers.
-  install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service,qseecom-secure-storage.service,qseecom-gatekeeper.socket,qseecom-gatekeeper@.service} \
+  install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service,qseecom-secure-storage.service,qseecom-secure-storage-rpmb.service,qseecom-gatekeeper.socket,qseecom-gatekeeper@.service,qseecom-gatekeeper-offsets.socket,qseecom-gatekeeper-offsets@.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 "$_src/goodix/system/gatekeeper.sysusers" "$pkgdir/usr/lib/sysusers.d/gatekeeper.conf"
   install -Dm644 "$_src/uff/system/phonewave-fingerprint-calibration.service" \

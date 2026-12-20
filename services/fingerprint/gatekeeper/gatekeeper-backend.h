@@ -45,8 +45,9 @@ static inline void gatekeeper_clear(void *memory, size_t size)
 struct gatekeeper_backend;
 
 /* Reach the TEE's Gatekeeper, ready to sign tokens: on success *backend is
- * set, otherwise it is NULL and a negative errno is returned. */
-int gatekeeper_backend_open(struct gatekeeper_backend **backend);
+ * set, otherwise it is NULL and a negative errno is returned. layout names
+ * the backend's wire layout, or NULL for its default. */
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout);
 /* Accepts NULL. */
 void gatekeeper_backend_close(struct gatekeeper_backend *backend);
 
