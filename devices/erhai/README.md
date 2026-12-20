@@ -189,6 +189,17 @@ finds no device.
 No RTC in the device tree: the kernel keeps time and timesyncd corrects it;
 there is no rtc-offset to carry.
 
+## PIN and encryption
+
+The tail's `phone.conf` turns on secure storage (`secure-storage=goodix`),
+the Gatekeeper (`gatekeeper=goodix`), and the disk-key KeyMint
+(`keymint=qcom-qti`) in the TEE's `keymaster64` over `/dev/tee0`
+(QTEE 5.2.0), as on the 12R and Eliza; `keymint.conf` gives KeyMint the
+boot versions and device identity. The kernel carries fscrypt and UFS
+inline crypto (`qcom-ice` v4.0.3), and the Qualcomm KeyMint selftest passes
+on the tablet with them. The home, Droidloom's data and the tablet's own
+folders are encrypted under the PIN's key (`services/encryption`).
+
 ## Needs the maintainer
 
 The `steinerd/top` derivation in the Sensors section: confirm it with
