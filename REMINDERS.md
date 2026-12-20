@@ -3,6 +3,14 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
+- **Publish the RedMagic's TrustZone disk key.** Encrypted on the RedMagic
+  11 Pro on 2026-12-21 with the OneKeyMint backend (bb2d08e, d6dfb3c, not
+  pushed). Push Phonewave so `phone-packages.yml` publishes
+  `phonewave-keymint` with it; then build, test and publish a new phone
+  image (`image/build --droidloom --published`, `image/publish`), since
+  `denial-mobile-2026.12.20` carries the old package and a fresh RedMagic
+  install would offer only the PIN-alone seal. No new boot image: the
+  published boot-578 tail already says `keymint=qcom`.
 - **Iris suspend crash on the RedMagic 11 Pro.** On 2026-11-30, devices-415,
   about 20 s after the video wallpaper stopped decoding, the runtime-PM
   worker's `iris_pm_suspend` → `iris_hfi_pm_suspend` →
