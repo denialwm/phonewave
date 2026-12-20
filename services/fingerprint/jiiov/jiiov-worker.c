@@ -26,6 +26,7 @@
 #include "qcomtee_object.h"
 #include "qcomtee_object_types.h"
 #include "jiiov-files.h"
+#include "../goodix/shared-gpfs.h"
 
 #define JIIOV_CALIBRATION "/var/lib/phonewave-fingerprint/calibration"
 #define JIIOV_TEMPLATES "/var/lib/phonewave-fingerprint/templates"
@@ -135,7 +136,15 @@ static int files_start(struct device *d)
     int err=pthread_create(&d->thread,NULL,listener_worker,d->root);
     if (err) {errno=err;perror("listener thread");return -1;}
     d->thread_started=true;
+    /* Where the phone keeps its PIN in TrustZone, goodix-secure-storage owns
+     * GPFS and serves this app's calibration and template chunks from the
+     * same folders; this worker then keeps only the FS listener. */
+    bool shared=shared_gpfs_active();
     for (int i=0;i<2;i++) {
+        if (i==1 && shared) {
+            fprintf(stderr,"GPFS listener %#x owned by goodix-secure-storage\n",GPFILE_SERVICE_ID);
+            continue;
+        }
         struct listener *l=calloc(1,sizeof(*l));
         if (!l) return -1;
         l->id=i?GPFILE_SERVICE_ID:FILE_SERVICE_ID;

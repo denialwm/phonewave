@@ -176,7 +176,7 @@ build() {
     -o "$out/qseecom-secure-storage"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
-    "$_src"/goodix/{secure-storage-service,secure-storage}.c \
+    "$_src"/goodix/{secure-storage-service,secure-storage}.c "$_src/jiiov/anc-protocol.c" \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-secure-storage"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \

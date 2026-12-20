@@ -39,12 +39,15 @@ static int invoke(struct qcomtee_object *o,const char *name,uint32_t op,struct q
     if(ret || service)fprintf(stderr,"secure storage %s transport=%d service=%d\n",name,ret,(int32_t)service);
     return ret || service?-EIO:0;
 }
-/* Reuse the confined Goodix and UFF template path handlers; neither resolves a
- * protected SFS path or writes factory calibration. Registration stays here. */
+/* Reuse the confined Goodix, UFF and JIIOV template path handlers; none
+ * resolves a protected SFS path or writes factory calibration. Registration
+ * stays here. */
 #include "goodix-storage.h"
 #include "../uff/uff-template-names.h"
 #define UFF_GP_NO_WRAPPER
 #include "../uff/uff-gp-storage.h"
+#define JIIOV_FILES_GP_ONLY
+#include "../jiiov/jiiov-files.h"
 static volatile sig_atomic_t stopping;
 static void stop(int sig){(void)sig;stopping=1;}
 struct service;
@@ -103,6 +106,8 @@ static qcomtee_result_t dispatch(struct qcomtee_object *o,qcomtee_op_t op,struct
         ret=storage_gp(&compatible);
     }else if(s->uff_cache>=0 && gp_name((char *)memory+4,name)==0){
         ret=uff_gp_handle(s->uff_cache,memory,l->size);
+    }else if(jiiov_gp_request(memory)){
+        ret=gp_dispatch(memory);
     }else ret=secure_gpfs(&s->store,memory,l->size);
     p[0].ubuf.addr=NULL;p[0].ubuf.size=0;l->is64=1;
     p[1].ubuf.addr=&l->is64;p[1].ubuf.size=4;
@@ -161,6 +166,9 @@ int main(int argc,char **argv)
     s.goodix.calibration=storage_open_dir("/var/lib/phonewave-fingerprint/calibration",0);
     if(s.store.persist<0 || s.store.data<0 || s.goodix.store<0 || s.uff_cache<0 ||
        (s.goodix.calibration<0 && errno!=ENOENT))goto done;
+    /* JIIOV's worker keeps its calibration copy and template chunks in the
+     * same two folders; its GPFS requests come here while this runs. */
+    fs.directory=s.goodix.calibration;fs.storage_directory=s.goodix.store;
     s.rpmb=open("/dev/bsg/0:0:0:49476",O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     if(s.rpmb<0 || fstat(s.rpmb,&st) || !S_ISCHR(st.st_mode))goto done;
     s.root=qcomtee_object_root_init("/dev/tee0",ioctl,NULL,NULL);if(!s.root)goto done;
@@ -187,9 +195,9 @@ int main(int argc,char **argv)
         fprintf(stderr,"secure storage listener=%#x transport=%d service=%d\n",l->id,r,(int32_t)status);
         if(r || status)goto done;
     }
-    /* Signal to uff-worker that QTEE GPFS (0x7000) is already owned and
-     * serving /denial-fingerprint/uff/ under secure-cache. Hold an exclusive
-     * flock so a stale file after a crash can never fool uff-worker. */
+    /* Signal to the uff and JIIOV workers that QTEE GPFS (0x7000) is already
+     * owned and serving their paths (shared-gpfs.h). Hold an exclusive flock
+     * so a stale file after a crash can never fool them. */
     if(!mkdir("/run/goodix-secure-storage",0755) || errno==EEXIST){
         s.gpfs_marker=open("/run/goodix-secure-storage/gpfs",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
         if(s.gpfs_marker<0 || fstat(s.gpfs_marker,&st) || !S_ISREG(st.st_mode) ||

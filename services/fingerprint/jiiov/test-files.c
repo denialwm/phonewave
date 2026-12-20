@@ -150,6 +150,21 @@ int main(void)
     assert(unlinkat(fs.storage_directory,"template_941001_0.0",0)==0);
     close(fs.storage_directory); fs.storage_directory=-1;
     assert(unlinkat(fs.directory,"templates",AT_REMOVEDIR)==0);
+    /* Which GPFS requests secure storage hands to this file service. */
+    memset(gp,0,GPFILE_SERVICE_BUF_LEN);
+    assert(!jiiov_gp_request(gp));
+    strcpy(write_req->pathname,"/denial-fingerprint/jiiov/template_941001.db.0");
+    assert(jiiov_gp_request(gp));
+    strcpy(write_req->pathname,"jiiov/jv_opt_data.bin");
+    assert(jiiov_gp_request(gp));
+    strcpy(write_req->pathname,"/mnt/vendor/persist/jiiov/jv_opt_data.bin");
+    assert(jiiov_gp_request(gp));
+    strcpy(write_req->pathname,"/denial-fingerprint/uff/uff-template-0");
+    assert(!jiiov_gp_request(gp));
+    strcpy(write_req->pathname,"/data/vendor/jiiov/x");
+    assert(!jiiov_gp_request(gp));
+    memset(write_req->pathname,'j',sizeof(write_req->pathname));
+    assert(!jiiov_gp_request(gp));
     free(gp);
     close(fs.files[0]); fs.files[0]=-1;
     unlinkat(fs.directory,"jv_opt_data.bin",0);

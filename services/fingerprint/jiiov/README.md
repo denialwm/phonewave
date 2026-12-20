@@ -27,3 +27,9 @@ The tail's `fingerprint/sensor.conf` names the `jiiov` worker, the
 `/var/lib/phonewave-fingerprint/calibration` once, read-only.
 `denial/fingerprint.json` places the mark and names the panel,
 `csot,nt37706-v3`, whose lighting Denial checks before it uses it.
+
+The worker registers QTEE's FS (0xa) and GPFS (0x7000) listeners for each
+session. Where the tail turns on `goodix-secure-storage`, for the PIN in
+TrustZone, that service owns 0x7000 and answers the app's GPFS requests
+with the same `jiiov-files.h` code and folders, and the worker registers
+only 0xa.

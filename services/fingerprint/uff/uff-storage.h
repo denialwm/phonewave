@@ -334,17 +334,7 @@ static void storage_stop(struct uff_storage *s)
 }
 /* When goodix-secure-storage is live, it owns QTEE listener 0x7000 (GPFS)
  * and routes /denial-fingerprint/uff/ into our secure-cache directory. */
-static int shared_gpfs_active(void)
-{
-    int fd=open("/run/goodix-secure-storage/gpfs",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if (fd<0) return 0;
-    struct stat st;
-    int active=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==0 &&
-               !(st.st_mode&077) && flock(fd,LOCK_EX|LOCK_NB)<0 &&
-               errno==EWOULDBLOCK;
-    close(fd);
-    return active;
-}
+#include "../goodix/shared-gpfs.h"
 static int storage_start(struct uff_storage *s,struct qcomtee_object *root,
                          struct qcomtee_object *env)
 {

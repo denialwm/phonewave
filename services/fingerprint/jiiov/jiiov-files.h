@@ -142,6 +142,8 @@ static int fs_open(const tz_file_open_req_t *request)
     }
     errno=EMFILE; return -1;
 }
+/* goodix-secure-storage serves only the GPFS half, where it owns 0x7000. */
+#ifndef JIIOV_FILES_GP_ONLY
 static int fs_dispatch(void *memory)
 {
     unsigned char request[FILE_SERVICE_BUF_LEN];
@@ -203,6 +205,22 @@ static int fs_dispatch(void *memory)
     memcpy((char *)memory+result_offset,&ret,4);
     printf("Calibration FS command=0x%x result=%d errno=%d\n",command,ret,
            ret < 0 ? fs.last_errno : 0);
+    return 0;
+}
+#endif
+/* Whether a GPFS request is the app's: its calibration in persist's jiiov/
+ * or its template chunks. Every request layout keeps a path at offset 4. */
+static inline int jiiov_gp_request(const void *memory)
+{
+    static const char *const prefixes[]={
+        "jiiov/","/mnt/vendor/persist/jiiov/",JIIOV_TEMPLATE_ROOT "/",
+    };
+    const char *path=(const char *)memory+offsetof(tz_gpfile_read_req_t,pathname);
+    _Static_assert(offsetof(tz_gpfile_rename_req_t,from)==
+                   offsetof(tz_gpfile_read_req_t,pathname), "GP path offset");
+    if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) return 0;
+    for (size_t i=0;i<sizeof(prefixes)/sizeof(*prefixes);i++)
+        if (!strncmp(path,prefixes[i],strlen(prefixes[i]))) return 1;
     return 0;
 }
 static int gp_storage_dispatch(void *memory, uint32_t command)

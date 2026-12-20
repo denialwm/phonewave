@@ -54,11 +54,12 @@ phones (`Documentation/ABI/testing/dev-fp-illumination`).
 
 ## PIN and secure storage
 
-A Goodix phone also keeps the lock PIN in the TEE's Gatekeeper, and its
-trusted apps keep protected files. The package ships the units
-(`goodix/system/`); a phone whose sensor needs them turns them on with
-`gatekeeper=goodix` and `secure-storage=goodix` in its tail's `phone.conf`,
-and fprintd then requires the storage (`tail-units`).
+A Qualcomm phone keeps the lock PIN in the Gatekeeper of the TEE's
+keymaster64, and its trusted apps keep protected files. The package ships
+the units (`goodix/system/`, named after the first phone that had them); a
+phone turns them on with `gatekeeper=goodix` and `secure-storage=goodix` in
+its tail's `phone.conf`, and fprintd then requires the storage
+(`tail-units`). The 12R (Goodix) and the Edge 70 (JIIOV) do.
 
 - `goodix-secure-storage` serves the trusted apps' protected files and RPMB
   callbacks. It keeps the files where stock does, under `data/` of `persist`,
@@ -67,6 +68,11 @@ and fprintd then requires the storage (`tail-units`).
   and commits the trusted apps'
   authenticated RPMB writes: the Gatekeeper PIN needs both. Factory
   calibration stays read-only, and nothing here programs an RPMB key.
+  It owns QTEE's GPFS listener (0x7000) while it runs, so it also serves
+  the sensors' own paths there: uff's `/denial-fingerprint/uff/` and
+  JIIOV's calibration and template chunks, from the folders their workers
+  use. Those workers then register only their other listeners
+  (`goodix/shared-gpfs.h`).
 - `goodix-gatekeeper.socket` at `/run/gatekeeper/worker.sock`, one
   `goodix-gatekeeper-worker` per connection. Denial uses the native PIN
   wherever this socket exists. Its record keeps the opaque handle and SID,
