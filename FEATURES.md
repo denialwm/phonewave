@@ -123,7 +123,7 @@ last.
 | Touch | works | user | |
 | Keys | works | 2026-10-28, devices-14, user | |
 | Haptics | works | 2026-10-28, devices-14, user | hapticd |
-| Storage | works | | |
+| Storage | works | 2026-12-20, devices-567, user, probe | UFS. The home and Droidloom's data are encrypted with fscrypt (`phonewave-encryption`, `migrate`, every entry checked), sealed under TrustZone KeyMint (`qcom-qti-keymint-disk`, Eliza `keymaster64` KeyMint v200, `keymint.conf` from the stock versions) and the lock PIN in TrustZone Gatekeeper (`goodix-gatekeeper`, through `goodix-secure-storage`), plus a 48-digit recovery key. File contents go through the UFS ICE: `fscrypt: AES-256-XTS using blk-crypto (native)`. The journal, NetworkManager's connections and state, the Bluetooth pairings, fprintd's list and dmail's store are under the same key (`protect`). On a locked restart dmail starts sealed and NetworkManager and BlueZ wait for the PIN; the PIN unlocks through TrustZone and they start, Wi-Fi rejoins, dmail opens its store and journald flushes to the encrypted journal. SMS while locked untested live: no SIM detected |
 | USB device | works | probe | SSH over USB |
 | USB host | ? | | |
 | Video out (USB-C) | none | | |
