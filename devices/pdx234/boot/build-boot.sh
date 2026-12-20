@@ -43,9 +43,10 @@ install -m755 "$camera/open-camera" "$device/libexec/"
 # Optional features need additional private inputs or a matching module build.
 read -r -a features <<< "${PDX234_FEATURES:-}"
 declare -A used=()
+tail_options=()
 for feature in "${features[@]}"; do
     case $feature in
-        dap|fingerprint|nfc) ;;
+        dap|fingerprint|nfc|modem) ;;
         *) echo "Unknown pdx234 feature: $feature" >&2; exit 1 ;;
     esac
     [[ ! -v used[$feature] ]] || { echo "Duplicate feature: $feature" >&2; exit 1; }
@@ -54,12 +55,16 @@ for feature in "${features[@]}"; do
         dap) "$audio/dap/build" "$vault/dap" "$device" ;;
         fingerprint) "$top/services/fingerprint/egis/build" "$vault/fingerprint" "$device" ;;
         nfc) "$here/../nfc/build" "$release" "$device" ;;
+        modem)
+            "$here/../modem/build" "$vault/modem" "$device" "$config" "$vendor/firmware_mnt/image"
+            tail_options+=(--lzma)
+            ;;
     esac
 done
 
 # UFF rejects writable artifact paths, including parents from a group-writable checkout.
 find "$device" \( -type d -o -type f \) -exec chmod go-w {} +
-"$top/image/boot-tail" "$release" "$device" "$work/tail.erofs"
+"$top/image/boot-tail" "$release" "$device" "$work/tail.erofs" "${tail_options[@]}"
 fsck.erofs "$work/tail.erofs"
 "$kernel/devices/boot/android-gki" boot "$template" "$release/artifacts/Image" \
     "$work/boot.img" --tail "$work/tail.erofs"

@@ -532,12 +532,12 @@ fingerprint, Dolby and NFC components. See the board notes for the boot setup.
 | Speakers | partial | by 2026-12-19, dev, user | Both channels played independently and together. The integrated build passed both protection checks and muted playback. Audible playback with the new profiles remains unverified. |
 | Microphones | partial | by 2026-12-19, dev, probe | Test tone on three paths and 48 kHz stereo recording. The integrated build switched to the video input and restored the original route in three trials. Live capture with these profiles remains unverified. |
 | Headphone jack | partial | by 2026-12-19, dev, probe | Insertion, removal and route switching. Listening, headset mic and buttons unverified. |
-| Mobile data | broken | by 2026-12-19, dev, probe | MPSS can stop responding around 312 s. Cellular service unavailable on both slots. dmail omitted. |
-| SMS | broken |  | Blocked by MPSS. |
-| Calls | broken |  | Blocked by MPSS. |
+| Mobile data | partial | 2026-12-20, dev, probe | [Optional QMS and dmail](devices/pdx234/modem/README.md). SIM1 home IPv4 HTTPS after 390 s with temporary per-domain DNS. Automatic routing, SIM2 and long idle untested. Base profile omits dmail. |
+| SMS | untested |  | No send or receive test with QMS. |
+| Calls | untested |  | No voice test with QMS. |
 | Call audio | broken |  | No usable call path. |
 | VoLTE | broken | by 2026-12-19, dev, probe | Initial IMS registration did not persist. |
-| GNSS | broken | by 2026-12-19, dev, probe | Satellite reports seen. No sustained LOC service after MPSS stalls. |
+| GNSS | broken | by 2026-12-19, dev, probe | Early satellite reports only. No verified position with QMS. |
 | NFC | partial | by 2026-12-19, dev, user | NFC-F detection and removal, including after resume, with the optional external NCI module. No tag applications tested. |
 | Camera | partial | by 2026-12-19, dev, user | IMX888 and IMX563 focus and 16-frame photos, IMX650 optical zoom 3.54–5.21×, IMX663 upright preview and stills. The integrated build decoded main and ultrawide JPEGs and enumerated the front and telephoto sensors. The separate Xperia Video app handles video mic switching. |
 | Video decode | works | 2026-12-19, integrated, probe | Iris decoded synthetic H.264, HEVC, VP9 and AV1 at 1080p and 4K. Long playback and HDR untested. |

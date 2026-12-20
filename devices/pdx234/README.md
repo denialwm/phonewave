@@ -71,10 +71,14 @@ export PHONEWAVE_DEPENDENCIES=/path/to/dependencies
 export PHONEWAVE_SYSROOT=/path/to/arch-arm64-root
 export PDX234_KERNEL_BUILD=/path/to/perpetua-output
 export PDX234_FPRINT_CROSS=/path/to/arm64-meson.ini
-export PDX234_FEATURES="fingerprint dap nfc"
+export PDX234_FEATURES="fingerprint dap nfc modem"
 image/pack fingerprint-phonewave braun alsa-ucm-phonewave
 devices/pdx234/boot/build-boot.sh /path/to/release /path/to/new/boot.img
 ```
+
+For `modem`, see the [radio build and test notes](modem/README.md).
+The option can be selected alone and requires three additional local
+Sony partition images. It does not require Dolby or the fingerprint stack.
 
 For both QTEE clients populate `$PHONEWAVE_DEPENDENCIES` with the
 `quic-teec` and `QCBOR` source directories at the revisions in the
@@ -187,8 +191,12 @@ byte for byte. The integrated build passed muted playback and restored
 the original microphone route after selecting the video input. Audible
 playback and live recording with this profile remain unverified.
 
-Cellular service and GNSS are unavailable. MPSS can stop responding about
-312 seconds after boot. The profile leaves dmail out. System rotation has
+The base profile keeps dmail off. Without Sony QMS, MPSS can stop
+responding around 312 seconds after boot. With the optional runtime,
+SIM1 home-network IPv4 worked in short tests on a development image.
+Voice, SMS, VoLTE, GNSS and unattended routing remain unverified.
+
+System rotation has
 frozen the compositor during the transition even without a USB camera.
 Keep auto-rotation off for now. A coloured rectangle can appear beside
 the SONY logo before Linux takes over and disappears on the desktop.
