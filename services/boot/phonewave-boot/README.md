@@ -35,6 +35,13 @@ the one the phone holds is refused, so an old copy cannot hide a release.
 | `phonewave-boot restore boot\|init_boot [--json]` | Writes back what the last update replaced |
 | `phonewave-boot accept [--wait]` | Keeps the update on trial |
 
+Which release a partition holds comes from its hash: the first `size`
+bytes of the partition against each release of the list. A kernel that is
+none of them compares by the day it was built (`/proc/sys/kernel/version`)
+with the newest release's; an init_boot by the day its
+`/etc/init-boot-release` names, and one from before releases, which names
+none, is older than every release.
+
 What partition it is comes from the board: the codename is the first
 compatible string's name (`motorola,roadstr`), as the early userspace takes
 it, and the slot is `androidboot.slot_suffix` from bootconfig or the
@@ -65,6 +72,9 @@ system and counts the start there. After three starts that never got Denial
 running for a minute, the fourth writes `previous/PART.img` back (its
 `boot-restore`, after checking its hash, and reading it back), moves `trial`
 to `restored` and restarts. Packages then says the update was put back.
+
+A release the phone put back is not offered again as the update: it stays
+among the releases, installable by hand, and the next release is offered.
 
 `phonewave-boot-accept.service` runs `accept --wait` at every start while an
 update is on trial: once Denial has run a minute on a later boot than the

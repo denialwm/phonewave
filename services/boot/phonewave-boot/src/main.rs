@@ -225,6 +225,7 @@ fn gather(phone: &Phone, state: &State) -> Result<Status, String> {
             .collect(),
     };
     let init_release = init_boot_release();
+    let restored = state.restored();
     let mut statuses = Vec::new();
     for part in &parts {
         let partition = phone.partition(part)?;
@@ -251,7 +252,14 @@ fn gather(phone: &Phone, state: &State) -> Result<Status, String> {
             installed: installed.map(|r| r.id.clone()).unwrap_or_default(),
             previous: kept.as_ref().map(|(_, r)| r.clone()).unwrap_or_default(),
             kept: kept.is_some_and(|(hash, _)| hash != whole),
+            // A release the phone put back after it failed to start is not
+            // offered again; it stays among the releases, and the next one is.
             update: index::newer(releases, installed, &built)
+                .filter(|r| {
+                    !restored
+                        .as_ref()
+                        .is_some_and(|t| t.part == *part && t.release == r.id)
+                })
                 .map(|r| r.id.clone())
                 .unwrap_or_default(),
             releases: releases
@@ -267,7 +275,6 @@ fn gather(phone: &Phone, state: &State) -> Result<Status, String> {
         });
     }
     let trial = state.trial();
-    let restored = state.restored();
     Ok(Status {
         device: phone.codename.clone(),
         model: device

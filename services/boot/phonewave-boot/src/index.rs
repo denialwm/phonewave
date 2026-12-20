@@ -133,7 +133,8 @@ impl Release {
 
 /// The release newer than what is installed: `installed` when the phone
 /// holds a published one, else the day what it holds was built, compared
-/// with the newest release's.
+/// with the newest release's. An empty `built` is an image that says no
+/// day, as every init_boot from before the list: the newest is newer.
 pub fn newer<'a>(
     releases: &'a [Release],
     installed: Option<&Release>,
@@ -148,8 +149,7 @@ pub fn newer<'a>(
             .filter(|&at| at > 0)
             .map(|_| newest)
             .or_else(|| (newest.date.as_str() > installed.date.as_str()).then_some(newest)),
-        None if !built.is_empty() && newest.date.as_str() > built => Some(newest),
-        None => None,
+        None => (built.is_empty() || newest.date.as_str() > built).then_some(newest),
     }
 }
 
@@ -250,7 +250,8 @@ mod tests {
         let releases = [release("devices-578", "2026-12-20")];
         assert!(newer(&releases, None, "2026-12-18").is_some());
         assert!(newer(&releases, None, "2026-12-20").is_none());
-        assert!(newer(&releases, None, "").is_none());
+        // An init_boot from before the list says no day.
+        assert!(newer(&releases, None, "").is_some());
     }
 
     #[test]
