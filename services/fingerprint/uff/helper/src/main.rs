@@ -22,7 +22,9 @@ use std::{
 /// fprintd's drop-in binds the running kernel's boot image tail here.
 const TAIL: &str = "/run/phonewave-fingerprint/tail";
 const PROGRAMS: &str = "/usr/lib/phonewave-fingerprint";
-const LOCK: &str = "/run/lock/phonewave-fingerprint.lock";
+/// One bridge at a time. In the root-only directory fprintd's drop-in
+/// leaves writable: its sandbox mounts the rest of /run read-only.
+const LOCK: &str = "/run/phonewave-fingerprint/bridge.lock";
 /// Where the sensor sits on the panel, as Denial reads it.
 const PROFILE: &str = "/etc/denial/fingerprint.json";
 /// A verification without a match leaves a warm worker warm; the next
