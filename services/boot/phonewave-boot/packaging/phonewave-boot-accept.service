@@ -1,0 +1,15 @@
+[Unit]
+Description=Keep a new kernel or init_boot once Denial has run on it for a minute
+# Only after phonewave-boot flash: the early userspace counts the starts and
+# puts the previous image back after three that never got this far.
+ConditionPathExists=/var/lib/phonewave-boot/trial
+After=multi-user.target
+
+[Service]
+# exec, not oneshot: accept --wait waits for Denial, and a oneshot start job
+# would keep the boot starting meanwhile.
+Type=exec
+ExecStart=/usr/bin/phonewave-boot accept --wait
+
+[Install]
+WantedBy=multi-user.target

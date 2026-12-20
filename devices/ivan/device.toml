@@ -21,3 +21,16 @@ compatible = "mediatek,mt6877-mali"
 [haptics]
 actuator = "MT6359 VIBR LDO ERM"
 input_name = "regulator-haptic"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+# Not yet written from the running system on this phone: the bootloader's
+# fastboot until someone has.
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true

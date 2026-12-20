@@ -75,6 +75,25 @@ the rescue; `install-userdata` asks the installed system for it, which a
 root holding `/etc/phone-rescue` gets once: the rescue removes the file, so
 `fastboot reboot` starts the system again.
 
+The rescue is also the way back from a kernel or init_boot update that
+Packages wrote (`services/boot/phonewave-boot`): where the installed root
+keeps the image an update replaced, its screen says so, and Volume Up
+pressed twice within five seconds writes back the kept kernel, Volume Down
+twice the kept init_boot, then the phone restarts. `fastboot oem restore
+boot` or `fastboot oem restore init_boot` does the same over USB. Both run
+the early userspace's `boot-restore`, which checks the kept image's hash
+and reads the partition back. The rescue's SSH also lets in the installed
+root's `/root/.ssh/authorized_keys`, so a published init_boot, which holds
+no key of its own, still opens to whoever the phone lets in.
+
+The early userspace counts the starts of an update on trial: after three
+that never got Denial running a minute, it writes the kept image back
+itself and restarts (phonewave-boot's README, "The trial"). Each init_boot
+says which release it is in `/etc/init-boot-release` (`id`, `date`,
+`version`, `access`), from the last commit under `initramfs/`, `fastboot/`
+and `init-boot`; `-dirty` when those had uncommitted changes, which the
+list never takes.
+
 The init_boot is the same on every phone. The early userspace takes the
 phone's codename from the device tree's first compatible, its name from the
 model, and its USB addresses from the codename. `image/build` builds it into
@@ -435,15 +454,34 @@ Users install from `https://packages.denialwm.org/images/`, as the manual's
 `manual/content/docs/install-on-a-phone.md`, English and Chinese):
 
     image/build --droidloom --published        # no --dev-access
-    image/publish denial-repo nx809j=/path/to/boot-321.img
+    image/publish denial-repo --note "One line on what changed" nx809j=/path/to/boot-321.img
 
-`image/publish HOST [CODENAME=BOOT_IMAGE...]` packs `out/` as
-`denial-mobile-DATE.zip` and each boot image as
-`boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and uploads them;
-it refuses an image or init_boot built with `--dev-access`. For a phone that
-joins the image already published, `image/publish denial-repo --boot-only
-CODENAME=BOOT_IMAGE` sends its boot image alone. The server keeps
-the two newest images. Test the image on a phone first, then publish that
+`image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT]
+[CODENAME=BOOT_IMAGE...]` packs `out/` as `denial-mobile-DATE.zip` and each
+boot image as `boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and
+uploads them; it refuses an image or init_boot built with `--dev-access`.
+For a phone that joins the image already published, `image/publish
+denial-repo --boot-only CODENAME=BOOT_IMAGE` sends its boot image alone.
+The server keeps the two newest images.
+
+Installed phones take kernels and init_boots from Packages, never from
+pacman (`services/boot/phonewave-boot`). Each publish also puts every boot
+image and the image's init_boot up compressed and adds them to the signed
+list `boot/index.json.asc`: `image/boot-list` reads the kernel version and
+build day from the image, and the init_boot's release from its
+`/etc/init-boot-release`, and refuses an init_boot built from uncommitted
+sources. The list is signed here with Denial's release key
+(`denial/tools/denial-release-key sign-file`): `~/.config/denial-os/release-key`
+names its encrypted archive (`archive=`) and recovery file (`recovery=`),
+and the passphrase is asked once. The server's list is checked against
+the repository key before anything is added, and goes up last. A new
+init_boot alone, for every installed phone: `image/publish denial-repo
+--boot-only --init-boot /mnt/development/phonewave-cache/image/out/init_boot.img`.
+Each phone, and the init_boot, keep five releases; `--note` is the line
+Packages shows beside each release it adds. A phone joins the list only
+with a `[boot]` in its `devices/CODENAME/device.toml`: its partitions,
+whether the running system writes them (`running`), and whether its
+bootloader's fastboot does (`bootloader`). Test the image on a phone first, then publish that
 same build. After publishing, bring the manual page up to date: the image's
 name in its links and commands, and the device table's boot image and
 tested stock firmware. A device joins the table when the published image

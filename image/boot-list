@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Add boot images to the phones' list of kernel and init_boot updates.
+
+Usage: image/boot-list OUT [--from LIST] [--keep N] [--note TEXT]
+                       [--init-boot IMAGE PACKED] [--boot CODENAME IMAGE PACKED]...
+
+Writes OUT, the list services/boot/phonewave-boot reads (its README, "The
+list"), from LIST, the list as published (its signed text, already checked),
+or none, with the releases added: a boot image named after its kernel build
+(boot-578.img is boot-578), and an init_boot named after the release its own
+/etc/init-boot-release gives. PACKED is the image compressed with zstd, as
+it goes on the server. A phone's model and what its [boot] says come from
+devices/CODENAME/device.toml; a phone without [boot] is refused.
+
+Releases are newest first, by the day they were built; each phone keeps N
+(5), and so does the init_boot. The files of releases it drops are printed,
+one a line after "drop ", for image/publish to remove from the server.
+"""
+
+import argparse
+import datetime
+import gzip
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tomllib
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEVICES = os.path.join(HERE, "..", "devices")
+FORMAT = 1
+
+
+def fail(message):
+    print(f"boot-list: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def header(path):
+    """An Android boot image's payload offsets: header version, page size,
+    kernel offset and size, ramdisk offset and size."""
+    with open(path, "rb") as file:
+        head = file.read(1648)
+    if head[:8] != b"ANDROID!":
+        fail(f"{path} is no boot image")
+    kernel_size = struct.unpack_from("<I", head, 8)[0]
+    version = struct.unpack_from("<I", head, 40)[0]
+    if version >= 3:
+        page = 4096
+        ramdisk_size = struct.unpack_from("<I", head, 12)[0]
+    else:
+        page = struct.unpack_from("<I", head, 36)[0]
+        ramdisk_size = struct.unpack_from("<I", head, 16)[0]
+    pad = lambda size: (size + page - 1) // page * page
+    return {
+        "version": version,
+        "kernel": (page, kernel_size),
+        "ramdisk": (page + pad(kernel_size), ramdisk_size),
+    }
+
+
+def read_at(path, offset, size):
+    with open(path, "rb") as file:
+        file.seek(offset)
+        return file.read(size)
+
+
+def unpack(data):
+    """A kernel or ramdisk as the bootloader unpacks it: gzip, legacy LZ4
+    or as it is."""
+    if data[:2] == b"\x1f\x8b":
+        # Image.gz with a device tree after it: what follows the stream stays.
+        return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data)
+    if data[:4] == b"\x02\x21\x4c\x18":
+        return subprocess.run(["lz4", "-dc"], input=data, capture_output=True, check=True).stdout
+    return data
+
+
+def kernel_release(image):
+    """The kernel's release and build day, from its version string:
+    Linux version 7.3.7-devices578-nx809j (...) #1 SMP PREEMPT 2026-12-20 ..."""
+    offset, size = header(image)["kernel"]
+    kernel = unpack(read_at(image, offset, size))
+    found = re.search(rb"Linux version (\S+) .*?#\d+ ([^\n\0]*)", kernel)
+    if not found:
+        fail(f"{image}: no kernel version string")
+    release = found.group(1).decode()
+    built = found.group(2).decode()
+    day = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", built)
+    if day:
+        return release, day.group(1)
+    classic = re.search(r"\b([A-Z][a-z]{2}) +(\d{1,2}) [\d:]+ \S+ (\d{4})", built)
+    if not classic:
+        fail(f"{image}: no build day in {built!r}")
+    month, mday, year = classic.groups()
+    return release, datetime.datetime.strptime(f"{year} {month} {mday}", "%Y %b %d").strftime(
+        "%Y-%m-%d"
+    )
+
+
+def cpio_files(data):
+    """The files of a newc cpio archive, name to contents."""
+    files = {}
+    at = 0
+    while at + 110 <= len(data):
+        if data[at : at + 6] not in (b"070701", b"070702"):
+            fail("the init_boot's ramdisk is no newc cpio archive")
+        fields = [int(data[at + 6 + i * 8 : at + 14 + i * 8], 16) for i in range(13)]
+        size, name_size = fields[6], fields[11]
+        name_at = at + 110
+        name = data[name_at : name_at + name_size - 1].decode()
+        body = (name_at + name_size + 3) & ~3
+        if name == "TRAILER!!!":
+            break
+        files[name.lstrip("./")] = data[body : body + size]
+        at = (body + size + 3) & ~3
+    return files
+
+
+def init_boot_release(image):
+    offset, size = header(image)["ramdisk"]
+    files = cpio_files(unpack(read_at(image, offset, size)))
+    if "root/.ssh/authorized_keys" in files:
+        fail(f"{image} was built with --dev-access")
+    text = files.get("etc/init-boot-release")
+    if text is None:
+        fail(f"{image} says no release: build it with image/init-boot")
+    release = dict(
+        line.split("=", 1) for line in text.decode().splitlines() if "=" in line
+    )
+    if release.get("access") != "none":
+        fail(f"{image} was built with --dev-access")
+    if release.get("version", "").endswith("-dirty"):
+        fail(f"{image} was built from uncommitted sources")
+    return release
+
+
+def device(codename):
+    path = os.path.join(DEVICES, codename, "device.toml")
+    try:
+        with open(path, "rb") as file:
+            toml = tomllib.load(file)
+    except FileNotFoundError:
+        fail(f"no {path}")
+    boot = toml.get("boot")
+    if not boot:
+        fail(f"{path} says nothing under [boot]: write it first (services/boot/phonewave-boot)")
+    parts = boot.get("partitions", [])
+    if "boot" not in parts or any(part not in ("boot", "init_boot") for part in parts):
+        fail(f"{path}: [boot] partitions are boot, and init_boot where it has one")
+    return {
+        "model": toml.get("model", codename),
+        "partitions": parts,
+        "running": bool(boot.get("running")),
+        "bootloader": bool(boot.get("bootloader")),
+    }
+
+
+def release(image, packed, release_id, date, version, note, file):
+    return {
+        "id": release_id,
+        "date": date,
+        "version": version,
+        "note": note,
+        "file": file,
+        "size": os.path.getsize(image),
+        "sha256": sha256(image),
+        "packed_size": os.path.getsize(packed),
+        "packed_sha256": sha256(packed),
+    }
+
+
+def add(releases, new, keep):
+    """Puts `new` in, in place of a release of the same id, newest first,
+    and returns what was dropped beyond `keep`."""
+    releases[:] = [new] + [r for r in releases if r["id"] != new["id"]]
+    # Stable: among releases of one day, the one just added comes first.
+    releases.sort(key=lambda r: r["date"], reverse=True)
+    dropped = releases[keep:]
+    del releases[keep:]
+    return dropped
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("out")
+    parser.add_argument("--from", dest="source")
+    parser.add_argument("--keep", type=int, default=5)
+    parser.add_argument("--note", default="")
+    parser.add_argument("--init-boot", nargs=2, metavar=("IMAGE", "PACKED"))
+    parser.add_argument("--boot", nargs=3, action="append", default=[],
+                        metavar=("CODENAME", "IMAGE", "PACKED"))
+    args = parser.parse_args()
+    if args.keep < 1:
+        fail("--keep is at least 1")
+
+    if args.source:
+        with open(args.source) as file:
+            listing = json.load(file)
+        if listing.get("format") != FORMAT:
+            fail(f"{args.source} is in format {listing.get('format')}, this writes {FORMAT}")
+    else:
+        listing = {"format": FORMAT, "init_boot": [], "devices": {}}
+    listing.setdefault("init_boot", [])
+    listing.setdefault("devices", {})
+    dropped = []
+
+    if args.init_boot:
+        image, packed = args.init_boot
+        found = init_boot_release(image)
+        entry = release(image, packed, found["id"], found["date"], found["version"],
+                        args.note, f"shared/init_boot-{found['id']}.img.zst")
+        dropped += add(listing["init_boot"], entry, args.keep)
+
+    for codename, image, packed in args.boot:
+        if not re.fullmatch(r"[a-z0-9_-]+", codename):
+            fail(f"{codename}: not a codename")
+        facts = device(codename)
+        kernel, date = kernel_release(image)
+        if not kernel.endswith(f"-{codename}"):
+            print(f"boot-list: {image} runs {kernel}, not a {codename} kernel name", file=sys.stderr)
+        release_id = os.path.basename(image).removesuffix(".img")
+        entry = release(image, packed, release_id, date, kernel, args.note,
+                        f"{codename}/{release_id}.img.zst")
+        boot = listing["devices"].get(codename, {}).get("boot", [])
+        dropped += add(boot, entry, args.keep)
+        listing["devices"][codename] = {**facts, "boot": boot}
+
+    listing["signed"] = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    listing = {
+        "format": FORMAT,
+        "signed": listing["signed"],
+        "init_boot": listing["init_boot"],
+        "devices": dict(sorted(listing["devices"].items())),
+    }
+    with open(args.out, "w") as file:
+        json.dump(listing, file, indent=1)
+        file.write("\n")
+    kept = {r["file"] for r in listing["init_boot"]}
+    kept |= {r["file"] for d in listing["devices"].values() for r in d["boot"]}
+    for gone in dropped:
+        if gone["file"] not in kept:
+            print(f"drop {gone['file']}")
+
+
+if __name__ == "__main__":
+    main()

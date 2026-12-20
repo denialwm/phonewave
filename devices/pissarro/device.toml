@@ -21,3 +21,16 @@ compatible = "mediatek,mt6877-mali"
 [haptics]
 actuator = "Awinic AW8697 LRA"
 input_name = "aw8697-haptics"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+# boot_b is UFS power-on write-protected in Linux (DATA PROTECT): only
+# the bootloader's fastboot writes it.
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true

@@ -1,30 +1,69 @@
 #!/usr/bin/env bash
 # Put the built image, and phones' boot images, where users download them:
 # https://packages.denialwm.org/images/.
-# Usage: image/publish HOST [--boot-only] [CODENAME=BOOT_IMAGE...]
+# Usage: image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT]
+#                          [CODENAME=BOOT_IMAGE...]
 #
 #   HOST                 SSH name of the package server; its user may sudo
 #   --boot-only          send only the boot images, for a phone that joins
 #                        the image already published
+#   --init-boot IMAGE    an init_boot of image/init-boot to offer installed
+#                        phones (with --boot-only; otherwise the image's own)
+#   --note TEXT          one line on what changed, which Packages shows
+#                        beside each release this publishes
 #   CODENAME=BOOT_IMAGE  a phone's boot image, named after its kernel build:
 #                        nx809j=/path/boot-321.img
 #
 # Packs $PHONEWAVE_CACHE/image/out as denial-mobile-DATE.zip (userdata.img,
 # init_boot.img, flash.sh, SHA256SUMS), DATE the day the image was built, and
 # each boot image as boot/CODENAME/CODENAME-NAME.zip, each with a .sha256
-# beside it. Only an image built without --dev-access: one that holds the
-# lab's keys never leaves this workstation. The server keeps the two newest
-# images and every boot image.
+# beside it: what a phone is installed from. Only an image built without
+# --dev-access: one that holds the lab's keys never leaves this workstation.
+# The server keeps the two newest images and every boot image.
+#
+# Installed phones update from the signed list boot/index.json.asc
+# (services/boot/phonewave-boot): each boot image and the init_boot go up
+# compressed beside it (boot/CODENAME/NAME.img.zst,
+# boot/shared/init_boot-RELEASE.img.zst), image/boot-list adds them to the
+# list as the server has it, after checking its signature, and the release
+# key signs it here (denial/tools/denial-release-key sign-file, the key's
+# files named in ~/.config/denial-os/release-key). The list goes up last, so
+# no phone sees a release before its file; each phone and the init_boot keep
+# five releases, and the files of older ones are removed.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 cache=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}
+denial=${DENIAL_CHECKOUT:-/mnt/development/denial-os/denial}
 out=$cache/image/out
 work=${XDG_CACHE_HOME:-$HOME/.cache}/phonewave/image/release
-usage='usage: image/publish HOST [--boot-only] [CODENAME=BOOT_IMAGE...]'
+key_config=${XDG_CONFIG_HOME:-$HOME/.config}/denial-os/release-key
+repo_key=$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc
+usage='usage: image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT] [CODENAME=BOOT_IMAGE...]'
 host=${1:?$usage}
 shift
-boot_only=
-[ "${1:-}" = --boot-only ] && { boot_only=1; shift; [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }; }
+boot_only= init_boot= note=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --boot-only) boot_only=1; shift ;;
+    --init-boot) init_boot=${2:?$usage}; shift 2 ;;
+    --note) note=${2?$usage}; shift 2 ;;
+    --*) echo "$usage" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ -z "$boot_only" ] || [ $# -gt 0 ] || [ -n "$init_boot" ] || { echo "$usage" >&2; exit 2; }
+[ -n "$boot_only" ] || [ -z "$init_boot" ] ||
+  { echo "--init-boot goes with --boot-only; the image publishes its own" >&2; exit 2; }
 remote=/srv/packages/images
+
+# Everything checked before anything is built.
+archive=$(sed -n 's/^archive=//p' "$key_config" 2>/dev/null)
+recovery=$(sed -n 's/^recovery=//p' "$key_config" 2>/dev/null)
+[ -f "$archive" ] && [ -f "$recovery" ] ||
+  { echo "the release key: $key_config names no archive= and recovery= that exist" >&2; exit 1; }
+for tool in gpg gpgv zstd zip python3; do
+  command -v $tool > /dev/null || { echo "$tool is missing" >&2; exit 1; }
+done
 
 rm -rf "$work"
 mkdir -p "$work"
@@ -36,6 +75,7 @@ if [ -z "$boot_only" ]; then
   ! tail -c +4097 "$out/init_boot.img" | head -c "$size" | lz4 -dc 2>/dev/null |
     cpio -t 2>/dev/null | grep -q authorized_keys ||
     { echo "this init_boot was built with --dev-access" >&2; exit 1; }
+  init_boot=$out/init_boot.img
 
   version=$(date -r "$out/userdata.img" +%Y.%m.%d)
   name=denial-mobile-$version
@@ -46,6 +86,7 @@ if [ -z "$boot_only" ]; then
   rm -r "$work/$name"
 fi
 
+list_args=()
 for boot; do
   codename=${boot%%=*} image=${boot#*=}
   [ "$codename" != "$boot" ] && [ -f "$image" ] || { echo "$usage" >&2; exit 2; }
@@ -56,7 +97,42 @@ for boot; do
     zip -q -9 "../$codename-$file.zip" boot.img SHA256SUMS)
   rm -r "$work/boot/$codename/stage"
   (cd "$work/boot/$codename" && sha256sum "$codename-$file.zip" > "$codename-$file.zip.sha256")
+  zstd -q -19 -T0 "$image" -o "$work/boot/$codename/$file.img.zst"
+  list_args+=(--boot "$codename" "$image" "$work/boot/$codename/$file.img.zst")
 done
+if [ -n "$init_boot" ]; then
+  [ -f "$init_boot" ] || { echo "no $init_boot" >&2; exit 1; }
+  mkdir -p "$work/boot/shared"
+  zstd -q -19 -T0 "$init_boot" -o "$work/boot/shared/init_boot.img.zst"
+  list_args+=(--init-boot "$init_boot" "$work/boot/shared/init_boot.img.zst")
+fi
+
+# The list as the server has it, checked as a phone checks it, with these
+# releases added, signed here.
+list=$work/list
+mkdir -m 700 "$list"
+from=()
+if ssh -o BatchMode=yes "$host" "test -f $remote/boot/index.json.asc"; then
+  ssh -o BatchMode=yes "$host" "cat $remote/boot/index.json.asc" > "$list/published.asc"
+  gpg --batch --quiet --homedir "$list" --output "$list/key.gpg" --dearmor "$repo_key"
+  gpgv --homedir "$list" --keyring "$list/key.gpg" --output "$list/published.json" \
+    "$list/published.asc" 2>/dev/null ||
+    { echo "the published list's signature is not Denial's: look at $host first" >&2; exit 1; }
+  from=(--from "$list/published.json")
+fi
+"$here/boot-list" "$work/boot/index.json" "${from[@]}" --note "$note" "${list_args[@]}" > "$list/drop"
+if [ -n "$init_boot" ]; then
+  # Named after its release, which the list read from it.
+  packed=$(sha256sum < "$work/boot/shared/init_boot.img.zst" | cut -d' ' -f1)
+  release=$(python3 -c 'import json, sys
+print(next((r["file"] for r in json.load(open(sys.argv[1]))["init_boot"]
+            if r["packed_sha256"] == sys.argv[2]), ""))' "$work/boot/index.json" "$packed")
+  [ -n "$release" ] ||
+    { echo "the init_boot is older than the five the list keeps: nothing was sent" >&2; exit 1; }
+  mv "$work/boot/shared/init_boot.img.zst" "$work/boot/$release"
+fi
+"$denial/tools/denial-release-key" sign-file "$work/boot/index.json" "$archive" "$recovery"
+rm "$work/boot/index.json"
 
 # A file goes up under a temporary name and takes its own only once the
 # server read the same hash.
@@ -73,15 +149,23 @@ send() {  # FILE, relative to $work
   echo "sent $1"
 }
 ssh -o BatchMode=yes "$host" "sudo install -d -o packages -g packages -m 755 $remote"
-(cd "$work" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r file; do
+(cd "$work" && find . -type f -not -path ./list/\* -not -name index.json.asc | sed 's|^\./||' |
+  LC_ALL=C sort) | while read -r file; do
   send "$file" < /dev/null
+done
+send boot/index.json.asc < /dev/null
+sed -n 's/^drop //p' "$list/drop" | while read -r gone; do
+  case $gone in *..*|/*) continue ;; esac
+  ssh -o BatchMode=yes "$host" "sudo -u packages rm -f '$remote/boot/$gone'" < /dev/null
+  echo "removed boot/$gone"
 done
 ssh -o BatchMode=yes "$host" "
   cd $remote
-  ls denial-mobile-*.zip | sort | head -n -2 | while read -r old; do
+  ls denial-mobile-*.zip 2>/dev/null | sort | head -n -2 | while read -r old; do
     sudo -u packages rm -f \"\$old\" \"\$old.sha256\"
   done
   sudo chown -R packages:packages $remote
   sudo restorecon -R $remote
   ls -la . boot/*"
 [ -n "$boot_only" ] || echo "published https://packages.denialwm.org/images/$name.zip"
+echo "listed https://packages.denialwm.org/images/boot/index.json.asc"

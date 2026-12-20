@@ -1,0 +1,41 @@
+#!/bin/busybox sh
+# Writes back the boot or init_boot image phonewave-boot kept before its last
+# update (services/boot/phonewave-boot): the early userspace runs it after an
+# update failed to start three times, the rescue's fastboot when a Volume key
+# or `fastboot oem restore` asks.
+# Usage: boot-restore ROOT boot|init_boot
+#
+# ROOT is the installed root, mounted read-write. It checks the kept image
+# against its hash first, writes the running slot's partition and reads it
+# back; an update still on trial then moves to restored, which Packages
+# reports. Exits 1, with nothing written, when no sound image is kept.
+root=${1:?usage: boot-restore ROOT boot\|init_boot}
+part=${2:?usage: boot-restore ROOT boot\|init_boot}
+state=$root/var/lib/phonewave-boot
+kept=$state/previous/$part.img
+fail() { echo "boot-restore: $*" >&2; exit 1; }
+
+case $part in boot|init_boot) ;; *) fail "only boot and init_boot" ;; esac
+[ -f "$kept" ] || fail "no $part is kept"
+want=$(sed -n '1s/^\([0-9a-f]\{64\}\) .*/\1/p' "$state/previous/$part.sha256" 2>/dev/null)
+[ -n "$want" ] && [ "$(sha256sum "$kept" | sed 's/ .*//')" = "$want" ] ||
+	fail "the kept $part is damaged"
+slot=$(sed -n 's/^androidboot\.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig 2>/dev/null)
+[ -n "$slot" ] ||
+	slot=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot\.slot_suffix=\(_[ab]\)$/\1/p')
+dev=
+for b in /sys/class/block/*; do
+	grep -qx "PARTNAME=$part$slot" "$b/uevent" 2>/dev/null && { dev=/dev/${b##*/}; break; }
+done
+[ -n "$dev" ] || fail "no partition $part$slot"
+size=$(stat -c %s "$kept")
+[ "$size" -le $(( $(cat "$b/size") * 512 )) ] || fail "the kept $part is larger than $part$slot"
+dd if="$kept" of="$dev" bs=1048576 conv=fsync 2>/dev/null || fail "writing $part$slot failed"
+sync
+# Read back from the storage, not the page cache.
+echo 1 > /proc/sys/vm/drop_caches
+[ "$(head -c "$size" "$dev" | sha256sum | sed 's/ .*//')" = "$want" ] ||
+	fail "$part$slot reads back different"
+[ ! -f "$state/trial" ] || mv "$state/trial" "$state/restored"
+sync
+echo "boot-restore: $part$slot holds the kept image again"

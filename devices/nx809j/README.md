@@ -57,6 +57,14 @@ to stop in the rescue, then `fastboot flash boot boot-NNN.img` (a known-good
 release from the vault) and `fastboot reboot`. If nothing boots, the
 partitions are restored over EDL.
 
+Packages writes the same two partitions for a user, through
+`services/boot/phonewave-boot`: the running slot's `boot` or `init_boot`,
+never `_b`, and only what the signed list offers for nx809j. Its
+`device.toml` says `bootloader = false`, so Packages warns that a startup
+which never runs needs EDL. The kept image (`/var/lib/phonewave-boot/previous/`)
+goes back from Packages, from the rescue (Volume Up twice for the kernel,
+Volume Down twice for the init_boot) or with `fastboot oem restore`.
+
 ## Switching slots
 
 This bootloader's fastboot has no `set_active`, and it marks the active

@@ -18,6 +18,7 @@ enable hapticd.service
 enable phonewave-gatekeeper.socket
 enable phonewave-encryption.socket
 enable phonewave-encryption.service
+enable phonewave-boot-accept.service
 enable phonewave-flashed-packages.service
 enable phonewave-tail-packages.service
 enable phonewave-droidloom.service

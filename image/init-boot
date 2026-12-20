@@ -22,11 +22,14 @@
 # (PHONEWAVE_SYSROOT) instead.
 #
 # The ramdisk is image/initramfs/, which reads what phone it runs on from the
-# device tree; busybox and dropbearmulti from the vault's
-# image/initramfs-bin/; the rescue's fastboot, image/fastboot/fastboot.c,
-# built static with the kernel's Terminus 16x32 font from linux-perpetua's
-# lib/fonts; key-held.c beside it, which tells the early userspace that
-# a volume key asks for the rescue; and boot-animation.c, the boot animation.
+# device tree, with bin/boot-restore, which writes back the boot image
+# phonewave-boot kept when an update does not start, and
+# /etc/init-boot-release, what this build is; busybox and dropbearmulti from
+# the vault's image/initramfs-bin/; the rescue's fastboot,
+# image/fastboot/fastboot.c, built static with the kernel's Terminus 16x32
+# font from linux-perpetua's lib/fonts; key-held.c beside it, which tells the
+# early userspace that a volume key asks for the rescue; and boot-animation.c,
+# the boot animation.
 #
 # The ABL decompresses legacy-lz4 ramdisks and passes the vendor_boot ramdisk
 # followed by this one, so this /init is the one that runs. The header is a
@@ -88,6 +91,15 @@ root=$work/root
 mkdir -m 755 "$root"
 cp -a "$here/initramfs/." "$root/"
 [ -z "$rescue" ] || touch "$root/etc/stay-in-rescue"
+# What this init_boot is, from the commit of its sources: phonewave-boot
+# reports it and image/publish names the release after it. A build with
+# uncommitted changes says so, and image/publish refuses it.
+sources=(initramfs fastboot init-boot)
+commit=$(git -C "$here" log -1 --format=%h -- "${sources[@]}")
+day=$(git -C "$here" log -1 --format=%cd --date=format:%Y-%m-%d -- "${sources[@]}")
+[ -z "$(git -C "$here" status --porcelain -- "${sources[@]}")" ] || commit=$commit-dirty
+printf 'id=%s\ndate=%s\nversion=%s\naccess=%s\n' "$day-$commit" "$day" "$commit" \
+  "$([ -n "$dev_access" ] && echo dev || echo none)" > "$root/etc/init-boot-release"
 chmod 600 "$root/etc/shadow"
 mkdir -p "$root"/{bin,dev,etc/dropbear,newroot,proc,run,sys,tmp}
 install -d -m 700 "$root/root" "$root/root/.ssh"

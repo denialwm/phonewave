@@ -28,3 +28,14 @@ controller = "novatek,NVT-ts-spi"
 # No [rtc] section: the device tree describes no RTC node (sm8750.dtsi,
 # the pmics tree and the erhai board agree), so there is no rtc-offset
 # to carry (the README's Clock section).
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+[boot]
+partitions = ["boot", "init_boot"]
+running = true
+bootloader = true

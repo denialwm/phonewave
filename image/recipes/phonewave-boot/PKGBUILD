@@ -1,0 +1,19 @@
+# Phonewave's kernel and init_boot updates (services/boot/phonewave-boot).
+# Build: image/pack phonewave-boot
+pkgname=phonewave-boot
+pkgdesc="Kernel and init_boot updates for the phones, from Denial's signed list"
+license=(MIT)
+_src=$startdir/../../../services/boot/phonewave-boot
+. "$startdir/../recipe.sh"
+# curl downloads, gpgv checks the list against Denial's repository key, and
+# zstd unpacks the images. The key is phonewave-system's, which depends on
+# phonewave-image and so on this: named here it would make a cycle.
+depends=(glibc gcc-libs curl gnupg zstd)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}

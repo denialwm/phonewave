@@ -22,3 +22,16 @@ pump = "awinic,awp1921"
 [rtc]
 driver = "rtc-pm8xxx"
 offset_cell = "pmk8850_sdam_2 0x7c"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+# The ABL answers fastboot flash with "unknown command": a kernel that
+# never reaches the rescue comes back only over EDL (README, "Partitions").
+[boot]
+partitions = ["boot", "init_boot"]
+running = true
+bootloader = false

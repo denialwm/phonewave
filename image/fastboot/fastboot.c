@@ -10,6 +10,12 @@
  * font is the kernel's Terminus 16x32, which image/init-boot takes from
  * linux-perpetua.
  *
+ * Where phonewave-boot kept the boot or init_boot an update replaced, the
+ * screen says so: Volume Up pressed twice puts back the kept kernel,
+ * Volume Down the kept init_boot, through the early userspace's
+ * boot-restore, and the phone restarts; `fastboot oem restore boot` (or
+ * init_boot) does the same over USB without the restart.
+ *
  * Usage: fastboot FFS_DIR PRODUCT SERIAL REASON
  * Returns once the descriptors are written, so the caller can bind the
  * gadget; a child serves until the phone reboots.
@@ -18,8 +24,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/input.h>
 #include <linux/reboot.h>
 #include <linux/usb/functionfs.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -32,6 +40,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "USB descriptors are little endian");
@@ -53,6 +62,12 @@ static const char *const slotted[] = { "boot", "init_boot" };
 static const char *product, *serial, *reason;
 /* The slot the bootloader started, "_b", or empty when it names none. */
 static char slot[8];
+/* Whether phonewave-boot kept an image of boot and of init_boot, in the
+ * order of slotted[], to go back to. */
+static int kept[2];
+static const char *const kept_names[] = { "kernel", "init_boot" };
+/* Held while a partition is written: fastboot's flash or a restore. */
+static pthread_mutex_t writing = PTHREAD_MUTEX_INITIALIZER;
 
 /* The screen: the framebuffer the bootloader left scanning out. Drawing
  * goes to a copy, and its rows to the framebuffer through write(): a
@@ -178,6 +193,10 @@ static void screen(void)
 	text(7, fb.scale, 0xa0, "or, on a denial partition:");
 	text(8, fb.scale, 0xff, "fastboot flash denial denial.img");
 	text(10, fb.scale, 0xa0, "SSH: root@10.77.71.2");
+	if (kept[0])
+		text(14, fb.scale, 0xa0, "Vol up twice: kept kernel back");
+	if (kept[1])
+		text(15, fb.scale, 0xa0, "Vol down twice: kept init_boot back");
 	status("Waiting for fastboot");
 }
 
@@ -583,6 +602,94 @@ static void flash(const char *name, const uint8_t *buf, uint32_t len)
 	}
 }
 
+/* Writes back the image phonewave-boot kept for boot or init_boot,
+ * through boot-restore, which checks it and reads it back. */
+static int restore(unsigned which)
+{
+	char cmd[64];
+
+	if (mount_root())
+		return -1;
+	snprintf(cmd, sizeof cmd, "boot-restore /mnt/root %s", slotted[which]);
+	int ret = system(cmd);
+	umount("/mnt/root");
+	return ret == 0 ? 0 : -1;
+}
+
+/* The Volume keys: a press asks, a second press of the same key within
+ * five seconds puts the kept image back and restarts. */
+static void *keys(void *arg)
+{
+	struct pollfd fds[16];
+	nfds_t n = 0;
+	DIR *dir = opendir("/dev/input");
+	int pending = 0;
+	struct timespec asked = { 0 }, now;
+
+	(void)arg;
+	for (struct dirent *e; dir && n < 16 && (e = readdir(dir));) {
+		char path[300];
+		unsigned char bits[KEY_MAX / 8 + 1] = { 0 };
+
+		if (strncmp(e->d_name, "event", 5))
+			continue;
+		snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0 ||
+		    !((bits[KEY_VOLUMEUP / 8] >> (KEY_VOLUMEUP % 8) & 1) ||
+		      (bits[KEY_VOLUMEDOWN / 8] >> (KEY_VOLUMEDOWN % 8) & 1))) {
+			close(fd);
+			continue;
+		}
+		fds[n++] = (struct pollfd){ .fd = fd, .events = POLLIN };
+	}
+	if (dir)
+		closedir(dir);
+	while (n) {
+		if (poll(fds, n, -1) <= 0)
+			continue;
+		for (nfds_t i = 0; i < n; i++) {
+			struct input_event events[16];
+
+			if (!(fds[i].revents & POLLIN))
+				continue;
+			ssize_t got = read(fds[i].fd, events, sizeof events);
+			for (ssize_t j = 0; got > 0 && j < got / (ssize_t)sizeof *events; j++) {
+				struct input_event *ev = &events[j];
+				if (ev->type != EV_KEY || ev->value != 1 ||
+				    (ev->code != KEY_VOLUMEUP && ev->code != KEY_VOLUMEDOWN))
+					continue;
+				unsigned which = ev->code == KEY_VOLUMEDOWN;
+				if (!kept[which])
+					continue;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				if (pending != ev->code || now.tv_sec - asked.tv_sec > 5) {
+					pending = ev->code;
+					asked = now;
+					status("Again to put back the kept %s", kept_names[which]);
+					continue;
+				}
+				pending = 0;
+				pthread_mutex_lock(&writing);
+				status("Putting back the kept %s", kept_names[which]);
+				int failed = restore(which);
+				pthread_mutex_unlock(&writing);
+				if (failed) {
+					status("%s: putting back failed", kept_names[which]);
+					continue;
+				}
+				status("Kept %s back: restarting", kept_names[which]);
+				sync();
+				sleep(2);
+				reboot(RB_AUTOBOOT);
+			}
+		}
+	}
+	return NULL;
+}
+
 static void serve(void)
 {
 	static char cmd[4096];
@@ -623,10 +730,29 @@ static void serve(void)
 			else
 				have = 0;
 		} else if (!strncmp(cmd, "flash:", 6)) {
+			pthread_mutex_lock(&writing);
 			if (have)
 				flash(cmd + 6, buf, have);
 			else
 				reply("FAILnothing downloaded");
+			pthread_mutex_unlock(&writing);
+		} else if (!strncmp(cmd, "oem restore ", 12)) {
+			unsigned which = !strcmp(cmd + 12, slotted[1]);
+			if (strcmp(cmd + 12, slotted[which])) {
+				reply("FAILonly boot and init_boot");
+				continue;
+			}
+			pthread_mutex_lock(&writing);
+			status("Putting back the kept %s", kept_names[which]);
+			int failed = restore(which);
+			pthread_mutex_unlock(&writing);
+			if (failed) {
+				status("%s: putting back failed", kept_names[which]);
+				reply("FAILno sound %s kept, or writing it failed", slotted[which]);
+			} else {
+				status("Kept %s back", kept_names[which]);
+				reply("OKAY");
+			}
 		} else if (!strcmp(cmd, "reboot") || !strcmp(cmd, "reboot-bootloader")) {
 			reply("OKAY");
 			status("Rebooting");
@@ -743,7 +869,7 @@ int main(int argc, char **argv)
 {
 	char path[256];
 	static int ep0;
-	pthread_t thread;
+	pthread_t thread, key_thread;
 
 	if (argc != 5) {
 		fprintf(stderr, "usage: fastboot FFS_DIR PRODUCT SERIAL REASON\n");
@@ -773,8 +899,13 @@ int main(int argc, char **argv)
 	if (pid)
 		return 0;
 	setsid();
+	for (unsigned i = 0; i < sizeof kept / sizeof *kept; i++) {
+		snprintf(path, sizeof path, "/newroot/var/lib/phonewave-boot/previous/%s.img", slotted[i]);
+		kept[i] = !access(path, F_OK);
+	}
 	screen();
-	if (pthread_create(&thread, NULL, control, &ep0))
+	if (pthread_create(&thread, NULL, control, &ep0) ||
+	    pthread_create(&key_thread, NULL, keys, NULL))
 		return 1;
 	serve();
 }

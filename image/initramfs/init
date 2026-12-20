@@ -22,6 +22,11 @@
 # The boot animation starts first and runs on until Denial takes the
 # screen; the rescue stops it before it draws.
 #
+# A boot or init_boot that phonewave-boot wrote is on trial: each start
+# counts in the root's /var/lib/phonewave-boot/trial, and after three that
+# never got Denial running for a minute, boot-restore writes back the image
+# it replaced and the phone starts again with that one.
+#
 # There is no firmware here: the drivers that need it are modules. The boot
 # partition carries them, after the kernel, as an erofs filesystem that is
 # mounted in place at /usr/lib/modules, with the firmware that overrides
@@ -50,6 +55,9 @@ host_addr=$mac:01 dev_addr=$mac:02
 rescue_flag=/etc/phone-rescue
 mark() { echo "phone-init: $*" > /dev/kmsg; }
 mark "started on $(uname -r)"
+# What this init_boot is, for phonewave-boot: /run moves into the system.
+mkdir -p /run/phonewave-boot
+cp /etc/init-boot-release /run/phonewave-boot/init-boot 2>/dev/null
 
 g=/sys/kernel/config/usb_gadget/phone
 mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.usb0 $g/functions/ecm.usb0
@@ -112,6 +120,13 @@ rescue() {
 	ip address add 10.77.71.2/30 dev "$ifname"
 	ip link set "$ifname" up
 	mkdir -p /etc/dropbear
+	# The installed root's own keys let its owner in too: the init_boot
+	# Denial publishes then serves a developer's phone as well.
+	if [ -s /newroot/root/.ssh/authorized_keys ]; then
+		mkdir -p /root/.ssh
+		cat /newroot/root/.ssh/authorized_keys >> /root/.ssh/authorized_keys
+		chmod 600 /root/.ssh/authorized_keys
+	fi
 	dropbearmulti dropbear -R -E -p 10.77.71.2:22 -P /run/dropbear.pid
 	mark "rescue SSH on $ifname at 10.77.71.2 (rc=$?)"
 	mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts
@@ -146,6 +161,27 @@ if [ -e /newroot$rescue_flag ]; then
 fi
 key-held && rescue "Volume key held"
 [ -x /newroot/usr/lib/systemd/systemd ] || rescue "No systemd on ${root#/dev/}"
+
+# An update on trial: this start counts, or, after three, the kept image
+# goes back before anything mounts the boot partition's tail.
+trial=/newroot/var/lib/phonewave-boot/trial
+if [ -f $trial ] && mount -o remount,rw /newroot; then
+	tries=$(sed -n 's/^tries=\([0-9]*\)$/\1/p' $trial)
+	part=$(sed -n 's/^part=//p' $trial)
+	if [ "${tries:-0}" -ge 3 ]; then
+		mark "$part on trial did not start ${tries} times: writing back the kept one"
+		if boot-restore /newroot "$part" > /dev/kmsg 2>&1; then
+			mount -o remount,ro /newroot
+			reboot -f
+		fi
+		# Nothing sound to write back: the update stays, its trial ends.
+		{ cat $trial; echo failed=yes; } > ${trial%/*}/restored && rm $trial
+	else
+		sed -i "s/^tries=.*/tries=$(( ${tries:-0} + 1 ))/" $trial
+	fi
+	sync
+	mount -o remount,ro /newroot
+fi
 
 # The boot partition with this kernel's modules: its filesystem starts at
 # the page after the payload the header lists. The ramdisk is empty where

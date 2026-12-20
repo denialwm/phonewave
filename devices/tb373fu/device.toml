@@ -17,3 +17,14 @@ refresh_hz = [144]
 [touch]
 # Novatek NT36532 on SPI.
 controller = "novatek,nt36532"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+[boot]
+partitions = ["boot", "init_boot"]
+running = true
+bootloader = true
