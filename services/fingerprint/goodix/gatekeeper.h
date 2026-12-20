@@ -35,4 +35,15 @@ int gatekeeper_verify(keymaster_exchange_fn exchange, void *context,
     const uint8_t *password, size_t password_size,
     uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result);
 
+/* Only for keymint-selftest: the same operations on an isolated test uid,
+ * never GATEKEEPER_NATIVE_UID, so a test never touches the user's PIN
+ * record or its failure counter. */
+int gatekeeper_test_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,
+    const uint8_t *desired, size_t desired_size,
+    struct gatekeeper_credential *output, struct gatekeeper_result *result);
+int gatekeeper_test_verify(keymaster_exchange_fn exchange, void *context,
+    const struct gatekeeper_credential *credential, uint64_t challenge,
+    const uint8_t *password, size_t password_size,
+    uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result);
+
 #endif

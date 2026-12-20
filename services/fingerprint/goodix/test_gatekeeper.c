@@ -345,6 +345,19 @@ int main(void)
     original.handle_size = GATEKEEPER_HANDLE_MAX + 1;
     assert(gatekeeper_verify(exchange, &f, &original, challenge, old_pin, 2, token, &r) == -EINVAL);
     original = saved; assert(f.calls == calls);
+
+    /* Test identities: the same request with their own uid, never 941003. */
+    assert(gatekeeper_test_enroll(exchange, &f, GATEKEEPER_NATIVE_UID, new_pin, 3, &next, &r) == -EINVAL);
+    assert(gatekeeper_test_enroll(exchange, &f, 0, new_pin, 3, &next, &r) == -EINVAL);
+    assert(gatekeeper_test_verify(exchange, &f, &original, challenge, old_pin, 2, token, &r) == -EINVAL);
+    assert(f.calls == calls);
+    uint8_t test_request[sizeof(initial_request)];
+    memcpy(test_request, initial_request, sizeof(test_request));
+    test_request[20] = 0x5f; test_request[21] = 0xaf; /* 941999 */
+    f.expected = test_request; f.expected_size = sizeof(test_request);
+    f.response = enroll_response; f.response_size = sizeof(enroll_response);
+    assert(!gatekeeper_test_enroll(exchange, &f, 941999u, new_pin, 3, &next, &r));
+    assert(next.uid == 941999u && next.secure_user_id == 0x123 && f.calls == calls + 1);
     puts("Gatekeeper: exact requests, PIN changes, signed-token binding, throttling and malformed frames passed");
     return 0;
 }

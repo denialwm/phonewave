@@ -150,10 +150,15 @@ static int decode(const uint8_t *data, size_t size, int enroll, struct response 
     return 0;
 }
 
+static int credential_shape_valid(const struct gatekeeper_credential *c)
+{
+    return c && c->uid && c->secure_user_id &&
+           c->handle_size && c->handle_size <= GATEKEEPER_HANDLE_MAX;
+}
+
 static int credential_valid(const struct gatekeeper_credential *c)
 {
-    return c && c->uid == GATEKEEPER_NATIVE_UID && c->secure_user_id &&
-           c->handle_size && c->handle_size <= GATEKEEPER_HANDLE_MAX;
+    return credential_shape_valid(c) && c->uid == GATEKEEPER_NATIVE_UID;
 }
 
 static int password_valid(const uint8_t *p, size_t size)
@@ -188,30 +193,23 @@ static int exchange_request(keymaster_exchange_fn exchange, void *context,
     return 0;
 }
 
-static void begin(struct encoder *e, const char *operation)
+static void begin(struct encoder *e, const char *operation, uint32_t uid)
 {
     static const uint8_t wrapper[] = {0xfe, 0xca, 0, 0};
     put(e, wrapper, sizeof(wrapper)); title(e, 5, 1); text(e, operation); title(e, 5, 4);
-    text(e, "uid"); title(e, 0, GATEKEEPER_NATIVE_UID);
+    text(e, "uid"); title(e, 0, uid);
 }
 
-int gatekeeper_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,
+static int enroll_uid(keymaster_exchange_fn exchange, void *context, uint32_t uid,
     const struct gatekeeper_credential *current,
     const uint8_t *password, size_t password_size,
     const uint8_t *desired, size_t desired_size,
     struct gatekeeper_credential *output, struct gatekeeper_result *result)
 {
-    if (output && output != current) gatekeeper_clear(output, sizeof(*output));
-    if (!result) return -EINVAL;
-    *result = (struct gatekeeper_result){.stage = "input"};
-    if (!output || output == current) return -EINVAL;
-    if (!exchange || uid != GATEKEEPER_NATIVE_UID || !password_valid(desired, desired_size) ||
-        (current ? (!credential_valid(current) || !password_valid(password, password_size)) : password_size != 0))
-        return -EINVAL;
     uint8_t *request = calloc(1, GATEKEEPER_REQUEST_MAX);
     if (!request) return -ENOMEM;
     struct encoder e = {request, 0, 0}; struct response r = {0};
-    begin(&e, "Enroll");
+    begin(&e, "Enroll", uid);
     text(&e, "enrolled_password_handle"); vector(&e, current ? current->handle : NULL, current ? current->handle_size : 0);
     text(&e, "password"); vector(&e, password, password_size);
     text(&e, "desired"); vector(&e, desired, desired_size);
@@ -227,6 +225,37 @@ int gatekeeper_enroll(keymaster_exchange_fn exchange, void *context, uint32_t ui
     return ret;
 }
 
+int gatekeeper_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,
+    const struct gatekeeper_credential *current,
+    const uint8_t *password, size_t password_size,
+    const uint8_t *desired, size_t desired_size,
+    struct gatekeeper_credential *output, struct gatekeeper_result *result)
+{
+    if (output && output != current) gatekeeper_clear(output, sizeof(*output));
+    if (!result) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!output || output == current) return -EINVAL;
+    if (!exchange || uid != GATEKEEPER_NATIVE_UID || !password_valid(desired, desired_size) ||
+        (current ? (!credential_valid(current) || !password_valid(password, password_size)) : password_size != 0))
+        return -EINVAL;
+    return enroll_uid(exchange, context, uid, current, password, password_size,
+                      desired, desired_size, output, result);
+}
+
+int gatekeeper_test_enroll(keymaster_exchange_fn exchange, void *context, uint32_t uid,
+    const uint8_t *desired, size_t desired_size,
+    struct gatekeeper_credential *output, struct gatekeeper_result *result)
+{
+    if (output) gatekeeper_clear(output, sizeof(*output));
+    if (!result) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!exchange || !output || !uid || uid == GATEKEEPER_NATIVE_UID ||
+        !password_valid(desired, desired_size))
+        return -EINVAL;
+    return enroll_uid(exchange, context, uid, NULL, NULL, 0, desired, desired_size,
+                      output, result);
+}
+
 static uint64_t u64le(const uint8_t *p)
 {
     uint64_t v = 0;
@@ -234,19 +263,15 @@ static uint64_t u64le(const uint8_t *p)
     return v;
 }
 
-int gatekeeper_verify(keymaster_exchange_fn exchange, void *context,
+static int verify_credential(keymaster_exchange_fn exchange, void *context,
     const struct gatekeeper_credential *credential, uint64_t challenge,
     const uint8_t *password, size_t password_size,
     uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result)
 {
-    if (token) gatekeeper_clear(token, GATEKEEPER_HAT_SIZE);
-    if (!result || !token) return -EINVAL;
-    *result = (struct gatekeeper_result){.stage = "input"};
-    if (!exchange || !credential_valid(credential) || !password_valid(password, password_size)) return -EINVAL;
     uint8_t *request = calloc(1, GATEKEEPER_REQUEST_MAX);
     if (!request) return -ENOMEM;
     struct encoder e = {request, 0, 0}; struct response r = {0};
-    begin(&e, "Verify");
+    begin(&e, "Verify", credential->uid);
     text(&e, "challenge"); title(&e, 0, challenge);
     text(&e, "password_handle"); vector(&e, credential->handle, credential->handle_size);
     text(&e, "password"); vector(&e, password, password_size);
@@ -267,4 +292,32 @@ int gatekeeper_verify(keymaster_exchange_fn exchange, void *context,
     gatekeeper_clear(request, GATEKEEPER_REQUEST_MAX); free(request);
     gatekeeper_clear(&r, sizeof(r));
     return ret;
+}
+
+int gatekeeper_verify(keymaster_exchange_fn exchange, void *context,
+    const struct gatekeeper_credential *credential, uint64_t challenge,
+    const uint8_t *password, size_t password_size,
+    uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result)
+{
+    if (token) gatekeeper_clear(token, GATEKEEPER_HAT_SIZE);
+    if (!result || !token) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!exchange || !credential_valid(credential) || !password_valid(password, password_size)) return -EINVAL;
+    return verify_credential(exchange, context, credential, challenge, password, password_size,
+                             token, result);
+}
+
+int gatekeeper_test_verify(keymaster_exchange_fn exchange, void *context,
+    const struct gatekeeper_credential *credential, uint64_t challenge,
+    const uint8_t *password, size_t password_size,
+    uint8_t token[GATEKEEPER_HAT_SIZE], struct gatekeeper_result *result)
+{
+    if (token) gatekeeper_clear(token, GATEKEEPER_HAT_SIZE);
+    if (!result || !token) return -EINVAL;
+    *result = (struct gatekeeper_result){.stage = "input"};
+    if (!exchange || !credential_shape_valid(credential) ||
+        credential->uid == GATEKEEPER_NATIVE_UID || !password_valid(password, password_size))
+        return -EINVAL;
+    return verify_credential(exchange, context, credential, challenge, password, password_size,
+                             token, result);
 }

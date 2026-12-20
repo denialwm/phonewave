@@ -42,10 +42,13 @@ int main(int argc, char **argv)
 		}
 	}
 
-	struct keymint_boot_config cfg;
-	int ret = keymint_config_load(&cfg);
+	struct keymint_boot_config cfg = { 0 };
+	int ret = 0;
+#ifndef KEYMINT_NO_BOOT_CONFIG
+	ret = keymint_config_load(&cfg);
 	if (ret)
 		return fail("config load", ret, NULL);
+#endif
 
 	struct keymint_backend *km = NULL;
 	ret = keymint_backend_open(&km);

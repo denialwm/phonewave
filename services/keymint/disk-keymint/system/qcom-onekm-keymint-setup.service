@@ -1,0 +1,21 @@
+[Unit]
+Description=Check Qualcomm OneKeyMint's shared auth-token HMAC
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/keymint/disk-keymint
+Requires=goodix-secure-storage.service
+After=goodix-secure-storage.service
+Before=phonewave-encryption.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-keymint/qcom-onekm-keymint-setup
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

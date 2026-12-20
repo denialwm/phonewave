@@ -49,13 +49,25 @@ treat this narrow disk-key subset as a full Android KeyMint service.
   `qcom-qti-keymint-setup.service` runs at boot after
   `goodix-secure-storage.service`, and `qcom-qti-keymint-disk.socket`
   activates `qcom-qti-keymint-disk-worker`.
+- **Qualcomm OneKeyMint (`keymint=qcom` in `phone.conf`)**:
+  `keymint-qcom-onekm.c` talks to the already-loaded `keymaster64` TA on
+  SM8850 over `/dev/tee0` (`libqcomtee`) in AOSP kmr-wire CBOR behind the
+  `0x0000dead` prefix (`km-onekm-messages.c`), the same TA and dialect
+  `qcom-keymintd` serves to Droidloom. `qcom-onekm-keymint-setup.service`
+  only checks the shared auth-token HMAC (agreeing it with KeyMint as the
+  single participant when nobody has) and reads the hardware info; it never
+  sends SetHalInfo or SetBootInfo, so Android's keys keep the OS and patch
+  levels Droidloom sets and the disk key needs no `keymint.conf`.
+  `qcom-onekm-keymint-disk.socket` activates `qcom-onekm-keymint-disk-worker`.
 
-Boot versions come from `/usr/lib/modules/<release>/keymint.conf` when
-present, falling back to `/run/stock-firmware/vendor/build.prop`.
+Boot versions (Beanpod and QTI) come from
+`/usr/lib/modules/<release>/keymint.conf` when present, falling back to
+`/run/stock-firmware/vendor/build.prop`.
 
 ## Tests
 
-Host ASan/UBSan tests (`test_km_messages`, `test_km_qti`, `test_disk_worker`)
+Host ASan/UBSan tests (`test_km_messages`, `test_km_qti`, `test_km_onekm`,
+`test_disk_worker`)
 run automatically during `phonewave/image/pack phonewave-keymint`.
 
 On-device verification:
@@ -63,4 +75,8 @@ On-device verification:
 ```sh
 /usr/lib/phonewave-keymint/beanpod-keymint-selftest
 /usr/lib/phonewave-keymint/qcom-qti-keymint-selftest
+/usr/lib/phonewave-keymint/qcom-onekm-keymint-selftest
 ```
+
+The selftests enroll only isolated Gatekeeper test identities (941997 to
+941999), never the person's 941003, and delete the key they make.
