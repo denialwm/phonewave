@@ -38,6 +38,12 @@ gives `/dev/tee_fp` for the sensor and `/dev/fp_illumination` in the panel
 driver. Preserve persist's `jiiov/` factory calibration and keep it
 read-only.
 
+PIN and encryption: the tail's `phone.conf` turns on secure storage, the
+Gatekeeper and the disk-key KeyMint in the TEE's keymaster64, as on the
+12R; `keymint.conf` gives KeyMint the stock boot versions (Android 16, the
+2026-04-01 patches). The home, Droidloom's data and the phone's own folders
+are encrypted under the PIN's key (services/encryption).
+
 Sensors: the ADSP runs them. The tail turns on hexagonrpcd
 (services/sensors/hexagonrpcd), which hands the ADSP the stock sensor
 configuration from `vendor_b` and persist on its non-secure FastRPC node;
