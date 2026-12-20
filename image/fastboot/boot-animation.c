@@ -169,7 +169,7 @@ static struct {
 	struct fb_fix_screeninfo fix;
 	unsigned bytes;			/* per pixel */
 	uint32_t channel[3][256], opaque;
-	unsigned size, x0, y0;
+	unsigned size, x0, y0, prev_w, prev_h;
 	uint8_t *band;			/* the rows the square covers */
 	uint8_t *owner;			/* piece + 1, or 0 */
 	uint8_t *cover;			/* how much of the pixel it covers */
@@ -409,22 +409,33 @@ static uint32_t channel(unsigned v, const struct fb_bitfield *f)
 
 /* Where the logo goes on this screen, at what size, and what each of its
  * pixels belongs to. 28 mm across where the panel says its size, else
- * two fifths of the shorter side; always between a quarter and nine
- * twentieths of it. */
+ * a quarter of the shorter side on landscape panels (tablets) or two
+ * fifths on portrait ones; always between a quarter and nine twentieths
+ * of it. When a second framebuffer replaces the first at the same pixel
+ * dimensions (simplefb -> DRM fbdev), keep the already-chosen size so the
+ * logo does not jump mid-animation. */
 static void layout(void)
 {
 	unsigned w = fb.var.xres, h = fb.var.yres, shorter = w < h ? w : h;
-	unsigned n = shorter * 2 / 5;
+	unsigned n;
+	int reuse = fb.size && fb.owner && w == fb.prev_w && h == fb.prev_h;
 
-	if (fb.var.width > 0 && fb.var.width < 1000)
-		n = w * 28 / fb.var.width;
-	if (n < shorter / 4)
-		n = shorter / 4;
-	if (n > shorter * 9 / 20)
-		n = shorter * 9 / 20;
-	if (n < 16)
-		n = 16 > shorter ? shorter : 16;
+	if (reuse) {
+		n = fb.size;
+	} else {
+		n = w > h ? shorter / 4 : shorter * 2 / 5;
+		if (fb.var.width > 0 && fb.var.width < 1000)
+			n = w * 28 / fb.var.width;
+		if (n < shorter / 4)
+			n = shorter / 4;
+		if (n > shorter * 9 / 20)
+			n = shorter * 9 / 20;
+		if (n < 16)
+			n = 16 > shorter ? shorter : 16;
+	}
 	fb.size = n;
+	fb.prev_w = w;
+	fb.prev_h = h;
 	fb.x0 = (w - n) / 2;
 	fb.y0 = (h - n) / 2;
 	fb.bytes = fb.var.bits_per_pixel / 8;
@@ -435,17 +446,22 @@ static void layout(void)
 	}
 	fb.opaque = channel(255, &fb.var.transp);
 
-	size_t all = (size_t)n * n;
-	free(fb.band), free(fb.owner), free(fb.cover), free(fb.along);
+	free(fb.band);
 	fb.band = grab((size_t)n * fb.fix.line_length);
-	fb.owner = grab(all);
-	fb.cover = grab(all);
-	fb.along = grab(all * sizeof *fb.along);
 	/* The background, black, as the framebuffer wants it. */
 	for (unsigned y = 0; y < n; y++)
 		for (unsigned x = 0; x < w; x++)
 			memcpy(fb.band + (size_t)y * fb.fix.line_length +
 			       (size_t)(x + fb.var.xoffset) * fb.bytes, &fb.opaque, fb.bytes);
+
+	if (reuse)
+		return;
+
+	size_t all = (size_t)n * n;
+	free(fb.owner), free(fb.cover), free(fb.along);
+	fb.owner = grab(all);
+	fb.cover = grab(all);
+	fb.along = grab(all * sizeof *fb.along);
 
 	float *work = grab((size_t)(n + 2) * n * sizeof *work);
 	for (int p = 0; p < npieces; p++) {
