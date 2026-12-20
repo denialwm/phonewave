@@ -2,9 +2,13 @@
 //! thread; claims go to the daemon as a `Command`, and the daemon's readings
 //! come back as property changes.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 use async_channel::{Receiver, Sender};
 use async_executor::LocalExecutor;
-use futures_lite::StreamExt;
+use async_io::Timer;
+use futures_lite::{StreamExt, future};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
@@ -13,6 +17,10 @@ use crate::orientation::Orientation;
 
 pub const NAME: &str = "org.steinerd";
 pub const PATH: &str = "/org/steinerd";
+
+/// How long a claim that starts the orientation waits for its first
+/// reading; a slower sensor leaves it with the last one.
+const FIRST_READING: Duration = Duration::from_millis(250);
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.steinerd.Error")]
@@ -82,7 +90,8 @@ impl Kind {
 }
 
 pub enum Command {
-    Claim(Kind, String),
+    /// Answered once the properties it changes are published.
+    Claim(Kind, String, Sender<()>),
     Release(Kind, String),
     /// The client left the bus; its claims go with it.
     Gone(String),
@@ -159,11 +168,17 @@ impl Default for Props {
 }
 
 pub struct Sensors {
-    props: Props,
+    /// Behind its own lock, so publishing takes only the interface's read
+    /// lock: a claim waiting for its first reading holds one too.
+    props: Mutex<Props>,
     commands: Sender<Command>,
 }
 
 impl Sensors {
+    fn props(&self) -> MutexGuard<'_, Props> {
+        self.props.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     async fn send(&self, command: Command) -> Result<(), Error> {
         self.commands
             .send(command)
@@ -186,9 +201,25 @@ impl Sensors {
     /// "pickup", "double-twist" or "significant-motion". It runs while
     /// anyone holds a claim; a claim ends with Release or when the caller
     /// leaves the bus.
+    ///
+    /// A claim that starts the orientation returns once its first reading
+    /// is published, as iio-sensor-proxy's does: the device may be held any
+    /// way after a while with it off.
     async fn claim(&self, sensor: &str, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         let kind = Kind::parse(sensor)?;
-        self.send(Command::Claim(kind, sender(&header)?)).await
+        let (reply, answered) = async_channel::bounded(1);
+        self.send(Command::Claim(kind, sender(&header)?, reply))
+            .await?;
+        future::or(
+            async {
+                let _ = answered.recv().await;
+            },
+            async {
+                Timer::after(FIRST_READING).await;
+            },
+        )
+        .await;
+        Ok(())
     }
 
     async fn release(&self, sensor: &str, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
@@ -198,7 +229,7 @@ impl Sensors {
 
     #[zbus(property)]
     fn has_orientation(&self) -> bool {
-        self.props.has_orientation
+        self.props().has_orientation
     }
 
     /// The physical edge pointing up: normal (the top edge), bottom-up,
@@ -206,34 +237,34 @@ impl Sensors {
     /// keeps the last one.
     #[zbus(property)]
     fn orientation(&self) -> &str {
-        self.props.orientation.name()
+        self.props().orientation.name()
     }
 
     #[zbus(property)]
     fn has_light(&self) -> bool {
-        self.props.has_light
+        self.props().has_light
     }
 
     /// Ambient light in lux; -1 before the first reading.
     #[zbus(property)]
     fn light(&self) -> f64 {
-        self.props.light
+        self.props().light
     }
 
     #[zbus(property)]
     fn has_proximity(&self) -> bool {
-        self.props.has_proximity
+        self.props().has_proximity
     }
 
     /// Something is close to the screen, like an ear on a call.
     #[zbus(property)]
     fn near(&self) -> bool {
-        self.props.near
+        self.props().near
     }
 
     #[zbus(property)]
     fn has_accel(&self) -> bool {
-        self.props.has_accel
+        self.props().has_accel
     }
 
     /// The accelerometer in m/s²: x toward the right edge, y toward the top
@@ -241,24 +272,24 @@ impl Sensors {
     /// +9.8 up.
     #[zbus(property)]
     fn acceleration(&self) -> (f64, f64, f64) {
-        self.props.acceleration
+        self.props().acceleration
     }
 
     #[zbus(property)]
     fn has_gyro(&self) -> bool {
-        self.props.has_gyro
+        self.props().has_gyro
     }
 
     /// The gyroscope in rad/s about the accelerometer's axes, positive
     /// counterclockwise looking down each, its bias taken off.
     #[zbus(property)]
     fn rotation_rate(&self) -> (f64, f64, f64) {
-        self.props.rotation_rate
+        self.props().rotation_rate
     }
 
     #[zbus(property)]
     fn has_compass(&self) -> bool {
-        self.props.has_compass
+        self.props().has_compass
     }
 
     /// Degrees clockwise from magnetic north that the phone faces: its top
@@ -266,52 +297,52 @@ impl Sensors {
     /// upright. -1 before the first reading.
     #[zbus(property)]
     fn heading(&self) -> f64 {
-        self.props.heading
+        self.props().heading
     }
 
     /// How far the heading can be trusted, as the magnetometer's
     /// calibration stands: 0 unreliable, 1 low, 2 medium, 3 high.
     #[zbus(property)]
     fn heading_accuracy(&self) -> u8 {
-        self.props.heading_accuracy
+        self.props().heading_accuracy
     }
 
     #[zbus(property)]
     fn has_pressure(&self) -> bool {
-        self.props.has_pressure
+        self.props().has_pressure
     }
 
     /// Air pressure in hPa; 0 before the first reading.
     #[zbus(property)]
     fn pressure(&self) -> f64 {
-        self.props.pressure
+        self.props().pressure
     }
 
     #[zbus(property)]
     fn has_steps(&self) -> bool {
-        self.props.has_steps
+        self.props().has_steps
     }
 
     /// Steps counted while a "steps" claim was held, since steinerd
     /// started.
     #[zbus(property)]
     fn steps(&self) -> u64 {
-        self.props.steps
+        self.props().steps
     }
 
     #[zbus(property)]
     fn has_pickup(&self) -> bool {
-        self.props.has_pickup
+        self.props().has_pickup
     }
 
     #[zbus(property)]
     fn has_double_twist(&self) -> bool {
-        self.props.has_double_twist
+        self.props().has_double_twist
     }
 
     #[zbus(property)]
     fn has_significant_motion(&self) -> bool {
-        self.props.has_significant_motion
+        self.props().has_significant_motion
     }
 
     /// The phone was picked up, while "pickup" is claimed.
@@ -333,6 +364,7 @@ impl Sensors {
 enum Out {
     Props(Props),
     Event(Event),
+    Reply(Sender<()>),
 }
 
 /// The daemon's end of the bus.
@@ -346,7 +378,7 @@ impl Bus {
             .serve_at(
                 PATH,
                 Sensors {
-                    props: Props::default(),
+                    props: Mutex::new(Props::default()),
                     commands: commands.clone(),
                 },
             )?
@@ -370,6 +402,11 @@ impl Bus {
     /// Sends one event's signal, after the properties published before it.
     pub fn emit(&self, event: Event) {
         let _ = self.out.try_send(Out::Event(event));
+    }
+
+    /// Answers a claim, after the properties published before it.
+    pub fn reply(&self, reply: Sender<()>) {
+        let _ = self.out.try_send(Out::Reply(reply));
     }
 }
 
@@ -462,8 +499,8 @@ async fn publish(conn: Connection, changes: Receiver<Out>) {
         };
         let done = match out {
             Out::Props(mut p) => {
-                // Only the newest properties matter, but no event is lost
-                // or sent ahead of them.
+                // Only the newest properties matter, but no event or answer
+                // is lost or sent ahead of them.
                 while let Ok(newer) = changes.try_recv() {
                     match newer {
                         Out::Props(newer) => p = newer,
@@ -476,6 +513,10 @@ async fn publish(conn: Connection, changes: Receiver<Out>) {
                 apply(&conn, p).await
             }
             Out::Event(event) => signal(&conn, event).await,
+            Out::Reply(reply) => {
+                let _ = reply.try_send(());
+                Ok(())
+            }
         };
         if let Err(e) = done {
             eprintln!("steinerd: publishing: {e}");
@@ -495,8 +536,8 @@ async fn signal(conn: &Connection, event: Event) -> zbus::Result<()> {
 
 async fn apply(conn: &Connection, p: Props) -> zbus::Result<()> {
     let iface = conn.object_server().interface::<_, Sensors>(PATH).await?;
-    let mut s = iface.get_mut().await;
-    let old = std::mem::replace(&mut s.props, p.clone());
+    let s = iface.get().await;
+    let old = std::mem::replace(&mut *s.props(), p.clone());
     let e = iface.signal_emitter();
     if old.has_orientation != p.has_orientation {
         s.has_orientation_changed(e).await?;

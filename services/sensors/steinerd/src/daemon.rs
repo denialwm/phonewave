@@ -323,6 +323,11 @@ struct State {
     step_count: Option<u64>,
     /// Events not yet sent.
     fired: Vec<Signal>,
+    /// Claims to answer once the properties are published.
+    replies: Vec<async_channel::Sender<()>>,
+    /// Claims that started the orientation, answered with its first
+    /// reading.
+    first_reading: Vec<async_channel::Sender<()>>,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -378,11 +383,7 @@ impl Daemon {
                         )
                         .await
                         {
-                            Wake::Command(c) => {
-                                if let Some(ack) = state.command(c) {
-                                    let _ = ack.try_send(());
-                                }
-                            }
+                            Wake::Command(c) => self.idle_command(&mut state, c),
                             Wake::Stop => return Ok(()),
                             _ => {}
                         }
@@ -390,9 +391,7 @@ impl Daemon {
                     continue;
                 }
                 Wake::Command(c) => {
-                    if let Some(ack) = state.command(c) {
-                        let _ = ack.try_send(());
-                    }
+                    self.idle_command(&mut state, c);
                     continue;
                 }
                 Wake::Stop => return Ok(()),
@@ -407,7 +406,7 @@ impl Daemon {
                 Err(e) => eprintln!("steinerd: sensor core lost: {e}"),
             }
             state.lost();
-            self.bus.publish(&state.props);
+            self.publish(&mut state);
         }
     }
 
@@ -421,11 +420,7 @@ impl Daemon {
                 Wake::Gone
             };
             match future::or(self.outside(), wait).await {
-                Wake::Command(c) => {
-                    if let Some(ack) = state.command(c) {
-                        let _ = ack.try_send(());
-                    }
-                }
+                Wake::Command(c) => self.idle_command(state, c),
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
@@ -438,11 +433,7 @@ impl Daemon {
         eprintln!("steinerd: no sensor core or IIO sensors available; idling");
         loop {
             match self.outside().await {
-                Wake::Command(c) => {
-                    if let Some(ack) = state.command(c) {
-                        let _ = ack.try_send(());
-                    }
-                }
+                Wake::Command(c) => self.idle_command(state, c),
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
@@ -475,9 +466,7 @@ impl Daemon {
                     continue;
                 }
                 Wake::Command(c) => {
-                    if let Some(ack) = state.command(c) {
-                        let _ = ack.try_send(());
-                    }
+                    self.idle_command(state, c);
                     continue;
                 }
                 Wake::Stop => return Ok(()),
@@ -494,16 +483,28 @@ impl Daemon {
             }
             drop(hub);
             state.lost();
-            self.bus.publish(&state.props);
+            self.publish(state);
         }
     }
 
-    /// The properties, then the events since.
+    /// The properties, then the events and the claims' answers since.
     fn publish(&self, state: &mut State) {
         self.bus.publish(&state.props);
         for event in state.fired.drain(..) {
             self.bus.emit(event);
         }
+        for reply in state.replies.drain(..) {
+            self.bus.reply(reply);
+        }
+    }
+
+    /// Takes a command while no hub runs: there is nothing to start or
+    /// stop.
+    fn idle_command(&self, state: &mut State, c: Command) {
+        if let Some(ack) = state.command(c) {
+            let _ = ack.try_send(());
+        }
+        self.publish(state);
     }
 
     /// A command or a stop signal.
@@ -537,7 +538,7 @@ impl Daemon {
         state.props.has_compass = sensors.has_compass();
         state.props.has_light = sensors.has_light();
         state.props.has_proximity = sensors.has_proximity();
-        self.bus.publish(&state.props);
+        self.publish(state);
 
         let started = Instant::now();
         let mut was_light = false;
@@ -591,10 +592,8 @@ impl Daemon {
                 };
 
                 if let Some((x, y, z)) = accel {
-                    if want_orient
-                        && let Some(o) = state.classifier.feed(x as f32, y as f32, z as f32, now_ns)
-                    {
-                        state.props.orientation = o;
+                    if want_orient {
+                        state.orient(x as f32, y as f32, z as f32, now_ns);
                     }
                     if want_accel {
                         state.props.acceleration = (x, y, z);
@@ -620,7 +619,7 @@ impl Daemon {
                 }
             }
 
-            self.bus.publish(&state.props);
+            self.publish(state);
 
             let wake = match interval {
                 Some(dt) => {
@@ -696,7 +695,7 @@ impl Daemon {
             .await
             .map_err(|e| format!("loading the registry: {e}"))?;
         state.discover(hub).await?;
-        self.bus.publish(&state.props);
+        self.publish(state);
         loop {
             let mut sleep_ack = None;
             // Commands and signals first: under a steady stream of samples
@@ -724,18 +723,30 @@ impl Daemon {
 impl State {
     fn command(&mut self, c: Command) -> Option<async_channel::Sender<()>> {
         match c {
-            Command::Claim(kind, who) => {
-                self.claims.entry(kind).or_default().insert(who);
+            Command::Claim(kind, who, reply) => {
+                let holders = self.claims.entry(kind).or_default();
+                let starts = holders.is_empty();
+                holders.insert(who);
+                // After a while off, the device may be held any way: the
+                // claim returns with a reading taken now.
+                if kind == Kind::Orientation && starts && self.props.has_orientation {
+                    self.classifier.restart();
+                    self.first_reading.push(reply);
+                } else {
+                    self.replies.push(reply);
+                }
                 None
             }
             Command::Release(kind, who) => {
                 self.claims.entry(kind).or_default().remove(&who);
+                self.forget_unclaimed();
                 None
             }
             Command::Gone(who) => {
                 for holders in self.claims.values_mut() {
                     holders.remove(&who);
                 }
+                self.forget_unclaimed();
                 None
             }
             Command::Suspend(ack) => {
@@ -749,8 +760,30 @@ impl State {
         }
     }
 
+    /// Feeds one accelerometer reading, in the screen's frame, to the
+    /// orientation, and answers the claims waiting for one.
+    fn orient(&mut self, x: f32, y: f32, z: f32, ns: u64) {
+        if let Some(o) = self.classifier.feed(x, y, z, ns) {
+            self.props.orientation = o;
+        }
+        self.replies.append(&mut self.first_reading);
+    }
+
+    /// No claim waits for a reading no one holds a claim for.
+    fn forget_unclaimed(&mut self) {
+        if self
+            .claims
+            .get(&Kind::Orientation)
+            .is_none_or(BTreeSet::is_empty)
+        {
+            self.replies.append(&mut self.first_reading);
+        }
+    }
+
     /// The hub went away, and its sensors with it.
     fn lost(&mut self) {
+        // No reading comes before it is back.
+        self.replies.append(&mut self.first_reading);
         self.sensors.clear();
         self.step_count = None;
         self.fusion = None;
@@ -1170,9 +1203,7 @@ impl State {
         match reading {
             Reading::Accel([x, y, z]) => {
                 let (x, y, z) = self.frame.vector(x, y, z);
-                if let Some(o) = self.classifier.feed(x, y, z, ns) {
-                    self.props.orientation = o;
-                }
+                self.orient(x, y, z, ns);
                 // Orientation runs the accelerometer too; its claimants
                 // must not be woken by readings they never asked for.
                 if self.claims.get(&Kind::Accel).is_some_and(|c| !c.is_empty())
@@ -1326,9 +1357,10 @@ mod tests {
 
         let mut state = State::default();
         assert!(!state.suspended);
+        let (reply, _answered) = async_channel::bounded(1);
         assert!(
             state
-                .command(Command::Claim(Kind::Orientation, ":1.1".into()))
+                .command(Command::Claim(Kind::Orientation, ":1.1".into(), reply))
                 .is_none()
         );
 
@@ -1338,5 +1370,48 @@ mod tests {
 
         assert!(state.command(Command::Resume).is_none());
         assert!(!state.suspended);
+    }
+
+    #[test]
+    fn a_claim_that_starts_the_orientation_waits_for_its_first_reading() {
+        use super::{Command, State};
+        use crate::bus::Kind;
+        use crate::orientation::Orientation;
+
+        const G: f32 = 9.8;
+        let claim = |state: &mut State, kind, who: &str| {
+            let (reply, answered) = async_channel::bounded(1);
+            state.command(Command::Claim(kind, who.into(), reply));
+            answered
+        };
+        let mut state = State::default();
+        state.props.has_orientation = true;
+        state.orient(0.0, G, 0.0, 0);
+        state.command(Command::Release(Kind::Orientation, ":1.0".into()));
+
+        // Turned while the sensor was off.
+        let first = claim(&mut state, Kind::Orientation, ":1.1");
+        assert!(state.replies.is_empty());
+        // Another claim on a running sensor, and another sensor's, are
+        // answered with the next publication.
+        let second = claim(&mut state, Kind::Orientation, ":1.2");
+        let light = claim(&mut state, Kind::Light, ":1.1");
+        assert_eq!(state.replies.len(), 2);
+        state.orient(-G, 0.0, 0.0, 10_000_000);
+        assert_eq!(state.props.orientation, Orientation::LeftUp);
+        assert_eq!(state.replies.len(), 3);
+        for reply in state.replies.drain(..) {
+            reply.try_send(()).unwrap();
+        }
+        assert!(first.try_recv().is_ok() && second.try_recv().is_ok() && light.try_recv().is_ok());
+
+        // A release answers a claim still waiting.
+        state.command(Command::Release(Kind::Orientation, ":1.1".into()));
+        state.command(Command::Release(Kind::Orientation, ":1.2".into()));
+        let waiting = claim(&mut state, Kind::Orientation, ":1.3");
+        assert!(state.replies.is_empty());
+        state.command(Command::Gone(":1.3".into()));
+        assert_eq!(state.replies.len(), 1);
+        drop(waiting);
     }
 }

@@ -66,6 +66,14 @@ impl Classifier {
         self.current
     }
 
+    /// Forgets the current orientation, for a sensor that starts again
+    /// after a while off, when the device may be held any way: the next
+    /// reading with an edge up is reported at once, not settled first nor
+    /// held back by the old edge's hysteresis.
+    pub fn restart(&mut self) {
+        *self = Self::default();
+    }
+
     /// Takes one reading at `now_ns`; returns the new orientation when it
     /// changes.
     pub fn feed(&mut self, x: f32, y: f32, z: f32, now_ns: u64) -> Option<Orientation> {
@@ -170,6 +178,24 @@ mod tests {
         assert_eq!(c.feed(0.0, G, 0.0, 1400 * MS), None);
         assert_eq!(c.feed(-G, 0.0, 0.0, 1500 * MS), None);
         assert_eq!(c.current(), Orientation::LeftUp);
+    }
+
+    #[test]
+    fn a_restart_reports_the_first_reading_at_once() {
+        let mut c = Classifier::default();
+        c.feed(0.0, G, 0.0, 0);
+        // 50 degrees toward the right edge: the old edge's hysteresis would
+        // keep it normal.
+        let (s, k) = 50f32.to_radians().sin_cos();
+        c.restart();
+        assert_eq!(
+            c.feed(-G * s, G * k, 0.0, 1000 * MS),
+            Some(Orientation::LeftUp)
+        );
+        // Flat after a restart: nothing yet, and the first edge up counts.
+        c.restart();
+        assert_eq!(c.feed(0.0, 0.0, G, 2000 * MS), None);
+        assert_eq!(c.feed(0.0, -G, 0.0, 2010 * MS), Some(Orientation::BottomUp));
     }
 
     #[test]

@@ -130,7 +130,10 @@ changes with `PropertiesChanged`.
 
 Orientation comes from the accelerometer at its lowest rate. Lying flat keeps
 the last orientation; a new one must hold for 300 ms, and near a diagonal the
-current one wins by 15 degrees.
+current one wins by 15 degrees. A claim that starts the orientation returns
+once the sensor's first reading is published, as iio-sensor-proxy's does, at
+most 250 ms later: that reading counts at once, since the device may be held
+any way after a while with the sensor off.
 
 Each sensor runs at the lowest rate it offers, but the core streams a
 physical sensor at its fastest client's rate, 100 Hz or more while the
