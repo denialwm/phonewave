@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pack a kernel release's modules into the filesystem a boot image carries
-# after its kernel. Usage: image/boot-tail RELEASE_DIR DEVICE_DIR OUTPUT
+# after its kernel. Usage: image/boot-tail RELEASE_DIR DEVICE_DIR OUTPUT [--lzma]
 #
 # RELEASE_DIR is a kernel release (devices/README.md, "A kernel release").
 # DEVICE_DIR holds what the device adds next to the modules, laid out as the
@@ -72,5 +72,16 @@ fi
 # which a boot partition with little room left needs (the RedMagic's, once
 # its kernel carries BTF). Every perpetua kernel reads it (EROFS_FS_ZIP);
 # erofs stores the zstd modules as they are, since they do not shrink.
-mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$output" "$stage" >/dev/null
+compression=(-zlz4hc)
+case ${4:-} in
+  "") ;;
+  --lzma)
+    # Boards with large optional runtimes and a small boot partition.
+    grep -Fxq CONFIG_EROFS_FS_ZIP_LZMA=y "$release/artifacts/kernel.config" ||
+      { echo "boot-tail: kernel lacks EROFS LZMA support" >&2; exit 1; }
+    compression=("-zlzma,level=9" -C131072)
+    ;;
+  *) echo "boot-tail: unknown compression option $4" >&2; exit 1 ;;
+esac
+mkfs.erofs --quiet -b4096 "${compression[@]}" --all-root -T0 "$output" "$stage" >/dev/null
 echo "$output: $name, $(($(stat -c %s "$output") / 1048576)) MiB"
