@@ -35,7 +35,7 @@ last.
 | Touch | works | 2026-11-09, devices-310, user | Synaptics S3910, reporting at 240 Hz; its firmware starts at 120 Hz |
 | Keys | works | 2026-11-09, devices-310, user | |
 | Haptics | works | devices-130, user | AW86938, hapticd |
-| Storage | works | | UFS |
+| Storage | works | 2026-12-21, devices-578, user | UFS. The home and Droidloom's data are encrypted with fscrypt (`phonewave-encryption`, `migrate`, every entry checked), sealed under TrustZone KeyMint (`qcom-onekm-keymint-disk`, the SM8850 `keymaster64` OneKeyMint in kmr-wire, `keymint=qcom`; no `keymint.conf`: the OS levels stay Android's) and the lock PIN in TrustZone Gatekeeper (`goodix-gatekeeper`, wrong PINs throttled 30 s from the fifth), plus a 48-digit recovery key. File contents go through the UFS ICE v4.0.3 with the root mounted `inlinecrypt`: `fscrypt: AES-256-XTS using blk-crypto (native)`. The journal, NetworkManager's connections and state, the Bluetooth pairings, fprintd's list and dmail's store are under the same key (`protect`). A locked restart unlocked with the PIN through TrustZone at 11 s; dmail opened its store, NetworkManager and BlueZ started after it. Android Keystore keys (a banking app's login) survived the move unchanged |
 | USB device | works | probe | SSH over USB |
 | USB host | ? | | |
 | Video out (USB-C) | works | 2026-11-09, devices-310, user | DisplayPort; the phone's screen goes off and on while the monitor stays lit |

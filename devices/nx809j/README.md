@@ -330,6 +330,17 @@ Secure storage writes where stock does, the package's default, with the
 rollback limitation in Partitions; persist was saved to the vault again on
 2026-11-06, before the first such write.
 
+PIN and encryption: the tail's `keymint=qcom` turns on, beside Droidloom's
+`qcom-keymint`, the disk-key KeyMint for this phone's OneKeyMint
+(`qcom-onekm-keymint-setup.service`, `qcom-onekm-keymint-disk.socket`,
+services/keymint/disk-keymint). It never sets the OS and patch levels, so
+Android's Keystore keys keep the ones Droidloom gives. The home, Droidloom's
+data and the phone's own folders are encrypted under the PIN's key
+(services/encryption); the root needs `encrypt,stable_inodes` and mounts
+`inlinecrypt`. Droidloom's data holds two large games here: before a
+`migrate` of it, set their folders aside on the same filesystem and copy
+them back after `finish`, since `migrate` keeps a whole plain copy.
+
 The phone's fingerprint runtime uses native executables from the package.
 The Python scripts in the development checkout assemble the signed app and
 run tests; they are not part of the on-device unlock path. The bridge and worker
