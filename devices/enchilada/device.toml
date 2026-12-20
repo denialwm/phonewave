@@ -1,0 +1,24 @@
+# OnePlus 6 (A6000/A6003). The OnePlus 6T (fajita) shares the SoC and most of
+# the board, but has a different panel and camera setup.
+codename = "enchilada"
+model = "OnePlus 6"
+chassis = "handset"
+soc = "sdm845"
+dtb = "qcom/sdm845-oneplus-enchilada.dtb"
+
+[display]
+panel = "samsung,sofef00"
+resolution = [1080, 2280]
+refresh_hz = [60]
+
+[touch]
+controller = "syna,rmi4-s3706b"
+
+# No [haptics]: there is no mainline vibrator driver for the OnePlus 6 yet.
+
+[rtc]
+# PM8998 RTC, counted from 1970-08-05; the device tree grants no
+# allow-set-time, so the clock is kept by rtc-offset and NTP.
+driver = "rtc-pm8xxx"
+compatible = "qcom,pm8941-rtc"
+settable = false
