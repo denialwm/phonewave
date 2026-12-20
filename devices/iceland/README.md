@@ -138,6 +138,22 @@ rtc-offset (services/clock/rtc-offset), which keeps the offset in
 The tablet cools the SoC through its back alone: its device tree throttles
 the GPU from 90 °C instead of the SoC's 105.
 
+## PIN and encryption
+
+The tail's `phone.conf` turns on secure storage (`secure-storage=goodix`),
+the Gatekeeper (`gatekeeper=goodix`) and the disk-key KeyMint
+(`keymint=qcom`, the OneKeyMint backend, as on the RedMagic) in the TEE's
+`keymaster64` over `/dev/tee0` (QTEE 5.2.0). Secure storage writes files in
+persist's `data/` and authenticated RPMB blocks, as stock does; these are
+not partition writes. Persist as it was before is in the vault,
+`backups/persist-20261221/persist.img`. The home, Droidloom's data and the
+tablet's own folders are encrypted under the PIN's key
+(`services/encryption`), with file contents through the UFS ICE (root
+mounted `inlinecrypt`). Moving the PIN from the software Gatekeeper means
+setting it again with the account password before `phonewave-encryption
+setup`. Large game folders under `Android/data` were set aside before
+`migrate` and copied back after `finish`.
+
 ## Denial and Droidloom
 
 The image's `denial` package and `denial.service`, as on every phone;

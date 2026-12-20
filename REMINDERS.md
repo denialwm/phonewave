@@ -11,6 +11,12 @@ not part of any device's configuration.
   `denial-mobile-2026.12.20` carries the old package and a fresh RedMagic
   install would offer only the PIN-alone seal. No new boot image: the
   published boot-578 tail already says `keymint=qcom`.
+- **Publish the Pad 4's TrustZone tail.** The Pad 4 was encrypted the same
+  way on 2026-12-21 with vault `boot-560-tee.img` on boot_b (devices-560,
+  tail with `secure-storage=goodix`, `gatekeeper=goodix`, `keymint=qcom`).
+  The manual still offers `iceland-boot-538.zip`, whose tail has none of
+  them: publish a Pad 4 boot image with this tail together with the
+  RedMagic's image publish above, and update the manual's table.
 - **Iris suspend crash on the RedMagic 11 Pro.** On 2026-11-30, devices-415,
   about 20 s after the video wallpaper stopped decoding, the runtime-PM
   worker's `iris_pm_suspend` → `iris_hfi_pm_suspend` →
