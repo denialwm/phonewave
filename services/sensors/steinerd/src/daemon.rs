@@ -11,7 +11,7 @@ use async_io::Timer;
 use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
-use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
+use crate::bus::{Bus, Command, Event as Signal, FlickerSample, Kind, Props, RgbSample};
 use crate::frame::Frame;
 use crate::fusion::{Fusion, heading};
 use crate::iio;
@@ -43,6 +43,12 @@ enum Source {
     /// ambient_light: its readings carry the illuminance among the colour
     /// channels.
     WiseRgb,
+    // Optional SSC channels with their own claims. A rear sensor can
+    // face a different light source from the display.
+    RearLight,
+    Rgb,
+    RearRgb,
+    RearFlicker,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -53,7 +59,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 14] = [
+    const ALL: [Source; 18] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -62,6 +68,10 @@ impl Source {
         Source::RotationVector,
         Source::Light,
         Source::WiseRgb,
+        Source::RearLight,
+        Source::Rgb,
+        Source::RearRgb,
+        Source::RearFlicker,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -82,6 +92,13 @@ impl Source {
         )
     }
 
+    fn optical(self) -> bool {
+        matches!(
+            self,
+            Self::RearLight | Self::Rgb | Self::RearRgb | Self::RearFlicker
+        )
+    }
+
     fn data_type(self) -> &'static str {
         match self {
             Source::Accel => "accel",
@@ -92,6 +109,10 @@ impl Source {
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
+            Source::RearLight => "ambient_light_rear",
+            Source::Rgb => "rgb",
+            Source::RearRgb => "rgb_rear",
+            Source::RearFlicker => "flicker_rear",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -110,7 +131,11 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb => return None,
+            Source::WiseRgb
+            | Source::RearLight
+            | Source::Rgb
+            | Source::RearRgb
+            | Source::RearFlicker => return None,
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -153,6 +178,10 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
         Kind::Light => &[Source::Light, Source::WiseRgb],
+        Kind::RearLight => &[Source::RearLight],
+        Kind::Rgb => &[Source::Rgb],
+        Kind::RearRgb => &[Source::RearRgb],
+        Kind::RearFlicker => &[Source::RearFlicker],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -212,6 +241,8 @@ struct Sensor {
     /// The hub has answered whether it has it.
     looked_up: bool,
     on: bool,
+    /// DSP ticks of the last valid sample in this optical subscription.
+    optical_at: Option<u64>,
 }
 
 impl Sensor {
@@ -223,6 +254,41 @@ impl Sensor {
             return None;
         }
         attrs.rates().into_iter().reduce(f32::min)
+    }
+
+    fn optical_reading(&mut self, source: Source, e: &Event) -> Option<Reading> {
+        if !self.on || !self.available || self.optical_at.is_some_and(|at| e.timestamp <= at) {
+            return None;
+        }
+        let oplus = self
+            .attrs
+            .as_ref()
+            .is_some_and(|a| a.oplus_optical(source.data_type()));
+        let reading = match source {
+            Source::RearLight => {
+                let (lux, raw) = ssc::rear_als(&e.payload, oplus)?;
+                Reading::RearLux(lux, raw)
+            }
+            Source::RearFlicker if oplus => {
+                let data = ssc::optical_channels(&e.payload)?;
+                Reading::RearFlicker(FlickerSample::from(data))
+            }
+            Source::RearRgb | Source::Rgb => {
+                let sample = if oplus {
+                    RgbSample::from_counts(ssc::oplus_colour(&e.payload)?)
+                } else {
+                    RgbSample::from(ssc::optical_channels(&e.payload)?)
+                };
+                if source == Source::RearRgb {
+                    Reading::RearRgb(sample)
+                } else {
+                    Reading::Rgb(sample)
+                }
+            }
+            _ => return None,
+        };
+        self.optical_at = Some(e.timestamp);
+        Some(reading)
     }
 
     /// The hub knows it.
@@ -255,6 +321,10 @@ enum Reading {
     /// x, y, z, w, and the heading's accuracy, 0 to 3.
     Rotation([f32; 4], u8),
     Lux(f32),
+    RearLux(f64, f64),
+    RearFlicker(FlickerSample),
+    Rgb(RgbSample),
+    RearRgb(RgbSample),
     Near(bool),
     /// hPa.
     Pressure(f32),
@@ -780,6 +850,24 @@ impl State {
         }
     }
 
+    // Starting a new stream must not expose stale optical data.
+    fn clear_inactive_samples(&mut self) {
+        let active = |kind| self.sensors.get(&kind).is_some_and(|s| s.on && s.available);
+        if !active(Source::RearLight) {
+            self.props.rear_light = -1.;
+            self.props.rear_light_raw = -1.;
+        }
+        if !active(Source::RearFlicker) {
+            self.props.rear_flicker = FlickerSample::default();
+        }
+        if !active(Source::Rgb) {
+            self.props.rgb = RgbSample::default();
+        }
+        if !active(Source::RearRgb) {
+            self.props.rear_rgb = RgbSample::default();
+        }
+    }
+
     /// The hub went away, and its sensors with it.
     fn lost(&mut self) {
         // No reading comes before it is back.
@@ -840,10 +928,15 @@ impl State {
             if !sensor.known() {
                 continue;
             }
-            let want = !self.suspended && claimed && !stand_in && sensor.ready();
+            let want = !self.suspended
+                && claimed
+                && !stand_in
+                && sensor.ready()
+                && (!source.optical() || sensor.available);
             if want == sensor.on {
                 continue;
             }
+            sensor.optical_at = None;
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -884,6 +977,7 @@ impl State {
                 _ => {}
             }
         }
+        self.clear_inactive_samples();
         match (
             !self.suspended
                 && self
@@ -1019,6 +1113,16 @@ impl State {
             if sensor.uid == uid && sensor.looked_up {
                 return;
             }
+            // A lookup can change its default while the previous sensor
+            // still streams. End that subscription before losing its ID.
+            // The old sensor may already be gone, so still use the new one
+            // if the hub refuses the disable request.
+            if sensor.on
+                && let Some(previous) = sensor.uid
+                && let Err(e) = core.disable(previous).await
+            {
+                eprintln!("steinerd: stopping previous {data_type}: {e}");
+            }
             *sensor = Sensor {
                 uid,
                 looked_up: true,
@@ -1032,6 +1136,10 @@ impl State {
             }
             return;
         }
+        self.ssc_sample(e);
+    }
+
+    fn ssc_sample(&mut self, e: &Event) {
         let Some((source, sensor)) = self.sensors.iter_mut().find(|(_, s)| s.uid == Some(e.uid))
         else {
             return;
@@ -1053,7 +1161,13 @@ impl State {
                     attrs.str(attr::VENDOR).unwrap_or("?"),
                     attrs.str(attr::NAME).unwrap_or("?"),
                 );
-                sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
+                sensor.available = attrs.bool(attr::AVAILABLE) != Some(false)
+                    && (source != Source::RearFlicker || attrs.oplus_optical(source.data_type()))
+                    && (!source.optical()
+                        || (attrs.on_change()
+                            && attrs
+                                .str(attr::TYPE)
+                                .is_none_or(|t| t == source.data_type())));
                 sensor.attrs = Some(attrs);
                 self.refresh_has();
                 return;
@@ -1095,6 +1209,12 @@ impl State {
                     [x, y, z, w, ..] => Reading::Rotation([x, y, z, w], accuracy),
                     _ => return,
                 }
+            }
+            (source, msg::MEASUREMENT) if source.optical() => {
+                let Some(reading) = sensor.optical_reading(source, e) else {
+                    return;
+                };
+                reading
             }
             (Source::Light, msg::MEASUREMENT) => {
                 match pb::field(&e.payload, 1).and_then(|v| v.floats().first().copied()) {
@@ -1256,6 +1376,13 @@ impl State {
                 }
             }
             Reading::Lux(lux) => self.props.light = f64::from(lux),
+            Reading::RearLux(lux, raw) => {
+                self.props.rear_light = lux;
+                self.props.rear_light_raw = raw;
+            }
+            Reading::RearFlicker(sample) => self.props.rear_flicker = sample,
+            Reading::Rgb(sample) => self.props.rgb = sample,
+            Reading::RearRgb(sample) => self.props.rear_rgb = sample,
             Reading::Near(near) => self.props.near = near,
             Reading::Pressure(hpa) => {
                 self.props.pressure = (f64::from(hpa) * 100.0).round() / 100.0;
@@ -1281,6 +1408,10 @@ impl State {
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
+        self.props.has_rear_light = has(Kind::RearLight);
+        self.props.has_rgb = has(Kind::Rgb);
+        self.props.has_rear_rgb = has(Kind::RearRgb);
+        self.props.has_rear_flicker = has(Kind::RearFlicker);
         self.props.has_proximity = has(Kind::Proximity);
         self.props.has_accel = has(Kind::Accel);
         self.props.has_gyro = has(Kind::Gyro);
@@ -1296,6 +1427,7 @@ impl State {
         self.props.has_pickup = has(Kind::Pickup);
         self.props.has_double_twist = has(Kind::DoubleTwist);
         self.props.has_significant_motion = has(Kind::SignificantMotion);
+        self.clear_inactive_samples();
     }
 }
 
@@ -1313,6 +1445,177 @@ fn heading_accuracy(radians: Option<f32>) -> u8 {
 #[cfg(test)]
 mod tests {
     use crate::fusion::heading;
+
+    #[test]
+    fn oplus_channels_never_change_display_illuminance_or_irradiance() {
+        use super::{Event, FlickerSample, Kind, RgbSample, Sensor, Source, State, Uid, attr, msg};
+        use crate::ssc::{AttrValue::*, Attributes};
+        let mut state = State::default();
+        let uid = |low| Uid { low, high: 9 };
+        for (low, kind, source, vendor, name) in [
+            (1, Kind::RearLight, Source::RearLight, "oplus", "tcs3408"),
+            (2, Kind::Rgb, Source::Rgb, "ams AG", "TCS3701_RGB"),
+            (3, Kind::RearRgb, Source::RearRgb, "oplus", "tcs3408"),
+            (
+                4,
+                Kind::RearFlicker,
+                Source::RearFlicker,
+                "oplus",
+                "tcs3408",
+            ),
+        ] {
+            assert!(source.ssc() && source.usf_kind().is_none());
+            assert_eq!(state.sources(kind), &[source]);
+            let attrs = Attributes(vec![
+                (attr::TYPE, vec![Str(source.data_type().into())]),
+                (attr::NAME, vec![Str(name.into())]),
+                (attr::VENDOR, vec![Str(vendor.into())]),
+                (attr::STREAM_TYPE, vec![Int(1)]),
+                (attr::AVAILABLE, vec![Bool(true)]),
+            ]);
+            state.sensors.insert(
+                source,
+                Sensor {
+                    uid: Some(uid(low)),
+                    available: true,
+                    on: true,
+                    attrs: Some(attrs),
+                    ..Sensor::default()
+                },
+            );
+        }
+        state.refresh_has();
+        assert!(state.props.has_rear_flicker);
+        let sample = |low, timestamp, values: &[f32], status| {
+            let mut w = crate::pb::Writer::new();
+            for v in values {
+                w = w.float(1, *v);
+            }
+            Event {
+                uid: uid(low),
+                timestamp,
+                msg_id: msg::MEASUREMENT,
+                payload: w.varint(2, status).finish(),
+            }
+        };
+        state.ssc_sample(&sample(1, 1, &[504., 1023., 10.], 3));
+        state.ssc_sample(&sample(
+            2,
+            1,
+            &[4000., 1., 2., 3., 4., 5., 6., 7., 8., 9.],
+            3,
+        ));
+        state.ssc_sample(&sample(
+            3,
+            1,
+            &[5200., 10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20.],
+            3,
+        ));
+        let flicker = [100., 120., 45., 5., 24., 39., 9.];
+        for (at, data, status) in [
+            (1, &flicker[..6], 3),
+            (2, &flicker[..], 1),
+            (3, &[1.; 8][..], 3),
+        ] {
+            state.ssc_sample(&sample(4, at, data, status));
+        }
+        assert_eq!(state.props.rear_flicker, FlickerSample::default());
+        state.ssc_sample(&sample(4, 3, &flicker, 3));
+        state.ssc_sample(&sample(4, 3, &[1.; 7], 3));
+        state.ssc_sample(&sample(2, 2, &[1., 2., 3., 4., 5000., 6.], 3));
+        assert_eq!(state.props.light, -1.);
+        assert_eq!(state.props.rear_light, 504.);
+        assert_eq!(state.props.rear_light_raw, 1023.);
+        assert_eq!(
+            state.props.rgb,
+            RgbSample::from_counts([4000., 1., 2., 3., 4., 5.])
+        );
+        assert_eq!(state.props.rear_rgb.raw, (10., 11., 12.));
+        assert_eq!(state.props.rear_rgb.rgb, (-1., -1., -1.));
+        assert_eq!(state.props.rear_rgb.clear, -1.);
+        assert_eq!(state.props.rear_rgb.clear_raw, 13.);
+        assert_eq!(state.props.rear_rgb.wide_raw, 14.);
+        assert_eq!(state.props.rear_rgb.temperature, 5200.);
+        assert_eq!(state.props.rear_flicker.peaks, (100., 120.));
+        assert_eq!(state.props.rear_flicker.magnitudes, (45., 5.));
+        assert_eq!(state.props.rear_flicker.levels, (24., 39., 9.));
+        state.lost();
+        assert!(!state.props.has_rear_flicker);
+        assert_eq!(state.props.rear_light_raw, -1.);
+        assert_eq!(state.props.rear_rgb, RgbSample::default());
+        assert_eq!(state.props.rear_flicker, FlickerSample::default());
+    }
+
+    #[test]
+    fn independent_optical_claims_and_disconnect() {
+        use super::{Kind, RgbSample, Sensor, Source, State, Uid};
+        let mut state = State::default();
+        for (i, (kind, source, name)) in [
+            (Kind::RearLight, Source::RearLight, "ambient_light_rear"),
+            (Kind::Rgb, Source::Rgb, "rgb"),
+            (Kind::RearRgb, Source::RearRgb, "rgb_rear"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(state.sources(kind), &[source]);
+            assert_eq!(source.data_type(), name);
+            assert!(source.ssc() && source.usf_kind().is_none());
+            state.sensors.insert(
+                source,
+                Sensor {
+                    uid: Some(Uid {
+                        low: i as u64 + 1,
+                        high: 10,
+                    }),
+                    on: true,
+                    available: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+        state.refresh_has();
+        assert!(!state.props.has_light && state.props.has_rear_light);
+        assert!(state.props.has_rgb && state.props.has_rear_rgb);
+        let sample = |low, timestamp, data: &[f32]| {
+            let mut payload = crate::pb::Writer::new();
+            for value in data {
+                payload = payload.float(1, *value);
+            }
+            super::Event {
+                uid: Uid { low, high: 10 },
+                timestamp,
+                msg_id: super::msg::MEASUREMENT,
+                payload: payload.varint(2, 3).finish(),
+            }
+        };
+        state.ssc_sample(&sample(1, 10, &[320., 541.]));
+        state.ssc_sample(&sample(2, 10, &[1., 2., 3., 4., 5000., 6.]));
+        state.ssc_sample(&sample(3, 10, &[7., 8., 9., 10., 6100., 12.]));
+        state.ssc_sample(&sample(1, 10, &[800., 0.]));
+        state.ssc_sample(&sample(1, 9, &[800., 0.]));
+        state.ssc_sample(&sample(2, 12, &[800., 0.]));
+        state.ssc_sample(&sample(3, 11, &[7., 8., 9., 10., 6100., f32::NAN]));
+        state.ssc_sample(&sample(4, 13, &[1000., 1.]));
+        assert_eq!(state.props.light, -1.);
+        assert_eq!(state.props.rear_light, 320.);
+        assert_eq!(
+            state.props.rgb,
+            RgbSample::from([1., 2., 3., 4., 5000., 6.])
+        );
+        assert_eq!(
+            state.props.rear_rgb,
+            RgbSample::from([7., 8., 9., 10., 6100., 12.])
+        );
+        state.sensors.get_mut(&Source::RearLight).unwrap().on = false;
+        state.ssc_sample(&sample(1, 20, &[777., 0.]));
+        assert_eq!(state.props.rear_light, 320.);
+        state.lost();
+        assert!(!state.props.has_rear_light && !state.props.has_rgb && !state.props.has_rear_rgb);
+        assert_eq!(state.props.rear_light, -1.);
+        assert_eq!(state.props.rgb, RgbSample::default());
+        assert_eq!(state.props.rear_rgb, RgbSample::default());
+    }
 
     /// A turn of `degrees` about `axis` as a rotation vector.
     fn turn(axis: [f32; 3], degrees: f32) -> (f32, f32, f32, f32) {

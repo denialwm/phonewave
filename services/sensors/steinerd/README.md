@@ -106,11 +106,22 @@ System bus name `org.steinerd`, object `/org/steinerd`, interface
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Claim(s sensor)` | method | Starts `orientation`, `light`, `proximity`, `accel`, `gyro`, `compass`, `pressure`, `steps`, `pickup`, `double-twist` or `significant-motion` for the caller |
+| `Claim(s sensor)` | method | Starts `orientation`, `light`, `rear-light`, `rgb`, `rear-rgb`, `rear-flicker`, `proximity`, `accel`, `gyro`, `compass`, `pressure`, `steps`, `pickup`, `double-twist` or `significant-motion` for the caller |
 | `Release(s sensor)` | method | Ends the caller's claim |
-| `HasOrientation`, `HasLight`, `HasProximity`, `HasAccel`, `HasGyro`, `HasCompass`, `HasPressure`, `HasSteps`, `HasPickup`, `HasDoubleTwist`, `HasSignificantMotion` | `b` | The sensor hub offers that sensor |
+| `HasOrientation`, `HasLight`, `HasRearLight`, `HasRgb`, `HasRearRgb`, `HasRearFlicker`, `HasProximity`, `HasAccel`, `HasGyro`, `HasCompass`, `HasPressure`, `HasSteps`, `HasPickup`, `HasDoubleTwist`, `HasSignificantMotion` | `b` | The sensor hub offers that sensor |
 | `Orientation` | `s` | The physical edge pointing up: `normal` (top edge), `bottom-up`, `left-up`, `right-up`, or `undefined` before the first reading |
 | `Light` | `d` | Ambient light in lux |
+| `RearLight` | `d` | Rear ambient light in lux |
+| `RearLightRaw` | `d` | Raw ADC reading from the rear illuminance sample |
+| `RgbRaw`, `RearRgbRaw` | `(ddd)` | Raw red, green and blue counts on supported Oplus sensors |
+| `RgbWideRaw`, `RearRgbWideRaw` | `d` | Raw wide channel on the same sensors |
+| `RearFlicker` | `(dd)` | Two reported frequency peaks in sensor units |
+| `RearFlickerMagnitudes` | `(dd)` | Magnitude at each peak in the same order |
+| `RearFlickerLevels` | `(ddd)` | Mean, maximum and minimum signal level in sensor units |
+| `Rgb`, `RearRgb` | `(ddd)` | Red, green and blue irradiance in µW/cm² |
+| `RgbClear`, `RearRgbClear` | `d` | Clear channel irradiance in µW/cm² |
+| `RgbTemperature`, `RearRgbTemperature` | `d` | Colour temperature in kelvin |
+| `RgbClearRaw`, `RearRgbClearRaw` | `d` | Raw clear channel ADC count |
 | `Near` | `b` | Something is close to the screen |
 | `Acceleration` | `(ddd)` | m/s²: x toward the right edge, y toward the top edge, z out of the screen; about +9.8 up at rest |
 | `RotationRate` | `(ddd)` | rad/s about the same axes, counterclockwise looking down each, the bias taken off |
@@ -127,6 +138,24 @@ claim also ends when its client leaves the bus. Values change only while
 their own sensor is claimed: an orientation claim leaves Acceleration as it
 was, and an event sensor signals only while claimed. Properties announce
 changes with `PropertiesChanged`.
+
+On Snapdragon, `rear-light`, `rgb`, `rear-rgb` and `rear-flicker`
+independently claim the on-change streams `ambient_light_rear`, `rgb`,
+`rgb_rear` and `flicker_rear`. They never supply the screen-facing
+`Light` property. Only high-accuracy samples update these channels.
+Optional optical readings start at -1 and return to -1 on stop, sleep
+or hub loss. Check for a valid reading after discovery.
+
+Standard two-channel ALS and six-channel RGB samples retain their
+original units. The OnePlus 9 Pro F.23 firmware uses a different layout.
+After checking the data type, name, vendor and stream attributes, the
+service accepts 10 to 12 values from TCS3701_RGB and TCS3408 colour
+streams. It reports the instantaneous colour temperature and the five
+raw counts shared by these formats. The irradiance properties stay at
+-1 for these samples. The rear TCS3408 light stream can also include
+a third field, an observation counter. Its separate seven-channel
+flicker stream reports two peaks and signal levels. Confirm frequency
+units and scaling on a reference light source before interpreting them.
 
 Orientation comes from the accelerometer at its lowest rate. Lying flat keeps
 the last orientation; a new one must hold for 300 ms, and near a diagonal the
@@ -163,6 +192,7 @@ RedMagic down with it. `steinerctl raw` refuses to.
 ```sh
 steinerctl status
 steinerctl watch orientation light compass
+steinerctl watch rear-light rgb rear-rgb rear-flicker
 steinerctl watch steps pickup double-twist
 steinerctl list accel proximity ambient_light
 steinerctl raw accel 30

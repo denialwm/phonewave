@@ -127,6 +127,12 @@ impl<'a> Reader<'a> {
         Self { buf }
     }
 
+    /// A strict decoder can distinguish a complete message from a field
+    /// which starts but fails to parse by checking before each next().
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     fn varint(&mut self) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
