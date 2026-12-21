@@ -34,6 +34,11 @@ Environment=DENIAL_SHELL_PROFILE=mobile
 Environment=DENIAL_CPU_PLACEMENT=1
 Environment=DENIAL_UI_CPU_MIN=1024
 Environment=DENIAL_RENDER_AHEAD=1
+# Persistent unencrypted shader/pipeline cache so deniald can read and write
+# GPU caches at boot while the user's home is still fscrypt-locked.
+CacheDirectory=denial
+CacheDirectoryMode=0700
+Environment=DENIAL_GPU_CACHE_DIR=/var/cache/denial
 # Denial's launcher finds the screen's GPU and the output configuration.
 ExecStart=/usr/bin/denial-session
 AmbientCapabilities=CAP_SYS_NICE
