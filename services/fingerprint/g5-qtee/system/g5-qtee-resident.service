@@ -1,0 +1,39 @@
+# The OnePlus 8's Goodix G5 session on QTEE: keeps gfp9608 loaded through
+# the compat loader, so each attempt skips the app's setup and the sensor
+# sleeps between requests. g5-qtee-worker, started by the fingerprint
+# helper, finds it at /run/phonewave-fingerprint/worker.sock and hands it
+# the attempt; without it the worker opens a session of its own. A phone
+# turns it on from its tail.
+[Unit]
+Description=Goodix G5 QTEE fingerprint session
+Requires=qseecom-secure-storage.service phonewave-fingerprint-calibration.service
+After=phonewave-fingerprint-calibration.service
+After=qseecom-secure-storage.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/usr/lib/modules/%v/firmware/goodix/gfp9608.elf
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/g5-qtee-worker serve /usr/lib/modules/%v/firmware/goodix/gfp9608.elf
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+# The session's socket, and Denial's enrollment broker.
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target
