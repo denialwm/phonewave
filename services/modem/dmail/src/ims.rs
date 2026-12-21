@@ -36,8 +36,13 @@ const LINK_LOCAL_MUX: u8 = 4;
 const LINK_LOCAL_APN: &str = "linklocal";
 const BEARER_MUX: u8 = 3;
 const BEARER_APN: &str = "ims";
-/// The modem profile the bearer runs on.
+/// The modem profile the bearer runs on where no profile names the APN the
+/// modem asked for: IMS on Iliad and giffgaff. Verizon's configuration puts
+/// IMS on profile 1 and VZWADMIN on 2 (berlna, 2026-12-21).
 const BEARER_PROFILE: u8 = 2;
+const WDS_GET_PROFILE_LIST: u16 = 0x2a;
+const WDS_GET_PROFILE_SETTINGS: u16 = 0x2b;
+const PROFILE_3GPP: u8 = 0;
 const NO_PROFILE: u8 = 0xff;
 
 const SUBSCRIPTION_NONE: u32 = 0xff;
@@ -401,6 +406,8 @@ struct Ims<'a> {
     modem: Option<Addr>,
     handshake: Option<ModemEnd>,
     bearer: Option<Bearer>,
+    /// The modem profile the bearer last ran on, for the log.
+    profile: Option<u8>,
     txn: u16,
 }
 
@@ -497,6 +504,7 @@ impl<'a> Ims<'a> {
             modem: None,
             handshake: None,
             bearer: None,
+            profile: None,
             txn: 0,
         })
     }
@@ -642,7 +650,7 @@ impl<'a> Ims<'a> {
                 // A failure after a success reply resets the phone: refuse in
                 // the reply itself.
                 let started = if apn.eq_ignore_ascii_case(BEARER_APN) {
-                    self.start_bearer(token.clone()).await
+                    self.start_bearer(token.clone(), apn).await
                 } else {
                     Err(format!("no bearer for APN {apn:?}"))
                 };
@@ -714,10 +722,11 @@ impl<'a> Ims<'a> {
 
     /// Step 4: starts the bearer; its address. IPv6 first: Iliad refuses
     /// IPv4 on its IMS profile (nx809j, 2026-11-02).
-    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<IpAddr, String> {
+    async fn start_bearer(&mut self, token: Vec<u8>, apn: &str) -> Result<IpAddr, String> {
         if let Some(old) = self.bearer.take() {
             let _ = data::stop(&old.wds, old.handle).await;
         }
+        let profile = self.bearer_profile(apn).await;
         let mut refused = Vec::new();
         for family in [IPV6, IPV4] {
             let wds = wds_on(
@@ -729,7 +738,7 @@ impl<'a> Ims<'a> {
             .await?;
             let msg = Message::request(WDS_START_NETWORK)
                 .with(0x19, [family])
-                .with(0x31, [BEARER_PROFILE])
+                .with(0x31, [profile])
                 .with(0x32, [NO_PROFILE])
                 .with(0x35, [CALL_EMBEDDED]);
             let reply = wds
@@ -759,6 +768,80 @@ impl<'a> Ims<'a> {
         }
         Err(refused.join("; "))
     }
+
+    /// The modem's 3GPP profile whose APN is `apn` (any case), else
+    /// BEARER_PROFILE. Logged once per change.
+    async fn bearer_profile(&mut self, apn: &str) -> u8 {
+        let found = async {
+            let wds = client(service::WDS, "WDS").await?;
+            let list = wds
+                .call(
+                    Message::request(WDS_GET_PROFILE_LIST).with(0x10, [PROFILE_3GPP]),
+                    TIMEOUT,
+                )
+                .await
+                .map_err(|e| format!("profile list: {e}"))?;
+            for index in profile_indexes(list.tlv(0x01).unwrap_or_default()) {
+                // One profile that can't be read doesn't end the search.
+                let settings = match wds
+                    .call(
+                        Message::request(WDS_GET_PROFILE_SETTINGS)
+                            .with(0x01, [PROFILE_3GPP, index]),
+                        TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        log(format!("profile {index}: {e}; skipped"));
+                        continue;
+                    }
+                };
+                if settings
+                    .tlv(0x14)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(apn.as_bytes()))
+                {
+                    return Ok(Some(index));
+                }
+            }
+            Ok::<_, String>(None)
+        };
+        let profile = match found.await {
+            Ok(Some(index)) => index,
+            Ok(None) => BEARER_PROFILE,
+            Err(e) => {
+                log(format!("{e}; the bearer goes on profile {BEARER_PROFILE}"));
+                BEARER_PROFILE
+            }
+        };
+        if self.profile != Some(profile) {
+            log(format!("IMS bearer on modem profile {profile}"));
+            self.profile = Some(profile);
+        }
+        profile
+    }
+}
+
+/// The 3GPP profile indexes in a WDS profile list (TLV 0x01: a count, then
+/// per profile its type, index, and name's length and bytes).
+fn profile_indexes(list: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some((&count, mut rest)) = list.split_first() else {
+        return out;
+    };
+    for _ in 0..count {
+        let [kind, index, len, tail @ ..] = rest else {
+            break;
+        };
+        let Some(tail) = tail.get(*len as usize..) else {
+            break;
+        };
+        if *kind == PROFILE_3GPP {
+            out.push(*index);
+        }
+        rest = tail;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -832,6 +915,16 @@ mod tests {
         assert_eq!(a.pause, FIRST_PAUSE);
         assert_eq!(a.registered(false), Some(Registration::Registering));
         assert!(a.wake().is_some());
+    }
+
+    #[test]
+    fn reads_profile_indexes() {
+        // berlna's list on Verizon, shortened: 1 unnamed, 8 "BIP".
+        let list = [2, 0, 1, 0, 0, 8, 3, b'B', b'I', b'P'];
+        assert_eq!(profile_indexes(&list), vec![1, 8]);
+        assert_eq!(profile_indexes(&[]), Vec::<u8>::new());
+        // Truncated: stops without panicking.
+        assert_eq!(profile_indexes(&[2, 0, 1, 0, 0, 2, 9, b'x']), vec![1]);
     }
 
     #[test]
