@@ -17,6 +17,13 @@ not part of any device's configuration.
   The manual still offers `iceland-boot-538.zip`, whose tail has none of
   them: publish a Pad 4 boot image with this tail together with the
   RedMagic's image publish above, and update the manual's table.
+- **A cable plugged in during s2idle gives no USB connection.** Seen on
+  2026-12-21 on the Tab Pro (tb373fu): plugged in while asleep, the
+  computer saw no USB device at all, not even after waking and unlocking
+  it; the user thinks other phones do the same. Check whether the gadget
+  comes back on wake on each phone (the device controller's resume and
+  its VBUS or Type-C attach event while suspended), and fix it in the
+  kernel or in the USB gadget service, for every phone.
 - **Iris suspend crash on the RedMagic 11 Pro.** On 2026-11-30, devices-415,
   about 20 s after the video wallpaper stopped decoding, the runtime-PM
   worker's `iris_pm_suspend` → `iris_hfi_pm_suspend` →
