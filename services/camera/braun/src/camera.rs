@@ -55,8 +55,9 @@ pub enum Role {
     Main,
     Ultrawide,
     Telephoto,
-    /// Depth, macro or monochrome: not a camera to show on its own.
+    /// Depth or monochrome: not a camera to show on its own.
     Auxiliary,
+    Macro,
 }
 
 impl Role {
@@ -66,6 +67,7 @@ impl Role {
             Role::Ultrawide => "ultrawide",
             Role::Telephoto => "telephoto",
             Role::Auxiliary => "auxiliary",
+            Role::Macro => "macro",
         }
     }
 }
