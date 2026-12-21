@@ -216,7 +216,13 @@ match a line of another tail file: the fingerprint session follows the
 `Worker=` of `fingerprint/sensor.conf`. `KEY=*` matches any value, for a
 program that reads its line itself: phonewave-system's `runtime-pm-auto=`
 (platform devices allowed to suspend at runtime, such as a USB controller)
-and `remoteproc-start=` (remote processors their driver leaves off). Unit names stay between packages,
+and `remoteproc-start=` (remote processors their driver leaves off).
+`restart-after=REASON` is for the early userspace: when the bootloader's
+`androidboot.bootreason` is exactly REASON, it restarts the phone before the
+system starts. The Tab Pro needs it: started by a cable (`usb`), its
+bootloader expects offline charging and does not load the radios' firmware.
+Only name a reason that a restart replaces, or the phone never starts; a
+held volume key still reaches the rescue. Unit names stay between packages,
 which update together, and never reach a boot image; a phone without the
 package starts nothing. `phonewave-tail --tail DIR --print` lists what a
 tail turns on, and `image/tests/phonewave-tail` checks every device's;

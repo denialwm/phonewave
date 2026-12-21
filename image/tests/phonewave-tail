@@ -38,6 +38,8 @@ for tail in "$repo"/devices/*/boot/tail; do
 	device=${device##*/}
 	if [ -f "$tail/phone.conf" ]; then
 		for line in $(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$tail/phone.conf"); do
+			# The early userspace reads this one itself.
+			case $line in restart-after=?*) continue ;; esac
 			echo "$whens" | grep -qxF "$line" || echo "$whens" | grep -qxF "${line%%=*}=*" ||
 				bad "$device: phone.conf $line has no rule"
 		done

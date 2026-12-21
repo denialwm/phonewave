@@ -222,6 +222,14 @@ modules() {
 	return 1
 }
 if modules; then
+	# A bootloader that takes some starts for offline charging leaves out
+	# what the system needs, such as the radios' firmware. The tail names
+	# the reason it gives for those; after a restart it gives another.
+	reason=$(sed -n 's/^androidboot\.bootreason = "\(.*\)"$/\1/p' /proc/bootconfig 2>/dev/null)
+	if [ -n "$reason" ] && grep -qxF "restart-after=$reason" /newroot/usr/lib/modules/$release/phone.conf 2>/dev/null; then
+		mark "started by $reason: restarting once for a full start"
+		reboot -f
+	fi
 	echo -n /usr/lib/modules/$release/firmware > /sys/module/firmware_class/parameters/path
 	units=/newroot/usr/lib/modules/$release/systemd/system
 	[ -d $units ] && mkdir -p /run/systemd/system && cp -a $units/. /run/systemd/system/
