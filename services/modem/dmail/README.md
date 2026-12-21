@@ -26,6 +26,15 @@ the bus and waits: apps see no modem. The phone's user is in `dmail`.
 Processes started before the user joined the group have no access until they
 restart: the Denial session, and the user manager (it lingers on aston).
 
+The GNSS engine starts from the last fix: dmail keeps the first and last
+fix of each session in `/var/lib/dmail/last-position` (latitude, longitude,
+accuracy and time; readable by root only). It is used while the phone can be
+no more than 1500 km from it, at 30 m/s since the fix (about 14 hours).
+After that it is removed the next time dmail starts the modem or the engine
+with the clock synchronized; a phone that never does keeps it. To forget it
+sooner, stop dmail and delete `last-position` (and `last-position.part`, if
+a save was cut short); dmail saves the last fix again when a session ends.
+
 ## Decisions
 
 Decided on 2026-10-21.

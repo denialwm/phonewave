@@ -6,6 +6,7 @@
 //! reads. Position and satellite reports go to the client that started the
 //! session; the modem ends that session when the client's socket closes.
 
+use std::path::Path;
 use std::time::Duration;
 
 use async_io::Timer;
@@ -29,6 +30,7 @@ const INJECT_XTRA: u16 = 0xa7;
 const NOT_SUPPORTED: u16 = 0x5e;
 const GET_XTRA_VALIDITY: u16 = 0x37;
 const INJECT_UTC_TIME: u16 = 0x38;
+const INJECT_POSITION: u16 = 0x39;
 const SET_ENGINE_LOCK: u16 = 0x3a;
 const GET_ENGINE_LOCK: u16 = 0x3b;
 const SET_OPERATION_MODE: u16 = 0x4a;
@@ -255,6 +257,114 @@ pub async fn inject_time(loc: &Client) -> Result<bool, Error> {
         .with(0x01, utc_ms.to_le_bytes())
         .with(0x02, uncertainty_ms.to_le_bytes());
     ask(loc, msg).await.map(|_| true)
+}
+
+/// QMI LOC reliability: low, so the engine checks the position before it
+/// relies on it.
+const RELIABILITY_LOW: u32 = 2;
+
+/// Gives the engine a rough position to start from: without one, after a
+/// boot it searches the whole sky and the first fix takes minutes.
+/// `uncertainty` is a radius in metres at 68% confidence.
+pub async fn inject_position(loc: &Client, kept: &Kept, uncertainty: f32) -> Result<(), Error> {
+    let msg = Message::request(INJECT_POSITION)
+        .with(0x10, kept.latitude.to_le_bytes())
+        .with(0x11, kept.longitude.to_le_bytes())
+        .with(0x12, uncertainty.to_le_bytes())
+        .with(0x13, [68u8])
+        .with(0x14, RELIABILITY_LOW.to_le_bytes())
+        .with(0x1b, kept.time_ms.to_le_bytes());
+    ask(loc, msg).await.map(|_| ())
+}
+
+/// The last fix, kept in dmail's state directory across sessions and boots
+/// to start the next session from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Radius in metres at 68% confidence.
+    pub accuracy: f64,
+    /// Unix milliseconds.
+    pub time_ms: u64,
+}
+
+const KEPT_FILE: &str = "last-position";
+/// How fast the phone may have moved since: a car on a highway.
+const DRIFT_M_PER_S: f64 = 30.0;
+/// Past this the kept fix says too little to help.
+const KEPT_MAX_UNCERTAINTY: f64 = 1_500_000.0;
+
+impl Kept {
+    pub fn load(state_dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(state_dir.join(KEPT_FILE)).ok()?;
+        let mut f = text.split_whitespace();
+        let kept = Self {
+            latitude: f.next()?.parse().ok()?,
+            longitude: f.next()?.parse().ok()?,
+            accuracy: f.next()?.parse().ok()?,
+            time_ms: f.next()?.parse().ok()?,
+        };
+        let valid = (-90.0..=90.0).contains(&kept.latitude)
+            && (-180.0..=180.0).contains(&kept.longitude)
+            && kept.accuracy.is_finite()
+            && kept.accuracy >= 0.0;
+        valid.then_some(kept)
+    }
+
+    /// Writes the file whole or not at all; it stays readable by root only,
+    /// like the state directory.
+    pub fn save(&self, state_dir: &Path) -> std::io::Result<()> {
+        let part = state_dir.join(format!("{KEPT_FILE}.part"));
+        std::fs::write(
+            &part,
+            format!(
+                "{} {} {} {}\n",
+                self.latitude, self.longitude, self.accuracy, self.time_ms
+            ),
+        )?;
+        std::fs::rename(&part, state_dir.join(KEPT_FILE))
+    }
+
+    /// Removes the kept fix, and a half-written one a failed save left.
+    /// Both are tried; the first failure is returned.
+    pub fn forget(state_dir: &Path) -> std::io::Result<()> {
+        let kept = remove_if_present(&state_dir.join(KEPT_FILE));
+        let part = remove_if_present(&state_dir.join(format!("{KEPT_FILE}.part")));
+        kept.and(part)
+    }
+
+    /// Removes the kept fix if it is too old to help at `now_ms`, or
+    /// unreadable. Says whether it removed one.
+    /// A half-written fix a failed save left always goes.
+    pub fn prune(state_dir: &Path, now_ms: u64) -> std::io::Result<bool> {
+        let part = state_dir.join(format!("{KEPT_FILE}.part"));
+        let had_part = part.exists();
+        let part_gone = remove_if_present(&part);
+        let stale = match Self::load(state_dir) {
+            Some(kept) => kept.uncertainty(now_ms).is_none(),
+            None => state_dir.join(KEPT_FILE).exists(),
+        };
+        let kept_gone = if stale { Self::forget(state_dir) } else { Ok(()) };
+        part_gone.and(kept_gone)?;
+        Ok(stale || had_part)
+    }
+
+    /// The radius the phone can be in now, `now_ms` being Unix
+    /// milliseconds; None once that is too wide to help.
+    pub fn uncertainty(&self, now_ms: u64) -> Option<f32> {
+        let age = now_ms.saturating_sub(self.time_ms) as f64 / 1000.0;
+        let radius = self.accuracy.max(100.0) + age * DRIFT_M_PER_S;
+        (radius <= KEPT_MAX_UNCERTAINTY).then_some(radius as f32)
+    }
+}
+
+/// Removes a file; one that isn't there is already gone.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// The time in Unix milliseconds and its uncertainty in milliseconds, if the
@@ -627,6 +737,52 @@ pub fn signal(s: &Satellite) -> Option<(&'static str, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kept() -> Kept {
+        Kept { latitude: 27.5, longitude: -81.5, accuracy: 12.5, time_ms: 1_000_000 }
+    }
+
+    #[test]
+    fn kept_position_round_trips() {
+        let dir = std::env::temp_dir().join(format!("dmail-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        kept().save(&dir).unwrap();
+        assert_eq!(Kept::load(&dir), Some(kept()));
+        std::fs::write(dir.join(KEPT_FILE), "91 0 10 1\n").unwrap();
+        assert_eq!(Kept::load(&dir), None);
+        std::fs::write(dir.join(KEPT_FILE), "1 2 NaN 1\n").unwrap();
+        assert_eq!(Kept::load(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kept_position_widens_with_age() {
+        let k = kept();
+        assert_eq!(k.uncertainty(k.time_ms), Some(100.0));
+        assert_eq!(k.uncertainty(k.time_ms + 60_000), Some(1900.0));
+        // Older than the clock: no younger than it was.
+        assert_eq!(k.uncertainty(0), Some(100.0));
+        assert_eq!(k.uncertainty(k.time_ms + 50_000_000), None);
+        let dir = std::env::temp_dir().join(format!("dmail-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(format!("{KEPT_FILE}.part"));
+        k.save(&dir).unwrap();
+        assert!(!Kept::prune(&dir, k.time_ms + 60_000).unwrap());
+        assert_eq!(Kept::load(&dir), Some(k));
+        // A fresh fix stays; a half-written one beside it goes.
+        std::fs::write(&part, "1").unwrap();
+        assert!(Kept::prune(&dir, k.time_ms + 60_000).unwrap());
+        assert_eq!(Kept::load(&dir), Some(k));
+        assert!(!part.exists());
+        // A stale fix goes, with its half-written one.
+        std::fs::write(&part, "1").unwrap();
+        assert!(Kept::prune(&dir, k.time_ms + 50_000_000).unwrap());
+        assert_eq!(Kept::load(&dir), None);
+        assert!(!part.exists());
+        // Forgetting what isn't there is not an error.
+        Kept::forget(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn indication(id: u16, tlvs: &[(u8, Vec<u8>)]) -> Message {
         let mut bytes = vec![4, 0, 0];

@@ -1005,6 +1005,11 @@ struct Gnss {
     /// The running XTRA refresh, and when the last one failed.
     xtra: Option<Task<()>>,
     xtra_failed: Rc<Cell<Option<Instant>>>,
+    /// The session's last fix, kept when the session ends; and whether the
+    /// session has kept one yet.
+    last: Option<location::Kept>,
+    kept: bool,
+    state_dir: PathBuf,
 }
 
 impl Gnss {
@@ -2130,6 +2135,14 @@ impl Life {
     /// Looks for the modem's GNSS engine. Some modems register it only after
     /// the services dmail waits for: then it is taken when it comes.
     async fn find_gnss(&mut self, d: &Daemon<'_>) {
+        // A kept fix too old to help goes now, whether or not the modem has GNSS.
+        if let Some((now_ms, _)) = location::synced_time() {
+            match location::Kept::prune(&d.state_dir, now_ms) {
+                Ok(true) => log("location: removed a last fix too old to help, or a half-written one"),
+                Ok(false) => {}
+                Err(e) => log(format!("location: forgetting the last fix: {e}")),
+            }
+        }
         let lookup = match Lookup::new(service::LOC).await {
             Ok(lookup) => lookup,
             Err(e) => {
@@ -2161,6 +2174,9 @@ impl Life {
             used: Vec::new(),
             xtra: None,
             xtra_failed: Rc::default(),
+            last: None,
+            kept: false,
+            state_dir: d.state_dir.clone(),
         });
         d.bus
             .update_location(|p| *p = LocationProps::with_state("off"));
@@ -2182,7 +2198,7 @@ impl Life {
         };
         match (wanted, g.session.is_some()) {
             (true, false) => {
-                let session = start_gnss(d.ex, g.addr, self.events.clone())
+                let session = start_gnss(d.ex, g.addr, &g.state_dir, self.events.clone())
                     .await
                     .map_err(|e| {
                         log(format!("location: {e}"));
@@ -2192,6 +2208,8 @@ impl Life {
                 g.status = None;
                 g.satellites.clear();
                 g.used.clear();
+                g.last = None;
+                g.kept = false;
                 log("location: engine on");
                 g.refresh_xtra(d);
                 d.bus
@@ -2221,6 +2239,9 @@ impl Life {
         }
         // Closing the client ends whatever the stop left.
         drop(session);
+        if let Some(last) = g.last.take() {
+            keep_position(&g.state_dir, &last);
+        }
         lock_gnss(g.addr, false).await;
         log("location: engine off");
     }
@@ -2240,6 +2261,15 @@ impl Life {
                 }
                 d.nmea.send(&r);
                 if let Some(fix) = bus_fix(&r) {
+                    if let Some(kept) = kept_fix(&fix) {
+                        // The first fix is kept at once, in case the session
+                        // never ends cleanly; the last when it ends.
+                        if !g.kept {
+                            keep_position(&g.state_dir, &kept);
+                            g.kept = true;
+                        }
+                        g.last = Some(kept);
+                    }
                     g.used = r.used_signals;
                     let satellites = bus_satellites(&g.satellites, &g.used);
                     d.bus.update_location(|p| {
@@ -2301,6 +2331,25 @@ pub(crate) fn bus_fix(r: &location::Report) -> Option<bus::Fix> {
     })
 }
 
+/// A fix as the next session may start from, if it says how accurate it is.
+fn kept_fix(fix: &bus::Fix) -> Option<location::Kept> {
+    if !fix.accuracy.is_finite() {
+        return None;
+    }
+    Some(location::Kept {
+        latitude: fix.latitude,
+        longitude: fix.longitude,
+        accuracy: fix.accuracy,
+        time_ms: u64::try_from(fix.time).ok()?,
+    })
+}
+
+fn keep_position(state_dir: &Path, kept: &location::Kept) {
+    if let Err(e) = kept.save(state_dir) {
+        log(format!("location: keeping the last fix: {e}"));
+    }
+}
+
 /// What turns a horizontal radius of `confidence` percent into the radius
 /// of 68%, for a circular normal error: r(p) grows as sqrt(-ln(1 - p)).
 fn to_68(confidence: Option<u8>) -> f64 {
@@ -2343,6 +2392,7 @@ fn bus_satellites(list: &[location::Satellite], used: &[(u16, u64)]) -> Vec<bus:
 async fn start_gnss(
     ex: &LocalExecutor<'static>,
     addr: Addr,
+    state_dir: &Path,
     tx: Sender<Event>,
 ) -> Result<(Rc<Client>, Task<()>), String> {
     let ctl = Client::new(addr).map_err(|e| format!("QMI client: {e}"))?;
@@ -2363,6 +2413,7 @@ async fn start_gnss(
             Ok(false) => log("location: the clock is not synchronized, no time for the engine"),
             Err(e) => log(format!("location: injecting time: {e}")),
         }
+        inject_kept(&ctl, state_dir).await;
         location::start(&session, GNSS_SESSION)
             .await
             .map_err(|e| format!("starting the session: {e}"))?;
@@ -2377,6 +2428,33 @@ async fn start_gnss(
     };
     let task = forward_gnss(ex, session.clone(), tx);
     Ok((session, task))
+}
+
+/// Starts the engine from the last fix, when one is kept and still says
+/// roughly where the phone is. Needs the synchronized clock to age it.
+async fn inject_kept(ctl: &Client, state_dir: &Path) {
+    let Some((now_ms, _)) = location::synced_time() else {
+        return;
+    };
+    // The same cleanup as at modem start: the clock may only now be synced.
+    match location::Kept::prune(state_dir, now_ms) {
+        Ok(true) => log("location: removed a last fix too old to help, or a half-written one"),
+        Ok(false) => {}
+        Err(e) => log(format!("location: forgetting the last fix: {e}")),
+    }
+    let Some(kept) = location::Kept::load(state_dir) else {
+        return;
+    };
+    let Some(radius) = kept.uncertainty(now_ms) else {
+        return;
+    };
+    match location::inject_position(ctl, &kept, radius).await {
+        Ok(()) => log(format!(
+            "location: started from the last fix, within {:.1} km",
+            f64::from(radius) / 1000.0
+        )),
+        Err(e) => log(format!("location: injecting the last fix: {e}")),
+    }
 }
 
 /// Locks the engine: nobody may start a session. `if_needed` asks first and
