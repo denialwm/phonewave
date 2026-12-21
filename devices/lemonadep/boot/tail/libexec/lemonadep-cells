@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read the two cell voltages and gauge estimate on demand.
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin
+[ "$#" -eq 0 ] || { echo 'Usage: lemonadep-cells' >&2; exit 2; }
+dt=/sys/firmware/devicetree/base
+if [ ! -r "$dt/compatible" ] ||
+   [ "$(tr '\000' '\n' < "$dt/compatible" | head -n 1)" != oneplus,lemonadep ]; then
+    echo 'This diagnostic requires the Denial OnePlus 9 Pro device tree.' >&2
+    exit 1
+fi
+
+# Both cell voltages come from one DAStatus1 report. The gauge returns
+# its state-of-health estimate in a separate register.
+set -- /sys/class/power_supply/bq28z610-*
+if [ "$#" -ne 1 ] || [ ! -r "$1/device/cell_voltages" ] ||
+   [ "$(readlink -f "$1/device/of_node")" != "$dt/soc@0/geniqup@9c0000/i2c@988000/fuel-gauge@55" ]; then
+    echo 'BQ28Z610 cell telemetry unavailable or ambiguous.' >&2
+    exit 1
+fi
+if ! cells=$(cat "$1/device/cell_voltages") ||
+   ! printf '%s\n' "$cells" | awk '
+    NF != 2 || NR != 1 { fail = 1; exit }
+    {
+        for (i = 1; i <= 2; i++)
+            if ($i !~ /^[0-9]+$/ || $i < 1 || $i > 5000000 || $i % 1000)
+                fail = 1
+        a = $1
+        b = $2
+    }
+    END {
+        if (fail || NR != 1) exit 1
+        printf "cell1_uV=%d cell2_uV=%d delta_uV=%d\n", a, b, (a > b ? a-b : b-a)
+    }'; then
+    echo 'No valid pair of cell voltages.' >&2
+    exit 1
+fi
+soh=$(cat "$1/state_of_health" 2>/dev/null) || soh=
+case "$soh" in
+    [0-9]|[1-9][0-9]|100) printf 'gauge_soh_percent=%s\n' "$soh" ;;
+    *) echo 'gauge_soh_percent=unavailable' ;;
+esac
