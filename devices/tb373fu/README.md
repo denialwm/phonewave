@@ -70,6 +70,17 @@ Perpetua has the touchscreen, the pen and the keys: power and volume-down
 on the PMIC (`mtk-pmic-keys`), volume-up on the SoC keypad
 (`mt6779-keypad`).
 
+## PIN and encryption
+
+The tail's `phone.conf` turns on the Beanpod TEE, its Gatekeeper and the
+disk-key KeyMint (`tee=beanpod`, `gatekeeper=beanpod`, `keymint=beanpod`).
+The home, Droidloom's data and the tablet's own folders are encrypted under
+the PIN's key (`services/encryption`), with file contents through the UFS
+inline crypto (root mounted `inlinecrypt`). The PIN was already in the
+Beanpod Gatekeeper, so `phonewave-encryption setup` needed no reset. Vault
+`boot/boot-572-tee.img` on `boot_b` is the first boot image with the
+`keymint=beanpod` tail.
+
 ## Fastboot
 
 The keys: Vol-Down + Power, held until fastboot appears. The tablet is

@@ -17,6 +17,11 @@ not part of any device's configuration.
   The manual still offers `iceland-boot-538.zip`, whose tail has none of
   them: publish a Pad 4 boot image with this tail together with the
   RedMagic's image publish above, and update the manual's table.
+- **Publish the Tab Pro's TrustZone tail.** Encrypted on 2026-12-21 with
+  vault `boot-572-tee.img` on boot_b (devices-572, tail adds
+  `keymint=beanpod`). The manual still offers `tb373fu-boot-165.zip`:
+  publish a Tab Pro boot image with this tail together with the publishes
+  above, and update the manual's table.
 - **A cable plugged in during s2idle gives no USB connection.** Seen on
   2026-12-21 on the Tab Pro (tb373fu): plugged in while asleep, the
   computer saw no USB device at all, not even after waking and unlocking
