@@ -12,14 +12,16 @@ not part of any device's configuration.
   install would offer only the PIN-alone seal. No new boot image: the
   published boot-578 tail already says `keymint=qcom`.
 - **Publish the Pad 4's TrustZone tail.** The Pad 4 was encrypted the same
-  way on 2026-12-21 with vault `boot-560-tee.img` on boot_b (devices-560,
-  tail with `secure-storage=goodix`, `gatekeeper=goodix`, `keymint=qcom`).
+  way on 2026-12-21; boot_b now holds vault `boot-579.img` (devices-579, no
+  framebuffer console; tail with `secure-storage=goodix`,
+  `gatekeeper=goodix`, `keymint=qcom`) and init_boot_b the shared init_boot
+  of 932acc9, which has the boot animation.
   The manual still offers `iceland-boot-538.zip`, whose tail has none of
   them: publish a Pad 4 boot image with this tail together with the
   RedMagic's image publish above, and update the manual's table.
 - **Publish the Tab Pro's TrustZone tail.** Encrypted on 2026-12-21 with
-  vault `boot-572-tee.img` on boot_b (devices-572, tail adds
-  `keymint=beanpod`). The manual still offers `tb373fu-boot-165.zip`:
+  vault `boot-579.img` now on boot_b (devices-579, no framebuffer console,
+  tail with `keymint=beanpod`) and the 932acc9 init_boot on init_boot_b. The manual still offers `tb373fu-boot-165.zip`:
   publish a Tab Pro boot image with this tail together with the publishes
   above, and update the manual's table.
 - **A cable plugged in during s2idle gives no USB connection.** Seen on
