@@ -70,7 +70,8 @@ configures it.
 | Carrier profile for the SIM | PDC |
 | VoLTE setup, IMS data requests, IMS registration | IMS Settings, IMSDCM, IMSA |
 
-Getting the modem to answer is `modem-setup`.
+For a flashless SDX55M, `modem-setup` starts tqftpserv and the device's
+firmware loader. dmail uses rmnet over MHI without DPM.
 
 ## Devices
 

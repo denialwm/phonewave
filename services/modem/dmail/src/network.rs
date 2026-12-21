@@ -88,6 +88,26 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+// Some Fusion firmware returns Chinese PLMN names as untagged UTF-16LE.
+// Prefer clean UTF-8 and restrict the fallback to plausible Chinese names.
+fn plmn_name(mcc: u16, raw: &[u8]) -> String {
+    let utf8 = String::from_utf8_lossy(raw);
+    if matches!(mcc, 460 | 461)
+        && (matches!(utf8, std::borrow::Cow::Owned(_)) || utf8.chars().any(char::is_control))
+        && raw.len() >= 4
+        && raw.len().is_multiple_of(2)
+    {
+        let (pairs, _) = raw.as_chunks::<2>();
+        let words = pairs.iter().copied().map(u16::from_le_bytes);
+        if let Ok(name) = char::decode_utf16(words).collect::<Result<String, _>>()
+            && name.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        {
+            return name;
+        }
+    }
+    utf8.into_owned()
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -105,7 +125,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = plmn_name(mcc, p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
