@@ -6,8 +6,9 @@ Installing fastrpc adds the CDSP libraries, listener and udev rule.
 
 - The CDSP udev rule starts cdsprpcd. A phone can also enable
   adsprpcd_audiopd.service from its boot tail to load stock audio modules
-  from /run/dsp/adsp. The ADSP audio and sensor domains use separate
-  listeners. hexagonrpcd continues to serve the sensors.
+  from its tail's dsp/adsp, then from /run/dsp/adsp. The ADSP audio and
+  sensor domains use separate listeners. hexagonrpcd continues to serve the
+  sensors.
 - The shells the CDSP runs a user process in (fastrpc_shell_3,
   fastrpc_shell_unsigned_3) are Qualcomm-signed images of each phone's stock
   firmware. They are not shipped: fastrpc-dsp-partition.service mounts the
