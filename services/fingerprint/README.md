@@ -17,6 +17,7 @@ each sensor family and the contact children.
 | [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
 | [`chipone`](chipone) | Chipone side capacitive | `fngap64`, a legacy QSEE app from the modem partition | `hawao` |
 | [`fpc-qsee`](fpc-qsee) | FPC1020 rear capacitive, in QSEE | `fpctzappfingerprint` | `barbet` |
+| [`gf3626`](gf3626) (`gf3626-qtee-worker.c`) | Goodix GF3626 side capacitive, in the Qualcomm TEE | `goodixfp64` | `ai2202` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
@@ -38,7 +39,8 @@ calibration import and fprintd's drop-in.
 - **Contact**: `presentation` asks Denial, through `denial-fingerprint-v1`,
   to light the sensor area while a finger is down, with the screen on or
   off; `touch` waits for the touchscreen to report a finger on the mark and
-  lights nothing; `sensor` lets capacitive sensors (`fpc-worker`) detect
+  lights nothing; `sensor` lets capacitive sensors (`fpc-worker`,
+  `fpc-qtee-worker`, `gf3626-worker`, `gf3626-qtee-worker`) detect
   finger contact directly through their own hardware IRQ with no display
   overlay.
 
