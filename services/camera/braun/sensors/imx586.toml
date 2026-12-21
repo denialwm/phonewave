@@ -1,0 +1,3 @@
+# Sony IMX586. Gain is 1024 / (1024 - code).
+analogue_gain = { m0 = 0, c0 = 1024, m1 = -1, c1 = 1024 }
+max_gain = 16

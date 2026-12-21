@@ -16,7 +16,7 @@ pub struct Info {
     pub name: String,
     /// front, back or external.
     pub facing: String,
-    /// main, ultrawide, telephoto, auxiliary, or empty when the device does
+    /// main, ultrawide, telephoto, auxiliary, macro, or empty when the device does
     /// not say.
     pub role: String,
     /// The zoom at which the main camera shows what this one does; none
