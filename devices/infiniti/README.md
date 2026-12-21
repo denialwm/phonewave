@@ -65,6 +65,7 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
 | `boot/tail/phone.conf` | turns on hexagonrpcd, the ADSP's audio domain (`audio-pd=adsp`) and the USB runtime PM; steinerd starts over D-Bus |
 | `boot/tail/tfadsp-calibration.conf` | the speakers' factory resistance from persist for the speaker protection (services/audio/tfadsp-calibration) |
+| `boot/tail/systemd/sleep.conf.d/70-phone-sleep.conf` | the kernel suspends to idle and resumes reliably (linux-perpetua #250): sleep is allowed |
 
 Always-on display: the AA601's driver keeps the panel powered through an
 always-on blank and puts it in its low power always-on mode, which shows the
