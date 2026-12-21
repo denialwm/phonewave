@@ -716,3 +716,45 @@ last.
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
 | Android apps | ? |  | droidloomd runs |
 | Torch | works | 2026-12-05, 7.3.7+, probe | OCP81373 on a bit-banged I2C; needs the cameras' LDO7 |
+
+## ai2202: ASUS Zenfone 9 (SM8475)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | `boot_a` + `vbmeta_a` (`rollback_index = 0`), bootloader locked; slot B keeps stock Android |
+| Display | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Samsung AMS592YP01, 1080x2400 at 120 Hz, DSI command mode with DSC 1.1 |
+| Brightness | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | 16-bit large-DCS brightness |
+| Wake from screen off | works | 2026-12-16, PERP-0004 (7.3.7), user | Power key |
+| GPU | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Adreno 730 |
+| Touch | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | FocalTech FT3658U (`focaltech,ft3518`) |
+| Keys | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Power, volume up and down |
+| Haptics | not started | | PM8350B SWR haptics (`0217:f001` on `swr1`), no driver yet |
+| Storage | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | UFS |
+| USB device | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | SSH over USB NCM (`peripheral`, high-speed) |
+| USB host | not started | | `dr_mode = "peripheral"`; no `usb-role-switch` or `pmic_glink` connector graph yet |
+| Video out (USB-C) | not started | | QMP USB3/DP PHY not enabled |
+| Charging | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Through ADSP `pmic-glink`; bypass charging (`inhibit-charge`) and host thresholds await a follow-up kernel PR |
+| Battery | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | `qcom-battmgr` |
+| Wi-Fi | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | WCN6855 (QCA6490), `ath11k` |
+| Bluetooth | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | WCN6856 (`hci_qca`); `radio-addr-bluetooth.service` assigns `hci0` its public address |
+| Speakers | works | 2026-12-16, PERP-0004 (7.3.7), user | Two WSA883x amplifiers on `swr0` (`qcom,no-clock-stop`); runtime suspend and deep suspend verified; no speaker protection |
+| Microphones | works | 2026-12-16, PERP-0003 (7.3.7), probe | WCD938x TX on `swr2` |
+| Headphone jack | works | 2026-12-16, PERP-0003 (7.3.7), user | 3.5 mm jack via WCD938x MBHC |
+| Mobile data | works | 2026-12-21, PERP-0007-CHG (7.3.7), probe | Modem + IPA v5.1 (`rmnet_ipa0`, QMAP v5, `dpm` `rx=2, tx=23`) via `dmail`; bidirectional RX/TX and clean IPA runtime suspend verified |
+| SMS | untested | | |
+| Calls | untested | | |
+| Call audio | not started | | Voice DSP DAI links wait on a follow-up kernel PR |
+| VoLTE | untested | | |
+| GNSS | untested | | |
+| NFC | not started | | |
+| Camera | not started | | SM8475 CAMSS and sensor drivers wait on a follow-up kernel PR |
+| Video decode | not started | | SM8450/Iris video support awaits a follow-up kernel PR |
+| Rotation | works | 2026-12-21, PERP-0007-CHG (7.3.7), user | SLPI (`icm4x6xx`) via `hexagonrpcd@sdsp` and `steinerd` (default `+y` top edge) |
+| Light and proximity | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | SLPI (`tmd2755`) via `hexagonrpcd@sdsp` and `steinerd` |
+| Compass and gyroscope | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | `steinerctl list` reports `icm4x6xx` gyro and `AF6133E` magnetometer |
+| Fingerprint | not started | | Goodix GF3626 behind QTEE |
+| Suspend | partial | 2026-12-16, PERP-0004 (7.3.7), user | Deep sleep (`PSCI SYSTEM_SUSPEND`) sleeps cleanly; CXSD/AOSD do not collapse yet |
+| Cooling | untested | | |
+| Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
+| Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
+| Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
