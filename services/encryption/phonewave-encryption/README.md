@@ -177,6 +177,98 @@ back and keeps the encrypted folder as `D.encrypted`.
 The filesystem needs the ext4 features `encrypt` and `stable_inodes`
 (`tune2fs -O encrypt,stable_inodes`, also on a mounted filesystem).
 
+## Adding a phone
+
+The key goes into TrustZone where two sockets exist:
+`/run/gatekeeper/worker.sock`, the Gatekeeper that checks the PIN, and
+`/run/phonewave-keymint/disk.sock`, the KeyMint that wraps the key. With
+both, `status` sets flag 64 and `setup` seals in TrustZone; without them,
+the phone's setup warns that the PIN alone protects the key. Bringing a
+phone up is making both sockets appear.
+
+### The kernel
+
+linux-perpetua's shared configuration already has fscrypt and inline
+encryption (`CONFIG_FS_ENCRYPTION` in `mobile.config`,
+`CONFIG_BLK_INLINE_ENCRYPTION` and `CONFIG_SCSI_UFS_CRYPTO` in defconfig).
+The device needs:
+
+- The TEE's driver: `CONFIG_QCOMTEE` (`qcom.config`, `/dev/tee0`) on
+  Qualcomm SM8550 and later, the Beanpod driver on MediaTek.
+- The UFS inline crypto engine in its device tree. On Qualcomm the UFS
+  node carries `qcom,ice` and the `qcom,inline-crypto-engine` node exists,
+  as in `sm8550.dtsi`; MediaTek's `ufshcd-mtk` has it in the controller.
+  Without it fscrypt still works, in software.
+- `persist` and the UFS RPMB reachable, for the TEE's secure storage.
+
+### The TEE
+
+| TEE | `gatekeeper=` | `keymint=` | `keymint.conf` |
+|---|---|---|---|
+| QTEE, SM8550, SM8750, Eliza (`keymaster64`, numbered CBOR) | `goodix`, with `secure-storage=goodix` | `qcom-qti` | yes |
+| QTEE, SM8850 (`keymaster64`, OneKeyMint) | `goodix`, with `secure-storage=goodix` | `qcom` | no |
+| Beanpod iSEE (`tee=beanpod`) | `beanpod` | `beanpod` | yes |
+
+A TEE with a Gatekeeper here but no disk KeyMint backend (QSEECOM, Trusty,
+Trustonic) needs one first: a client behind
+`services/keymint/disk-keymint/keymint-backend.h`, its units and
+`tail-units` lines, host tests and a selftest, as the three there. It does
+only what the backend header lists and refuses the rest, as `km-messages.c`
+does: no `DeleteAllKeys`, no rollback-resistant or storage keys, no
+`SetBootInfo`, and nothing that programs an RPMB key, so Android on the
+other slot keeps its keys.
+
+### The boot tail
+
+The tail's `phone.conf` turns the units on, roadstr's for example:
+
+```text
+secure-storage=goodix
+gatekeeper=goodix
+keymint=qcom-qti
+```
+
+`qcom-qti` and `beanpod` set the OS and patch levels at boot: the tail's
+`keymint.conf` gives the ones stock Android sends (`os_version`,
+`os_patchlevel`, `vendor_patchlevel`, `boot_patchlevel`), read from the
+stock system and vbmeta; without it they come from
+`/run/stock-firmware/vendor/build.prop`. `qcom` sends none and needs no
+file. A fingerprint worker that registers QTEE's GPFS listener (0x7000)
+itself leaves it to secure storage (`goodix/shared-gpfs.h`, as JIIOV's).
+
+Pack the boot image, flash `boot_b` and boot. A phone's users get the tail
+with the next published boot image.
+
+### Checking it
+
+```sh
+/usr/lib/phonewave-keymint/qcom-qti-keymint-selftest   # or beanpod-, qcom-onekm-
+phonewave-encryption status                            # flags include 64
+```
+
+The selftest must pass every check. It uses its own Gatekeeper test
+identities, never the person's PIN.
+
+### Turning it on
+
+A phone installed from the image does it at its first start. On a phone
+installed before, as root:
+
+1. `tune2fs -O encrypt,stable_inodes` on the root's device, `inlinecrypt`
+   in the root's options in `/etc/fstab`, and reboot.
+2. Set the PIN again in Settings with the account password, so the
+   hardware Gatekeeper enrolls it. A PIN enrolled before the socket existed
+   is unknown to TrustZone, and `setup` then fails with "TrustZone did not
+   take the key".
+3. Back up the home and Droidloom's data, and check the free space:
+   `migrate` keeps a whole second copy until `finish`.
+4. `phonewave-encryption setup`, `migrate /home/NAME
+   /var/lib/droidloom/users`, `protect`.
+5. Restart, unlock with the PIN, check the folders, then `finish`.
+
+`dmesg | grep fscrypt` then says `blk-crypto (native)` where the engine
+does the work. Update the device's Storage row in `FEATURES.md`.
+
 ## Install
 
 ```sh
