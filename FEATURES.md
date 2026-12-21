@@ -648,6 +648,8 @@ last.
 | USB host | works | 2026-12-13, devices-1, user | A dock with and without its own power, USB devices on it |
 | Video out (USB-C) | works | 2026-12-13, devices-1, user | DisplayPort alt mode through a dock, after replugging too |
 | Charging | works | 2026-12-14, devices-4, probe | USB-PD through the battery manager, the charge held at the threshold in the host (linux-perpetua #102) |
+| Wireless charging | works | 2026-12-21, devices-19, user | The NU1669 receiver charges the phone on a Qi pad, and laying it on the pad wakes it from suspend |
+| Reverse wireless charging | works | 2026-12-21, devices-19, user | The NU1669 transmits through the coil to a device laid on the back, the boost from the charger firmware (linux-perpetua); `tx_enable` in sysfs only, no switch in Denial |
 | Battery | works | 2026-12-14, devices-4, probe | Level, status and threshold from the battery manager (linux-perpetua #102) |
 | Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
 | Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
@@ -660,12 +662,12 @@ last.
 | Call audio | partial | 2026-12-13, devices-1, user | Earpiece, speaker and two microphones on the board kernel; waits for linux-perpetua #144 and #148 and the phone's PRs |
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| NFC | not started |  | SN220T |
+| NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
 | Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
 | Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; the kernel side is in linux-perpetua (#121), its firmware path waits for the phone's cameras PR |
-| Rotation | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
-| Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |
-| Compass and gyroscope | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
+| Rotation | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd; Denial turns the screen with the phone |
+| Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
+| Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
 | Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
 | Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
 | Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
