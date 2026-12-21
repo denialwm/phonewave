@@ -139,10 +139,7 @@ pub struct Script {
 impl Registry {
     /// The tail's registry, or `None` where the phone has no USF.
     pub fn load() -> Option<Self> {
-        let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
-        let path = Path::new("/usr/lib/modules")
-            .join(release.trim())
-            .join(TAIL_FILE);
+        let path = crate::tail_file(TAIL_FILE)?;
         let text = fs::read_to_string(&path).ok()?;
         match Self::parse(&text, path.parent()?) {
             Ok(r) => Some(r),

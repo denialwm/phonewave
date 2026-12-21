@@ -37,6 +37,12 @@ sensor hub and nothing more.
   steinerd logs, whichever of x and y reads the larger size is the axis,
   with the sign it reads (x at -40 µT is `-x`).
 
+Some sensor cores use other data types. Each line of the boot tail's
+`steinerd/ssc` names one to use. `wise_light` takes the place of
+`ambient_light`, with the same lux reading first. `pedometer` enables
+the on-change step counter. It reports a cumulative count, so steinerd
+starts counting from the first report each time a client starts it.
+
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
 ADSP came up without its configuration.
@@ -79,7 +85,7 @@ sensor takes no rate, and the AoC runs a slower rate than a sensor's
 slowest at its slowest: `steinerctl raw pressure`, `steinerctl raw accel
 25`.
 
-The barometer, step counter, pickup, double twist and significant motion
+The barometer, pickup, double twist and significant motion
 come from USF only; on a Qualcomm phone their `Has` properties stay false.
 The barometer's slowest rate is once every 10 s, so steinerd runs it once a
 second. USF's step counter counts from zero each time it starts and reports
