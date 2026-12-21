@@ -224,8 +224,10 @@ static int register_listener(struct listener *l)
 
 int main(int argc, char **argv)
 {
-	(void)argv;
-	if (argc != 1 || geteuid() || prctl(PR_SET_DUMPABLE, 0))
+	/* A QTEE fingerprint worker can own the exclusive GPFS listener. */
+	bool rpmb_only = argc == 2 && !strcmp(argv[1], "--rpmb-only");
+	unsigned count = rpmb_only ? 1 : 2;
+	if ((!rpmb_only && argc != 1) || geteuid() || prctl(PR_SET_DUMPABLE, 0))
 		return 2;
 
 	umask(077);
@@ -274,7 +276,7 @@ int main(int argc, char **argv)
 	if (s.rpmb < 0 || fstat(s.rpmb, &st) || !S_ISCHR(st.st_mode))
 		goto done;
 
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -283,7 +285,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -292,7 +294,9 @@ int main(int argc, char **argv)
 	if (notify_ready())
 		goto done;
 
-	fprintf(stderr, "QSEECom secure storage ready: %s\n",
+	fprintf(stderr, "QSEECom secure storage ready (%s): %s\n",
+		rpmb_only ? "RPMB" : "RPMB and GPFS",
+		s.authenticated && rpmb_only ? "authenticated RPMB; key programming denied" :
 		s.authenticated ?
 		"canonical protected-file commit and authenticated RPMB; key programming denied" :
 		"private Linux file overlay; stock persist and RPMB read-only");
@@ -303,13 +307,13 @@ int main(int argc, char **argv)
 
 done:
 	stopping = 1;
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (listeners[i].started) {
 			pthread_kill(listeners[i].thread, SIGTERM);
 			pthread_join(listeners[i].thread, NULL);
 		}
 	}
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (listeners[i].fd >= 0)
 			close(listeners[i].fd);
 	}
