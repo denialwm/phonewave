@@ -132,6 +132,9 @@ impl<'a> Reader<'a> {
         for shift in (0..64).step_by(7) {
             let (&b, rest) = self.buf.split_first()?;
             self.buf = rest;
+            if shift == 63 && b > 1 {
+                return None;
+            }
             v |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
                 return Some(v);
@@ -217,6 +220,15 @@ mod tests {
         }
         assert_eq!(Value::Bytes(&packed).floats(), [1.0, -2.0, 9.5]);
         assert_eq!(Value::Fixed32(3.0f32.to_bits()).floats(), [3.0]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_varints() {
+        let mut buf = Writer::new().varint(1, u64::MAX).finish();
+        assert_eq!(field(&buf, 1), Some(Value::Varint(u64::MAX)));
+        // The tenth byte has room only for bit 63.
+        *buf.last_mut().unwrap() = 2;
+        assert_eq!(field(&buf, 1), None);
     }
 
     #[test]

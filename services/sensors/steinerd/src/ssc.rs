@@ -411,7 +411,7 @@ fn decode_events(buf: &[u8]) -> Vec<Event> {
             let body = v.as_bytes()?;
             Some(Event {
                 uid,
-                msg_id: pb::field(body, 1)?.as_u64()? as u32,
+                msg_id: u32::try_from(pb::field(body, 1)?.as_u64()?).ok()?,
                 timestamp: pb::field(body, 2).and_then(Value::as_u64).unwrap_or(0),
                 payload: pb::field(body, 3)
                     .and_then(Value::as_bytes)
@@ -447,6 +447,15 @@ mod tests {
         assert_eq!(events[0].timestamp, 99);
         assert_eq!(events[0].payload, b"a");
         assert!(events[1].payload.is_empty());
+    }
+
+    #[test]
+    fn ignores_out_of_range_message_ids() {
+        let buf = Writer::new()
+            .message(1, Uid { low: 11, high: 1 }.encode())
+            .message(2, Writer::new().varint(1, (1 << 32) + 1028))
+            .finish();
+        assert!(decode_events(&buf).is_empty());
     }
 
     #[test]
