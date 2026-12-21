@@ -9,7 +9,7 @@
 set -euo pipefail
 
 # The modem's driver binds in its own time after dmail starts: up to 30 s
-# for a Shannon control on SPI or a Qualcomm modem remoteproc.
+# for a Shannon control on SPI, a modem remoteproc or a PCIe modem.
 modem_named() {
 	for p in /sys/class/remoteproc/remoteproc*; do
 		[[ -e $p/name && $(<"$p/name") == modem ]] && return 0
@@ -20,6 +20,20 @@ for _ in {1..150}; do
 	shannon=(/sys/bus/spi/drivers/shannon-ctrl/spi*)
 	[[ -e ${shannon[0]} ]] && break
 	modem_named && break
+	# The flashless SDX55M looks for the external file service as
+	# soon as its firmware starts. Other SDX55 cards have their own flash.
+	for fw in /sys/bus/pci/devices/*/of_node/firmware-name; do
+		[[ -e $fw ]] && grep -qzFx qcom/sdx55m/sbl1.mbn "$fw" || continue
+		systemctl start tqftpserv.service
+		for _ in {1..25}; do
+			if qrtr-lookup | awk '$1 == 4096 && $2 == 3 && $3 == 0 { up = 1 } END { exit !up }'; then
+				exec systemctl start sdx55m.service
+			fi
+			sleep 0.2
+		done
+		echo "modem-setup: tqftpserv is not serving the external modem" >&2
+		exit 1
+	done
 	sleep 0.2
 done
 

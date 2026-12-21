@@ -6,7 +6,7 @@ use std::{fs, io};
 
 use serde::Deserialize;
 
-use crate::data::{ENDPOINT_EMBEDDED, Endpoint};
+use crate::data::{ENDPOINT_EMBEDDED, ENDPOINT_PCIE, Endpoint};
 
 pub const DEVICE_FILE: &str = "/etc/dmail/device.toml";
 /// The device file a boot image carries in its tail, which the phone mounts
@@ -64,11 +64,25 @@ pub struct ImsConfig {
 #[serde(deny_unknown_fields)]
 pub struct DataConfig {
     pub ipa_netdev: String,
+    #[serde(default)]
     pub dpm: Dpm,
     pub qmap: String,
     pub dl_datagrams: u32,
     pub dl_datagram_size: u32,
     pub mtu_max: u32,
+    /// The MHI interface on a PCIe modem, in place of dpm.
+    pub pcie_iface: Option<u32>,
+    pub ul_datagrams: Option<u32>,
+    pub ul_datagram_size: Option<u32>,
+    /// The modem's 3GPP profile, unless the user names an APN.
+    pub profile: Option<u8>,
+    pub route_metric: Option<u32>,
+}
+
+impl DataConfig {
+    pub fn route_metric(&self) -> u32 {
+        self.route_metric.unwrap_or(10000)
+    }
 }
 
 /// The data port's framing: QMAPv5 on IPA v4.5 and later, QMAPv4 (QMAP
@@ -234,6 +248,9 @@ impl Device {
             return Ok(device);
         }
         device.endpoint()?;
+        if device.data.profile == Some(0) {
+            return Err(format!("{}: profile indices start at 1", path.display()));
+        }
         if device.data.qmap().is_none() {
             return Err(format!("{}: qmap is \"v4\" or \"v5\"", path.display()));
         }
@@ -241,14 +258,14 @@ impl Device {
     }
 
     pub fn endpoint(&self) -> Result<Endpoint, String> {
-        let kind = match self.data.dpm.ep_type.as_str() {
-            "embedded" => ENDPOINT_EMBEDDED,
-            other => return Err(format!("unknown data endpoint type {other:?}")),
+        let port = &self.data.dpm;
+        let (kind, iface) = match (port.ep_type.as_str(), self.data.pcie_iface) {
+            ("embedded", None) => (ENDPOINT_EMBEDDED, port.iface),
+            ("", Some(iface)) => (ENDPOINT_PCIE, iface),
+            (_, Some(_)) => return Err("name either dpm or pcie_iface".into()),
+            (other, None) => return Err(format!("unknown data endpoint type {other:?}")),
         };
-        Ok(Endpoint {
-            kind,
-            iface: self.data.dpm.iface,
-        })
+        Ok(Endpoint { kind, iface })
     }
 }
 
