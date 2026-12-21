@@ -71,15 +71,17 @@ impl Source {
     ];
 
     /// steinerd reads it from the Snapdragon Sensor Core too.
-    fn ssc(self) -> bool {
-        !matches!(
-            self,
+    fn ssc(self, types: &BTreeSet<String>) -> Option<&'static str> {
+        match self {
+            Source::Light if types.contains("wise_light") => Some("wise_light"),
+            Source::StepCounter if types.contains("pedometer") => Some("pedometer"),
             Source::Pressure
-                | Source::StepCounter
-                | Source::Pickup
-                | Source::DoubleTwist
-                | Source::SignificantMotion
-        )
+            | Source::StepCounter
+            | Source::Pickup
+            | Source::DoubleTwist
+            | Source::SignificantMotion => None,
+            _ => Some(self.data_type()),
+        }
     }
 
     fn data_type(self) -> &'static str {
@@ -328,6 +330,7 @@ struct State {
     /// Claims that started the orientation, answered with its first
     /// reading.
     first_reading: Vec<async_channel::Sender<()>>,
+    ssc_types: BTreeSet<String>,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -345,6 +348,7 @@ impl Daemon {
         let mut state = State {
             frame,
             mag_frame: Frame::load_mag(frame),
+            ssc_types: ssc::types(),
             ..State::default()
         };
         if let Some(registry) = Registry::load() {
@@ -649,10 +653,13 @@ impl Daemon {
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
     async fn follow(&mut self, core: &Core, state: &mut State) -> Result<(), String> {
-        for source in Source::ALL.into_iter().filter(|s| s.ssc()) {
-            core.request_suids(source.data_type(), true)
+        for name in Source::ALL
+            .into_iter()
+            .filter_map(|s| s.ssc(&state.ssc_types))
+        {
+            core.request_suids(name, true)
                 .await
-                .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
+                .map_err(|e| format!("looking up {name}: {e}"))?;
         }
         loop {
             let core_wake = async {
@@ -844,6 +851,9 @@ impl State {
             if want == sensor.on {
                 continue;
             }
+            if want && source == Source::StepCounter {
+                self.step_count = None;
+            }
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -852,9 +862,6 @@ impl State {
                 }
                 .map_err(|e| e.to_string()),
                 (Hubs::Usf(hub), _, Some(s)) => if want {
-                    if source == Source::StepCounter {
-                        self.step_count = None;
-                    }
                     hub.start(s.id, s.period_ns)
                         .await
                         .map(|h| s.handle = Some(h))
@@ -1010,7 +1017,7 @@ impl State {
         if let Some((data_type, uids)) = ssc::suid_answer(e) {
             let Some(source) = Source::ALL
                 .into_iter()
-                .find(|s| s.ssc() && s.data_type() == data_type)
+                .find(|s| s.ssc(&self.ssc_types) == Some(data_type))
             else {
                 return;
             };
@@ -1049,12 +1056,15 @@ impl State {
                 let attrs = Attributes::decode(&e.payload);
                 eprintln!(
                     "steinerd: {}: {} {}",
-                    source.data_type(),
+                    source.ssc(&self.ssc_types).unwrap_or(source.data_type()),
                     attrs.str(attr::VENDOR).unwrap_or("?"),
                     attrs.str(attr::NAME).unwrap_or("?"),
                 );
-                sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
-                sensor.attrs = Some(attrs);
+                // Never send a sample rate to an on-change pedometer.
+                let available = attrs.bool(attr::AVAILABLE) != Some(false);
+                let usable = source != Source::StepCounter || (available && attrs.on_change());
+                sensor.available = available && usable;
+                sensor.attrs = usable.then_some(attrs);
                 self.refresh_has();
                 return;
             }
@@ -1111,6 +1121,21 @@ impl State {
                     Some(near) => Reading::Near(near != 0),
                     None => return,
                 }
+            }
+            (Source::StepCounter, msg::STEP_CONFIG | msg::STEP_EVENT) if sensor.on => {
+                // Both carry a cumulative uint32. The initial snapshot is
+                // the baseline for this claim, including after resume.
+                let Some(Value::Varint(count)) = pb::field(&e.payload, 1) else {
+                    return;
+                };
+                if count > u64::from(u32::MAX) {
+                    return;
+                }
+                if e.msg_id == msg::STEP_CONFIG {
+                    self.step_count = Some(count);
+                    return;
+                }
+                Reading::StepCount(count)
             }
             _ => return,
         };

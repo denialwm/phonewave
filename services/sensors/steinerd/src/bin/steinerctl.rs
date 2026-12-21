@@ -59,7 +59,17 @@ fn main() {
             ["watch"] => watch(&Kind::ALL.map(Kind::name)).await,
             ["watch", ref sensors @ ..] => watch(sensors).await,
             ["list", ref types @ ..] if on_usf() => usf_list(types).await,
-            ["list"] => list(TYPES).await,
+            ["list"] => {
+                let extra = steinerd::ssc::types();
+                let mut types = TYPES.to_vec();
+                types.extend(
+                    extra
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|t| !TYPES.contains(t)),
+                );
+                list(&types).await
+            }
             ["list", ref types @ ..] => list(types).await,
             ["raw", data_type] if on_usf() => usf_raw(data_type, None).await,
             ["raw", data_type, hz] if on_usf() => usf_raw(data_type, Some(hz.parse()?)).await,
