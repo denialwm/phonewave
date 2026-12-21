@@ -4,6 +4,7 @@ The recipe applies the ones `_patches` in `../PKGBUILD` lists, in that
 order. To change one, raise `pkgrel` and run `image/pack ffmpeg-denial`.
 
 - `av_stream_get_first_dts-for-Chromium.patch`: Arch's, unchanged.
+- `fix_build_with_vulkan_headers_1.4.370.patch`: Arch's upstream FFmpeg fix (`8538c6528448`), unchanged.
 - `v4l2-m2m-drm-prime-av1.patch`: the V4L2 mem2mem decoders offer
   AV_PIX_FMT_DRM_PRIME beside the software format. Each capture buffer's
   planes are exported once with VIDIOC_EXPBUF and described in an

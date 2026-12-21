@@ -18,7 +18,7 @@
 # later, with no provides, conflicts or replaces.
 pkgname=ffmpeg-denial
 pkgver=9.1
-pkgrel=4
+pkgrel=5
 epoch=2
 pkgdesc='Complete solution to record, convert and stream audio and video'
 arch=(aarch64)
@@ -45,7 +45,9 @@ provides=("ffmpeg=$epoch:$pkgver" libavcodec.so libavdevice.so libavfilter.so
           libavformat.so libavutil.so libswresample.so libswscale.so)
 conflicts=(ffmpeg)
 replaces=(ffmpeg)
-_patches=(av_stream_get_first_dts-for-Chromium.patch v4l2-m2m-drm-prime-av1.patch
+_patches=(av_stream_get_first_dts-for-Chromium.patch
+          fix_build_with_vulkan_headers_1.4.370.patch
+          v4l2-m2m-drm-prime-av1.patch
           v4l2-m2m-enc-padded-source.patch)
 source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz")
 sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433')
@@ -149,16 +151,16 @@ build() {
 
 package() {
   # Arch's list, then libraries whose new major versions Arch Linux ARM
-  # shipped before this package was rebuilt (libjxl 0.13, sndio 1.11): with
-  # their sonames pinned, pacman refuses such an upgrade instead of leaving
-  # ffmpeg unable to start. A refusal means: put the new packages in the
-  # sysroot, bump pkgrel, rebuild.
+  # shipped before this package was rebuilt (libjxl 0.13, sndio 1.11,
+  # x265 4.4): with their sonames pinned, pacman refuses such an upgrade
+  # instead of leaving ffmpeg unable to start. A refusal means: put the new
+  # packages in the sysroot, bump pkgrel, rebuild.
   depends+=(
     libass.so libbs2b.so libdav1d.so libfreetype.so libharfbuzz.so
     libopenmpt.so librsvg-2.so librubberband.so libva.so libva-drm.so
     libva-x11.so libvidstab.so libvorbisenc.so libvorbis.so libvpx.so
     libx264.so libxvidcore.so libzimg.so libzmq.so
-    libjxl.so libjxl_threads.so libsndio.so
+    libjxl.so libjxl_threads.so libsndio.so libx265.so
   )
   make DESTDIR="$pkgdir" -C ffmpeg-$pkgver install install-man
   install -Dm755 ffmpeg-$pkgver/tools/qt-faststart "$pkgdir"/usr/bin/
