@@ -36,7 +36,7 @@ impl Service {
     }
 
     /// Each camera: its `id`, `name`, `facing` (front, back or external),
-    /// `role` (main, ultrawide, telephoto, auxiliary, or empty), the `zoom`
+    /// `role` (main, ultrawide, telephoto, auxiliary, macro, or empty), the `zoom`
     /// at which the main camera shows what it does (when the device says),
     /// its frame upright (`width`, `height`), whether it has a `lens` to
     /// focus and whether it is `tuned`.
