@@ -20,6 +20,7 @@ tqftpserv
 dmail
 rfsd
 battery-stats
+usb-sleep-inhibit
 hexagonrpcd
 fastrpc-audio
 steinerd

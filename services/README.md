@@ -23,6 +23,7 @@ tests, packaging and README.
 | [`push/pushd`](push/pushd) | UnifiedPush v2 session D-Bus distributor (`org.unifiedpush.Distributor2`, `org.denialwm.Push1`) backed by Mozilla Autopush and ntfy | any |
 | [`screen/screen-record`](screen/screen-record) | Records the screen; Denial's shade starts and stops it | any with GBM and EGL |
 | [`power/battery-stats`](power/battery-stats) | Books where the battery goes, per screen state, hour and build | any with a battery |
+| [`power/usb-sleep-inhibit`](power/usb-sleep-inhibit) | Holds a logind sleep inhibitor while a USB data host is connected | any with a USB gadget |
 | [`fingerprint/jiiov`](fingerprint/jiiov) | JIIOV JV0307 optical fingerprint | `roadstr` |
 | [`fingerprint/uff`](fingerprint/uff) | OPLUS UFF (Goodix G7s) optical fingerprint | `aston` |
 | [`modem/qmi-tools`](modem/qmi-tools) | Small QMI clients for cellular bring-up | `aston` |

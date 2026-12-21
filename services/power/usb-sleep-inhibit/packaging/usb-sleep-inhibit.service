@@ -1,0 +1,33 @@
+[Unit]
+Description=Inhibit sleep while a USB data host is connected
+Wants=systemd-logind.service
+After=systemd-logind.service dbus.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/usb-sleep-inhibit
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+# Root with no capabilities: systemd-logind's inhibit-block-sleep policy
+# allows root outside a user session without interactive authentication.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

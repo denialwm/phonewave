@@ -372,6 +372,9 @@ its setup instead of the lock screen. No "configured" flag.
   `recipes/mesa-denial/patches/` holds patches for GPUs main does not run
   right yet; the recipe applies only those it lists.
 - No sleep: suspend and hibernation stay off until the kernels resume reliably.
+- usb-sleep-inhibit holds a systemd-logind sleep inhibitor while a USB data
+  host is enumerated (UDC configured or `usb0` carrier up) so s2idle does not
+  disconnect USB or SSH; dumb wall chargers do not trigger it.
 - slot-success marks the slot the system booted from successful once a boot
   has run a minute with Denial and SSH up, on whichever slot it was
   installed.
