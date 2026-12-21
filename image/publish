@@ -97,13 +97,13 @@ for boot; do
     zip -q -9 "../$codename-$file.zip" boot.img SHA256SUMS)
   rm -r "$work/boot/$codename/stage"
   (cd "$work/boot/$codename" && sha256sum "$codename-$file.zip" > "$codename-$file.zip.sha256")
-  zstd -q -19 -T0 "$image" -o "$work/boot/$codename/$file.img.zst"
+  zstd -q -19 -T0 < "$image" > "$work/boot/$codename/$file.img.zst"
   list_args+=(--boot "$codename" "$image" "$work/boot/$codename/$file.img.zst")
 done
 if [ -n "$init_boot" ]; then
   [ -f "$init_boot" ] || { echo "no $init_boot" >&2; exit 1; }
   mkdir -p "$work/boot/shared"
-  zstd -q -19 -T0 "$init_boot" -o "$work/boot/shared/init_boot.img.zst"
+  zstd -q -19 -T0 < "$init_boot" > "$work/boot/shared/init_boot.img.zst"
   list_args+=(--init-boot "$init_boot" "$work/boot/shared/init_boot.img.zst")
 fi
 
