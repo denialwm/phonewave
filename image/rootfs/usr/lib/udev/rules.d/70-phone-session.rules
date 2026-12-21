@@ -30,4 +30,6 @@ SUBSYSTEM=="leds", KERNEL=="*:flash*", RUN+="/usr/bin/chgrp video /sys%p/brightn
 SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_behaviour", RUN+="/usr/bin/chgrp video /sys%p/charge_behaviour", RUN+="/usr/bin/chmod g+w /sys%p/charge_behaviour"
 # FocalTech FT3518 boots at 131 Hz (0x0d); raise it to 180 Hz (0x12, matching
 # stock high-refresh mode and 2x the 90 Hz display) so touch samples land evenly.
-ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", TEST=="report_rate", ATTR{report_rate}="18"
+# Only touch controllers still at 13: others on this driver boot faster (the
+# AI2202 FT3658U at 240 Hz), and forcing 18 there causes ghost touches.
+ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", ATTR{report_rate}=="13", ATTR{report_rate}="18"
