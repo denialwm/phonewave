@@ -79,14 +79,33 @@ pub async fn ack(wms: &Client, transaction: u32, on_ims: bool) -> Result<(), Err
 /// Sends one SMS-SUBMIT TPDU with its SMSC field in front. Returns the
 /// outcome, the message reference on success, and the RP and TP causes the
 /// modem reports on failure.
+///
+/// Not on IMS first, as proven on Iliad. A network with no circuit-switched
+/// domain, such as Verizon's, takes SMS over IMS only: the modem refuses the
+/// first send with no RP or TP cause, so nothing went out, and the message
+/// goes again on IMS (berlna, 2026-12-21).
 pub async fn raw_send(
     wms: &Client,
     pdu: &[u8],
 ) -> Result<(Result<u16, Error>, Option<(u16, u8)>), Error> {
+    let first = raw_send_on(wms, pdu, false).await?;
+    match first {
+        (Err(_), None) => raw_send_on(wms, pdu, true).await,
+        sent => Ok(sent),
+    }
+}
+
+async fn raw_send_on(
+    wms: &Client,
+    pdu: &[u8],
+    on_ims: bool,
+) -> Result<(Result<u16, Error>, Option<(u16, u8)>), Error> {
     let mut data = vec![FORMAT_GW_PP];
     data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
     data.extend_from_slice(pdu);
-    let msg = Message::request(RAW_SEND).with(0x01, data).with(0x13, [0]);
+    let msg = Message::request(RAW_SEND)
+        .with(0x01, data)
+        .with(0x13, [on_ims as u8]);
     let reply = wms.request(msg, SEND_TIMEOUT).await?;
     let cause = match reply.tlv(0x12) {
         Some(&[r0, r1, tp]) => Some((u16::from_le_bytes([r0, r1]), tp)),
