@@ -15,7 +15,12 @@
 #include "fs_msg.h"
 #include "gpfs_msg.h"
 
+/* Where the trusted app keeps its templates, with the trailing slash. An app
+ * built for another folder, such as ASUS's GF3626 one (gf3626-qtee-worker),
+ * defines it before this header. */
+#ifndef GOODIX_TEMPLATE_ROOT
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
+#endif
 /* Factory calibration the trusted apps read from persist's goodix/, served
  * read-only from the calibration copy. One list for every Goodix family, as
  * secure storage serves them all: the NX809J's ultrasonic app, then the
@@ -68,6 +73,16 @@ static int storage_name(const char *path,char name[80])
         if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-')) {errno=EACCES;return -1;}
     }
     snprintf(name,80,"%s",base);return 1;
+}
+/* The template root, or a folder above it, with or without trailing
+ * slashes: the folders the trusted app may make or test. */
+static int storage_root_dir(const char *path)
+{
+    size_t n=strnlen(path,TZ_CM_MAX_NAME_LEN),root=strlen(GOODIX_TEMPLATE_ROOT);
+    if (n==TZ_CM_MAX_NAME_LEN) return 0;
+    while (n>1 && path[n-1]=='/') n--;
+    if (n<2 || n>=root || path[0]!='/') return 0;
+    return !strncmp(path,GOODIX_TEMPLATE_ROOT,n) && GOODIX_TEMPLATE_ROOT[n]=='/';
 }
 static void storage_log(uint32_t id,uint32_t cmd,const char *path)
 {
@@ -228,11 +243,17 @@ static int storage_fs(struct goodix_listener *l)
         storage_log(l->id,cmd,r->oldfilename);ret=storage_rename(s,r->oldfilename,r->newfilename);break;
     }
     case TZ_FS_MSG_CMD_FILE_MKDIR: {
-        /* Only the template root itself exists; it is the private store. */
+        /* Only the template root and the folders above it exist; the root
+         * is the private store. */
         const tz_file_mkdir_req_t *r=(void *)req;storage_log(l->id,cmd,r->pathname);
-        size_t n=strlen(GOODIX_TEMPLATE_ROOT);
-        if (!strncmp(r->pathname,GOODIX_TEMPLATE_ROOT,n-1) && (!r->pathname[n-1] || (r->pathname[n-1]=='/' && !r->pathname[n]))) ret=0;
+        if (storage_root_dir(r->pathname)) ret=0;
         else errno=EACCES;
+        break;
+    }
+    case TZ_FS_MSG_CMD_FILE_TESTDIR: {
+        const tz_file_testdir_req_t *r=(void *)req;storage_log(l->id,cmd,r->pathname);
+        if (storage_root_dir(r->pathname)) ret=0;
+        else errno=ENOENT;
         break;
     }
     case TZ_FS_MSG_CMD_FILE_GET_ERRNO:ret=s->last_errno;break;
