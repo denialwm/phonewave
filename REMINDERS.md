@@ -11,6 +11,9 @@ not part of any device's configuration.
   `denial-mobile-2026.12.20` carries the old package and a fresh RedMagic
   install would offer only the PIN-alone seal. No new boot image: the
   published boot-578 tail already says `keymint=qcom`.
+  The Pad 4's published boot-579 says `keymint=qcom` too (2026-12-21), so
+  the same push gives Pad 4 owners the TrustZone disk key; until then their
+  tablet has the hardware Gatekeeper without the OneKeyMint disk socket.
 - **A cable plugged in during s2idle gives no USB connection.** Seen on
   2026-12-21 on the Tab Pro (tb373fu): plugged in while asleep, the
   computer saw no USB device at all, not even after waking and unlocking
