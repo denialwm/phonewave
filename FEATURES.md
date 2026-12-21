@@ -754,7 +754,7 @@ last.
 | Rotation | works | 2026-12-21, PERP-0007-CHG (7.3.7), user | SLPI (`icm4x6xx`) via `hexagonrpcd@sdsp` and `steinerd` (default `+y` top edge) |
 | Light and proximity | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | SLPI (`tmd2755`) via `hexagonrpcd@sdsp` and `steinerd` |
 | Compass and gyroscope | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | `steinerctl list` reports `icm4x6xx` gyro and `AF6133E` magnetometer |
-| Fingerprint | not started | | Goodix GF3626 behind QTEE |
+| Fingerprint | works | 2026-12-21, PERP-0008-FP (7.3.7), user | Goodix GF3626 side capacitive sensor in the power button (`goodix,gf3626` on `tee-fp`, IRQ GPIO 40, reset GPIO 71) via QTEE (vendor `goodixfp64`, `gf3626-qtee-resident.service`, `Contact=sensor`); no hardware Gatekeeper yet, so the app's auth-token check is off and enrollment is gated by Denial's PIN alone |
 | Suspend | partial | 2026-12-16, PERP-0004 (7.3.7), user | Deep sleep (`PSCI SYSTEM_SUSPEND`) sleeps cleanly; CXSD/AOSD do not collapse yet |
 | Cooling | untested | | |
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |

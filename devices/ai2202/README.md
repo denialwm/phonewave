@@ -87,3 +87,27 @@ partition table, `vendor_boot_a`, `dtbo_a`, `abl*`, `recovery*`,
   and data session up).
 - **Bluetooth:** `radio-addr-bluetooth.service` assigns `hci0` its persistent
   public BD address from the SoC serial.
+- **Fingerprint:** a Goodix GF3626 capacitive sensor in the power button,
+  driven by `vendor`'s own `goodixfp64` app (`etc/firmware_8475`, bound into
+  `firmware/goodix/` by `boot/tail/stock-firmware.conf`) through
+  `gf3626-qtee-worker` and `gf3626-qtee-resident.service`
+  (`boot/tail/fingerprint/sensor.conf`). The kernel side is
+  linux-perpetua's `tee-fp` (`goodix,gf3626`: reset GPIO 71, IRQ GPIO 40,
+  `vreg_l3j_3p0`, `wakeup-source`). The worker serves the app's files from
+  `/var/lib/phonewave-fingerprint/gf3626-qtee/` under the names stock keeps
+  in `/data/vendor_de/0/fpdata/`, and serves its time listener (0x0b). The
+  kernel skips `qseecom` on this machine, so there is no Gatekeeper for the
+  app's auth tokens: the worker turns the app's token check off
+  (`GF_CMD_TEST_SET_CONFIG`) and an enrollment is authorized only by
+  fprintd's polkit rule and Denial's PIN-gated Settings session.
+  `gatekeeper=qseecom` and `secure-storage=qseecom` in `phone.conf` would
+  restore the check once `qseecom` runs here.
+- **Fingerprint wake:** with `Contact=sensor` the worker keeps the sensor
+  armed while the phone is locked: Denial keeps the fingerprint offered with
+  the screen off, and a match there wakes the outputs and unlocks, so no
+  Denial or libfprint hook is needed. Across suspend the helper passes
+  libfprint's suspend to the worker, which leaves the sensor powered and
+  armed (`tee-fp` keeps it powered and makes its IRQ a wake source, GPIO 40
+  through the PDC); the touch wakes the phone and, on resume, the worker
+  reads the pending interrupt. A finger lifted before the phone resumes
+  gets a retry.
