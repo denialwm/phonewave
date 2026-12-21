@@ -425,6 +425,8 @@ impl Daemon<'_> {
             phonebook: None,
             _tasks: tasks,
         };
+        // A new modem has registered nothing yet, whatever the last one had.
+        crate::sms::wms::IMS_REGISTERED.store(false, std::sync::atomic::Ordering::Relaxed);
         life.find_gnss(self).await;
 
         // A SIM that cannot be opened yet is tried again on its next status
@@ -1480,6 +1482,10 @@ impl Life {
             return;
         }
         self.ims = r;
+        crate::sms::wms::IMS_REGISTERED.store(
+            r == Registration::Registered,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         props.ims = r.as_str().into();
         d.publish_modem(props);
         self.hold_voice_preference().await;
@@ -2022,6 +2028,7 @@ impl Life {
             props.roaming = false;
             props.attached = false;
             props.ims = "off".into();
+            crate::sms::wms::IMS_REGISTERED.store(false, std::sync::atomic::Ordering::Relaxed);
             self.attached = false;
             self.ims = Registration::Off;
             d.publish_modem(props);
