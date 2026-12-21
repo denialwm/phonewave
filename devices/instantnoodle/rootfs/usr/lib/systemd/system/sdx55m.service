@@ -1,0 +1,12 @@
+[Unit]
+Description=SDX55M firmware loader and EFS synchronization
+After=tqftpserv.service
+
+[Service]
+Type=exec
+RuntimeDirectory=sdx55m
+RuntimeDirectoryMode=0700
+PrivateMounts=yes
+LimitCORE=0
+MemorySwapMax=0
+ExecStart=/usr/lib/dmail/sdx55m

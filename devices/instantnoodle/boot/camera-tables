@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Extract the OnePlus 8's rear camera register tables from its read-only ODM tree.
+
+Usage: camera-tables ODM_ROOT OUTPUT_DIR
+
+Write imx586.bin, gc2375.bin and imx481.bin for the module tail. Each
+register write is a big-endian address followed by one byte of data.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import struct
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+class Chromatix:
+    """The one-based record directory precedes the data section in QTI's v2 files."""
+
+    def __init__(self, path):
+        self.data = path.read_bytes()
+        require(len(self.data) >= 232 and self.data.startswith(b"QTI Chromatix Header"),
+                f"{path.name}: invalid Chromatix header")
+        self.base, = struct.unpack_from("<Q", self.data, 192)
+        require(232 < self.base < len(self.data), f"{path.name}: invalid data section")
+
+    def record(self, index, kind):
+        offset = 232 + (index - 1) * 72
+        require(index > 0 and offset + 72 <= self.base, f"invalid record index {index}")
+        name = self.data[offset + 8:offset + 40].split(b"\0", 1)[0]
+        require(name == kind.encode(), f"expected {kind} at record {index}")
+        start, size = struct.unpack_from("<QQ", self.data, offset + 56)
+        require(self.base + start + size <= len(self.data) and size % 8 == 0,
+                f"invalid {kind} at record {index}")
+        return struct.unpack_from(f"<{size // 8}Q", self.data, self.base + start)
+
+    def registers(self, index, address_bytes=2):
+        settings = self.record(index, "regSetting")
+        require(len(settings) % 10 == 0, f"incomplete register list at record {index}")
+        pairs = []
+        for i in range(0, len(settings), 10):
+            entry = settings[i:i + 10]
+            address = entry[2]
+            value, = self.record(entry[4], "registerData")
+            require(entry[0] == 0 and entry[3] == 1 and entry[5:9] == (address_bytes, 1, 0, 1)
+                    and self.record(entry[9], "delayUs") == (0,),
+                    f"unsupported operation at record {index}, register {i // 10}")
+            require(address < 1 << (8 * address_bytes) and address != 0x100 and value <= 0xff,
+                    f"invalid register or premature streaming at record {index}")
+            pairs.append((address, value))
+        return pairs
+
+
+def encode(pairs, address_bytes=2):
+    return b"".join(address.to_bytes(address_bytes, "big") + bytes([value])
+                    for address, value in pairs)
+
+
+def imx586(path):
+    sensor = Chromatix(path)
+    require(len(sensor.data) == 924256, "unexpected Semco sensor description")
+    driver = sensor.record(1, "sensorDriverData")
+    require(len(driver) >= 19 and driver[5:11] == (0x34, 2, 2, 0x16, 0x586, 65535),
+            "unexpected IMX586 chip")
+    require(sensor.record(driver[16], "powerSetting") == (
+        1, 1, 1, 6, 1, 0, 10, 1, 0, 4, 1, 1, 2, 1, 1, 7, 1, 0, 3, 1, 1,
+        0, 19200000, 1, 8, 1, 1), "unsupported IMX586 power sequence")
+    require(sensor.record(driver[18], "powerSetting") == (
+        8, 0, 1, 0, 0, 1, 3, 0, 0, 2, 0, 0, 7, 0, 0, 4, 0, 0,
+        1, 0, 0, 10, 0, 0, 6, 0, 0), "unsupported IMX586 shutdown sequence")
+    require(sensor.record(320, "streamConfiguration")[:8] ==
+            (0, 43, 0, 0, 4000, 3000, 10, 1), "unsupported IMX586 stream")
+    mode = sensor.record(20, "resolutionData")[51:102]
+    require(len(mode) >= 21 and mode[:9] == (3, 2, 320, 875520000, 7872, 3695, 201, 674, 577650000)
+            and mode[12] == 3 and mode[19:21] == (100, 323), "unsupported IMX586 timing")
+    require(sensor.record(8597, "laneAssign") == (0x210,), "unexpected IMX586 lane order")
+    init = sensor.registers(3332)
+    mode = sensor.registers(323)
+    require(len(init) == 1709 and len(mode) == 100, "unexpected IMX586 register count")
+    return encode(init + mode)
+
+
+def gc2375(path):
+    sensor = Chromatix(path)
+    require(sensor.record(1, "sensorDriverData")[5:10] == (0x2e, 1, 2, 0xf0, 0x2375),
+            "unexpected GC2375 chip")
+    require(sensor.record(18, "streamConfiguration")[4:7] == (1600, 1200, 10),
+            "unsupported GC2375 stream")
+    pairs = sensor.registers(74, 1) + sensor.registers(21, 1)
+    require(len(pairs) == 113 and all(a != 0xef or v == 0 for a, v in pairs),
+            "unexpected GC2375 initialization")
+    return encode(pairs, 1)
+
+
+def imx481(path):
+    sensor = Chromatix(path)
+    require(sensor.record(1, "sensorDriverData")[8:10] == (0x16, 0x481), "unexpected IMX481 chip")
+    init = sensor.registers(1448)
+    mode = sensor.registers(23)
+    require(len(init) == 206 and len(mode) == 147, "unexpected IMX481 register count")
+    return encode(init + mode)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("odm", metavar="ODM_ROOT", type=Path)
+    parser.add_argument("output", metavar="OUTPUT_DIR", type=Path)
+    args = parser.parse_args()
+    camera = args.odm / "lib64/camera"
+    try:
+        variants = sorted(camera.glob("com.qti.sensormodule.ofilm_imx481*.bin"))
+        require(len(variants) == 2, "expected two OFilm IMX481 descriptions")
+        wide = imx481(variants[0])
+        require(wide == imx481(variants[1]), "IMX481 module variants disagree")
+        tables = {
+            "imx586.bin": imx586(camera / "com.qti.sensormodule.semco_imx586.bin"),
+            "gc2375.bin": gc2375(camera / "com.qti.sensormodule.shine_gc2375.bin"),
+            "imx481.bin": wide,
+        }
+        args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in tables:
+            path = args.output / name
+            require(not path.exists() and not path.is_symlink(), f"{path} already exists")
+        for name, data in tables.items():
+            with (args.output / name).open("xb") as file:
+                file.write(data)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()
