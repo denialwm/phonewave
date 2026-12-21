@@ -649,7 +649,7 @@ last.
 | Video out (USB-C) | works | 2026-12-13, devices-1, user | DisplayPort alt mode through a dock, after replugging too |
 | Charging | works | 2026-12-14, devices-4, probe | USB-PD through the battery manager, the charge held at the threshold in the host (linux-perpetua #102) |
 | Battery | works | 2026-12-14, devices-4, probe | Level, status and threshold from the battery manager (linux-perpetua #102) |
-| Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
+| Wi-Fi | works | 2026-12-21, devices-19, user, probe; 2026-12-13, devices-1, probe | WCN7860, ath12k; stays associated through s2idle (WoWLAN on a disconnect), the PCIe state manager holding its link while CX and DDR collapse (linux-perpetua #251) |
 | Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
 | Speakers | partial | 2026-12-13, devices-1, user | Two TFA9865 with NXP's speaker protection on the ADSP work on the board kernel; wait for linux-perpetua #146, #147 and #148 and the phone's audio PR |
 | Microphones | partial | 2026-12-13, devices-1, user | WCD9395, two microphones, work on the board kernel; wait for linux-perpetua #148 and the phone's audio PR |
@@ -667,7 +667,7 @@ last.
 | Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |
 | Compass and gyroscope | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
 | Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
-| Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
+| Suspend | works | 2026-12-21, devices-19, user, probe; 2026-12-21, devices-18, user, probe | s2idle by default (linux-perpetua #250); Denial's idle sleep suspends 30 s after the display goes off. Woken by the power key, a charger plugged in or out, the wireless pad, a call, an SMS and the RTC (`70-phone-wakeup.rules` turns on the modem's and the battery manager's). A night unplugged: 58 sleeps of up to 5 min in 4 h 17 min, no reset, CX and DDR collapsed 94 to 97% of the time asleep, the battery 100 to 96%. The always-on clock does not advance while asleep |
 | Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
 | Native apps | works | 2026-12-13, devices-1, user |  |
