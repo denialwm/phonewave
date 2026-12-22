@@ -2,7 +2,9 @@
 # Checks the phonewave-system programs that read their line of the boot
 # tail's phone.conf, on a fake root: runtime-pm-auto writes auto to each
 # named platform device and reports a missing one; remoteproc-start starts
-# and stops a named remote processor, and leaves one already running.
+# and stops a named remote processor, and leaves one already running;
+# bluetooth-suspend blocks idle Bluetooth before a suspend and unblocks it
+# after, and leaves it on while a device is connected.
 set -u
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 lib=$here/../rootfs/usr/lib/phonewave-system
@@ -35,7 +37,27 @@ echo running > "$state"
 "$lib/remoteproc-start" --root "$work" stop || bad "remoteproc-start: stop exit status"
 [ "$(cat "$state")" = stop ] || bad "remoteproc-start: not stopped"
 
+rf=$work/sys/class/rfkill
+mkdir -p "$rf/rfkill0" "$rf/rfkill1" "$rf/rfkill2" "$work/sys/class/bluetooth/hci0"
+echo bluetooth > "$rf/rfkill0/type"; echo 0 > "$rf/rfkill0/soft"
+echo wlan > "$rf/rfkill1/type"; echo 0 > "$rf/rfkill1/soft"
+echo bluetooth > "$rf/rfkill2/type"; echo 1 > "$rf/rfkill2/soft"
+printf 'bluetooth-suspend=idle-off\n' > "$tail/phone.conf"
+"$lib/bluetooth-suspend" --root "$work" pre || bad "bluetooth-suspend: pre exit status"
+[ "$(cat "$rf/rfkill0/soft")" = 1 ] || bad "bluetooth-suspend: idle Bluetooth not blocked"
+[ "$(cat "$rf/rfkill1/soft")" = 0 ] || bad "bluetooth-suspend: Wi-Fi blocked"
+"$lib/bluetooth-suspend" --root "$work" post || bad "bluetooth-suspend: post exit status"
+[ "$(cat "$rf/rfkill0/soft")" = 0 ] || bad "bluetooth-suspend: not unblocked after resume"
+[ "$(cat "$rf/rfkill2/soft")" = 1 ] || bad "bluetooth-suspend: a switch blocked before was unblocked"
+mkdir "$work/sys/class/bluetooth/hci0/hci0:12"
+"$lib/bluetooth-suspend" --root "$work" pre || bad "bluetooth-suspend: pre with a connection"
+[ "$(cat "$rf/rfkill0/soft")" = 0 ] || bad "bluetooth-suspend: blocked with a connection"
+"$lib/bluetooth-suspend" --root "$work" post || bad "bluetooth-suspend: post with nothing blocked"
+rmdir "$work/sys/class/bluetooth/hci0/hci0:12"
+
 printf 'sensors=adsp\n' > "$tail/phone.conf"
+"$lib/bluetooth-suspend" --root "$work" pre || bad "bluetooth-suspend without its line"
+[ "$(cat "$rf/rfkill0/soft")" = 0 ] || bad "bluetooth-suspend: blocked without its line"
 "$lib/runtime-pm-auto" --root "$work" || bad "runtime-pm-auto without its line"
 "$lib/remoteproc-start" --root "$work" start || bad "remoteproc-start without its line"
 

@@ -1,0 +1,52 @@
+#!/bin/sh
+# Turns Bluetooth off across a system suspend while nothing is connected,
+# on a phone whose controller keeps the SoC awake when it is on: the Pixel
+# 5a's WCN3990 cannot be woken from its deep sleep, so it runs without it
+# and holds the XO, and the SoC never reaches AOSS sleep. The boot tail's
+# phone.conf asks for it:
+#   bluetooth-suspend=idle-off
+# "pre" soft-blocks each Bluetooth rfkill switch that is on, unless a
+# controller has a connection; "post" unblocks the ones it blocked. A
+# blocked switch is left alone, and so is everything when the line is
+# missing. Usage: bluetooth-suspend [--root DIR] pre|post
+set -u
+usage() { echo "usage: bluetooth-suspend [--root DIR] pre|post" >&2; exit 2; }
+root=
+if [ "${1-}" = --root ]; then
+	[ $# -ge 2 ] || usage
+	root=$2
+	shift 2
+fi
+action=${1-}
+case $action in pre|post) ;; *) usage ;; esac
+conf=$root/usr/lib/modules/$(uname -r)/phone.conf
+mode=$(sed -n -e 's/#.*//' -e 's/[[:space:]]//g' -e 's/^bluetooth-suspend=//p' "$conf" 2>/dev/null | tail -n 1)
+state=$root/run/phonewave/bluetooth-suspend
+status=0
+case $action in
+pre)
+	[ "$mode" = idle-off ] || exit 0
+	# A connection is a device under its controller: hci0/hci0:<handle>.
+	for c in "$root"/sys/class/bluetooth/hci*/hci*:*; do
+		[ -e "$c" ] && exit 0
+	done
+	mkdir -p "${state%/*}" && : > "$state" || exit 1
+	for r in "$root"/sys/class/rfkill/rfkill*; do
+		[ "$(cat "$r/type" 2>/dev/null)" = bluetooth ] || continue
+		[ "$(cat "$r/soft")" = 0 ] || continue
+		if echo 1 > "$r/soft"; then
+			echo "${r##*/}" >> "$state"
+		else
+			status=1
+		fi
+	done
+	;;
+post)
+	[ -e "$state" ] || exit 0
+	while read -r name; do
+		echo 0 > "$root/sys/class/rfkill/$name/soft" || status=1
+	done < "$state"
+	rm -f "$state"
+	;;
+esac
+exit $status

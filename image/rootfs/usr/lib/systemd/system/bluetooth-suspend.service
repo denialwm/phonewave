@@ -1,0 +1,14 @@
+# Turns Bluetooth off across a suspend while nothing is connected, where the
+# boot tail's phone.conf asks for it (bluetooth-suspend=); phonewave-tail
+# turns it on. sleep.target starts it before the suspend and stops it, with
+# Bluetooth back on, after the resume.
+[Unit]
+Description=Turn idle Bluetooth off across a suspend
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-system/bluetooth-suspend pre
+ExecStop=/usr/lib/phonewave-system/bluetooth-suspend post
