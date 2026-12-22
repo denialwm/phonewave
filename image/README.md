@@ -401,7 +401,7 @@ its setup instead of the lock screen. No "configured" flag.
   copies to `/etc/denial` at boot; the panel driver's `ambient` switch is the
   video group's. Without the file Denial has no always-on display.
 - Denial may turn Wi-Fi power save off while a screen is lit
-  (`power_save_allowed`, the seat group's).
+  (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after
   10 s; core dumps are logged, not stored; wheel uses sudo; the phone's user
   is in the `dmail` group, and in `gatekeeper`, which reaches a hardware PIN
