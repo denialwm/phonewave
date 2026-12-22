@@ -420,6 +420,49 @@ last.
 | Native apps | ? | | |
 | Android apps | works | 2026-12-23, 7.3.10-devices73, user | Droidloom. The cell's Turnip mis-rendered into UBWC images (icons with holes), so the phone runs it without UBWC (`droidloom-noubwc.service`, droidloom#184). The cell's Mesa 26.3.0 has the same wrong A620 entry as the host's (mesa/mesa#17406); whether that caused the holes is not tested, and on 2026-12-25 they did not show with UBWC on |
 
+## redfin: Google Pixel 5 (SM7250)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-21, 7.3.7-devices33-redfin, user | `boot_a`; UFS root, systemd running with no failed units; slot `b` is unbootable |
+| Display | works | 2026-12-21, 7.3.7-devices33-redfin, user | Samsung S6E3HC2, 1080x2340 at 90 Hz; HBM and dimming follow the stock mapping |
+| Brightness | works | 2026-12-20, 7.3.7-devices20-redfin, user | DSI backlight 0-1023; HBM range and quick settings transitions verified |
+| Wake from screen off | partial | 2026-12-21, 7.3.7-devices33-redfin, user | Power key; S6SY79X double-tap wake works with two fingers or a fingernail but not a finger pad because of the loose display/flex contact |
+| GPU | works | 2026-12-21, 7.3.7-devices33-redfin, probe | Adreno 620; Turnip Vulkan with the A620 Mesa sync and 8bpp UBWC quirks; 0 GPU faults |
+| Touch | works | 2026-12-21, 7.3.7-devices33-redfin, probe | S6SY79X SPI multitouch; palm and grip touches report as `MT_TOOL_PALM` |
+| Keys | works | 2026-12-16, 7.3.7+, probe | Power and volume keys |
+| Haptics | works | 2026-12-19, camera follow-up, probe | TI DRV2624 with stock LRA tuning; `drv2624:haptics` force feedback |
+| Storage | works | 2026-12-16, 7.3.7+, probe | UFS |
+| USB device | works | 2026-12-16, 7.3.7+, probe | USB NCM networking and ACM console |
+| USB host | partial | 2026-12-17, 7.3.7+, probe | USB-C dual-role and `snd-usb-audio` built in; physical host device untested |
+| Video out (USB-C) | none | 2026-12-20, user | DisplayPort AUX/SBU path is unpopulated; see `devices/redfin/displayport.md` |
+| Charging | works | 2026-12-17, charging follow-ups, probe | PM7250B multi-step CV charging, thermal mitigation and Type-C sink; P9382 wireless receiver probes with no Qi pad test |
+| Battery | works | 2026-12-21, 7.3.7-devices33-redfin, probe | COS profile from the pack EEPROM, learned capacity, health, serial and cycle count |
+| Wi-Fi | partial | 2026-12-17, 7.3.7+, probe | WCN3990 behind the modem; WPA2-PSK and WPA3-SAE work; WPA2/3-Enterprise/EAP in Denial does not work |
+| Bluetooth | works | 2026-12-20, 7.3.7-devices12-redfin, user | WCN3990 on hci_qca; pairing, A2DP both ways and HFP CVSD SCO over BTFM SLIMbus |
+| Speakers | works | 2026-12-17, audio verify, user | Dual CS35L41 on QUIN TDM RX with speaker protection; UCM HiFi verb |
+| Microphones | works | 2026-12-17, audio verify, probe | RT5514P on PRIMARY TDM TX, 32 kHz mono |
+| Headphone jack | none | | The phone has no headphone jack |
+| Mobile data | ? | | No SIM tested |
+| SMS | ? | | No SIM tested |
+| Calls | ? | | No SIM tested; the Voice Call UCM verb and voice DSP sessions start |
+| Call audio | ? | | No modem call tested |
+| VoLTE | ? | | No SIM tested |
+| GNSS | ? | | Modem GNSS through dmail untested |
+| NFC | partial | 2026-12-17, 7.3.7+, probe | ST21NFC, ST54J eSE and Citadel transport drivers probe and answer raw ioctls; no userspace stack or RF/APDU test |
+| Camera | partial | 2026-12-20, camera follow-up, probe | IMX363 main with LC898129 AF/OIS and flash, IMX481 ultrawide and IMX355 front stream through CAMSS; stock CCM/LSC loaded; per-module calibration absent |
+| Flashlight | works | 2026-12-20, camera follow-up, probe | PM8150L flash LED (`led-0`) |
+| Video decode | ? | | Untested |
+| Rotation | works | 2026-12-20, 7.3.7-devices12-redfin, user | steinerd through the ADSP with `steinerd/top` `-x` |
+| Light and proximity | partial | 2026-12-20, redfin sensor verify, probe | TCS3701 through `hexagonrpcd`; ambient light works; proximity is affected by the loose screen/frame |
+| Compass and gyroscope | works | 2026-12-20, 7.3.7-devices12-redfin, user | LSM6DSR gyroscope and LIS2MDL magnetometer with the `steinerd/mag` axis map; steinerd fits the hard-iron bias |
+| Fingerprint | works | 2026-12-21, 7.3.7-devices33-redfin, user | FPC1020 through its trusted application over QSEECOM; enroll, reboot and unlock work |
+| Suspend | works | 2026-12-17, 7.3.7+, probe | s2idle with PMIC RTC and Bluetooth RX wake; touch suspend/resume and charger/wireless work quiesced |
+| Cooling | partial | 2026-12-17, charging follow-ups, probe | SoC, skin, charger, modem and Wi-Fi zones read; charger and wireless cooling verified by thermal emulation; load throttling untested |
+| Denial | works | 2026-12-21, 7.3.7-devices33-redfin, user | Denial 0.7.6, Vulkan/Impeller with the A620 Mesa quirks, 90 Hz |
+| Native apps | ? | | |
+| Android apps | ? | | |
+
 ## pong: Nothing Phone (2) (SM8475)
 
 | Feature | Status | Tested | Notes |
