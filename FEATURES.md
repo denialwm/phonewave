@@ -413,7 +413,7 @@ last.
 | Light and proximity | works | 2026-12-03, 7.3.0+, user, probe | TCS3701 through the shared `hexagonrpcd`; automatic brightness follows the light (user), proximity answers (probe) |
 | Compass and gyroscope | partial | 2026-12-03, 7.3.0+, probe / 2026-12-09, steinerd barbet/compass, probe | MMC56X3X magnetometer, LSM6DSR gyroscope and ICP101XX pressure through the shared `hexagonrpcd`. The sensor core has no rotation vector (this firmware never fused; stock Android fused in its own HAL), so steinerd fuses the heading itself. The core's `mag_cal` never learns the magnetometer's bias, so steinerd fits it from the raw readings while the phone turns and keeps it across restarts (phonewave#74). Fitted offline from a capture; the live heading after a fit is not checked yet |
 | Fingerprint | partial | 2026-12-18, linux-perpetua#87 and phonewave#44, user | FPC1020 through its trusted application over QSEECOM: enroll, reboot and unlock work with the two open PRs |
-| Suspend | works | 2026-11-21, perpetua 328f3b32e09b, probe | s2idle, one RTC-wake cycle; power savings unmeasured. Userspace has no idle policy yet |
+| Suspend | works | 2026-12-22, devices-71, probe | s2idle (`mem_sleep_default=s2idle`), woken by the RTC: over 30 RTC cycles on 7.3.10, 0 failures, with Wi-Fi, USB gadget and the modem back each time. The boot tail now allows suspend (`systemd/sleep.conf.d/70-phone-sleep.conf`); before, `systemctl suspend` was refused and Denial's idle sleep did nothing. Across a 60 s cycle, USB detached, Wi-Fi associated: CX (`cxsd`) 55.9 s, DDR 56.2 s, `adsp` 62.3 s, `modem` 57 s; AOSS (`aosd`) 0 while Bluetooth is on (the WCN3990 runs without deep sleep and holds XO) and 48.0 s with `bluetooth-suspend=idle-off` (phonewave #98) through `systemctl suspend`. Power-key wake not yet checked by a person |
 | Cooling | partial | 2026-12-18, 7.3.7-devices50, probe | The thermal zones read (SoC, skin, charger, modem, Wi-Fi); throttling under load untested |
 | Denial | works | 2026-11-17, 7.3.0+ #10, user | |
 | Native apps | ? | | |
@@ -648,6 +648,8 @@ last.
 | USB host | works | 2026-12-13, devices-1, user | A dock with and without its own power, USB devices on it |
 | Video out (USB-C) | works | 2026-12-13, devices-1, user | DisplayPort alt mode through a dock, after replugging too |
 | Charging | works | 2026-12-14, devices-4, probe | USB-PD through the battery manager, the charge held at the threshold in the host (linux-perpetua #102) |
+| Wireless charging | works | 2026-12-21, devices-19, user | The NU1669 receiver charges the phone on a Qi pad, and laying it on the pad wakes it from suspend |
+| Reverse wireless charging | works | 2026-12-21, devices-19, user | The NU1669 transmits through the coil to a device laid on the back, the boost from the charger firmware (linux-perpetua); `tx_enable` in sysfs only, no switch in Denial |
 | Battery | works | 2026-12-14, devices-4, probe | Level, status and threshold from the battery manager (linux-perpetua #102) |
 | Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
 | Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
@@ -660,12 +662,12 @@ last.
 | Call audio | partial | 2026-12-13, devices-1, user | Earpiece, speaker and two microphones on the board kernel; waits for linux-perpetua #144 and #148 and the phone's PRs |
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| NFC | not started |  | SN220T |
+| NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
 | Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
 | Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; the kernel side is in linux-perpetua (#121), its firmware path waits for the phone's cameras PR |
-| Rotation | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
-| Light and proximity | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd, light from wise_rgb; waits for the phone's sensors PR |
-| Compass and gyroscope | partial | 2026-12-13, devices-1, user | ADSP sensors through steinerd; waits for the phone's sensors PR |
+| Rotation | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd; Denial turns the screen with the phone |
+| Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
+| Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
 | Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
 | Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
 | Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
@@ -716,3 +718,45 @@ last.
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
 | Android apps | ? |  | droidloomd runs |
 | Torch | works | 2026-12-05, 7.3.7+, probe | OCP81373 on a bit-banged I2C; needs the cameras' LDO7 |
+
+## ai2202: ASUS Zenfone 9 (SM8475)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | `boot_a` + `vbmeta_a` (`rollback_index = 0`), bootloader locked; slot B keeps stock Android |
+| Display | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Samsung AMS592YP01, 1080x2400 at 120 Hz, DSI command mode with DSC 1.1 |
+| Brightness | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | 16-bit large-DCS brightness |
+| Wake from screen off | works | 2026-12-16, PERP-0004 (7.3.7), user | Power key |
+| GPU | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Adreno 730 |
+| Touch | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | FocalTech FT3658U (`focaltech,ft3518`) |
+| Keys | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Power, volume up and down |
+| Haptics | not started | | PM8350B SWR haptics (`0217:f001` on `swr1`), no driver yet |
+| Storage | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | UFS |
+| USB device | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | SSH over USB NCM (`peripheral`, high-speed) |
+| USB host | not started | | `dr_mode = "peripheral"`; no `usb-role-switch` or `pmic_glink` connector graph yet |
+| Video out (USB-C) | not started | | QMP USB3/DP PHY not enabled |
+| Charging | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Through ADSP `pmic-glink`; bypass charging (`inhibit-charge`) and host thresholds await a follow-up kernel PR |
+| Battery | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | `qcom-battmgr` |
+| Wi-Fi | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | WCN6855 (QCA6490), `ath11k` |
+| Bluetooth | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | WCN6856 (`hci_qca`); `radio-addr-bluetooth.service` assigns `hci0` its public address |
+| Speakers | works | 2026-12-16, PERP-0004 (7.3.7), user | Two WSA883x amplifiers on `swr0` (`qcom,no-clock-stop`); runtime suspend and deep suspend verified; no speaker protection |
+| Microphones | works | 2026-12-16, PERP-0003 (7.3.7), probe | WCD938x TX on `swr2` |
+| Headphone jack | works | 2026-12-16, PERP-0003 (7.3.7), user | 3.5 mm jack via WCD938x MBHC |
+| Mobile data | works | 2026-12-21, PERP-0007-CHG (7.3.7), probe | Modem + IPA v5.1 (`rmnet_ipa0`, QMAP v5, `dpm` `rx=2, tx=23`) via `dmail`; bidirectional RX/TX and clean IPA runtime suspend verified |
+| SMS | untested | | |
+| Calls | untested | | |
+| Call audio | not started | | Voice DSP DAI links wait on a follow-up kernel PR |
+| VoLTE | untested | | |
+| GNSS | untested | | |
+| NFC | not started | | |
+| Camera | not started | | SM8475 CAMSS and sensor drivers wait on a follow-up kernel PR |
+| Video decode | not started | | SM8450/Iris video support awaits a follow-up kernel PR |
+| Rotation | works | 2026-12-21, PERP-0007-CHG (7.3.7), user | SLPI (`icm4x6xx`) via `hexagonrpcd@sdsp` and `steinerd` (default `+y` top edge) |
+| Light and proximity | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | SLPI (`tmd2755`) via `hexagonrpcd@sdsp` and `steinerd` |
+| Compass and gyroscope | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | `steinerctl list` reports `icm4x6xx` gyro and `AF6133E` magnetometer |
+| Fingerprint | not started | | Goodix GF3626 behind QTEE |
+| Suspend | partial | 2026-12-16, PERP-0004 (7.3.7), user | Deep sleep (`PSCI SYSTEM_SUSPEND`) sleeps cleanly; CXSD/AOSD do not collapse yet |
+| Cooling | untested | | |
+| Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
+| Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
+| Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |

@@ -1,0 +1,16 @@
+# ASUS Zenfone 9 (AI2202 / ZF9).
+codename = "ai2202"
+model = "ASUS Zenfone 9"
+chassis = "handset"
+soc = "sm8475"
+dtb = "qcom/sm8475-asus-ai2202.dtb"
+
+[display]
+# Samsung AMS592YP01 AMOLED, DSC 1.1, command mode; panel-samsung-ams592yp01.
+panel = "samsung,ams592yp01"
+resolution = [1080, 2400]
+refresh_hz = [120]
+
+[touch]
+# FocalTech FT3658U using the ft3518 report format.
+controller = "focaltech,ft3518"

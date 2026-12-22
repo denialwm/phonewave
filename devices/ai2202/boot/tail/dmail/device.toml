@@ -1,0 +1,10 @@
+# IPA v5.1 / QMAP v5 data configuration for dmail (AP_MODEM_TX = 2,
+# AP_MODEM_RX = 23; 4G bidirectional traffic on rmnet_ipa0 and clean
+# IPA runtime suspend verified on ai2202 under Denial OS).
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 23 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
