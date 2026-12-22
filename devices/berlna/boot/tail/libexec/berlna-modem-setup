@@ -1,0 +1,56 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# berlna's modem-setup: Denial's dmail/packaging/modem-setup (phonewave
+# 3567e4b), Qualcomm path only, with every prerequisite mandatory. dmail.service
+# binds it over /usr/lib/dmail/modem-setup, so it runs before every MPSS start
+# dmail makes, its own retries included. Any missing prerequisite: exit 1
+# and the modem stays offline.
+#   - /dev/qcom_rmtfs_mem1, and rmtfs serving (QRTR 14), read-only (-r -P)
+#   - the booted slot's modem and IPA firmware, every file as tested on this
+#     phone (modem-firmware.sha256: modem_b, MPSS ...441187.209)
+#   - tqftpserv-stock done: fsg_b mounted, persist's rfs/msm/mpss copied
+#   - tqftpserv serving (QRTR 4096)
+set -euo pipefail
+release=$(uname -r)
+here=/usr/lib/modules/$release
+fail() { echo "berlna-modem-setup: $*: the modem stays off" >&2; exit 1; }
+qrtr_up() { qrtr-lookup | awk -v s="$1" '$1 == s { up = 1 } END { exit !up }'; }
+wait_for() {
+	for _ in {1..50}; do "$@" && return 0; sleep 0.2; done
+	return 1
+}
+
+mss=
+for _ in {1..150}; do
+	for p in /sys/class/remoteproc/remoteproc*; do
+		[[ -e $p/name && $(<"$p/name") == modem ]] && mss=$p
+	done
+	[[ -n $mss ]] && break
+	sleep 0.2
+done
+[[ -n $mss ]] || fail "no modem remoteproc"
+# A crash stops the modem: no restart behind dmail's back, no memory dump.
+if [[ $(<"$mss/state") == crashed ]]; then
+	echo stop > "$mss/state"
+fi
+echo disabled > "$mss/recovery"
+echo disabled > "$mss/coredump"
+[[ $(<"$mss/state") == running ]] && exit 0
+
+[[ -c /dev/qcom_rmtfs_mem1 ]] || fail "no /dev/qcom_rmtfs_mem1"
+(cd "$here/firmware" && sha256sum -c --quiet "$here/modem-firmware.sha256") ||
+	fail "modem firmware differs from the tested set"
+grep -q -- '-r -P' <(systemctl show -p ExecStart --value rmtfs.service) ||
+	fail "rmtfs.service is not read-only"
+
+systemctl start rmtfs.service tqftpserv.service ||
+	fail "rmtfs or tqftpserv did not start"
+systemctl is-active -q tqftpserv-stock.service || fail "tqftpserv-stock failed"
+mountpoint -q /run/tqftpserv/fsg || fail "fsg is not mounted for tqftpserv"
+[[ -e /var/lib/tqftpserv/.from-persist && -d /var/lib/tqftpserv/mot_rfs ]] ||
+	fail "persist's rfs/msm/mpss is not laid out"
+wait_for qrtr_up 14 || fail "rmtfs is not serving"
+wait_for qrtr_up 4096 || fail "tqftpserv is not serving"
+
+[[ $(<"$mss/state") == offline ]] || fail "the modem is $(<"$mss/state")"
+echo start > "$mss/state"

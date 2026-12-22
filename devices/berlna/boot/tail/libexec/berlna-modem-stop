@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# berlna: when dmail stops, the modem stops too (dmail.service ExecStopPost).
+# Exits 1, loudly, unless the modem remoteproc is found and ends offline.
+found=
+for p in /sys/class/remoteproc/remoteproc*; do
+	[ "$(cat "$p/name" 2>/dev/null)" = modem ] || continue
+	found=$p
+done
+[ -n "$found" ] || { echo "berlna-modem-stop: no modem remoteproc" >&2; exit 1; }
+state=$(cat "$found/state") || exit 1
+case $state in
+running|crashed) echo stop > "$found/state" || true ;;
+esac
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	state=$(cat "$found/state") || exit 1
+	[ "$state" = offline ] && { echo "berlna-modem-stop: modem offline"; exit 0; }
+	sleep 0.5
+done
+echo "berlna-modem-stop: modem still $state: CONTAINMENT FAILED" >&2
+exit 1

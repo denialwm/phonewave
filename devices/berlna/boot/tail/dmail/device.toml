@@ -1,0 +1,19 @@
+# SM7325 IPA v4.11 endpoints (AP to modem 2, modem to AP 16: linux-perpetua
+# drivers/net/ipa/data/ipa_data-v4.11.c). Data works on Verizon LTE.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 16 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+# IMS: the phone as stock names it (ro.product.*). build: the release
+# stock-firmware.conf pins. VoLTE and SMS over IMS work with it on Verizon,
+# from the older slot B modem set (modem-firmware.sha256).
+[ims]
+manufacturer = "motorola"
+model = "motorola edge (2021)"
+build = "T1RMS33.1-110-17-12"
+release = "13"
+sdk = "33"

@@ -1,0 +1,2 @@
+# Depth sensor: streams for testing, not offered as a camera.
+role = "auxiliary"
