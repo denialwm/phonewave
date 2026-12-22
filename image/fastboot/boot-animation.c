@@ -677,7 +677,8 @@ static int attach(void)
 	if (ioctl(fd, FBIOGET_VSCREENINFO, &fb.var) || ioctl(fd, FBIOGET_FSCREENINFO, &fb.fix) ||
 	    (fb.var.bits_per_pixel != 16 && fb.var.bits_per_pixel != 24 &&
 	     fb.var.bits_per_pixel != 32) || fb.var.xres < 16 || fb.var.yres < 16 ||
-	    fb.fix.line_length < fb.var.xres * (fb.var.bits_per_pixel / 8)) {
+	    /* The rows are drawn from xoffset on, so they must fit it too. */
+	    fb.fix.line_length < ((uint64_t)fb.var.xres + fb.var.xoffset) * (fb.var.bits_per_pixel / 8)) {
 		forget();
 		return -1;
 	}
