@@ -2,7 +2,7 @@
 # among them: Denial builds it into its own package.
 # Build: image/pack denial-apps
 pkgbase=denial-apps
-_apps=(calls camera messages packages sensors)
+_apps=(calls camera gallery messages packages sensors)
 pkgname=("${_apps[@]/#/denial-app-}")
 license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
 _src=$startdir/../../../../denial-apps
@@ -19,8 +19,8 @@ build() {
   # pkg-config lookup takes this computer's libalpm, not the phone's.
   export HOST_PKG_CONFIG_SYSROOT_DIR=/
   export HOST_PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/share/pkgconfig
-  cargo build --release --locked --target $TARGET -p calls -p camera -p messages -p packages \
-    -p packages-service -p sensors
+  cargo build --release --locked --target $TARGET -p calls -p camera -p gallery -p messages \
+    -p packages -p packages-service -p sensors
 }
 
 _package_app() {  # APP DESKTOP-NAME
@@ -47,6 +47,11 @@ package_denial-app-calls() {
 package_denial-app-camera() {
   pkgdesc='Camera for Denial'
   _package_app camera Camera
+}
+
+package_denial-app-gallery() {
+  pkgdesc='Photo and video gallery for Denial'
+  _package_app gallery Gallery
 }
 
 package_denial-app-messages() {
