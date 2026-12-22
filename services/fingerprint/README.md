@@ -1,10 +1,11 @@
 # Fingerprint
 
-Under-display fingerprint sensors that are only reachable through a signed
-trusted app in the TEE: the Qualcomm TEE, or Trusty on the Pixel 6. One package serves every phone: the
-`fingerprint-phonewave` recipe (`image/recipes/fingerprint-phonewave`) builds
-libfprint with the uff driver, the helper the driver starts, a worker for
-each sensor family and the contact children.
+Fingerprint sensors that are only reachable through a signed trusted app in
+the TEE: the Qualcomm TEE, or Trusty on the Pixel 6. One package serves every
+phone: the `fingerprint-phonewave` recipe
+(`image/recipes/fingerprint-phonewave`) builds libfprint with the uff driver,
+the helper the driver starts, a worker for each sensor family and the contact
+children.
 
 | Path | Hardware | Trusted app | Device |
 |---|---|---|---|
@@ -14,6 +15,7 @@ each sensor family and the contact children.
 | [`jiiov`](jiiov) | JIIOV JV0307 optical | `ancapp64` | `roadstr` |
 | [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 | [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
+| [`fpc-qsee`](fpc-qsee) | FPC1020 rear capacitive, in QSEE | `fpctzappfingerprint` | `redfin` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the
@@ -27,7 +29,7 @@ calibration import and fprintd's drop-in.
 - **Helper** (`uff/helper/`): reads the phone's `fingerprint/sensor.conf`,
   runs the worker it names and the contact child, and checks every message
   between them and the driver.
-- **Worker** (`uff-worker`, `goodix-worker`, `goodix-sz-worker`, `jiiov-worker`, `g6-worker`):
+- **Worker** (`uff-worker`, `goodix-worker`, `goodix-sz-worker`, `jiiov-worker`, `g6-worker`, `fpc-qsee-worker`):
   loads the vendor's signed trusted app unchanged through qcomtee and serves
   its file callbacks, or, for Trusty, opens the app that `trusty-apploader`
   loaded at boot. Calibration stays read-only. Where a resident session of the
