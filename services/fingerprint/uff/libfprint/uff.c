@@ -601,6 +601,10 @@ fpi_device_uff_class_init (FpiDeviceUffClass *klass)
   klass->id_table = id_table;
   klass->nr_enroll_stages = 20;
   klass->scan_type = FP_SCAN_TYPE_PRESS;
+  /* The sensor waits for a finger in its trusted app, which keeps the
+   * device active for as long as the phone is locked: libfprint's heat
+   * model would turn the reader off after three minutes. Disable it. */
+  klass->temp_hot_seconds = -1;
   klass->probe = klass->open = klass->enroll = klass->verify = klass->identify = klass->list =
     klass->delete = start;
   klass->close = close_device;
