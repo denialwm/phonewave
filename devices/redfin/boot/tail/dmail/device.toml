@@ -1,0 +1,9 @@
+# SM7250 IPA v4.7 data endpoints (drivers/net/ipa/data/ipa_data-v4.7.c):
+# AP to modem 2, modem to AP 16, the same SoC as barbet.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 16, tx = 2 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
