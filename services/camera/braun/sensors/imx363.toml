@@ -1,5 +1,5 @@
-# Sony IMX363. Gain is 512 / (512 - code), as its kernel driver has it.
+# Sony IMX363. Gain is 512 / (512 - code), as libcamera's IMX363 helper has it.
 black = 64
 white = 1000
 analogue_gain = { m0 = 0, c0 = 512, m1 = -1, c1 = 512 }
-max_gain = 8
+max_gain = 16
