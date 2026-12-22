@@ -1,0 +1,25 @@
+# denial-apps' browser for the phones: our window over Mozilla's own Firefox
+# release, into which its firefox/assemble puts what is ours. A new Firefox is
+# a new version in its firefox/RELEASE.
+# Build: image/pack denial-app-browser
+pkgname=denial-app-browser
+pkgdesc="Web browser for Denial, on Firefox's engine (beta, name not final)"
+license=(GPL-3.0-or-later MPL-2.0)
+_apps=$startdir/../../../../denial-apps
+_src=$_apps/apps/browser
+. "$startdir/../recipe.sh"
+. "$_src/firefox/RELEASE"
+# The system's ffmpeg has the phone's video decoder.
+depends=(glibc gcc-libs libxkbcommon wayland vulkan-icd-loader fontconfig
+         gtk3 dbus alsa-lib ffmpeg)
+optdepends=('xdg-utils: being the default browser')
+source=("firefox-$version-$CARCH.tar.xz::https://archive.mozilla.org/pub/firefox/releases/$version/linux-$CARCH/en-US/firefox-$version.tar.xz")
+sha256sums=("$sha256_aarch64")
+
+build() {
+  cargo build --release --locked --target $TARGET --manifest-path "$_apps/Cargo.toml" -p browser
+}
+
+package() {
+  "$_src/packaging/install" "$pkgdir" "$_apps/target/$TARGET/release/browser" "$srcdir/firefox" "$CARCH"
+}
