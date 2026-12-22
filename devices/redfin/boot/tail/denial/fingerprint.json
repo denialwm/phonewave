@@ -1,0 +1,14 @@
+{
+  "sensor": "fpc1020",
+  "output": "DSI-1",
+  "panel_name": "samsung,s6e3hc2",
+  "panel_width": 1080,
+  "panel_height": 2340,
+  "x": 460,
+  "y": 1090,
+  "width": 160,
+  "height": 160,
+  "max_duration_ms": 3000,
+  "settle_ms": 150,
+  "illumination_backend": "panel_fd"
+}

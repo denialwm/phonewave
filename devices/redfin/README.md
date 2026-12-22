@@ -182,16 +182,16 @@ the biometric API.
 The boot image tail carries what the stock system used for the sensor: the
 signed `fpctzappfingerprint.mbn` from `vendor_a/firmware/`, the tail's
 `fingerprint/sensor.conf` naming `fpc-qsee` for the helper, and Denial's
-`denial/fingerprint.json`. `phone.conf` turns on `secure-storage=qseecom`
-and `gatekeeper=qseecom`:
+`denial/fingerprint.json`. `phone.conf` turns on
+`secure-storage=qseecom-rpmb` and `gatekeeper=qseecom-offsets`:
 
-- `qseecom-secure-storage.service` runs with `--rpmb-only`: keymaster64
-  keeps its store in RPMB (listener `0x2000`), while the fingerprint
-  application's GPFS listener (`0x7000`) is `fpc-qsee`'s. Nothing here
-  writes persist, so the tail mounts it read-only without journal replay.
-- `qseecom-gatekeeper.socket` is the PIN provider at
+- `qseecom-secure-storage-rpmb.service` keeps keymaster64's store in RPMB
+  (listener `0x2000`), while the fingerprint application's GPFS listener
+  (`0x7000`) is `fpc-qsee`'s. Nothing here writes persist, so the tail
+  mounts it read-only without journal replay.
+- `qseecom-gatekeeper-offsets.socket` is the PIN provider at
   `/run/gatekeeper/worker.sock`; redfin's keymaster64 takes the older
-  offset/length Gatekeeper commands (`QSEECOM_GATEKEEPER_LAYOUT=offsets`).
+  offset/length Gatekeeper commands.
 
 The signed application is loaded from the QSEECOM heap reserved in the
 device tree (`qseecom@9e000000`, 20 MiB) and handed to the SCM as the

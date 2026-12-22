@@ -72,6 +72,10 @@ install -m644 "$VENDOR_FW/a650_sqe.fw" "$VENDOR_FW/a650_gmu.bin" \
 # driver does not probe.
 install -m644 "$VENDOR_FW/ipa_fws.mdt" "$VENDOR_FW/ipa_fws.elf" \
 	"$VENDOR_FW"/ipa_fws.b0? "$FW/qcom/sm7250/google/redfin/"
+# The FPC1020's trusted application, which the fingerprint driver loads at
+# runtime and the helper reads from the same file in the tail.
+install -m644 "$VENDOR_FW/fpctzappfingerprint.mbn" \
+	"$FW/qcom/sm7250/google/redfin/fpctzappfingerprint.mbn"
 # ath10k's firmware, the API-5 descriptor of the firmware the modem runs.
 install -m644 "$VENDOR_FW/firmware-5.bin" "$ATH/firmware-5.bin"
 # ath10k's board file, built from the phone's own calibration, under the
