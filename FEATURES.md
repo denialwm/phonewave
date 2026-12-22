@@ -654,12 +654,12 @@ last.
 | Speakers | partial | 2026-12-13, devices-1, user | Two TFA9865 with NXP's speaker protection on the ADSP work on the board kernel; wait for linux-perpetua #146, #147 and #148 and the phone's audio PR |
 | Microphones | partial | 2026-12-13, devices-1, user | WCD9395, two microphones, work on the board kernel; wait for linux-perpetua #148 and the phone's audio PR |
 | Headphone jack | none | | |
-| Mobile data | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| SMS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| Calls | partial | 2026-12-13, devices-1, user | Work through dmail on the board kernel; wait for linux-perpetua #144 and the phone's modem PR |
+| Mobile data | works | 2026-12-16, devices-9, probe | dmail with IPA: an LTE data session on `rmnet_data0` |
+| SMS | works | 2026-12-13, devices-1, user | Through dmail, sent and received |
+| Calls | works | 2026-12-14, devices-4, user | Through dmail, in and out, over VoLTE |
 | Call audio | partial | 2026-12-13, devices-1, user | Earpiece, speaker and two microphones on the board kernel; waits for linux-perpetua #144 and #148 and the phone's PRs |
-| VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
+| VoLTE | works | 2026-12-16, devices-9, probe | IMS bearer up and registered with the device file's `[ims]` |
+| GNSS | works | 2026-12-13, devices-1, user | Positions through dmail registered as the platform's framework (`MHAL`), as stock Android's HAL does; the registration waits for #54 |
 | NFC | not started |  | SN220T |
 | Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
 | Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; the kernel side is in linux-perpetua (#121), its firmware path waits for the phone's cameras PR |

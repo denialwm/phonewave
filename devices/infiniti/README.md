@@ -54,7 +54,8 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/denial/outputs.conf` | the panel, 1272x2772 at 60 Hz: phonewave-system copies it to `/etc/denial/outputs.conf` where the phone has none |
 | `boot/tail/phone.conf` `runtime-pm-auto=` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
-| `boot/tail/phone.conf` | turns on hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
+| `boot/tail/phone.conf` | turns on dmail, hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
+| `boot/tail/dmail/device.toml` | dmail's device file: Kaanapali's IPA data endpoints, the phone as its stock Android names it for VoLTE, and where it keeps the modem's feature map |
 
 The display and the GPU are one DRM device (the kernel no longer passes
 `msm.separate_gpu_kms`), so Denial picks the card and the render node by
@@ -80,3 +81,21 @@ hexagonrpcd and steinerd from `services/sensors` serve them;
 `super` and in `persist`. The core has no `ambient_light`: steinerd reads
 the illuminance from `wise_rgb`, which reports only while the panel is on.
 The sensor axes are the screen's, so the tail needs no `steinerd/top`.
+
+## Modem
+
+dmail (`services/modem/dmail`) owns it, as on every phone: its `modem-setup`
+waits for IPA, starts rmtfs on the phone's own EFS partitions, read-only, and
+tqftpserv (`services/modem/linux-msm`), which serves the modem persist's
+`rfs/msm/mpss`. The data endpoints are Kaanapali's IPA (AP to modem 2, modem
+to AP 24), as on the 12R and the RedMagic 11 Pro. The `[ims]` section of the
+device file names the phone as CPH2747_16.0.3.503(EX01) does (Android 16,
+SDK 36, build BP2A.250605.015).
+
+The modem reads a feature map from SMEM at start: the XML `<Feature>` record
+`oplusreserve1` keeps 0x493000 bytes in (region, SIM configuration, IMEI SV,
+the start of the SoC's serial). The kernel's project-info allocates the item
+as stock Android's kernel does and gives it as `feature_map`; the device
+file's `[modem.feature_map]` names the partition and offset, and
+`modem-setup` writes the record there before it starts the modem. Without it
+the modem starts with no IMEI. The partition is only read.
