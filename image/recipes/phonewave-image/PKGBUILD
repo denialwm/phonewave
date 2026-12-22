@@ -15,6 +15,8 @@ arch=(any)
 _name() {
   local replaces
   replaces=$(sed -n 's/^replaces=(\([^ )]*\))$/\1/p' "$startdir/../$1/PKGBUILD" 2>/dev/null)
+  # One that only took over an older package of ours goes by its own name.
+  grep -qE "^provides=.*\b$replaces\b" "$startdir/../$1/PKGBUILD" 2>/dev/null || replaces=
   echo "${replaces:-$1}"
 }
 depends=($(grep -hv '^\s*\(#\|$\)' "$_src/base" "$_src/phonewave" |

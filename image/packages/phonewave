@@ -38,6 +38,8 @@ denial-app-messages
 # Denial's store.
 denial-app-packages
 denial-app-sensors
+# The web browser.
+vector5
 slot-success
 ufs-boot-lpm
 # Kernel and init_boot updates, which Packages offers.
