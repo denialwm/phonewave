@@ -33,6 +33,7 @@
 #include "../chipone/chipone-gpfs.h"
 #include "gpfs_msg.h"
 #include "secure-storage.h"
+#include "egis-gpfs.h"
 
 #define QSEECOM_APP_DEVICE	"/dev/qseecom_app"
 #define QSEECOM_RPMB_LISTENER	0x2000u
@@ -54,6 +55,7 @@ struct service {
 	struct secure_store store;
 	int rpmb;
 	int lock;
+	int egis;	/* the Egis fingerprint app's files */
 	bool authenticated;
 };
 
@@ -176,6 +178,9 @@ static void *listener_run(void *arg)
 			ret = secure_time(buf, l->size);
 		} else if (chipone_gp_request(buf)) {
 			ret = chipone_request(buf, l->size);
+		} else if (egis_gpfs_request(buf)) {
+			/* The Egis app's older file commands share this listener. */
+			ret = egis_gpfs(s->egis, buf, l->size, 0);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}
@@ -268,6 +273,7 @@ int main(int argc, char **argv)
 		.store = { .base = -1, .persist = -1, .data = -1 },
 		.rpmb = -1,
 		.lock = -1,
+		.egis = -1,
 	};
 	struct listener listeners[LISTENERS] = {
 		{ .service = &s, .id = QSEECOM_RPMB_LISTENER, .size = QSEECOM_RPMB_BUF_SIZE, .fd = -1 },
@@ -301,6 +307,8 @@ int main(int argc, char **argv)
 			s.store.persist = private_directory("/var/lib/qseecom-secure-storage/persist");
 		}
 		s.store.data = private_directory("/var/lib/qseecom-secure-storage/data");
+		/* Without it only the Egis app's requests fail, not the other apps'. */
+		s.egis = private_directory("/var/lib/qseecom-secure-storage/egis");
 		if (s.store.persist < 0 || s.store.data < 0)
 			goto done;
 	}

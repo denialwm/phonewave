@@ -138,6 +138,8 @@ static const FpIdEntry id_table[] = {
     .platform_driver = "tee-fp", .platform_compatible = "egistec,et528" },
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "chipone,fpsensor" },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
+    .platform_driver = "tee-fp", .platform_compatible = "egistec,et516" },
   { .udev_types = 0 }
 };
 
