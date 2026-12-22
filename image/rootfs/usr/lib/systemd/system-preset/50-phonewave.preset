@@ -16,6 +16,7 @@ enable aleph2.service
 enable battery-statsd.service
 enable usb-sleep-inhibit.service
 enable hapticd.service
+enable denial-clock-wake.service
 enable phonewave-gatekeeper.socket
 enable phonewave-encryption.socket
 enable phonewave-encryption.service

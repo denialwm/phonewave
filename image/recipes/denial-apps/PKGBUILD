@@ -2,7 +2,7 @@
 # among them: Denial builds it into its own package.
 # Build: image/pack denial-apps
 pkgbase=denial-apps
-_apps=(calls camera messages packages sensors)
+_apps=(calls camera clock files gallery messages packages sensors)
 pkgname=("${_apps[@]/#/denial-app-}")
 license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
 _src=$startdir/../../../../denial-apps
@@ -19,8 +19,8 @@ build() {
   # pkg-config lookup takes this computer's libalpm, not the phone's.
   export HOST_PKG_CONFIG_SYSROOT_DIR=/
   export HOST_PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/share/pkgconfig
-  cargo build --release --locked --target $TARGET -p calls -p camera -p messages -p packages \
-    -p packages-service -p sensors
+  cargo build --release --locked --target $TARGET -p calls -p camera -p clock -p clock-service \
+    -p files -p gallery -p messages -p packages -p packages-service -p sensors
 }
 
 _package_app() {  # APP DESKTOP-NAME
@@ -47,6 +47,32 @@ package_denial-app-calls() {
 package_denial-app-camera() {
   pkgdesc='Camera for Denial'
   _package_app camera Camera
+}
+
+package_denial-app-clock() {
+  pkgdesc='Clock, alarms (with s2idle RTC wake), timers and stopwatch for Denial'
+  depends=("${depends[@]}" dbus)
+  _package_app clock Clock
+  local bin=$_src/target/$TARGET/release svc=$_src/apps/clock-service/packaging
+  install -Dm755 "$bin/denial-clockd" "$pkgdir/usr/lib/denial-apps/denial-clockd"
+  install -Dm755 "$bin/denial-clock-wake" "$pkgdir/usr/lib/denial-apps/denial-clock-wake"
+  install -Dm644 "$svc/denial-clockd.service" "$pkgdir/usr/lib/systemd/user/denial-clockd.service"
+  install -Dm644 "$svc/org.denialwm.Clock1.service" "$pkgdir/usr/share/dbus-1/services/org.denialwm.Clock1.service"
+  install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
+  ln -s ../denial-clockd.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/denial-clockd.service"
+  install -Dm644 "$svc/denial-clock-wake.service" "$pkgdir/usr/lib/systemd/system/denial-clock-wake.service"
+  install -Dm644 "$svc/org.denialwm.ClockWake1.service" "$pkgdir/usr/share/dbus-1/system-services/org.denialwm.ClockWake1.service"
+  install -Dm644 "$svc/org.denialwm.ClockWake1.conf" "$pkgdir/usr/share/dbus-1/system.d/org.denialwm.ClockWake1.conf"
+}
+
+package_denial-app-files() {
+  pkgdesc='File manager for Denial'
+  _package_app files Files
+}
+
+package_denial-app-gallery() {
+  pkgdesc='Photo and video gallery for Denial'
+  _package_app gallery Gallery
 }
 
 package_denial-app-messages() {

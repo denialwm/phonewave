@@ -2,4 +2,5 @@
 # 50-phonewave.preset's system services, for every user.
 enable callaudio.service
 enable calls-manager.service
+enable denial-clockd.service
 enable phonewave-pushd.service

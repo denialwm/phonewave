@@ -31,6 +31,9 @@ weatherd
 phonewave-pushd
 denial-app-calls
 denial-app-camera
+denial-app-clock
+denial-app-files
+denial-app-gallery
 denial-app-messages
 # Denial's store.
 denial-app-packages
