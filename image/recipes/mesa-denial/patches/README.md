@@ -34,6 +34,26 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   Idea Tab Pro's Mali-G615 (tb373fu) ran Denial on PanVK with the variable
   in a drop-in of its boot image's tail, which configured Denial for one
   phone through its environment.
+- `turnip-wait-sync-after-sfu-and-loads-on-the-Adreno-620.patch`:
+  A620 shaders can wedge in the SP on shared-register and texture/memory
+  producers (SFU `rcp`/`rsq`/`sqrt`, uniform/shared writes, local/global
+  loads, texture/image samples) unless explicit `(sy)+(ss)` follows them
+  (RBBM_STATUS `00E714E5`/`00F70585`, hangcheck recovers the flutter task).
+  Add a per-device property set on the A620 and run the `IR3_DBG_FULLSYNC`
+  `dbg_sync_sched` pass twice in every shader stage, so each
+  `is_ss_producer`/`is_sy_producer` instruction gets two `(sy)+(ss)` NOPs.
+  Glass's frost-chain colour transform is a compute shader, so fragments
+  alone are not enough, and one pass still faulted for non-default
+  `glass.saturation`. Verified clean-cache on the Pixel 5 (redfin): Turnip
+  and Impeller start with Vulkan, Settings opens with no new GPU fault, and
+  the Glass colour/opacity controls keep Settings up with zero GPU faults;
+  without it, startup/Settings/glass fault and deniald dies with
+  `ERROR_DEVICE_LOST`.
+- `turnip-disable-8bpp-ubwc-on-the-Adreno-620.patch`: A620 `has_8bpp_ubwc` is
+  false: UBWC for single-plane 8-bit images (the Flutter glyph atlas) renders
+  corrupted glyphs under Impeller Vulkan. `TU_DEBUG=noubwc` and
+  `FD_DEV_FEATURES=has_8bpp_ubwc=0` both fix the keyboard; disabling only
+  8bpp UBWC keeps UBWC for the normal output/app buffers.
 
 ## Chasing GPU faults
 
