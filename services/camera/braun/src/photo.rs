@@ -382,7 +382,7 @@ pub fn develop(
     // preview's exposure `base`.
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
-    let scale = base / (1023.0 - camera.black);
+    let scale = base * camera.scale();
     let tone = Tone::new();
     let (out_width, out_height) = turned(width, height, camera.rotation);
     let mut pixels = vec![0u8; out_width * out_height * 3];

@@ -1,0 +1,19 @@
+# Sony IMX906. Gain is 16384 / (16384 - code), as its kernel driver has it,
+# to 0x3c00 (16x); its dark frames read 64.
+black = 64
+white = 1000
+analogue_gain = { m0 = 0, c0 = 16384, m1 = -1, c1 = 16384 }
+max_gain = 16
+# Its quad Bayer remosaic, every pixel read out: for photos asked in full
+# resolution only; it streams binned, at 4096x3072.
+full_resolution = [8192, 6144]
+
+# 12-bit dual conversion gain: the sensor merges a high and a low gain
+# readout into one frame, the low one a quarter of the high, so its driver
+# takes 4x and up there. Codes over black match the 10-bit readout's at the
+# same exposure, with four times the headroom.
+[hdr]
+code = 0x3012
+black = 64
+white = 3900
+min_gain = 4
