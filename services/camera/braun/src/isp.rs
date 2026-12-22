@@ -49,6 +49,12 @@ const NEUTRAL_TO: f32 = 0.4;
 const SHADING_DIM: f32 = 0.4;
 /// The preview is at most about this wide, in source cells.
 pub const PREVIEW_CELLS: usize = 1024;
+/// A preview pixel averages at most this many cells across and down of
+/// those the preview would skip.
+const AVERAGED: usize = 2;
+/// Samples are summed as if over this many cells, whatever `AVERAGED` and
+/// the preview's step make of it.
+const SUMMED: usize = AVERAGED * AVERAGED;
 /// The most digital gain auto exposure adds once time and analogue gain
 /// are spent: a dark scene is brightened as the RedMagic brightens it.
 const MAX_DIGITAL: f32 = 8.0;
@@ -433,20 +439,25 @@ pub fn preview(
     let zone_of_x: Vec<usize> = (0..width).map(|x| x * ZONES_X / width).collect();
 
     // When lens shading is flat (untuned), precompute black subtraction,
-    // scaling, white balance, and digital-gain lift for every 10-bit code so
+    // scaling, white balance, and digital-gain lift for every sum of codes so
     // the inner pixel loop does zero float divisions.
-    let mut lut_r = [0f32; 1024];
-    let mut lut_g = [0f32; 2047];
-    let mut lut_b = [0f32; 1024];
-    let mut hist_bin = [0u8; 1024];
-    for code in 0..1024usize {
-        let norm = ((code as f32 - black).max(0.0)) * scale;
+    // Below black stays negative: cut at zero, the noise of a dark scene
+    // averages to light in every channel, and white balance tints it.
+    const CODES: usize = 1023 * SUMMED + 1;
+    let unit = 1.0 / SUMMED as f32;
+    let mut lut_r = vec![0f32; CODES];
+    let mut lut_g = vec![0f32; 2 * CODES - 1];
+    let mut lut_b = vec![0f32; CODES];
+    let mut hist_bin = vec![0u8; CODES];
+    for code in 0..CODES {
+        let above = code as f32 * unit - black;
+        let norm = above * scale;
         lut_r[code] = lift(norm * wr, digital);
         lut_b[code] = lift(norm * wb, digital);
-        hist_bin[code] = ((code as f32 - black).max(0.0) * hist_scale).min(255.0) as u8;
+        hist_bin[code] = (above.max(0.0) * hist_scale).min(255.0) as u8;
     }
     for (sum, slot) in lut_g.iter_mut().enumerate() {
-        let norm = ((sum as f32 * 0.5 - black).max(0.0)) * scale;
+        let norm = (sum as f32 * 0.5 * unit - black) * scale;
         *slot = lift(norm * wg, digital);
     }
 
@@ -459,7 +470,10 @@ pub fn preview(
     let strip_rows = (out_height / 12).clamp(32, 96);
     let mut bgra = vec![255u8; out_width * out_height * 4];
     let queue = std::sync::Mutex::new(bgra.chunks_mut(strip_rows * out_width * 4).enumerate());
-    let black_u16 = black.round().clamp(0.0, 1023.0) as u16;
+    let black_sum = (black * SUMMED as f32).round() as i32;
+    let across = step.min(AVERAGED);
+    // Brings the sum over `across` x `across` cells to `SUMMED` of them.
+    let weight = (SUMMED / (across * across)) as u32;
     let partials: Vec<_> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -479,7 +493,7 @@ pub fn preview(
                 let rotated_90_270 = camera.rotation % 180 == 90;
                 let mut tile: Vec<[u8; 4]> = Vec::new();
                 let clip_u16 = clip as u16;
-                let knee_u16 = knee as u16;
+                let knee_sum = (knee * SUMMED as f32) as u32;
 
                 loop {
                     let Some((strip, out_chunk)) = queue.lock().unwrap().next() else {
@@ -507,13 +521,12 @@ pub fn preview(
                                 shader.row(&rendering.shading, cell_y, cells_y);
                             }
                             let top = cell_y * 2;
-                            let rows = [
-                                &data[top * stride..][..stride],
-                                &data[(top + 1) * stride..][..stride],
-                            ];
+                            let rows: [&[u8]; 2 * AVERAGED] = std::array::from_fn(|row| {
+                                &data[(top + row.min(2 * across - 1)) * stride..][..stride]
+                            });
                             let zone_row = y * ZONES_Y / height * ZONES_X;
                             let mut row_zones = [[0f32; 3]; ZONES_X];
-                            let mut row_zones_u32 = [[0u32; 3]; ZONES_X];
+                            let mut row_zones_i32 = [[0i32; 3]; ZONES_X];
                             let mut row_counts = [0u32; ZONES_X];
                             let tile_row = if rotated_90_270 {
                                 &mut tile[(y - y0) * band_w..][..band_w]
@@ -523,34 +536,39 @@ pub fn preview(
                             for x in x_start..x_end {
                                 let cell_x = first_x + x * step;
                                 let left = cell_x * 2;
-                                let raw: [u16; 4] = if is_mtk {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let off = (left + dx) * 2;
-                                        let row = rows[dy];
-                                        (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
+                                let sample = |x: usize, row: &[u8]| -> u16 {
+                                    if is_mtk {
+                                        (u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]) >> 4)
                                             .min(1023)
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
-                                } else {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let px = left + dx;
-                                        let row = rows[dy];
-                                        let group = (px >> 2) * 5;
-                                        let sub = px & 3;
+                                    } else {
+                                        let group = (x >> 2) * 5;
+                                        let sub = x & 3;
                                         let low = (row[group + 4] >> (sub * 2)) & 3;
                                         ((row[group + sub] as u16) << 2) | low as u16
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
+                                    }
                                 };
+                                // The sums, and the brightest single sample.
+                                let mut raw = [0u32; 4];
+                                let mut peak = 0;
+                                for j in 0..across {
+                                    for i in 0..across {
+                                        for (sum, (dx, dy)) in raw.iter_mut().zip(cell) {
+                                            let value = sample(left + 2 * i + dx, rows[2 * j + dy]);
+                                            *sum += value as u32;
+                                            peak = peak.max(value);
+                                        }
+                                    }
+                                }
+                                let raw = raw.map(|sum| sum * weight);
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                                 let mut rgb = if let Some(shader) = &shader {
                                     let [sr, sg, sb] = shader.at(cell_x);
-                                    let r = (raw[0] as f32 - black).max(0.0) * scale * sr;
-                                    let g = (((raw[1] + raw[2]) as f32) * 0.5 - black).max(0.0)
+                                    let r = (raw[0] as f32 * unit - black) * scale * sr;
+                                    let g = ((raw[1] + raw[2]) as f32 * 0.5 * unit - black)
                                         * scale
                                         * sg;
-                                    let b = (raw[3] as f32 - black).max(0.0) * scale * sb;
-                                    if brightest < clip_u16 {
+                                    let b = (raw[3] as f32 * unit - black) * scale * sb;
+                                    if peak < clip_u16 {
                                         let zone = zone_of_x[x];
                                         row_zones[zone][0] += r;
                                         row_zones[zone][1] += g;
@@ -564,14 +582,11 @@ pub fn preview(
                                     ]
                                 } else {
                                     let g_sum = raw[1] + raw[2];
-                                    if brightest < clip_u16 {
+                                    if peak < clip_u16 {
                                         let zone = zone_of_x[x];
-                                        row_zones_u32[zone][0] +=
-                                            raw[0].saturating_sub(black_u16) as u32;
-                                        row_zones_u32[zone][1] +=
-                                            g_sum.saturating_sub(black_u16 * 2) as u32;
-                                        row_zones_u32[zone][2] +=
-                                            raw[3].saturating_sub(black_u16) as u32;
+                                        row_zones_i32[zone][0] += raw[0] as i32 - black_sum;
+                                        row_zones_i32[zone][1] += g_sum as i32 - black_sum * 2;
+                                        row_zones_i32[zone][2] += raw[3] as i32 - black_sum;
                                         row_counts[zone] += 1;
                                     }
                                     [
@@ -582,13 +597,13 @@ pub fn preview(
                                 };
                                 luminance +=
                                     (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
-                                if brightest > knee_u16 {
+                                if brightest > knee_sum {
                                     let clipping =
-                                        ((brightest as f32 - knee) * inv_clip_ramp).min(1.0);
+                                        ((brightest as f32 * unit - knee) * inv_clip_ramp).min(1.0);
                                     let clipped = [
-                                        raw[0] >= knee_u16,
-                                        raw[1] >= knee_u16 || raw[2] >= knee_u16,
-                                        raw[3] >= knee_u16,
+                                        raw[0] >= knee_sum,
+                                        raw[1] >= knee_sum || raw[2] >= knee_sum,
+                                        raw[3] >= knee_sum,
                                     ];
                                     rgb = clipped_light(rgb, clipped, clipping);
                                 }
@@ -619,15 +634,15 @@ pub fn preview(
                                     counts[zone_row + zone] += row_counts[zone];
                                 }
                             } else {
-                                let s = scale as f64;
+                                let s = (scale * unit) as f64;
                                 for zone in 0..ZONES_X {
                                     if row_counts[zone] != 0 {
                                         zones[zone_row + zone][0] +=
-                                            row_zones_u32[zone][0] as f64 * s;
+                                            row_zones_i32[zone][0] as f64 * s;
                                         zones[zone_row + zone][1] +=
-                                            row_zones_u32[zone][1] as f64 * (0.5 * s);
+                                            row_zones_i32[zone][1] as f64 * (0.5 * s);
                                         zones[zone_row + zone][2] +=
-                                            row_zones_u32[zone][2] as f64 * s;
+                                            row_zones_i32[zone][2] as f64 * s;
                                         counts[zone_row + zone] += row_counts[zone];
                                     }
                                 }
@@ -926,7 +941,123 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
 
 #[cfg(test)]
 mod tests {
-    use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+    use super::{
+        Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, preview, tone_curve,
+    };
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline, SHADING_NODES, Shading};
+
+    fn camera(width: u32, height: u32, shading: Vec<Shading>) -> Camera {
+        Camera {
+            id: String::new(),
+            model: String::new(),
+            name: String::new(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width,
+            height,
+            bayer: Bayer::Rggb,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 1,
+            max_lines: 1000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 1.0,
+            rotation: 90,
+            mirror: false,
+            lens: None,
+            colour: Colour {
+                shading,
+                ..Colour::untuned()
+            },
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// A flat RAW10 frame of `light` codes over black in red, green and
+    /// blue, with noise of `sigma` codes.
+    fn frame(camera: &Camera, light: [f32; 3], sigma: f32) -> (Vec<u8>, usize) {
+        let (width, height) = (camera.width as usize, camera.height as usize);
+        let stride = width / 4 * 5;
+        let mut data = vec![0u8; stride * height];
+        let mut seed = 1u64;
+        let mut uniform = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let noise = (0..12).map(|_| uniform()).sum::<f32>() - 6.0;
+                let value = camera.black + light[y % 2 + x % 2] + sigma * noise;
+                let code = value.round().clamp(0.0, 1023.0) as u16;
+                let group = y * stride + x / 4 * 5;
+                data[group + x % 4] = (code >> 2) as u8;
+                data[group + 4] |= ((code & 3) << (x % 4 * 2)) as u8;
+            }
+        }
+        (data, stride)
+    }
+
+    #[test]
+    fn noise_does_not_colour_the_dark() {
+        // Two codes of green under three of noise, as in a dim room at the
+        // sensor's highest gain; a preview of every cell, every second and
+        // every third.
+        let light = [1.2, 2.0, 0.8];
+        for (width, shaded) in [(1024, false), (4096, false), (4096, true), (6144, true)] {
+            let shading = Shading {
+                ct: 5000.0,
+                gains: [[1.0; SHADING_NODES]; 3],
+            };
+            let camera = camera(width, 384, if shaded { vec![shading] } else { Vec::new() });
+            let (data, stride) = frame(&camera, light, 3.0);
+            let mut rendering = Rendering::neutral(&camera.colour);
+            rendering.wb = [light[1] / light[0], 1.0, light[1] / light[2]];
+            let (_, stats) = preview(&data, stride, &camera, &rendering, 1.0, 1.0, &Tone::new());
+            let sum = |channel: usize| stats.zones.iter().map(|zone| zone[channel]).sum::<f64>();
+            let (red, blue) = (sum(0) / sum(1), sum(2) / sum(1));
+            assert!(
+                (red - 0.6).abs() < 0.03 && (blue - 0.4).abs() < 0.03,
+                "{width} {shaded}: {red} {blue}"
+            );
+            let cells = stats.counts.iter().sum::<u32>() as f64;
+            let green = sum(1) / cells * (1023.0 - 64.0);
+            assert!((green - 2.0).abs() < 0.05, "{width} {shaded}: {green}");
+            assert!(
+                (stats.mean * 959.0 - 2.0).abs() < 0.1,
+                "{}",
+                stats.mean * 959.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_frame_keeps_its_light() {
+        let camera = camera(4096, 384, Vec::new());
+        let (data, stride) = frame(&camera, [300.0, 300.0, 300.0], 0.0);
+        let mut rendering = Rendering::neutral(&camera.colour);
+        rendering.wb = [1.0; 3];
+        let tone = Tone::new();
+        let (shown, _) = preview(&data, stride, &camera, &rendering, 1.0, 1.0, &tone);
+        assert_eq!((shown.width, shown.height), (96, 1024));
+        let [grey, ..] = tone.display([300.0 / 959.0; 3]);
+        assert!(
+            shown
+                .bgra
+                .chunks(4)
+                .all(|p| p[..3].iter().all(|v| v.abs_diff(grey) <= 1))
+        );
+    }
 
     #[test]
     fn curve_goes_through_its_points() {
