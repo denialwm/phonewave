@@ -1,0 +1,159 @@
+# Arch's pipewire-audio (the audio plugins, pw-* tools and ALSA glue) with
+# the HFP/HSP profile Role fix the phones need. Build:
+# image/pack pipewire-audio-denial
+#
+# The same release and configuration as Arch Linux ARM's pipewire, with
+# _patches from patches/ applied; patches/README.md says why each is there.
+# The other PipeWire packages (libpipewire, pipewire, pipewire-pulse,
+# wireplumber) stay Arch's. The libspa-bluez5.so in this package registers
+# the native HSP/HFP profiles with their BlueZ Role.
+#
+# Its own name, providing, conflicting with and replacing Arch's
+# pipewire-audio: pacman -Syu swaps it in on every phone (image/README.md,
+# "Replacing an Arch package"). Retiring it, once Arch's PipeWire has the
+# fix: a last release, empty, depending only on pipewire-audio at that
+# version or later, with no provides, conflicts or replaces.
+pkgname=pipewire-audio-denial
+pkgver=1.6.12
+pkgrel=1
+epoch=1
+pkgdesc="PipeWire audio plugins, tools and ALSA glue"
+url="https://pipewire.org"
+arch=(aarch64)
+license=(MIT)
+options=(!strip !debug !lto)
+depends=(
+  "libpipewire=$epoch:$pkgver-$pkgrel" libpipewire-0.3.so=0-64
+  "pipewire=$epoch:$pkgver-$pkgrel"
+  alsa-card-profiles
+  alsa-lib libasound.so=2-64
+  bluez-libs libbluetooth.so=3-64
+  dbus libdbus-1.so=3-64
+  fftw libfftw3f.so=3-64
+  glib2 libglib-2.0.so=0-64 libgobject-2.0.so=0-64 libgio-2.0.so=0-64
+  glibc
+  libebur128
+  libfdk-aac libfdk-aac.so=2-64
+  libfreeaptx libfreeaptx.so=0-64
+  libgcc
+  liblc3 liblc3.so=1-64
+  libldac libldacBT_enc.so=2-64
+  libmysofa libmysofa.so=1-64
+  libsndfile libsndfile.so=1-64
+  libstdc++
+  libusb libusb-1.0.so=0-64
+  lilv liblilv-0.so=0-64
+  opus libopus.so=0-64
+  sbc libsbc.so=1-64
+  spandsp libspandsp.so=4-64
+  systemd-libs
+  webrtc-audio-processing-1 libwebrtc-audio-processing-1.so=3-64
+)
+provides=("pipewire-audio=$epoch:$pkgver-$pkgrel" ladspa-host lv2-host)
+conflicts=(pipewire-audio)
+replaces=(pipewire-audio)
+_patches=(hfp-set-role-on-profile-registration.patch)
+source=("https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/$pkgver/pipewire-$pkgver.tar.gz")
+sha256sums=('73dd5d5c7e67993d33de0930df5189bd5cb8883d8e3c81ab7866b1370f029eb3')
+. "$startdir/../../cross.sh"
+
+prepare() {
+  local p
+  for p in "${_patches[@]}"; do
+    patch -d pipewire-$pkgver -Np1 < "$startdir/patches/$p"
+  done
+  cat > cross.ini <<EOT
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+cpp = 'aarch64-linux-gnu-g++'
+ar = 'aarch64-linux-gnu-ar'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+
+[built-in options]
+c_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
+cpp_args = ['--sysroot=$sysroot', '-isystem', '$sysroot/usr/include']
+c_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+cpp_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOT
+}
+
+build() {
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
+  export PKG_CONFIG_FDO_SYSROOT_RULES=1
+  rm -rf build
+  meson setup build pipewire-$pkgver --cross-file cross.ini \
+    --prefix=/usr \
+    --libdir=lib \
+    --libexecdir=lib \
+    --sysconfdir=/etc \
+    --localstatedir=/var \
+    --buildtype=plain \
+    --optimization=2 \
+    -Db_lto=false \
+    -Ddocs=disabled -Dman=disabled -Dtests=disabled -Dexamples=disabled \
+    -Dgstreamer=disabled -Dgstreamer-device-provider=disabled \
+    -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled \
+    -Djack=disabled -Dlibcamera=disabled -Droc=disabled -Draop=disabled \
+    -Dsdl2=disabled -Dsnap=disabled -Dselinux=disabled \
+    -Dsystemd-system-service=disabled \
+    -Dsession-managers=[] -Drlimits-install=false \
+    -Dbluez5-codec-lc3plus=disabled -Dbluez5-codec-ldac-dec=disabled \
+    -Dbluez5=auto \
+    -Dbluez5-backend-hsp-native=enabled \
+    -Dbluez5-backend-hfp-native=enabled \
+    -Dbluez5-backend-native-mm=disabled \
+    -Dbluez5-backend-ofono=enabled \
+    -Dbluez5-backend-hsphfpd=enabled
+  meson compile -C build -j "$(($(nproc) - 2))"
+}
+
+package() {
+  meson install -C build --destdir "$srcdir/stage" --no-rebuild
+  install -d "$pkgdir"
+  (cd "$srcdir/stage"
+   cp -a --parents \
+     usr/bin/pipewire-aes67 \
+     usr/bin/pw-cat \
+     usr/bin/pw-dsdplay \
+     usr/bin/pw-encplay \
+     usr/bin/pw-loopback \
+     usr/bin/pw-midi2play \
+     usr/bin/pw-midi2record \
+     usr/bin/pw-mididump \
+     usr/bin/pw-midiplay \
+     usr/bin/pw-midirecord \
+     usr/bin/pw-play \
+     usr/bin/pw-record \
+     usr/bin/pw-sysex \
+     usr/bin/spa-acp-tool \
+     usr/bin/spa-resample \
+     usr/lib/alsa-lib \
+     usr/lib/pipewire-0.3/libpipewire-module-rtp-sap.so \
+     usr/lib/pipewire-0.3/libpipewire-module-rtp-sink.so \
+     usr/lib/pipewire-0.3/libpipewire-module-rtp-source.so \
+     usr/lib/spa-0.2/aec/libspa-aec-webrtc.so \
+     usr/lib/spa-0.2/alsa \
+     usr/lib/spa-0.2/bluez5 \
+     usr/lib/spa-0.2/filter-graph \
+     usr/share/alsa \
+     usr/share/pipewire/pipewire-aes67.conf \
+     usr/share/spa-0.2/bluez5 \
+     "$pkgdir"/)
+  install -Dm644 "$srcdir/pipewire-$pkgver/COPYING" \
+    "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+  install -d "$pkgdir/etc/pipewire/pipewire-aes67.conf.d" \
+    "$pkgdir/etc/alsa/conf.d"
+  ln -s /usr/share/alsa/alsa.conf.d/50-pipewire.conf \
+    "$pkgdir/etc/alsa/conf.d/50-pipewire.conf"
+}

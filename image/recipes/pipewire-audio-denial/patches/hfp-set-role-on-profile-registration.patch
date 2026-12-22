@@ -1,0 +1,34 @@
+--- a/spa/plugins/bluez5/backend-native.c
++++ b/spa/plugins/bluez5/backend-native.c
+@@ -3749,7 +3749,7 @@
+ 	dbus_bool_t autoconnect;
+ 	dbus_uint16_t version, chan, features;
+ 	DBusPendingCall *pending;
+-	const char *str;
++	const char *str, *role;
+ 
+ 	if (!(backend->enabled_profiles & spa_bt_profile_from_uuid(uuid)))
+ 		return -ECANCELED;
+@@ -3850,6 +3850,22 @@
+ 		dbus_message_iter_close_container(&it[2], &it[3]);
+ 		dbus_message_iter_close_container(&it[1], &it[2]);
+ 	}
++
++	/* The headset profiles are asymmetric: an AG profile only accepts
++	 * connections from a remote HF, and an HS/HF profile only connects to
++	 * a remote AG. Without an explicit Role, BlueZ enables both client and
++	 * server on each, so an AG-only endpoint also auto-connects as a client
++	 * to the peer's HF service and races the peer's connection. */
++	str = "Role";
++	role = (spa_streq(uuid, SPA_BT_UUID_HSP_AG) ||
++			spa_streq(uuid, SPA_BT_UUID_HFP_AG)) ? "server" : "client";
++	dbus_message_iter_open_container(&it[1], DBUS_TYPE_DICT_ENTRY, NULL, &it[2]);
++	dbus_message_iter_append_basic(&it[2], DBUS_TYPE_STRING, &str);
++	dbus_message_iter_open_container(&it[2], DBUS_TYPE_VARIANT, "s", &it[3]);
++	dbus_message_iter_append_basic(&it[3], DBUS_TYPE_STRING, &role);
++	dbus_message_iter_close_container(&it[2], &it[3]);
++	dbus_message_iter_close_container(&it[1], &it[2]);
++
+ 	dbus_message_iter_close_container(&it[0], &it[1]);
+ 
+ 	pending = send_with_reply(backend->conn, m, register_profile_reply, backend);
