@@ -49,9 +49,9 @@ also write the root image; `image/README.md` describes that step.
 
 The phone keeps its firmware in two places. The modem's files are in the
 booted slot's `modem` partition (vfat, `image/`), the same files the modem
-itself runs. The ADSP, the WLAN firmware the modem boots, the RT5514P DSP
-blobs and the WCN3990 patch/NVM are in `vendor_a` inside `super`, which no
-early mount reaches.
+itself runs. The ADSP, the compute DSP, the WLAN firmware the modem boots,
+the RT5514P DSP blobs and the WCN3990 patch/NVM are in `vendor_a` inside
+`super`, which no early mount reaches.
 
 `boot/tail/stock-firmware.conf` names the modem partition, its folder and
 the kernel's `.../modem/` target; `image/stock-firmware` mounts it read-only
@@ -66,6 +66,7 @@ calibration.
 | --- | --- | --- |
 | `modem.mdt`, `modem.b00`–`modem.b34` | the booted slot's `modem` partition, `image/` | `firmware/qcom/sm7250/google/barbet/modem/`, bound at boot |
 | `adsp.mdt`, `adsp.b00`–`adsp.b33` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/adsp/` |
+| `cdsp.mdt`, `cdsp.b00`–`cdsp.b12` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/cdsp/`, started by `remoteproc-start` |
 | `wlanmdsp.mbn`, `wlanmdsp.otaupdate`, `bdwlan.bin` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/adsp/`, where tqftpserv finds them beside the ADSP's files |
 | `bdwlan-barbet.bin` | `vendor_a/firmware/`, through the vault | ath10k's `board.bin` and the generated `board-2.bin`, under `ath10k/WCN3990/hw1.0/barbet/` |
 | `rt5514p_dsp_fw{1..4}.bin` | `vendor_a/firmware/`, through the vault | the tail root, because the codec requests them by bare name |
@@ -81,7 +82,7 @@ and falls back to `hw1.0/<file>` (`ath10k_fetch_fw_file()`), so the board
 data sits under `barbet/` and `firmware-5.bin` beside it.
 
 The modem's `image/` folder is 99,411,980 bytes; the vendor set the tail
-carries is about 28.5 MiB in 47 files. The modules and the tail
+carries is about 31.9 MiB in 61 files. The modules and the tail
 units are added to that. The `boot_b` partition is 96 MiB (100,663,296
 bytes); `android-v2` refuses an image that does not fit.
 
@@ -99,6 +100,13 @@ and it must start only after the modem has booted the WLAN firmware. dmail's
 ADSP before it starts the modem, then starts the ADSP once the WLAN firmware
 service is up, so the sensors and the sound card come up after Wi-Fi, at boot
 and after every modem restart.
+
+The compute DSP (CDSP) also stays off at boot; the tail's `phone.conf`
+names it in `remoteproc-start=`, so `remoteproc-start.service` starts it
+once udev has bound it. It has no ordering with the modem. TrustZone
+authenticates it only while its compute NoC path to memory is voted, which
+the kernel does from linux-perpetua #254 on; an older kernel fails with
+"failed to authenticate image and release reset" and the unit reports it.
 
 ## Audio
 
