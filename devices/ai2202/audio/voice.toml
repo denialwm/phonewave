@@ -1,0 +1,33 @@
+# The Zenfone 9 voice call profile, qcom/sm8475/ASUS-AI2202-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side
+# settings it adds. The kernel q6apm voice session runs the result.
+
+acdb = "AI2202_acdb_cal.acdb"
+firmware = "qcom/sm8475/ASUS-AI2202-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "WSA_CODEC_DMA_RX_0"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+converters = [0x41dd, 0x465b]
+endpoint = 0x43b3
+format = [48000, 16, 2]
+codec_dma = [0, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD00000F],  # DEVICEPP_TX: VOICE_FLUENCE_NN_SM
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]
