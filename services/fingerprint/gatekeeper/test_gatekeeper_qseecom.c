@@ -73,6 +73,18 @@ static void build_verify_reply(int32_t status, uint8_t version, uint64_t challen
 	answer_size = 8 + e.size;
 }
 
+/* An offset/length reply: {status, offset 12, length} and the payload. */
+static void offsets_reply(int32_t status, const uint8_t *payload, size_t size)
+{
+	memset(answer, 0, sizeof(answer));
+	le32_put(answer, (uint32_t)status);
+	le32_put(answer + 4, 12);
+	le32_put(answer + 8, status ? 0 : (uint32_t)size);
+	if (!status && size)
+		memcpy(answer + 12, payload, size);
+	answer_size = 12 + (status ? 0 : size);
+}
+
 int main(void)
 {
 	struct gatekeeper_backend b = { .fd = -1, .app_id = 1, .exchange = fake_exchange };
@@ -191,6 +203,69 @@ int main(void)
 					 pin, 4, &out, &r) == -EPROTO);
 	answer_size = 4;
 	assert(gatekeeper_backend_verify(&b, &cur, 0, pin, 4, token, &r) == -EPROTO);
+
+	/* The offset/length layout (QSEECOM_GATEKEEPER_LAYOUT=offsets). */
+	b.offsets = true;
+	make_handle(h, 0x0102030405060708ULL);
+	offsets_reply(0, h, sizeof(h));
+	assert(!gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, NULL, pin, 0,
+					  pin, 4, &out, &r));
+	assert(le32_get(sent) == QSEECOM_GK_ENROLL_OFFSETS);
+	assert(le32_get(sent + 4) == GATEKEEPER_NATIVE_UID);
+	assert(!le32_get(sent + 8) && !le32_get(sent + 12));	/* no handle */
+	assert(!le32_get(sent + 16) && !le32_get(sent + 20));	/* no current PIN */
+	assert(le32_get(sent + 24) == 32 && le32_get(sent + 28) == 4);
+	assert(!memcmp(sent + 32, pin, 4) && sent_size == 36);
+	assert(out.secure_user_id == 0x0102030405060708ULL &&
+	       !memcmp(out.handle, h, sizeof(h)));
+
+	cur = out;
+	assert(!gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, &cur, pin, 4,
+					  next, 4, &out, &r));
+	assert(le32_get(sent + 8) == 32 && le32_get(sent + 12) == QSEECOM_HANDLE_SIZE);
+	assert(le32_get(sent + 16) == 32 + QSEECOM_HANDLE_SIZE && le32_get(sent + 20) == 4);
+	assert(le32_get(sent + 24) == 36 + QSEECOM_HANDLE_SIZE && le32_get(sent + 28) == 4);
+	assert(!memcmp(sent + 32, cur.handle, QSEECOM_HANDLE_SIZE));
+	assert(!memcmp(sent + 32 + QSEECOM_HANDLE_SIZE, pin, 4));
+	assert(!memcmp(sent + 36 + QSEECOM_HANDLE_SIZE, next, 4));
+
+	/* A wrong current PIN, and a handle that changes the secure user ID. */
+	offsets_reply(QSEECOM_KM_VERIFICATION_FAILED, NULL, 0);
+	assert(gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, &cur, pin, 4,
+					 next, 4, &out, &r) == -EACCES);
+	make_handle(h, 0x99ULL);
+	offsets_reply(0, h, sizeof(h));
+	assert(gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, &cur, pin, 4,
+					 next, 4, &out, &r) == -EPROTO);
+	/* A short handle, and a payload pointing outside the reply. */
+	offsets_reply(0, h, 20);
+	assert(gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, NULL, NULL, 0,
+					 pin, 4, &out, &r) == -EPROTO);
+	make_handle(h, 0x0102030405060708ULL);
+	offsets_reply(0, h, sizeof(h));
+	le32_put(answer + 4, (uint32_t)answer_size);
+	assert(gatekeeper_backend_enroll(&b, GATEKEEPER_NATIVE_UID, NULL, NULL, 0,
+					 pin, 4, &out, &r) == -EPROTO);
+
+	{
+		uint8_t hat[GATEKEEPER_HAT_SIZE] = { 0 };
+
+		le64_put(hat + 1, 0x1234ULL);
+		le64_put(hat + 9, cur.secure_user_id);
+		memcpy(hat + 25, "\0\0\0\1", 4);
+		memset(hat + 37, 0x77, 32);
+		offsets_reply(0, hat, sizeof(hat));
+		assert(!gatekeeper_backend_verify(&b, &cur, 0x1234ULL, pin, 4, token, &r));
+		assert(le32_get(sent) == QSEECOM_GK_VERIFY_OFFSETS);
+		assert(le64_get(sent + 8) == 0x1234ULL);
+		assert(le32_get(sent + 16) == 32 && le32_get(sent + 20) == QSEECOM_HANDLE_SIZE);
+		assert(le32_get(sent + 24) == 32 + QSEECOM_HANDLE_SIZE && le32_get(sent + 28) == 4);
+		assert(!memcmp(token, hat, sizeof(hat)));
+		/* A token for another challenge does not bind. */
+		assert(gatekeeper_backend_verify(&b, &cur, 0x4321ULL, pin, 4, token, &r) == -EPROTO);
+		offsets_reply(QSEECOM_KM_VERIFICATION_FAILED, NULL, 0);
+		assert(gatekeeper_backend_verify(&b, &cur, 0x1234ULL, pin, 4, token, &r) == -EACCES);
+	}
 
 	puts("Gatekeeper QSEECOM backend: exact requests, PIN changes, token binding, throttling and malformed replies passed");
 	return 0;
