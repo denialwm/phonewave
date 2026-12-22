@@ -36,6 +36,10 @@ sensor hub and nothing more.
   its top edge to magnetic north: in `steinerctl raw mag 25`, less the bias
   steinerd logs, whichever of x and y reads the larger size is the axis,
   with the sign it reads (x at -40 µT is `-x`).
+- Where the magnetometer needs a full axis map, including a reflection,
+  `steinerd/mag` holds a screen-axis map like `x=+y y=+x z=+z` (the sensor
+  core registry's `.orient` form); it takes precedence over `mag-top`.
+  redfin's LIS2MDL uses one.
 
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
