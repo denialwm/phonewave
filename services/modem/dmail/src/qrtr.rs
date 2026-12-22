@@ -204,19 +204,24 @@ impl Lookup {
             }
         }
     }
+
+    /// The lowest instance registered when the lookup started, if any.
+    /// `next` then reports what comes and goes.
+    pub async fn listed(&self) -> io::Result<Option<Service>> {
+        let mut best: Option<Service> = None;
+        loop {
+            match self.next().await? {
+                Event::Up(s) if best.is_none_or(|b| s.instance < b.instance) => best = Some(s),
+                Event::Listed => return Ok(best),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The lowest instance of `service` registered right now, if any.
 pub async fn find(service: u32) -> io::Result<Option<Service>> {
-    let lookup = Lookup::new(service).await?;
-    let mut best: Option<Service> = None;
-    loop {
-        match lookup.next().await? {
-            Event::Up(s) if best.is_none_or(|b| s.instance < b.instance) => best = Some(s),
-            Event::Listed => return Ok(best),
-            _ => {}
-        }
-    }
+    Lookup::new(service).await?.listed().await
 }
 
 fn parse_ctrl(pkt: &[u8]) -> Option<Event> {

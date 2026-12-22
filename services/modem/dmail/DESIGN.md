@@ -387,7 +387,9 @@ later.
 ## Location
 
 The GNSS engine is in the modem: QMI LOC, service 16, beside the services
-above. dmail uses it when the modem lists it and works without it. A phone
+above. dmail uses it when the modem lists it and works without it. Some
+modems list it only after the services dmail waits for (the 12R's, at some
+starts), so dmail keeps following the name service until it comes. A phone
 with a GNSS receiver of its own, the Pixel 6, has its location from that
 instead (Broadcom receiver, below).
 
