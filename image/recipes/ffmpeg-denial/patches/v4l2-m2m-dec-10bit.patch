@@ -1,0 +1,73 @@
+avcodec/v4l2_m2m_dec: 10-bit streams decode into P010
+
+- The decoder asks for P010 when the stream's pix_fmt is 4:2:0 at 10 bits.
+  Drivers have no planar 10-bit format, so yuv420p10le matched none and the
+  first one listed, NV12, was asked for.
+- After a source change it asks for the pixel format the driver found in the
+  stream, not again for the one set before. Iris moves its capture queue to
+  P010 at a 10-bit stream; when that came after the first G_FMT, the new
+  setup put NV12 back, and the frames were 8-bit and clipped (HEVC) or never
+  came (VP9). This also serves callers that set no pix_fmt.
+
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 3d34dea..d4dda52 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -206,6 +206,10 @@ static int v4l2_handle_event(V4L2Context *ctx)
+     }
+ 
+     if (v4l2_resolution_changed(&s->capture, &cap_fmt)) {
++        uint32_t pixfmt = V4L2_TYPE_IS_MULTIPLANAR(cap_fmt.type) ?
++            cap_fmt.fmt.pix_mp.pixelformat : cap_fmt.fmt.pix.pixelformat;
++        enum AVPixelFormat av_pix_fmt =
++            ff_v4l2_format_v4l2_to_avfmt(pixfmt, AV_CODEC_ID_RAWVIDEO);
+         /* the picture's visible size, where the driver reports it; the
+          * format's is that of the buffers, often taller */
+         struct v4l2_selection sel = {
+@@ -221,6 +225,10 @@ static int v4l2_handle_event(V4L2Context *ctx)
+             s->capture.width = v4l2_get_width(&cap_fmt);
+         }
+         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
++        /* ask for the format the driver found in the stream, P010 for a
++         * 10-bit one, not again for the one set before */
++        if (av_pix_fmt != AV_PIX_FMT_NONE)
++            s->capture.av_pix_fmt = av_pix_fmt;
+     } else {
+         v4l2_start_decode(ctx);
+         return 0;
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index 1a0609a..316bca2 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -253,6 +253,22 @@ fail:
+     return ret;
+ }
+ 
++/* The capture format to ask the driver for. Drivers have no planar 10-bit one:
++ * their 4:2:0 at 10 bits is P010. */
++static enum AVPixelFormat v4l2_wanted_format(const AVCodecContext *avctx)
++{
++    /* after a flush pix_fmt is what get_format picked, DRM PRIME maybe */
++    enum AVPixelFormat fmt = avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME ?
++                             avctx->sw_pix_fmt : avctx->pix_fmt;
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(fmt);
++
++    if (desc && desc->nb_components == 3 && desc->comp[0].depth == 10 &&
++        desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1)
++        return AV_PIX_FMT_P010;
++
++    return fmt;
++}
++
+ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+ {
+     V4L2Context *capture, *output;
+@@ -278,7 +294,7 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+     output->av_pix_fmt  = AV_PIX_FMT_NONE;
+ 
+     capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
+-    capture->av_pix_fmt = avctx->pix_fmt;
++    capture->av_pix_fmt = v4l2_wanted_format(avctx);
+ 
+     s->avctx = avctx;
+     ret = ff_v4l2_m2m_codec_init(priv);

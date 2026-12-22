@@ -33,6 +33,14 @@ order. To change one, raise `pkgrel` and run `image/pack ffmpeg-denial`.
   session, as V4L2 has it, does not work on Iris for every codec: VP9 never
   marked its last buffer after a drain, H.264 failed when the capture queue
   waited for the source change.
+- `v4l2-m2m-dec-10bit.patch`: 10-bit streams decode into P010. The decoder
+  asks the driver for it when the caller's `pix_fmt` is 4:2:0 at 10 bits
+  (`yuv420p10le` has no V4L2 format), and after a source change it takes the
+  pixel format the driver found instead of asking again for the first one,
+  so callers that set no `pix_fmt` get P010 too. Without it the Edge 70 gave
+  clipped 8-bit NV12 for HEVC and AV1, and no frames for VP9; whether that
+  happens depends on whether the driver has read the stream before the
+  capture queue is first set up.
 
 ## Testing on a phone
 
