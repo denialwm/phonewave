@@ -72,6 +72,7 @@ package_denial-app-files() {
 
 package_denial-app-gallery() {
   pkgdesc='Photo and video gallery for Denial'
+  depends=("${depends[@]}" libavformat.so libavcodec.so libavutil.so libswscale.so libswresample.so libpipewire)
   _package_app gallery Gallery
 }
 
