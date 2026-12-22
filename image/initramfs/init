@@ -89,7 +89,17 @@ part() {
 rescue() {
 	mark "rescue: $*"
 	# It gives the console back as it stops; fastboot takes the screen.
-	kill $animation 2>/dev/null && wait $animation
+	# At most 2 s: a process stuck in the display driver must not hold the
+	# rescue back, so after that it is killed and not waited for.
+	if kill $animation 2>/dev/null; then
+		i=0
+		while [ $i -lt 20 ] && [ -e /proc/$animation ] &&
+		      ! grep -q ') Z ' /proc/$animation/stat 2>/dev/null; do
+			usleep 100000
+			i=$((i + 1))
+		done
+		kill -9 $animation 2>/dev/null
+	fi
 	touch /run/rescue
 	mkdir -p $g/functions/ffs.fastboot /dev/usb-ffs/fastboot
 	ln -s $g/functions/ffs.fastboot $g/configs/c.1/ffs.fastboot
