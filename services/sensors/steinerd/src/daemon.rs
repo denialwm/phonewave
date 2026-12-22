@@ -12,7 +12,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
-use crate::frame::Frame;
+use crate::frame::{Frame, MagFrame};
 use crate::fusion::{Fusion, heading};
 use crate::iio;
 use crate::magcal::{self, HardIron};
@@ -45,7 +45,7 @@ enum Source {
     WiseRgb,
     Proximity,
     Pressure,
-    // USF only, for now.
+    // USF only.
     StepCounter,
     /// The sensor core's step detector: one event per detected step.
     StepDetect,
@@ -224,7 +224,14 @@ impl Sensor {
         if attrs.on_change() {
             return None;
         }
-        attrs.rates().into_iter().reduce(f32::min)
+        // Some sensors list 0.0 beside their real rates (LIS2MDL's mag has
+        // [0, 10, 20, 50, 100]); 0 Hz is not a usable stream rate, so ask
+        // for the slowest positive rate instead.
+        attrs
+            .rates()
+            .into_iter()
+            .filter(|r| *r > 0.0)
+            .reduce(f32::min)
     }
 
     /// The hub knows it.
@@ -292,7 +299,7 @@ struct State {
     /// The sensor hub's axes against the screen's.
     frame: Frame,
     /// The magnetometer's axes against the screen's.
-    mag_frame: Frame,
+    mag_frame: MagFrame,
     /// The gyroscope's bias in rad/s, as the core last reported it.
     gyro_bias: [f32; 3],
     /// The magnetometer's bias in µT, as `mag_cal` last reported it, and
@@ -348,7 +355,7 @@ impl Daemon {
         let frame = Frame::load();
         let mut state = State {
             frame,
-            mag_frame: Frame::load_mag(frame),
+            mag_frame: MagFrame::load(frame),
             ..State::default()
         };
         if let Some(registry) = Registry::load() {
