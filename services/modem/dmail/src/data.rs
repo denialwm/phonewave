@@ -1,7 +1,7 @@
 //! Mobile data on the modem side: the data port and its framing (DPM, WDA),
 //! the session (WDS) and the settings it hands out.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use crate::config::Qmap;
@@ -23,7 +23,8 @@ const LINK_LAYER_RAW_IP: u32 = 2;
 /// QMAP with the MAPv4 checksum header and trailer.
 const AGGREGATION_QMAP_V4: u32 = 8;
 const AGGREGATION_QMAP_V5: u32 = 9;
-const IPV4: u8 = 4;
+pub const IPV4: u8 = 4;
+pub const IPV6: u8 = 6;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Starting a session waits for the network to accept it.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,7 +97,12 @@ pub async fn bind_subscription(wds: &Client, subscription: u32) -> Result<(), Er
 }
 
 pub async fn prefer_ipv4(wds: &Client) -> Result<(), Error> {
-    let msg = Message::request(WDS_SET_IP_FAMILY).with(0x01, [IPV4]);
+    prefer(wds, IPV4).await
+}
+
+/// Sets the IP family, IPV4 or IPV6, this client's session and settings use.
+pub async fn prefer(wds: &Client, family: u8) -> Result<(), Error> {
+    let msg = Message::request(WDS_SET_IP_FAMILY).with(0x01, [family]);
     wds.call(msg, TIMEOUT).await.map(drop)
 }
 
@@ -112,6 +118,11 @@ impl EndReason {
     /// The session ended because this client stopped it.
     pub fn client_end(&self) -> bool {
         self.verbose == Some((3, 2000))
+    }
+
+    /// The network takes only IPv6 on this APN, as IPv6-only carriers do.
+    pub fn ipv4_disallowed(&self) -> bool {
+        self.verbose == Some((2, 208))
     }
 }
 
@@ -129,6 +140,8 @@ impl std::fmt::Display for EndReason {
             // Internal.
             (2, 202) => "the call ended",
             (2, 206) => "the network ended it",
+            (2, 208) => "IPv4 is not allowed on this APN",
+            (2, 210) => "IPv6 is not allowed on this APN",
             (2, 212) => "the modem restarted",
             (2, 214) => "the radio type is not preferred",
             (2, 219) => "the radio went off",
@@ -195,9 +208,18 @@ pub fn end_reason(msg: &Message) -> EndReason {
 /// Starts an IPv4 session on `apn`. Returns the outcome, the session handle on
 /// success, and the network's reasons on failure.
 pub async fn start(wds: &Client, apn: &str) -> Result<(Result<u32, Error>, EndReason), Error> {
+    start_family(wds, apn, IPV4).await
+}
+
+/// Starts a session of `family`, IPV4 or IPV6, on `apn`; as start().
+pub async fn start_family(
+    wds: &Client,
+    apn: &str,
+    family: u8,
+) -> Result<(Result<u32, Error>, EndReason), Error> {
     let msg = Message::request(WDS_START_NETWORK)
         .with(0x14, apn.as_bytes())
-        .with(0x19, [IPV4]);
+        .with(0x19, [family]);
     let reply = wds.request(msg, START_TIMEOUT).await?;
     let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
         Some(&[a, b, c, d]) => Ok(u32::from_le_bytes([a, b, c, d])),
@@ -252,6 +274,42 @@ pub async fn settings(wds: &Client) -> Result<Settings, Error> {
     parse_settings(&wds.call(msg, TIMEOUT).await?)
 }
 
+/// An IPv6 session's settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings6 {
+    pub address: Ipv6Addr,
+    pub prefix: u8,
+    pub dns: Vec<Ipv6Addr>,
+    pub mtu: Option<u32>,
+}
+
+/// The modem sends IPv6 addresses in network order; the address and the
+/// gateway carry their prefix length after them.
+fn ipv6(msg: &Message, t: u8) -> Option<(Ipv6Addr, Option<u8>)> {
+    let v = msg.tlv(t)?;
+    let octets: [u8; 16] = v.get(..16)?.try_into().ok()?;
+    Some((Ipv6Addr::from(octets), v.get(16).copied()))
+}
+
+pub fn parse_settings6(msg: &Message) -> Result<Settings6, Error> {
+    let (address, prefix) = ipv6(msg, 0x25).ok_or(Error::Malformed("no IPv6 address"))?;
+    Ok(Settings6 {
+        address,
+        prefix: prefix.unwrap_or(64),
+        dns: [0x27, 0x28].iter().filter_map(|&t| ipv6(msg, t)).map(|(a, _)| a).collect(),
+        mtu: match msg.tlv(0x29) {
+            Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
+            _ => None,
+        },
+    })
+}
+
+/// The IPv6 session's settings: the client must prefer IPV6.
+pub async fn settings6(wds: &Client) -> Result<Settings6, Error> {
+    let msg = Message::request(WDS_GET_CURRENT_SETTINGS).with(0x10, 0xffffu32.to_le_bytes());
+    parse_settings6(&wds.call(msg, TIMEOUT).await?)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Disconnected,
@@ -290,6 +348,29 @@ mod tests {
         assert_eq!(s.prefix, 29);
         assert_eq!(s.dns, [Ipv4Addr::new(1, 1, 1, 1)]);
         assert_eq!((s.gateway, s.mtu), (None, Some(1500)));
+    }
+
+    #[test]
+    fn parses_ipv6_settings() {
+        let mut address = vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05];
+        address.push(64);
+        let dns = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53];
+        let msg = Message::request(WDS_GET_CURRENT_SETTINGS)
+            .with(0x25, address)
+            .with(0x27, dns)
+            .with(0x29, 1500u32.to_le_bytes());
+        let s = parse_settings6(&msg).unwrap();
+        assert_eq!(s.address, "2001:db8::5".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(s.prefix, 64);
+        assert_eq!(s.dns, ["2001:db8::53".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(s.mtu, Some(1500));
+    }
+
+    #[test]
+    fn knows_an_ipv6_only_apn() {
+        let why = EndReason { reason: Some(1), verbose: Some((2, 208)) };
+        assert!(why.ipv4_disallowed());
+        assert!(!EndReason::default().ipv4_disallowed());
     }
 
     #[test]
