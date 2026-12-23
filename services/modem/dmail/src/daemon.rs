@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
@@ -410,6 +411,7 @@ impl Daemon<'_> {
             refused: false,
             dns: Vec::new(),
             dns_default: None,
+            family: data::IPV4,
             calls: Vec::new(),
             ims: Registration::Off,
             gnss: None,
@@ -990,8 +992,11 @@ struct Life {
     refused: bool,
     /// The session's DNS servers, and whether resolved sends every lookup to
     /// them (None until it was told).
-    dns: Vec<std::net::Ipv4Addr>,
+    dns: Vec<std::net::IpAddr>,
     dns_default: Option<bool>,
+    /// The running session's IP family: data::IPV4, or data::IPV6 where
+    /// the network refuses IPv4 on the APN.
+    family: u8,
     /// The modem's calls.
     calls: Vec<Tracked>,
     ims: Registration,
@@ -1531,12 +1536,7 @@ impl Life {
                 self.dns = s.dns;
                 self.dns_default = None;
                 if let Ok(index) = netlink::index(LINK)
-                    && let Err(e) = resolved::set_link(
-                        d.bus.connection(),
-                        index,
-                        &self.dns.iter().map(|&a| a.into()).collect::<Vec<_>>(),
-                    )
-                    .await
+                    && let Err(e) = resolved::set_link(d.bus.connection(), index, &self.dns).await
                 {
                     log(format!("cellular DNS: {e}"));
                 }
@@ -1557,7 +1557,7 @@ impl Life {
 
     /// Starts a session; returns the settings the network gave it, with the
     /// MTU as set on the link.
-    async fn start_session(&mut self, d: &Daemon<'_>) -> Result<data::Settings, String> {
+    async fn start_session(&mut self, d: &Daemon<'_>) -> Result<Session, String> {
         let cfg = &d.device.data;
         self.open_port(d).await?;
         let apn = match &self.apn {
@@ -1587,28 +1587,66 @@ impl Life {
         data::bind_subscription(&self.m.wds, data::SUBSCRIPTION_PRIMARY)
             .await
             .map_err(qmi_error("binding the subscription"))?;
-        data::prefer_ipv4(&self.m.wds)
-            .await
-            .map_err(qmi_error("IP family"))?;
-        let started = data::start(&self.m.wds, &apn)
-            .await
-            .map_err(qmi_error("starting"))?;
-        self.session = Some(match started {
-            (Ok(handle), _) => handle,
-            (Err(e), why) => return Err(format!("refused: {e}, {why:?}")),
-        });
-        let mut s = data::settings(&self.m.wds)
-            .await
-            .map_err(qmi_error("settings"))?;
+        // IPv4 first; an IPv6-only network refuses it, and then IPv6.
+        let mut handle = None;
+        for family in [data::IPV4, data::IPV6] {
+            data::prefer(&self.m.wds, family)
+                .await
+                .map_err(qmi_error("IP family"))?;
+            let started = data::start_family(&self.m.wds, &apn, family)
+                .await
+                .map_err(qmi_error("starting"))?;
+            match started {
+                (Ok(h), _) => {
+                    self.family = family;
+                    handle = Some(h);
+                    break;
+                }
+                (Err(_), why) if family == data::IPV4 && why.ipv4_disallowed() => {
+                    log(format!("data session: {why}; trying IPv6"));
+                }
+                (Err(e), why) => return Err(format!("refused: {e}, {why:?}")),
+            }
+        }
+        self.session = handle;
+        let mut s = if self.family == data::IPV6 {
+            let s = data::settings6(&self.m.wds)
+                .await
+                .map_err(qmi_error("settings"))?;
+            Session {
+                address: s.address.into(),
+                prefix: s.prefix,
+                dns: s.dns.into_iter().map(Into::into).collect(),
+                mtu: s.mtu,
+            }
+        } else {
+            let s = data::settings(&self.m.wds)
+                .await
+                .map_err(qmi_error("settings"))?;
+            Session {
+                address: s.address.into(),
+                prefix: s.prefix,
+                dns: s.dns.into_iter().map(Into::into).collect(),
+                mtu: s.mtu,
+            }
+        };
         let mtu = s.mtu.unwrap_or(cfg.mtu_max).min(cfg.mtu_max);
         s.mtu = Some(mtu);
         self.netlink.set_up(LINK, Some(mtu)).map_err(net)?;
-        self.netlink
-            .add_address(LINK, s.address, s.prefix)
-            .map_err(net)?;
-        self.netlink
-            .add_default_route(LINK, ROUTE_METRIC)
-            .map_err(net)?;
+        match s.address {
+            IpAddr::V4(a) => {
+                self.netlink.add_address(LINK, a, s.prefix).map_err(net)?;
+                self.netlink
+                    .add_default_route(LINK, ROUTE_METRIC)
+                    .map_err(net)?;
+            }
+            IpAddr::V6(a) => {
+                self.netlink.add_address6(LINK, a, s.prefix).map_err(net)?;
+                self.netlink
+                    .add_default_route6(LINK, ROUTE_METRIC)
+                    .map_err(net)?;
+            }
+        }
         let dns: Vec<_> = s.dns.iter().map(ToString::to_string).collect();
         log(format!(
             "data session up on {apn:?}, mtu {mtu}, dns {}",
@@ -1653,7 +1691,12 @@ impl Life {
         let Ok(index) = netlink::index(LINK) else {
             return;
         };
-        let routes = match self.netlink.default_routes() {
+        let family = if self.family == data::IPV6 {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        let routes = match self.netlink.default_routes_of(family) {
             Ok(routes) => routes,
             Err(e) => return log(format!("reading routes: {e}")),
         };
@@ -2550,6 +2593,14 @@ fn forward_gnss(ex: &LocalExecutor<'static>, client: Rc<Client>, tx: Sender<Even
             }
         }
     })
+}
+
+/// A running session's settings, either family.
+struct Session {
+    address: IpAddr,
+    prefix: u8,
+    dns: Vec<IpAddr>,
+    mtu: Option<u32>,
 }
 
 #[cfg(test)]
