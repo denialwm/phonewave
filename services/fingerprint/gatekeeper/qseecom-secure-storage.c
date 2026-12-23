@@ -2,7 +2,8 @@
 /* QSEECOM secure-storage listener service (RPMB 0x2000, GPFS 0x7000 and the
  * clock 0x0b keymaster64 dates new keys with) over /dev/qseecom_app. Reuses
  * goodix/secure-storage.c for protected-file handling, RPMB frame validation
- * (key programming is always refused) and the time. */
+ * (key programming is always refused) and the time. The Chipone fingerprint
+ * app's database goes through 0x7000 too (chipone-gpfs.h). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <sys/statvfs.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../chipone/chipone-gpfs.h"
 #include "gpfs_msg.h"
 #include "secure-storage.h"
 
@@ -114,6 +116,26 @@ static int rpmb_io(void *opaque, unsigned opcode, void *data, uint32_t n)
 	return -EIO;
 }
 
+/* The worker makes the folder, maybe after this service started. */
+static int chipone_request(void *buf, size_t size)
+{
+	uint32_t cmd, moved;
+	struct stat st;
+	int dir = open(CHIPONE_DB_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+
+	memcpy(&cmd, buf, sizeof(cmd));
+	if (dir >= 0 && (fstat(dir, &st) || st.st_uid || (st.st_mode & 077))) {
+		close(dir);
+		dir = -1;
+		errno = EACCES;
+	}
+	int error = chipone_gp_serve(dir, buf, size, &moved);
+	fprintf(stderr, "chipone database command=%u status=%d bytes=%u\n", cmd, error, moved);
+	if (dir >= 0)
+		close(dir);
+	return 0;
+}
+
 static void *listener_run(void *arg)
 {
 	struct listener *l = arg;
@@ -148,6 +170,8 @@ static void *listener_run(void *arg)
 				secure_rpmb(buf, l->size, rpmb_io, s);
 		} else if (l->id == QSEECOM_TIME_LISTENER) {
 			ret = secure_time(buf, l->size);
+		} else if (chipone_gp_request(buf)) {
+			ret = chipone_request(buf, l->size);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}

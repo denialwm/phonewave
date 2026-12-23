@@ -14,7 +14,8 @@ Type=notify
 NotifyAccess=main
 User=root
 ExecStart=/usr/lib/phonewave-fingerprint/qseecom-secure-storage
-StateDirectory=qseecom-secure-storage
+# The second is where the Chipone app's database lives
+StateDirectory=qseecom-secure-storage phonewave-fingerprint
 StateDirectoryMode=0700
 UMask=0077
 TimeoutStartSec=15
