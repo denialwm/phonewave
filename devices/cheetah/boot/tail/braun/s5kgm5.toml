@@ -1,0 +1,5 @@
+# The Pixel 7 Pro's telephoto: the Samsung S5KGM5 sees 120 mm equivalent
+# against the main camera's 24 mm. The driver reports it as s5kgm5 even
+# though the same driver (s5kgn1) handles the main sensor.
+role = "telephoto"
+zoom = 5.0
