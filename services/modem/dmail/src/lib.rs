@@ -5,6 +5,7 @@ pub mod apn;
 pub mod at_daemon;
 pub mod bcm;
 pub mod bus;
+pub mod clat;
 pub mod config;
 pub mod daemon;
 pub mod data;

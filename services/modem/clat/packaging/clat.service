@@ -1,0 +1,9 @@
+[Unit]
+Description=464XLAT CLAT for IPv6-only mobile data
+# dmail starts it for a session the network gives IPv6 only. Bound to the
+# cellular link, it stops when the session ends and dmail removes the link.
+BindsTo=sys-subsystem-net-devices-rmnet_data0.device
+After=sys-subsystem-net-devices-rmnet_data0.device systemd-resolved.service
+
+[Service]
+ExecStart=/usr/lib/clat/clat
