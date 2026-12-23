@@ -2,7 +2,8 @@
 /* The Chipone app's files, as QSEE's file listener (0xa) serves them.
  *
  * The app keeps one encrypted template database, user_data, and its backup
- * in the folder the worker names. Only plain names in that folder are served,
+ * in the folder the worker names. It writes and reads them whole, through
+ * GPFS (chipone-gpfs.h); sizes, checks and the final rename come here. Only plain names in that folder are served,
  * by descriptors of our own; every other path does not exist here. */
 #ifndef CHIPONE_FILES_H
 #define CHIPONE_FILES_H
@@ -84,6 +85,18 @@ static const char *cf_name(const struct chipone_files *f, const uint8_t *raw)
 		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.'))
 			return NULL;
 	return s;
+}
+
+/* Whether a path is a folder above ours: the app looks at each on the way to a
+ * file it is about to replace, and refuses links. */
+static bool cf_above(const struct chipone_files *f, const uint8_t *raw)
+{
+	const char *s = (const char *)raw;
+
+	if (!memchr(raw, 0, CF_NAME) || *s != '/')
+		return false;
+	size_t n = strlen(s);
+	return !s[1] || (!strncmp(s, f->path, n) && f->path[n] == '/');
 }
 
 static int cf_fail(struct chipone_files *f, int error)
@@ -221,7 +234,9 @@ static void chipone_files_serve(struct chipone_files *f, uint8_t *b)
 			ret = fd ? cf_result(f, fstat(*fd, &st)) : cf_fail(f, EBADF);
 		} else {
 			name = cf_name(f, b + 4);
-			if (!name)
+			if (cf_above(f, b + 4))
+				ret = cf_result(f, lstat((const char *)b + 4, &st));
+			else if (!name)
 				ret = cf_fail(f, ENOENT);
 			else if (!*name)
 				ret = cf_result(f, fstat(f->dir, &st));
