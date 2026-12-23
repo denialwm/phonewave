@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What Packages says about the featured apps before they are installed.
+     Kikite's component is its own linux/packaging/denial/kikite-swcatalog.xml. -->
+<components version="0.14" origin="denial-featured">
+  <component type="desktop-application">
+    <id>com.pulsar.kikite</id>
+    <pkgname>kikite</pkgname>
+    <name>Kikite</name>
+    <summary>Unified OpenSubsonic, Onzoku &amp; local music player</summary>
+    <description>
+      <p>
+        Kikite is a native Wayland and Vulkan music player for OpenSubsonic,
+        Onzoku, and local music folders.
+      </p>
+      <ul>
+        <li>Gapless libmpv playback with ReplayGain and audio visualization</li>
+        <li>Synced lyrics viewer and in-app LRC editor with drag-and-drop import</li>
+        <li>Shared listen-along sessions, offline downloads, and local folder mode</li>
+        <li>Customizable player layouts and live system Material You theming</li>
+      </ul>
+    </description>
+    <icon type="cached" width="128" height="128">kikite.png</icon>
+    <categories>
+      <category>AudioVideo</category>
+      <category>Audio</category>
+      <category>Music</category>
+      <category>Player</category>
+    </categories>
+    <keywords>
+      <keyword>music</keyword>
+      <keyword>audio</keyword>
+      <keyword>player</keyword>
+      <keyword>subsonic</keyword>
+      <keyword>opensubsonic</keyword>
+      <keyword>onzoku</keyword>
+      <keyword>lyrics</keyword>
+      <keyword>local</keyword>
+    </keywords>
+    <url type="homepage">https://github.com/Pulsar-DT/kikite</url>
+    <url type="bugtracker">https://github.com/Pulsar-DT/kikite/issues</url>
+    <branding>
+      <color type="primary" scheme_preference="dark">#2DD4BF</color>
+      <color type="primary" scheme_preference="light">#0F766E</color>
+    </branding>
+  </component>
+</components>

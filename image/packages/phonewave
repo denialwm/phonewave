@@ -37,6 +37,8 @@ denial-app-gallery
 denial-app-messages
 # Denial's store.
 denial-app-packages
+# The apps it features, by other makers.
+denial-featured
 denial-app-sensors
 # The web browser.
 vector5

@@ -140,9 +140,12 @@ update that brings a new one. Updates leave units alone after that, so what
 the user turns off stays off. A device turns on the services its hardware
 has from its boot image's tail ("The kernel's modules").
 
-Phones update from two signed repositories at `packages.denialwm.org`:
-`[denial]` (`arch/$arch`), Denial's releases, and `[denial-phone]`
-(`phone/$arch`), every package `recipes/` builds. Denial's
+Phones update from three signed repositories at `packages.denialwm.org`:
+`[denial]` (`arch/$arch`), Denial's releases, `[denial-phone]`
+(`phone/$arch`), every package `recipes/` builds, and `[denial-featured]`
+(the same folder), the recipes with `groups=(denial-featured)`: apps by other
+makers, which Packages features (`featured/`) and which are not Denial's own
+updates. Denial's
 `tools/denial-builder phone-packages` builds `[denial-phone]` from Phonewave,
 denial-apps and gpui `main` on the package builder, signs it with the
 Denial key and publishes it. A recipe whose versions are all published
@@ -151,7 +154,7 @@ already is downloaded, not built. The image itself installs the packages
 `tools/phone-install HOST RECIPE...` puts a recipe's packages on a running
 phone.
 
-pacman.conf includes both from `/etc/pacman.d/denial.conf`, a
+pacman.conf includes them from `/etc/pacman.d/denial.conf`, a
 phonewave-system file, before Arch Linux ARM's repositories:
 `usr/lib/phonewave-system/pacman-repos` puts the line there, from the image
 build and, on a phone made earlier, from a pacman hook on the
