@@ -48,6 +48,8 @@ pub enum Command {
     Reconnect(Reply),
     /// Radio off (airplane mode) or on.
     SetRadioPower(bool, Reply),
+    /// Preferred network mode: "5g" (auto), "4g", or "4g-only".
+    SetPreferredMode(String, Reply),
     /// Radio off and on.
     RestartRadio(Reply),
     /// Start the modem over, from its setup.
@@ -104,6 +106,8 @@ pub struct ModemProps {
     pub ims: String,
     /// Whether the cellular radio is powered on; false in airplane mode.
     pub radio_powered: bool,
+    /// Preferred network mode: 5g, 4g, or 4g-only.
+    pub preferred_mode: String,
     /// What the network last refused and when; empty and 0 for nothing.
     pub last_reject: (String, i64),
 }
@@ -123,6 +127,7 @@ impl ModemProps {
             attached: false,
             ims: "off".into(),
             radio_powered: true,
+            preferred_mode: "5g".into(),
             last_reject: (String::new(), 0),
         }
     }
@@ -199,6 +204,12 @@ impl Modem {
         self.props.radio_powered
     }
 
+    /// Preferred cellular mode: `5g`, `4g`, or `4g-only`.
+    #[zbus(property)]
+    fn preferred_mode(&self) -> String {
+        self.props.preferred_mode.clone()
+    }
+
     /// The last registration the network refused, in words, and when (Unix
     /// time); empty and 0 while there was none. Kept when the modem starts
     /// over.
@@ -232,6 +243,20 @@ impl Modem {
     async fn set_radio_power(&self, powered: bool) -> Result<(), Error> {
         ask(&self.commands, |reply| {
             Command::SetRadioPower(powered, reply)
+        })
+        .await
+    }
+
+    /// Selects preferred cellular RAT mode: `"5g"` (or `"auto"`), `"4g"`, or
+    /// `"4g-only"`. Saved across restarts.
+    async fn set_preferred_mode(&self, mode: String) -> Result<(), Error> {
+        let Some(parsed) = crate::network::PreferredMode::parse(&mode) else {
+            return Err(Error::InvalidArgs(
+                "mode must be \"5g\", \"4g\", or \"4g-only\"".into(),
+            ));
+        };
+        ask(&self.commands, |reply| {
+            Command::SetPreferredMode(parsed.as_str().into(), reply)
         })
         .await
     }
@@ -1083,6 +1108,9 @@ impl Bus {
     ) -> zbus::Result<Self> {
         let mut modem = ModemProps::starting(settings.sim_slot);
         modem.radio_powered = settings.radio_enabled;
+        modem.preferred_mode = crate::network::PreferredMode::from_code(settings.preferred_mode)
+            .as_str()
+            .into();
         if !settings.radio_enabled {
             modem.state = "off".into();
         }
@@ -1325,6 +1353,9 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.radio_powered != p.radio_powered {
                 m.radio_powered_changed(e).await?;
+            }
+            if old.preferred_mode != p.preferred_mode {
+                m.preferred_mode_changed(e).await?;
             }
             if old.last_reject != p.last_reject {
                 m.last_reject_changed(e).await?;

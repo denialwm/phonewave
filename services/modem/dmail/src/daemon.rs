@@ -224,9 +224,35 @@ impl Daemon<'_> {
                     let props = ModemProps {
                         state: if powered { "failed" } else { "off" }.into(),
                         radio_powered: powered,
+                        preferred_mode: network::PreferredMode::from_code(
+                            self.settings.preferred_mode,
+                        )
+                        .as_str()
+                        .into(),
                         ..ModemProps::starting(self.settings.sim_slot)
                     };
                     self.publish_modem(&props);
+                }
+                Command::SetPreferredMode(mode, reply) => {
+                    if let Some(parsed) = network::PreferredMode::parse(&mode) {
+                        self.settings.preferred_mode = parsed.code();
+                        self.save(config::PREFERRED_MODE, parsed.code());
+                        let _ = reply.try_send(Ok(()));
+                        let props = ModemProps {
+                            state: if self.settings.radio_enabled {
+                                "failed"
+                            } else {
+                                "off"
+                            }
+                            .into(),
+                            radio_powered: self.settings.radio_enabled,
+                            preferred_mode: parsed.as_str().into(),
+                            ..ModemProps::starting(self.settings.sim_slot)
+                        };
+                        self.publish_modem(&props);
+                    } else {
+                        let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
+                    }
                 }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
@@ -336,6 +362,9 @@ impl Daemon<'_> {
                 "off"
             }
             .into(),
+            preferred_mode: network::PreferredMode::from_code(self.settings.preferred_mode)
+                .as_str()
+                .into(),
             ..ModemProps::starting(self.settings.sim_slot)
         };
         self.publish_modem(&props);
@@ -365,8 +394,9 @@ impl Daemon<'_> {
             Ok(false)
         };
         let radio_enabled = self.settings.radio_enabled;
+        let preferred_mode = network::PreferredMode::from_code(self.settings.preferred_mode);
         let up = async {
-            when_ready(|| configure(&m, radio_enabled))
+            when_ready(|| configure(&m, radio_enabled, preferred_mode))
                 .await
                 .map(|()| true)
                 .map_err(|(step, e)| format!("{step}: {e}"))
@@ -547,7 +577,11 @@ where
 
 /// Puts the modem online (or low power when radio is disabled) and asks for
 /// the indications dmail follows. Every step is safe to repeat.
-async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, qmi::Error)> {
+async fn configure(
+    m: &Modem,
+    radio_enabled: bool,
+    preferred_mode: network::PreferredMode,
+) -> Result<(), (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
@@ -564,6 +598,11 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
     network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
         .await
         .map_err(|e| ("voice preference", e))?;
+    if preferred_mode != network::PreferredMode::Auto5g
+        && let Err(e) = network::set_mode_preference(&m.nas, preferred_mode).await
+    {
+        log(format!("preferred mode {}: {e}", preferred_mode.as_str()));
+    }
     network::report_changes(&m.nas)
         .await
         .map_err(|e| ("NAS indications", e))?;
@@ -1683,6 +1722,30 @@ impl Life {
                 if changed_on {
                     self.refresh_network(d, props).await;
                     self.connect(d).await;
+                }
+            }
+            Command::SetPreferredMode(mode, reply) => {
+                let Some(parsed) = network::PreferredMode::parse(&mode) else {
+                    let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
+                    return;
+                };
+                match network::set_mode_preference(&self.m.nas, parsed).await {
+                    Ok(mask) => {
+                        log(format!(
+                            "preferred mode set to {} (0x{mask:04x})",
+                            parsed.as_str()
+                        ));
+                        d.settings.preferred_mode = parsed.code();
+                        d.save(config::PREFERRED_MODE, parsed.code());
+                        props.preferred_mode = parsed.as_str().into();
+                        d.publish_modem(props);
+                        let _ = reply.try_send(Ok(()));
+                        self.refresh_network(d, props).await;
+                    }
+                    Err(e) => {
+                        let _ =
+                            reply.try_send(Err(Error::Failed(format!("the modem refused: {e}"))));
+                    }
                 }
             }
             Command::RestartRadio(reply) => {

@@ -89,6 +89,43 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+/// Decodes QMI NAS PLMN description bytes. Most modems return UTF-8/ASCII,
+/// while Chinese and other non-Latin carriers often arrive as raw UTF-16LE
+/// (UCS-2) bytes in `SERVING_SYSTEM` TLV `0x12`.
+fn decode_plmn_name(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let trimmed = s.trim_end_matches('\0');
+        if !trimmed.chars().any(|c| c.is_control()) {
+            return trimmed.to_owned();
+        }
+    }
+    if bytes.len().is_multiple_of(2) && !bytes.is_empty() {
+        let try_utf16 = |units: Vec<u16>| -> Option<String> {
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let decoded: Result<String, _> =
+                char::decode_utf16(units[..end].iter().copied()).collect();
+            decoded
+                .ok()
+                .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        };
+        let le: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if let Some(s) = try_utf16(le) {
+            return s;
+        }
+        let be: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        if let Some(s) = try_utf16(be) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).trim_end_matches('\0').into()
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -106,7 +143,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = decode_plmn_name(p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -177,8 +214,101 @@ pub const VOICE_CENTRIC: u32 = 1;
 pub const DATA_CENTRIC: u32 = 2;
 pub const VOICE_CS_PREFERRED: u32 = 2;
 pub const VOICE_PS_PREFERRED: u32 = 3;
+/// QMI NAS `QmiNasRatModePreference` bitmask flags (TLV `0x11`).
+pub const MODE_PREF_GSM: u16 = 1 << 2;
+pub const MODE_PREF_UMTS: u16 = 1 << 3;
+pub const MODE_PREF_LTE: u16 = 1 << 4;
+pub const MODE_PREF_5GNR: u16 = 1 << 6;
+pub const MODE_PREF_AUTO_4G: u16 = MODE_PREF_GSM | MODE_PREF_UMTS | MODE_PREF_LTE;
+pub const MODE_PREF_AUTO_5G: u16 = MODE_PREF_AUTO_4G | MODE_PREF_5GNR;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
+
+/// User-selectable cellular RAT preference for QMI NAS System Selection Preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferredMode {
+    /// 5G NR + LTE + 3G/2G automatic.
+    Auto5g,
+    /// 4G LTE + 3G/2G automatic (5G NR disabled).
+    Lte,
+    /// 4G LTE only.
+    LteOnly,
+}
+
+impl PreferredMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "5g" | "auto" => Some(Self::Auto5g),
+            "4g" => Some(Self::Lte),
+            "4g-only" | "lte-only" => Some(Self::LteOnly),
+            _ => None,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Lte,
+            2 => Self::LteOnly,
+            _ => Self::Auto5g,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Auto5g => 0,
+            Self::Lte => 1,
+            Self::LteOnly => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto5g => "5g",
+            Self::Lte => "4g",
+            Self::LteOnly => "4g-only",
+        }
+    }
+
+    pub fn from_mask(mask: u16) -> Self {
+        if mask & MODE_PREF_5GNR != 0 {
+            Self::Auto5g
+        } else if mask == MODE_PREF_LTE {
+            Self::LteOnly
+        } else {
+            Self::Lte
+        }
+    }
+
+    pub fn apply_to_mask(self, current: Option<u16>) -> u16 {
+        match self {
+            Self::Auto5g => current.unwrap_or(MODE_PREF_AUTO_5G) | MODE_PREF_5GNR | MODE_PREF_LTE,
+            Self::Lte => (current.unwrap_or(MODE_PREF_AUTO_4G) & !MODE_PREF_5GNR) | MODE_PREF_LTE,
+            Self::LteOnly => MODE_PREF_LTE,
+        }
+    }
+}
+
+/// Current RAT mode preference bitmask (TLV `0x11`).
+pub async fn mode_preference(nas: &Client) -> Result<Option<u16>, Error> {
+    let reply = nas
+        .call(Message::request(SELECTION_PREFERENCE), TIMEOUT)
+        .await?;
+    Ok(match reply.tlv(0x11) {
+        Some(&[a, b]) => Some(u16::from_le_bytes([a, b])),
+        _ => None,
+    })
+}
+
+/// Sets RAT mode preference (4G/5G) via QMI NAS `SET_SYSTEM_SELECTION_PREFERENCE`.
+pub async fn set_mode_preference(nas: &Client, mode: PreferredMode) -> Result<u16, Error> {
+    let current = mode_preference(nas).await.ok().flatten();
+    let mask = mode.apply_to_mask(current);
+    let msg = Message::request(SET_SELECTION_PREFERENCE)
+        .with(0x11, mask.to_le_bytes())
+        .with(0x17, [UNTIL_POWER_CYCLE]);
+    nas.call(msg, TIMEOUT).await?;
+    Ok(mask)
+}
 
 /// Usage (voice or data centric) and voice domain preference.
 pub async fn voice_preference(nas: &Client) -> Result<(Option<u32>, Option<u32>), Error> {
@@ -427,5 +557,59 @@ mod tests {
         let r = parse_reject(&msg).unwrap();
         assert_eq!((r.domain, r.cause_name()), (2, "PS services not allowed"));
         assert_eq!(r.to_string(), "4G data: PS services not allowed (cause 7)");
+    }
+
+    #[test]
+    fn decodes_utf16le_chinese_operator_names() {
+        let cases = [
+            (460u16, 1u16, "中国联通"),
+            (460u16, 0u16, "中国移动"),
+            (460u16, 11u16, "中国电信"),
+        ];
+        for (mcc, mnc, expected) in cases {
+            let mut raw = Vec::new();
+            for u in expected.encode_utf16() {
+                raw.extend(u.to_le_bytes());
+            }
+            let mut plmn = Vec::new();
+            plmn.extend(mcc.to_le_bytes());
+            plmn.extend(mnc.to_le_bytes());
+            plmn.push(raw.len() as u8);
+            plmn.extend_from_slice(&raw);
+            let msg = indication(&[
+                (0x01, &[1, 1, 1, 1, 1, RADIO_5GNR]),
+                (0x10, &[1]),
+                (0x12, &plmn),
+            ]);
+            let s = parse_serving(&msg).unwrap();
+            assert_eq!(s.plmn, Some((mcc, mnc, expected.into())));
+        }
+        assert_eq!(decode_plmn_name(b"China Unicom\0"), "China Unicom");
+    }
+
+    #[test]
+    fn preferred_mode_masks_toggle_5gnr_cleanly() {
+        assert_eq!(PreferredMode::parse("5g"), Some(PreferredMode::Auto5g));
+        assert_eq!(PreferredMode::parse("auto"), Some(PreferredMode::Auto5g));
+        assert_eq!(PreferredMode::parse("4g"), Some(PreferredMode::Lte));
+        assert_eq!(
+            PreferredMode::parse("4g-only"),
+            Some(PreferredMode::LteOnly)
+        );
+        assert_eq!(PreferredMode::parse("invalid"), None);
+
+        let full = MODE_PREF_AUTO_5G | 0x0003;
+        let lte = PreferredMode::Lte.apply_to_mask(Some(full));
+        assert_eq!(lte & MODE_PREF_5GNR, 0);
+        assert_ne!(lte & MODE_PREF_LTE, 0);
+        assert_eq!(PreferredMode::from_mask(lte), PreferredMode::Lte);
+
+        let back_5g = PreferredMode::Auto5g.apply_to_mask(Some(lte));
+        assert_eq!(back_5g, full);
+        assert_eq!(PreferredMode::from_mask(back_5g), PreferredMode::Auto5g);
+
+        let only = PreferredMode::LteOnly.apply_to_mask(Some(full));
+        assert_eq!(only, MODE_PREF_LTE);
+        assert_eq!(PreferredMode::from_mask(only), PreferredMode::LteOnly);
     }
 }
