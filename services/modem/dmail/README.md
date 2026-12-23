@@ -62,7 +62,7 @@ configures it.
 | Job | QMI service |
 |---|---|
 | Identity, power | DMS |
-| SIM, PIN | UIM |
+| SIM, PIN, the SIM's contacts | UIM |
 | Registration, signal, operator | NAS |
 | Data sessions: internet and IMS, over rmnet on IPA | WDS |
 | SMS | WMS |

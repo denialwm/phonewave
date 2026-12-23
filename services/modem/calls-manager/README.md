@@ -11,7 +11,7 @@ telephony does for the dialer. It follows dmail's `org.dmail.Voice1.Calls`:
   (`lockScreen.callsApp`, by default denial-apps' Calls): a banner with
   Decline and Answer while it rings, then a quiet one with Hang up. The
   caller's name comes from the user's contacts (vCard files in
-  `$XDG_DATA_HOME/contacts`). Answer opens the calls app.
+  `$XDG_DATA_HOME/contacts`), else from the SIM's, through dmail. Answer opens the calls app.
 - While the phone is locked, a ringing call starts the calls app. Denial
   shows that app's window over the lock screen while its call notification
   stands.

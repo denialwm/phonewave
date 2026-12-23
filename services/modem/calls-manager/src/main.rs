@@ -30,7 +30,7 @@ use futures_lite::{StreamExt, future};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-use bus::{CallRow, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
+use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -39,6 +39,9 @@ const OFF: u32 = 1000;
 /// Beats per request: hapticd plays at most 30 s at a time. The next request
 /// goes out as one runs out.
 const BEATS: u32 = 15;
+/// A call is posted without waiting longer for the SIM's contacts, which
+/// dmail is still reading right after the SIM opens.
+const SIM_WAIT: Duration = Duration::from_millis(500);
 
 enum Event {
     /// dmail's calls changed, or dmail came or went.
@@ -130,7 +133,7 @@ async fn run() -> zbus::Result<()> {
                     }
                     _ => {}
                 }
-                posted = post(&notifications, &calls, posted).await;
+                posted = post(&voice, &notifications, &calls, posted).await;
                 if ringing.is_some() && ringing != rung && locked(graphical.as_ref()).await {
                     open(&denial::calls_app(&denial::settings()), None);
                 }
@@ -175,9 +178,30 @@ async fn vibrate(haptics: &Haptics1Proxy<'_>) -> Option<(u64, Instant)> {
     }
 }
 
+/// Whom `number` reaches: the user's contacts first, then the SIM's.
+async fn name_of(voice: &Voice1Proxy<'_>, number: &str) -> Option<String> {
+    if number.is_empty() {
+        return None;
+    }
+    if let Some(name) = contacts::name_of(number) {
+        return Some(name);
+    }
+    let on_sim = async {
+        let sim = Contacts1Proxy::new(voice.inner().connection()).await.ok()?;
+        let (contacts, _) = sim.list().await.ok()?;
+        contacts::on_sim(contacts, number)
+    };
+    let too_late = async {
+        Timer::after(SIM_WAIT).await;
+        None
+    };
+    future::or(on_sim, too_late).await
+}
+
 /// Shows the call that matters, in place of the last notification: one
 /// ringing here first, else the one going on. Closes it once there is none.
 async fn post(
+    voice: &Voice1Proxy<'_>,
     notifications: &NotificationsProxy<'_>,
     calls: &[CallRow],
     posted: Option<Posted>,
@@ -210,7 +234,7 @@ async fn post(
     if same.is_some_and(|p| p.body == body) {
         return posted;
     }
-    let name = match contacts::name_of(number) {
+    let name = match name_of(voice, number).await {
         Some(name) => name,
         None if number.is_empty() => words.tr("Unknown caller").into(),
         None => number.clone(),

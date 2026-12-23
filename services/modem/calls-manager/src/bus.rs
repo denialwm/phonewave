@@ -10,6 +10,9 @@ use zbus::zvariant::{OwnedObjectPath, Value};
 /// `out`), state, and the Unix time it connected (0 until then).
 pub type CallRow = (u8, String, String, String, i64);
 
+/// A contact on the SIM: id, name and number.
+pub type SimContact = (u32, String, String);
+
 #[proxy(
     interface = "org.dmail.Voice1",
     default_service = "org.dmail",
@@ -24,6 +27,16 @@ pub trait Voice1 {
 
     /// Ends a call, or turns down an incoming one.
     fn hangup(&self, id: u8) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "org.dmail.Contacts1",
+    default_service = "org.dmail",
+    default_path = "/org/dmail"
+)]
+pub trait Contacts1 {
+    /// The contacts on the SIM, and how many it has room for.
+    fn list(&self) -> zbus::Result<(Vec<SimContact>, u32)>;
 }
 
 #[proxy(
