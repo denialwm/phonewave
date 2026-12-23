@@ -18,10 +18,6 @@ use crate::v4l2::{
 const CSID: &str = "msm_csid0";
 const RDI: &str = "msm_vfe0_rdi0";
 const VIDEO: &str = "msm_vfe0_video0";
-/// The most CSIPHYs and CSIDs a camss SoC has; links to the ones a graph
-/// lacks are off already.
-const CSIPHYS: u32 = 8;
-const CSIDS: u32 = 5;
 /// Buffers queued to the video node.
 const BUFFERS: u32 = 4;
 
@@ -81,12 +77,11 @@ impl Device {
         let sensor = graph.node(&camera.entity)?;
         let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
             Pipeline::QcomCamss => {
-                for index in 0..CSIPHYS {
-                    graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
-                }
-                for index in 1..CSIDS {
-                    graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
-                }
+                // Disable every mutable active data link across all CSIPHYs,
+                // CSIDs (including csid_lite) and VFEs before routing this
+                // sensor, so stale routes left by other cameras or libcamera
+                // cannot trigger -EPIPE on STREAMON.
+                graph.reset_data_links()?;
                 graph.link(&camera.phy, 1, CSID, 0, true)?;
                 graph.link(CSID, 1, RDI, 0, true)?;
 
