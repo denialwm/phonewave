@@ -46,6 +46,9 @@ cp -a "$here/tail/." "$device/"
 (cd "$fw" && sha256sum -c --quiet ../SHA256SUMS)
 mkdir -p "$device/firmware"
 cp -a "$fw/." "$device/firmware/"
+if grep -Eq '^CONFIG_VIDEO_GS201_CSIS=[ym]$' "$release/artifacts/kernel.config"; then
+  "$here/camera-data" "$device/firmware/google/gs201-camera"
+fi
 (cd "$sensors" && sha256sum -c --quiet ../sensors.SHA256SUMS)
 mkdir -p "$device/steinerd/usf"
 (cd "$sensors" && find cheetah_dvt.reg append/motion_state.reg -type f -print0 | cpio -0 -pdm --quiet "$device/steinerd/usf")
