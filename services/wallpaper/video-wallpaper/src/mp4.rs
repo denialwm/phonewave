@@ -1,7 +1,7 @@
 //! The first video track of an MP4 file: its codec, size, frame rate, and
 //! where each sample lies, read from the `moov` box. Samples are read from
-//! the file one at a time and rewritten as an Annex B stream, which the
-//! V4L2 decoders take.
+//! the file one at a time and rewritten as an Annex B stream, which every
+//! decoder here takes.
 
 use std::fs::File;
 use std::io;
@@ -25,11 +25,11 @@ pub struct Track {
     /// Sample offsets and sizes in the file, in decode order.
     samples: Vec<(u64, u32)>,
     /// The largest sample.
-    pub max_sample: usize,
+    max_sample: usize,
     /// Bytes in each NAL unit's length prefix.
     length_size: usize,
     /// The parameter sets, as Annex B.
-    pub parameter_sets: Vec<u8>,
+    parameter_sets: Vec<u8>,
 }
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -316,6 +316,11 @@ impl Track {
 
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+
+    /// Room for any sample as Annex B, with the parameter sets.
+    pub fn bitstream_size(&self) -> usize {
+        self.max_sample * 2 + self.parameter_sets.len() + 4096
     }
 
     /// Writes sample `index` into `out` as Annex B, after the parameter sets

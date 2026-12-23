@@ -7,8 +7,11 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+
+use crate::decoder::{Decoder, FramePlane, Picture};
+use crate::mp4::{Codec, Track};
 
 const TYPE_CAPTURE: u32 = 1;
 const TYPE_CAPTURE_MPLANE: u32 = 9;
@@ -23,9 +26,9 @@ const BUF_FLAG_LAST: u32 = 0x10_0000;
 const SEL_TGT_COMPOSE: u32 = 0x100;
 const CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
 
-pub const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
-pub const PIX_FMT_HEVC: u32 = u32::from_le_bytes(*b"HEVC");
-pub const PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
+const PIX_FMT_HEVC: u32 = u32::from_le_bytes(*b"HEVC");
+const PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 
 /// CAPTURE buffers beyond the decoder's minimum: one on screen, one the
 /// compositor may still read, and frames decoded ahead.
@@ -240,24 +243,26 @@ impl Drop for Mapping {
 
 /// How the decoded frames lie in their buffers.
 #[derive(Clone, Copy, Debug)]
-pub struct FrameLayout {
-    pub stride: u32,
+struct FrameLayout {
+    stride: u32,
     /// Where the interleaved chroma plane starts.
-    pub chroma_offset: u32,
+    chroma_offset: u32,
     /// The picture's rectangle in the buffer: x, y, width, height.
-    pub visible: [u32; 4],
+    visible: [u32; 4],
 }
 
-pub struct Decoder {
+pub struct V4l2Decoder {
     fd: OwnedFd,
-    pub node: PathBuf,
+    node: PathBuf,
     bitstream: Vec<Mapping>,
     free_bitstream: Vec<u32>,
     queued_bitstream: usize,
     /// One exported DMA-BUF per CAPTURE buffer, by index.
-    pub frames: Vec<OwnedFd>,
+    frames: Vec<OwnedFd>,
     queued_frames: usize,
-    pub layout: Option<FrameLayout>,
+    layout: Option<FrameLayout>,
+    next_sample: usize,
+    scratch: Vec<u8>,
 }
 
 fn formats(fd: RawFd, kind: u32) -> Vec<u32> {
@@ -290,8 +295,10 @@ fn open_node(node: &Path) -> io::Result<OwnedFd> {
 }
 
 /// The first memory-to-memory decoder that takes `codec` and gives NV12.
-fn find_decoder(codec: u32) -> io::Result<(PathBuf, OwnedFd)> {
-    let mut nodes = fs::read_dir("/sys/class/video4linux")?
+fn find_decoder(codec: u32) -> Option<(PathBuf, OwnedFd)> {
+    // Without a V4L2 device the folder is missing.
+    let mut nodes = fs::read_dir("/sys/class/video4linux")
+        .ok()?
         .filter_map(|entry| entry.ok())
         .map(|entry| Path::new("/dev").join(entry.file_name()))
         .collect::<Vec<_>>();
@@ -313,36 +320,40 @@ fn find_decoder(codec: u32) -> io::Result<(PathBuf, OwnedFd)> {
             && formats(fd.as_raw_fd(), TYPE_OUTPUT_MPLANE).contains(&codec)
             && formats(fd.as_raw_fd(), TYPE_CAPTURE_MPLANE).contains(&PIX_FMT_NV12)
         {
-            return Ok((node, fd));
+            return Some((node, fd));
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no hardware decoder takes this video",
-    ))
+    None
 }
 
 /// What the decoder said, besides frames.
-pub enum Notice {
+enum Notice {
     /// The CAPTURE format is known or changed: frames come once
     /// `setup_frames` ran.
     SourceChange,
     EndOfStream,
 }
 
-impl Decoder {
-    /// Opens the decoder for `codec` at the coded size, with bitstream
-    /// buffers of at least `bitstream_size` bytes, and starts its OUTPUT queue.
-    pub fn open(codec: u32, width: u32, height: u32, bitstream_size: usize) -> io::Result<Self> {
-        let (node, fd) = find_decoder(codec)?;
+impl V4l2Decoder {
+    /// Opens the decoder for `track` at the coded size and starts its OUTPUT
+    /// queue. None when no V4L2 decoder takes the video.
+    pub fn open(track: &Track) -> io::Result<Option<Self>> {
+        let codec = match track.codec {
+            Codec::H264 => PIX_FMT_H264,
+            Codec::Hevc => PIX_FMT_HEVC,
+        };
+        let Some((node, fd)) = find_decoder(codec) else {
+            return Ok(None);
+        };
+        let bitstream_size = track.bitstream_size().max(512 * 1024);
         let raw = fd.as_raw_fd();
 
         let mut format: Format = zeroed();
         format.kind = TYPE_OUTPUT_MPLANE;
         // SAFETY: the multi-planar member of a zeroed union.
         let pix = unsafe { &mut format.fmt.pix_mp };
-        pix.width = width;
-        pix.height = height;
+        pix.width = track.width;
+        pix.height = track.height;
         pix.pixelformat = codec;
         pix.num_planes = 1;
         pix.plane_fmt[0].sizeimage = bitstream_size as u32;
@@ -397,7 +408,7 @@ impl Decoder {
         let mut kind = TYPE_OUTPUT_MPLANE as i32;
         ioctl(raw, STREAMON, &mut kind).map_err(|e| context(e, "start the bitstream queue"))?;
 
-        Ok(Self {
+        Ok(Some(Self {
             fd,
             node,
             free_bitstream: (0..bitstream.len() as u32).rev().collect(),
@@ -406,25 +417,27 @@ impl Decoder {
             frames: Vec::new(),
             queued_frames: 0,
             layout: None,
-        })
+            next_sample: 0,
+            scratch: Vec::new(),
+        }))
     }
 
-    pub fn raw_fd(&self) -> RawFd {
+    fn raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 
     /// Whether either queue holds buffers, so polling the decoder can wake.
-    pub fn busy(&self) -> bool {
+    fn busy(&self) -> bool {
         self.queued_bitstream > 0 || self.queued_frames > 0
     }
 
-    pub fn has_free_bitstream(&self) -> bool {
+    fn has_free_bitstream(&self) -> bool {
         !self.free_bitstream.is_empty()
     }
 
     /// Fills a free bitstream buffer with `fill`, which returns the bytes it
     /// wrote, and queues it.
-    pub fn queue_bitstream(
+    fn queue_bitstream(
         &mut self,
         fill: impl FnOnce(&mut [u8]) -> io::Result<usize>,
     ) -> io::Result<()> {
@@ -469,7 +482,7 @@ impl Decoder {
     }
 
     /// Takes back the bitstream buffers the decoder has read.
-    pub fn reclaim_bitstream(&mut self) -> io::Result<()> {
+    fn reclaim_bitstream(&mut self) -> io::Result<()> {
         while let Some((index, _, _)) = self.dequeue(TYPE_OUTPUT_MPLANE)? {
             self.queued_bitstream -= 1;
             self.free_bitstream.push(index);
@@ -477,27 +490,8 @@ impl Decoder {
         Ok(())
     }
 
-    /// The next decoded frame's buffer index, if one is done. Empty and
-    /// failed buffers go straight back to the decoder.
-    pub fn next_frame(&mut self) -> io::Result<Option<u32>> {
-        if self.frames.is_empty() {
-            return Ok(None);
-        }
-        while let Some((index, flags, bytesused)) = self.dequeue(TYPE_CAPTURE_MPLANE)? {
-            self.queued_frames -= 1;
-            if bytesused == 0 || flags & BUF_FLAG_ERROR != 0 {
-                if flags & BUF_FLAG_LAST == 0 {
-                    self.queue_frame(index)?;
-                }
-                continue;
-            }
-            return Ok(Some(index));
-        }
-        Ok(None)
-    }
-
     /// Gives a frame's buffer back to the decoder to write into.
-    pub fn queue_frame(&mut self, index: u32) -> io::Result<()> {
+    fn queue_frame(&mut self, index: u32) -> io::Result<()> {
         let mut planes = [zeroed::<Plane>(); 1];
         let mut buffer: Buffer = zeroed();
         buffer.index = index;
@@ -511,7 +505,7 @@ impl Decoder {
     }
 
     /// The next pending event.
-    pub fn next_notice(&mut self) -> io::Result<Option<Notice>> {
+    fn next_notice(&mut self) -> io::Result<Option<Notice>> {
         loop {
             let mut event: Event = zeroed();
             match ioctl(self.raw_fd(), DQEVENT, &mut event) {
@@ -529,10 +523,7 @@ impl Decoder {
     /// Sets up NV12 frame buffers for the format the decoder found, exports
     /// each once and queues them all. Only for the first format: a later
     /// change of size is not handled.
-    pub fn setup_frames(&mut self) -> io::Result<FrameLayout> {
-        if let Some(layout) = self.layout {
-            return Ok(layout);
-        }
+    fn setup_frames(&mut self) -> io::Result<()> {
         let raw = self.raw_fd();
         let mut format: Format = zeroed();
         format.kind = TYPE_CAPTURE_MPLANE;
@@ -603,6 +594,84 @@ impl Decoder {
             minimum
         );
         self.layout = Some(layout);
-        Ok(layout)
+        Ok(())
+    }
+}
+
+impl Decoder for V4l2Decoder {
+    /// The driver stops by itself once every frame buffer is decoded ahead
+    /// or on screen.
+    fn advance(&mut self, track: &Track) -> io::Result<()> {
+        self.reclaim_bitstream()?;
+        while self.has_free_bitstream() {
+            let index = self.next_sample;
+            self.next_sample = (index + 1) % track.len();
+            let mut scratch = std::mem::take(&mut self.scratch);
+            self.queue_bitstream(|memory| track.annex_b(index, index == 0, &mut scratch, memory))?;
+            self.scratch = scratch;
+        }
+        while let Some(notice) = self.next_notice()? {
+            match notice {
+                Notice::SourceChange if self.layout.is_none() => self.setup_frames()?,
+                Notice::SourceChange => {
+                    return Err(io::Error::other(
+                        "the video changed size, which is not handled",
+                    ));
+                }
+                Notice::EndOfStream => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Empty and failed buffers go straight back to the decoder.
+    fn next_frame(&mut self) -> io::Result<Option<u32>> {
+        if self.frames.is_empty() {
+            return Ok(None);
+        }
+        while let Some((index, flags, bytesused)) = self.dequeue(TYPE_CAPTURE_MPLANE)? {
+            self.queued_frames -= 1;
+            if bytesused == 0 || flags & BUF_FLAG_ERROR != 0 {
+                if flags & BUF_FLAG_LAST == 0 {
+                    self.queue_frame(index)?;
+                }
+                continue;
+            }
+            return Ok(Some(index));
+        }
+        Ok(None)
+    }
+
+    fn picture(&self, index: u32) -> Picture<'_> {
+        let layout = self.layout.expect("a frame comes after its layout");
+        let fd = self.frames[index as usize].as_fd();
+        Picture {
+            planes: [0, layout.chroma_offset].map(|offset| FramePlane {
+                fd,
+                offset,
+                stride: layout.stride,
+            }),
+            modifier: None,
+            visible: layout.visible,
+        }
+    }
+
+    fn release(&mut self, index: u32) -> io::Result<()> {
+        self.queue_frame(index)
+    }
+
+    /// Polling a decoder with nothing queued reports an error at once; it
+    /// has nothing to say then but events.
+    fn poll(&self) -> Option<libc::pollfd> {
+        Some(libc::pollfd {
+            fd: self.raw_fd(),
+            events: libc::POLLPRI
+                | if self.busy() {
+                    libc::POLLIN | libc::POLLOUT
+                } else {
+                    0
+                },
+            revents: 0,
+        })
     }
 }

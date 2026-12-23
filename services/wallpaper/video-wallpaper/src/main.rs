@@ -4,12 +4,15 @@
 //! only while it shows the wallpaper, so a covered or dark wallpaper decodes
 //! nothing.
 
+mod decoder;
 mod mp4;
 mod v4l2;
+#[cfg(target_arch = "x86_64")]
+mod vaapi;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,13 +21,15 @@ use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
+    wl_output::{self, WlOutput},
     wl_region::WlRegion,
-    wl_registry::WlRegistry,
+    wl_registry::{self, WlRegistry},
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
 use wayland_protocols::wp::viewporter::client::{
@@ -34,6 +39,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
+
+use decoder::Decoder;
 
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -45,6 +52,12 @@ const UNSEEN_AFTER: Duration = Duration::from_secs(1);
 struct App {
     /// NV12 modifiers the compositor takes.
     nv12_modifiers: Vec<u64>,
+    /// The graphics card the compositor draws with, when it says.
+    device: Option<libc::dev_t>,
+    /// The formats dma-buf feedback refers to by index: format, modifier.
+    format_table: Vec<(u32, u64)>,
+    /// Every output with its name, by registry name.
+    outputs: HashMap<u32, (WlOutput, Option<String>)>,
     /// The surface size the compositor configured.
     size: Option<(u32, u32)>,
     configured: bool,
@@ -55,18 +68,139 @@ struct App {
     closed: bool,
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for App {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+impl App {
+    fn add_output(
+        &mut self,
+        registry: &WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<Self>,
     ) {
+        let output = registry.bind(name, version.min(4), qh, name);
+        self.outputs.insert(name, (output, None));
+    }
+
+    /// The output called `wanted`, once the compositor has it.
+    fn output(&self, wanted: &str) -> Option<&WlOutput> {
+        self.outputs
+            .values()
+            .find(|(_, name)| name.as_deref() == Some(wanted))
+            .map(|(output, _)| output)
     }
 }
 
+impl Dispatch<WlRegistry, GlobalListContents> for App {
+    fn event(
+        app: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == WlOutput::interface().name => {
+                app.add_output(registry, name, version, qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some((output, _)) = app.outputs.remove(&name)
+                    && output.version() >= 3
+                {
+                    output.release();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some((_, known)) = app.outputs.get_mut(global)
+        {
+            *known = Some(name);
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_dmabuf_feedback_v1::Event;
+        match event {
+            Event::FormatTable { fd, size } => {
+                app.format_table = read_format_table(&fd, size as usize);
+            }
+            Event::MainDevice { device } => {
+                app.device = device.try_into().ok().map(libc::dev_t::from_ne_bytes);
+            }
+            Event::TrancheFormats { indices } => {
+                for index in indices.as_chunks::<2>().0 {
+                    let index = u16::from_ne_bytes(*index);
+                    if let Some(&(DRM_FORMAT_NV12, modifier)) =
+                        app.format_table.get(usize::from(index))
+                    {
+                        app.nv12_modifiers.push(modifier);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The compositor's format table: 16 bytes an entry, a format, padding and a
+/// modifier. Empty when it cannot be read.
+fn read_format_table(fd: &OwnedFd, size: usize) -> Vec<(u32, u64)> {
+    // SAFETY: maps the file the compositor sent, privately as the protocol
+    // asks, and unmaps it once copied.
+    unsafe {
+        let table = libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd.as_raw_fd(),
+            0,
+        );
+        if table == libc::MAP_FAILED {
+            return Vec::new();
+        }
+        let entries = std::slice::from_raw_parts(table.cast::<u8>(), size)
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|entry| {
+                (
+                    u32::from_ne_bytes(entry[..4].try_into().unwrap()),
+                    u64::from_ne_bytes(entry[8..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        libc::munmap(table, size);
+        entries
+    }
+}
+
+/// The formats of a compositor without feedback.
 impl Dispatch<ZwpLinuxDmabufV1, ()> for App {
     fn event(
         app: &mut Self,
@@ -166,24 +300,81 @@ delegate_noop!(App: ZwlrLayerShellV1);
 delegate_noop!(App: WpViewporter);
 delegate_noop!(App: WpViewport);
 
-/// The video to play: the first argument, else the `video` line of
-/// `$XDG_CONFIG_HOME/denial/video-wallpaper.conf`.
-fn video_path() -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(path) = std::env::args_os().nth(1) {
-        return Ok(PathBuf::from(path));
+struct Config {
+    video: PathBuf,
+    /// The connector of the screen to play on, such as DP-4; the
+    /// compositor's choice when not given.
+    output: Option<String>,
+}
+
+impl Config {
+    /// `video-wallpaper FILE [OUTPUT]`, else the lines of
+    /// `$XDG_CONFIG_HOME/denial/video-wallpaper.conf`.
+    fn read() -> Result<Self, Box<dyn Error>> {
+        let mut arguments = std::env::args_os().skip(1);
+        if let Some(video) = arguments.next() {
+            return Ok(Self {
+                video: PathBuf::from(video),
+                output: arguments
+                    .next()
+                    .map(|output| output.to_string_lossy().into()),
+            });
+        }
+        let path = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .ok_or("no HOME")?
+            .join("denial/video-wallpaper.conf");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&text)
+            .ok_or_else(|| format!("{}: no `video = PATH` line", path.display()).into())
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or("no HOME")?
-        .join("denial/video-wallpaper.conf");
-    let text = std::fs::read_to_string(&config)
-        .map_err(|error| format!("{}: {error}", config.display()))?;
-    text.lines()
-        .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| key.trim() == "video")
-        .map(|(_, value)| PathBuf::from(value.trim().trim_matches('"')))
-        .ok_or_else(|| format!("{}: no `video = PATH` line", config.display()).into())
+
+    fn parse(text: &str) -> Option<Self> {
+        let value = |wanted: &str| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(key, _)| key.trim() == wanted)
+                .map(|(_, value)| value.trim().trim_matches('"').to_owned())
+        };
+        Some(Self {
+            video: PathBuf::from(value("video")?),
+            output: value("output"),
+        })
+    }
+}
+
+/// The V4L2 decoder phones have, else the graphics card's VA-API.
+fn open_decoder(
+    track: &mp4::Track,
+    device: Option<libc::dev_t>,
+) -> Result<Box<dyn Decoder>, Box<dyn Error>> {
+    if let Some(decoder) = v4l2::V4l2Decoder::open(track)? {
+        return Ok(Box::new(decoder));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(device) = device {
+        return Ok(Box::new(vaapi::VaapiDecoder::open(track, device)?));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = device;
+    Err("no hardware decoder takes this video".into())
+}
+
+/// The wallpaper's surface on one screen.
+struct Wallpaper {
+    surface: WlSurface,
+    viewport: WpViewport,
+    layer: ZwlrLayerSurfaceV1,
+}
+
+impl Drop for Wallpaper {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+        self.layer.destroy();
+        self.surface.destroy();
+    }
 }
 
 /// The part of a `buffer`-sized frame that covers a `surface`-sized area
@@ -241,12 +432,9 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let path = video_path()?;
-    let track = mp4::Track::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let codec = match track.codec {
-        mp4::Codec::H264 => v4l2::PIX_FMT_H264,
-        mp4::Codec::Hevc => v4l2::PIX_FMT_HEVC,
-    };
+    let config = Config::read()?;
+    let path = &config.video;
+    let track = mp4::Track::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     eprintln!(
         "video-wallpaper: {} ({:?} {}x{}, {} frames, {:.2} fps)",
         path.display(),
@@ -263,46 +451,41 @@ fn run() -> Result<(), Box<dyn Error>> {
     let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let layer_shell: ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
-    // Version 3 lists formats and modifiers as events.
-    let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&qh, 3..=3, ())?;
+    let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&qh, 3..=4, ())?;
 
     let mut app = App {
         nv12_modifiers: Vec::new(),
+        device: None,
+        format_table: Vec::new(),
+        outputs: HashMap::new(),
         size: None,
         configured: false,
         frame_wanted: true,
         released: Vec::new(),
         closed: false,
     };
+    for global in globals.contents().clone_list() {
+        if global.interface == WlOutput::interface().name {
+            app.add_output(globals.registry(), global.name, global.version, &qh);
+        }
+    }
+    // Before version 4 the formats come as events and no card is named.
+    let feedback = (dmabuf.version() >= 4).then(|| dmabuf.get_default_feedback(&qh, ()));
     queue.roundtrip(&mut app)?;
-    let modifier = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
+    if let Some(feedback) = feedback {
+        feedback.destroy();
+    }
+    let linear = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
         .into_iter()
-        .find(|modifier| app.nv12_modifiers.contains(modifier))
-        .ok_or("the compositor takes no linear NV12 buffers")?;
+        .find(|modifier| app.nv12_modifiers.contains(modifier));
 
-    let surface = compositor.create_surface(&qh, ());
-    let viewport = viewporter.get_viewport(&surface, &qh, ());
-    // Touches belong to the shell above.
-    let no_input = compositor.create_region(&qh, ());
-    surface.set_input_region(Some(&no_input));
-    let layer = layer_shell.get_layer_surface(
-        &surface,
-        None,
-        Layer::Background,
-        "wallpaper".into(),
-        &qh,
-        (),
-    );
-    layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer.set_exclusive_zone(-1);
-    surface.commit();
-
-    // Bitstream buffers fit the largest sample with its parameter sets.
-    let bitstream_size = (track.max_sample * 2 + track.parameter_sets.len() + 4096).max(512 * 1024);
-    let mut decoder = v4l2::Decoder::open(codec, track.width, track.height, bitstream_size)?;
-    let mut scratch = Vec::new();
-    let mut next_sample = 0usize;
-    let mut buffers: Vec<WlBuffer> = Vec::new();
+    let mut decoder = open_decoder(&track, app.device)?;
+    let mut wallpaper: Option<Wallpaper> = None;
+    let mut waiting = false;
+    let mut visible: Option<[u32; 4]> = None;
+    let mut buffers: HashMap<u32, WlBuffer> = HashMap::new();
+    // Buffers the compositor holds.
+    let mut shown: HashSet<u32> = HashSet::new();
     let mut ready: VecDeque<u32> = VecDeque::new();
     let timer = Timer::new()?;
     let mut next_due = Instant::now();
@@ -310,69 +493,100 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut presented = 0u64;
 
     loop {
-        // Feed the decoder: it stops by itself once every frame buffer is
-        // decoded ahead or on screen.
-        decoder.reclaim_bitstream()?;
-        while decoder.has_free_bitstream() {
-            let index = next_sample;
-            next_sample = (next_sample + 1) % track.len();
-            decoder
-                .queue_bitstream(|memory| track.annex_b(index, index == 0, &mut scratch, memory))?;
-        }
-        while let Some(notice) = decoder.next_notice()? {
-            match notice {
-                v4l2::Notice::SourceChange if decoder.layout.is_none() => {
-                    let layout = decoder.setup_frames()?;
-                    for (index, frame) in decoder.frames.iter().enumerate() {
-                        let params = dmabuf.create_params(&qh, ());
-                        let (hi, lo) = ((modifier >> 32) as u32, modifier as u32);
-                        params.add(frame.as_fd(), 0, 0, layout.stride, hi, lo);
-                        params.add(
-                            frame.as_fd(),
-                            1,
-                            layout.chroma_offset,
-                            layout.stride,
-                            hi,
-                            lo,
-                        );
-                        let [x, y, w, h] = layout.visible;
-                        buffers.push(params.create_immed(
-                            (x + w) as i32,
-                            (y + h) as i32,
-                            DRM_FORMAT_NV12,
-                            zwp_linux_buffer_params_v1::Flags::empty(),
-                            &qh,
-                            index as u32,
-                        ));
-                        params.destroy();
-                    }
+        if app.closed {
+            // The screen went away. Its buffers count as free; new wl_buffers
+            // keep a late release from being taken for a later frame's.
+            wallpaper = None;
+            for index in shown.drain() {
+                if let Some(buffer) = buffers.remove(&index) {
+                    buffer.destroy();
                 }
-                v4l2::Notice::SourceChange => {
-                    return Err("the video changed size, which is not handled".into());
-                }
-                v4l2::Notice::EndOfStream => {}
+                decoder.release(index)?;
             }
-        }
-        while let Some(index) = decoder.next_frame()? {
-            ready.push_back(index);
+            // Releases already read name buffers just given back.
+            app.released.clear();
+            app.closed = false;
+            app.size = None;
+            app.configured = false;
+            app.frame_wanted = true;
+            asked_at = None;
         }
         // A released buffer is never read again until attached again.
         for index in app.released.drain(..) {
-            decoder.queue_frame(index)?;
+            if shown.remove(&index) {
+                decoder.release(index)?;
+            }
+        }
+        if wallpaper.is_none() {
+            let output = match &config.output {
+                Some(name) => app.output(name).cloned(),
+                None => app
+                    .outputs
+                    .values()
+                    .next()
+                    .map(|(output, _)| output.clone()),
+            };
+            if let Some(output) = output {
+                // Without a name the compositor picks the screen.
+                let output = config.output.is_some().then_some(&output);
+                let surface = compositor.create_surface(&qh, ());
+                let viewport = viewporter.get_viewport(&surface, &qh, ());
+                // Input belongs to the shell above.
+                let no_input = compositor.create_region(&qh, ());
+                surface.set_input_region(Some(&no_input));
+                no_input.destroy();
+                let layer = layer_shell.get_layer_surface(
+                    &surface,
+                    output,
+                    Layer::Background,
+                    "wallpaper".into(),
+                    &qh,
+                    (),
+                );
+                layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+                layer.set_exclusive_zone(-1);
+                surface.commit();
+                wallpaper = Some(Wallpaper {
+                    surface,
+                    viewport,
+                    layer,
+                });
+                waiting = false;
+            } else if !waiting {
+                eprintln!(
+                    "video-wallpaper: waiting for {}",
+                    config.output.as_deref().unwrap_or("a screen")
+                );
+                waiting = true;
+            }
         }
 
-        if app.closed {
-            return Ok(());
+        decoder.advance(&track)?;
+        while let Some(index) = decoder.next_frame()? {
+            ready.push_back(index);
         }
-        if let (Some(size), Some(layout)) = (app.size, decoder.layout)
+        if visible.is_none()
+            && let Some(&index) = ready.front()
+        {
+            let picture = decoder.picture(index);
+            let modifier = picture.modifier.or(linear);
+            if !modifier.is_some_and(|modifier| app.nv12_modifiers.contains(&modifier)) {
+                return Err("the compositor does not take the decoder's NV12 buffers".into());
+            }
+            visible = Some(picture.visible);
+        }
+
+        if let (Some(wallpaper), Some(size), Some(visible)) = (&wallpaper, app.size, visible)
             && !app.configured
         {
-            let [x, y, w, h] = cover(layout.visible, size);
-            viewport.set_source(x, y, w, h);
-            viewport.set_destination(size.0 as i32, size.1 as i32);
+            let [x, y, w, h] = cover(visible, size);
+            wallpaper.viewport.set_source(x, y, w, h);
+            wallpaper
+                .viewport
+                .set_destination(size.0 as i32, size.1 as i32);
             let opaque = compositor.create_region(&qh, ());
             opaque.add(0, 0, size.0 as i32, size.1 as i32);
-            surface.set_opaque_region(Some(&opaque));
+            wallpaper.surface.set_opaque_region(Some(&opaque));
             opaque.destroy();
             app.configured = true;
             // A new size shows at once.
@@ -383,7 +597,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         // has come; otherwise wait for whichever is missing.
         let now = Instant::now();
         timer.set(None);
-        if app.configured && app.frame_wanted && !ready.is_empty() {
+        if let Some(Wallpaper { surface, .. }) = &wallpaper
+            && app.configured
+            && app.frame_wanted
+            && !ready.is_empty()
+        {
             if now >= next_due {
                 let index = ready.pop_front().unwrap();
                 if let Some(waited) = asked_at.map(|asked| now.saturating_duration_since(asked))
@@ -394,7 +612,34 @@ fn run() -> Result<(), Box<dyn Error>> {
                         waited.as_secs_f64()
                     );
                 }
-                surface.attach(Some(&buffers[index as usize]), 0, 0);
+                let buffer = buffers.entry(index).or_insert_with(|| {
+                    let picture = decoder.picture(index);
+                    let modifier = picture.modifier.or(linear).unwrap_or_default();
+                    let params = dmabuf.create_params(&qh, ());
+                    for (plane, at) in picture.planes.iter().zip(0..) {
+                        params.add(
+                            plane.fd,
+                            at,
+                            plane.offset,
+                            plane.stride,
+                            (modifier >> 32) as u32,
+                            modifier as u32,
+                        );
+                    }
+                    let [x, y, w, h] = picture.visible;
+                    let buffer = params.create_immed(
+                        (x + w) as i32,
+                        (y + h) as i32,
+                        DRM_FORMAT_NV12,
+                        zwp_linux_buffer_params_v1::Flags::empty(),
+                        &qh,
+                        index,
+                    );
+                    params.destroy();
+                    buffer
+                });
+                surface.attach(Some(buffer), 0, 0);
+                shown.insert(index);
                 surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
                 surface.frame(&qh, ());
                 surface.commit();
@@ -432,18 +677,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 events: libc::POLLIN,
                 revents: 0,
             },
-            libc::pollfd {
-                // Polling a decoder with nothing queued reports an error at
-                // once; it has nothing to say then but events.
-                fd: decoder.raw_fd(),
-                events: libc::POLLPRI
-                    | if decoder.busy() {
-                        libc::POLLIN | libc::POLLOUT
-                    } else {
-                        0
-                    },
+            decoder.poll().unwrap_or(libc::pollfd {
+                // poll skips it.
+                fd: -1,
+                events: 0,
                 revents: 0,
-            },
+            }),
         ];
         // SAFETY: three valid pollfds.
         let polled = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
@@ -472,7 +711,16 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::cover;
+    use super::{Config, cover};
+
+    #[test]
+    fn config_names_the_video_and_maybe_the_screen() {
+        let config = Config::parse("video = \"/a b.mp4\"\noutput = DP-4\n").unwrap();
+        assert_eq!(config.video.to_str(), Some("/a b.mp4"));
+        assert_eq!(config.output.as_deref(), Some("DP-4"));
+        assert!(Config::parse("video=/a.mp4").unwrap().output.is_none());
+        assert!(Config::parse("output = DP-4").is_none());
+    }
 
     #[test]
     fn cover_crops_the_long_side() {
