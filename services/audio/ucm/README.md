@@ -14,6 +14,7 @@ its own.
 | `gs101/Pixel 6` | Google Pixel 6 |
 | `sm8550/astonsnd` | OnePlus 12R |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
+| `sm8450/Xiaomi-Pad-6-Pro` | Xiaomi Pad 6 Pro |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
 | `kaanapali/OnePlus-Pad4` | OnePlus Pad 4 |
@@ -25,6 +26,19 @@ its own.
 WirePlumber sets the phones' cards to software volume, except the Pixel 6's
 (its call volume is the AoC's)
 (`image/rootfs/usr/share/wireplumber/wireplumber.conf.d/51-phone-audio.conf`).
+
+## Xiaomi Pad 6 Pro profiles
+
+`sm8450/Xiaomi-Pad-6-Pro` has two card profiles over one `liuqin_speaker`
+PCM. `HiFi` is the default and follows the stock stereo layout (all four
+CS35L41 amplifiers on the stock RX pair 0/1, exposed as stereo FL/FR plus the
+mic capture path). `HiFi Quad` is the optional 4.0 layout: it reprograms each
+amplifier's ASPRX1/ASPRX2 slot positions (TL 0/1, TR 1/0, BL 2/3, BR 3/2)
+and exposes FL/FR/RL/RR. Both share the same topology and wait for
+`/run/liuqin-speakers/ready`, which `cs35l41-protection` creates after
+verifying the unit's persist speaker calibration; without it the amplifiers
+remain muted. Use `HiFi` for normal stereo playback and `HiFi Quad` for true
+four-channel output.
 
 ## Moto G42 levels
 
