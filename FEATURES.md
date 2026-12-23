@@ -631,6 +631,51 @@ last.
 | Flashlight | works | 2026-12-13, devices-23, probe | PM8350C dual-tone flash controller (`white:flash` LED1+LED4, `yellow:flash` LED2) via `leds-qcom-flash`, 0 faults |
 | IR blaster | partial | 2026-12-14, devices-56, probe | `ir-spi` on SPI1 (`984000.spi`, `gpio8..11` `qup1` 6 mA, 19.2 MHz max, active-high MOSI matching stock) registers `/dev/lirc0` (`rc0`, raw IR transmitter); 38 kHz / 33% NEC frame TX completed cleanly (268/268 bytes, 68.0 ms expected -> 70.2 ms actual, 0 errors, `984000.spi` returns to `suspended`); no IR receiver available to verify optical output |
 
+## lemonadep: OnePlus 9 Pro (LE2120, SM8350)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-24, devices-111, probe | F.23, Android v3 `boot_b` with the 2026.12.20 ramdisk and an existing `denial` root. Trial accepted, then a normal reboot. The current shared ramdisk has only been tested on the host |
+| Display | works | 2026-12-24, devices-111, user | Samsung AMB670YF01, 1080 × 2412 at 119.59 Hz. Both DSC streams match the panel PPS, no underruns |
+| Brightness | untested |  | No range or high-brightness test |
+| Wake from screen off | works | 2026-12-24, devices-111, user | Power key and optional double tap. A single tap leaves the panel off |
+| GPU | works | 2026-12-24, devices-111, probe | Adreno 660, 24 Vulkan frames checked against software |
+| Touch | works | 2026-12-24, devices-111, user | Synaptics S3908 over I²C, two contacts and four reporting modes |
+| Keys | works | 2026-12-24, devices-111, user | Power, both volume buttons and all three alert slider positions |
+| Haptics | works | 2026-12-24, devices-111, user | AW8697, two pairs of short pulses |
+| Storage | works | 2026-12-24, devices-111, probe | UFS, mounted root, direct read and full boot partition readback |
+| USB device | works | 2026-12-24, devices-111, probe | USB 2.0 high speed, ECM and SSH (64 MiB each way), ACM (64 KiB each way) |
+| USB host | not started |  | Peripheral only |
+| Video out (USB-C) | not started |  |  |
+| Charging | partial | 2026-12-24, devices-111, probe | USB SDP reports charging after startup at full charge. No low-battery cycle, PD, fast or wireless charging test |
+| Battery | works | 2026-12-24, devices-111, probe | BQ28Z610, capacity, voltage, current, temperature, cycles, health and both cell voltages |
+| Wi-Fi | works | 2026-12-24, devices-111, probe | WCN6855, HTTPS and automatic reconnect after reboot |
+| Bluetooth | partial | 2026-12-24, devices-111, probe | Three power cycles and BLE discovery. Pairing and audio untested |
+| Speakers | not started |  | No amplifier or earpiece playback, including ringing |
+| Microphones | works | 2026-12-24, devices-111, probe | Local PCM 2 capture at 48 kHz, two channels with `Capture` and three with `Camcorder` |
+| Headphone jack | none |  |  |
+| Mobile data | works | 2026-12-24, devices-111, probe | SIM 1, 5G registration, DNS and two HTTPS transfers bound to the cellular interface. SIM 2 untested |
+| SMS | untested |  |  |
+| Calls | untested |  | No end-to-end call on this build |
+| Call audio | not started |  | No `Voice Call` verb. The installed `callaudio.service` keeps waiting for it |
+| VoLTE | untested |  | IMS registered on SIM 1. Call setup and media unverified |
+| GNSS | not started |  |  |
+| NFC | not started |  |  |
+| Camera | partial | 2026-12-24, devices-111, probe | IMX789, IMX766, OV08A10, GC02M1B and IMX471. 60 preview frames and one decoded JPEG each. Slow stills, focus accuracy and video recording untested, no OIS |
+| Video decode | works | 2026-12-24, devices-111, probe | Iris, 70 frames across H.264, HEVC (8/10-bit) and VP9 matched the reference |
+| Rotation | partial | 2026-12-24, devices-111, probe | Short accelerometer, gravity and rotation-vector streams. Sustained screen rotation unverified |
+| Light and proximity | partial | 2026-12-24, devices-111, probe | Front and rear light and RGB follow occlusion. Rear flicker has raw samples only. Proximity untested |
+| Compass and gyroscope | partial | 2026-12-24, devices-111, probe | Ten seconds of magnetometer and gyro samples. Heading accuracy and long runs unverified |
+| Fingerprint | not started |  |  |
+| Suspend | not started |  | The installed system disables suspend. Screen blanking tested separately |
+| Cooling | partial | 2026-12-24, devices-111, probe | Read four PMIC temperatures. No sustained load or throttling test |
+| Denial | works | 2026-12-24, devices-111, user | Denial Mobile 2026.12.20 boots to the shell |
+| Native apps | untested |  |  |
+| Android apps | untested |  | Droidloom reaches ready. No individual app tested |
+| Flashlight | not started |  |  |
+| Video encode | works | 2026-12-24, devices-111, probe | Iris H.264 and HEVC, 24 frames each, checked by decoding the output |
+| RTC | works | 2026-12-24, devices-111, probe | PMK8350 with the saved per-handset offset, within two seconds of network time |
+
 ## infiniti: OnePlus 15 (SM8850)
 
 | Feature | Status | Tested | Notes |
