@@ -25,9 +25,12 @@ says why in the unit's log. The unit stops with its card and removes the
 ready file.
 
 The conf is a bash file; the comment at the top of `cs35l41-protection`
-names its keys. Two calibration formats are known: `xiaomi`, a text file per
-amplifier as Xiaomi's stock HAL writes it (vili), and `pixel`, persist's
-`audio/speaker.cal` with six u32 per amplifier (oriole).
+names its keys. Three calibration formats are known: `xiaomi`, a text file per
+amplifier as Xiaomi's stock HAL writes it (vili), `pixel`, persist's
+`audio/speaker.cal` with six u32 per amplifier (oriole), and `calr`, one
+four-byte little-endian CAL_R per amplifier in amplifier order as persist's
+`audio/crus_calr.bin` has them (Xiaomi Pad 6 Pro; CAL_STATUS 1, CAL_CHECKSUM
+CAL_R + 1, no CAL_AMBIENT override).
 
 `make check` runs shellcheck and `tests/run.sh`, which drives it against a
 fake amixer.
