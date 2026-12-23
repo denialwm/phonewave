@@ -18,6 +18,10 @@ define(`AR_MODULE_PCMCNV',
 `                AR_TKN_U32_MODULE_SRC_INSTANCE_ID STR($4)'
 `                AR_TKN_U32_MODULE_DST_INSTANCE_ID STR($10)'
 `                AR_TKN_U32_MODULE_FMT_INTERLEAVE STR($9)'
+ifdef(`PCM_BITS_PER_SAMPLE', `                AR_TKN_U32_MODULE_FMT_BITS_PER_SAMPLE STR(PCM_BITS_PER_SAMPLE)
+')dnl
+ifdef(`PCM_Q_FACTOR', `                AR_TKN_U32_MODULE_FMT_Q_FACTOR STR(PCM_Q_FACTOR)
+')dnl
 `        }'
 `}'
 `'
