@@ -63,3 +63,11 @@ vendor/apex/com.google.pixel.camera.hal.apex from its stock image.
 Run boot/build-boot.sh as above with these variables exported. Allow space
 for the APEX and its unpacked contents in TMPDIR. Extraction runs only
 on the build host. No extractor or SSH connection is needed at boot.
+
+The same APEX supplies the main camera's golden lens-shading grid. The
+builder normalizes each channel at the optical center, averages both
+green planes and samples every second node for Braun's 17 by 13 grid.
+This single map corrects brightness falloff at all color temperatures.
+It does not provide a white-balance locus or color correction matrix.
+If the optional grid is absent or unsupported, the lens roles and focus
+settings still apply. Keep the generated profile private with the tail.

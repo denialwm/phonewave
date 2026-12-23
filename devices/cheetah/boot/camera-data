@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Generate the five Cheetah camera files in a private boot-tail staging tree.
-# Usage: camera-data OUTPUT_DIR  (see devices/cheetah/README.md)
+# Usage: camera-data OUTPUT_DIR [STAGED_MAIN_PROFILE]  (see devices/cheetah/README.md)
 set -euo pipefail
-out=${1:?usage: camera-data OUTPUT_DIR}
+out=${1:?usage: camera-data OUTPUT_DIR [STAGED_MAIN_PROFILE]}
 extract=${PHONEWAVE_CAMERA_EXTRACTOR:?set PHONEWAVE_CAMERA_EXTRACTOR as described in devices/cheetah/README.md}
 digest=5ad83a6a202ca821f0577e33e39bb7b4217900add78c70fcc1f897bee936e427
 [[ $(sha256sum <"$extract" | cut -d' ' -f1) == "$digest" ]] ||
   { echo "unexpected camera extractor version" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -15,7 +16,6 @@ if [[ -n ${PHONEWAVE_CAMERA_HOST:-} ]]; then
   apex=$tmp/camera.apex
   # Use Phonewave's LP parser for the running slot. Only the camera APEX
   # leaves the phone. Never mount the file system writable or replay ext4.
-  here=$(cd "$(dirname "$0")" && pwd)
   {
     cat <<'PHONE'
 set -euo pipefail
@@ -64,3 +64,19 @@ install -d -m755 "$out"
 for name in "${files[@]}"; do
   install -m644 "$tmp/data/$name" "$out/$name"
 done
+
+# Stock tuning is optional. Keep Braun's sensor role and focus settings even
+# when a vendor release does not carry a recognized golden shading grid.
+if [[ -n ${2:-} ]]; then
+  profile=$2
+  [[ -f $profile && ! -L $profile ]] || exit 1
+  golden=/etc/lib64/camera/cheetah_rear_nagual_normal_golden_sensor_factory_calibration_data.binarypb
+  if unzip -p "$apex" apex_payload.img >"$tmp/payload.img" &&
+     (cd "$tmp" && debugfs -R "dump $golden golden.pb" payload.img 2>debugfs.log) &&
+     [[ -s $tmp/golden.pb ]] &&
+     python3 "$here/main-shading.py" "$tmp/golden.pb" >"$tmp/shading"; then
+    cat "$tmp/shading" >>"$profile"
+  else
+    echo "cheetah: main camera shading unavailable, using uncorrected profile" >&2
+  fi
+fi

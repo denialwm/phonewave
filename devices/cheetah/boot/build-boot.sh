@@ -47,7 +47,7 @@ cp -a "$here/tail/." "$device/"
 mkdir -p "$device/firmware"
 cp -a "$fw/." "$device/firmware/"
 if grep -Eq '^CONFIG_VIDEO_GS201_CSIS=[ym]$' "$release/artifacts/kernel.config"; then
-  "$here/camera-data" "$device/firmware/google/gs201-camera"
+  "$here/camera-data" "$device/firmware/google/gs201-camera" "$device/braun/s5kgn1.toml"
 fi
 (cd "$sensors" && sha256sum -c --quiet ../sensors.SHA256SUMS)
 mkdir -p "$device/steinerd/usf"
