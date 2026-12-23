@@ -798,8 +798,8 @@ last.
 | Light and proximity | partial | 2026-12-20, 7.3.7+, probe | tcs3701 ambient light through steinerd; no proximity (`HasProximity=false`), as on a tablet |
 | Compass and gyroscope | partial | 2026-12-20, 7.3.7+, probe | Gyroscope from bmi3x0 is offered by steinerd; no compass is exposed (`HasCompass=false`) |
 | Fingerprint | in progress | | FPC1264 behind the TEE; support is under development |
-| Suspend | untested | | s2idle power use looks higher than Android (about 1.6 % per hour) |
-| Cooling | untested | | Thermal zones and cooling devices are present; no load test has been run |
+| Suspend | partial | 2026-12-23, 7.3.7+, probe | s2idle (`mem_sleep_default=s2idle`): 5 forced cycles woke by RTC alarm (`rtcwake -m mem`), `suspend_stats` success 5 / fail 0, USB gadget and Wi-Fi resumed. Each cycle logs `ufs_phy_gdsc status stuck at 'off'` on resume; power use not measured |
+| Cooling | partial | 2026-12-23, 7.3.7+, probe | 38 thermal zones report; GPU cooling (`devfreq-3d00000.gpu`) binds to gpu-top/bottom at 85 C and caps GPU `max_freq` (900 to 862 MHz at 86 C, 815 MHz at 90 C). CPU cooling devices (`cpufreq-cpu0/4/7`) exist, but the SM8450 CPU thermal zones have no cooling maps, so 64 s of 8-core load reached 94.7 C with no CPU throttling |
 | Denial | works | 2026-12-20, 7.3.7+, probe | Denial is installed and running on the shared system |
 | Native apps | works | 2026-12-20, 7.3.7+, probe | Native applications start on Denial |
 | Android apps | works | 2026-12-20, 7.3.7+, user | Droidloom Android apps run normally on the tablet |
