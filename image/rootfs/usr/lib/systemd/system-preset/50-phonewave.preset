@@ -15,6 +15,7 @@ enable zram-swap.service
 enable aleph2.service
 enable battery-statsd.service
 enable usb-sleep-inhibit.service
+enable clat.service
 enable hapticd.service
 enable phonewave-gatekeeper.socket
 enable phonewave-encryption.socket
