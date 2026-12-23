@@ -38,6 +38,12 @@ cp -a $HERE/tail/. $T/device/
 mkdir $T/device/firmware
 (cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/nubia/nx809j-vendor \
 	ath12k qca goodix -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+# The WCN7860's program is the Pad 4's, WLAN.GNG.2.0-01536: the phone's own,
+# 01243.4, crashed in a sleep that keeps Wi-Fi connected. board.bin and
+# regdb.bin stay the phone's.
+WLAN=ath12k/WCN7860/hw2.0
+(cd ${V:h}/iceland/firmware/tail && grep -E " $WLAN/(amss|aux_ucode|m3)\.bin\$" SHA256SUMS | sha256sum -c --quiet)
+cp --remove-destination ${V:h}/iceland/firmware/tail/$WLAN/{amss,aux_ucode,m3}.bin $T/device/firmware/$WLAN/
 # The audio topology, built from ../audio/topology/Nubia-NX809J.m4 (the vault's
 # copy is the shipped one, without the external display). alsatplg reports the
 # DAI widgets the kernel adds as undefined. The AudioReach macros are
