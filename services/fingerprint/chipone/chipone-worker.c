@@ -896,8 +896,14 @@ static int do_enroll(struct chipone_ctx *f)
 						 &fid, sizeof(fid)));
 			if (!rc && !fid)
 				rc = -EIO;
-			if (!rc)
+			if (!rc) {
 				rc = chipone_store_db(f);
+				/* Else the app keeps a finger nobody knows of,
+				 * and turns the next try down as a duplicate */
+				uint32_t w[3] = { CC_DELETE, 0, fid };
+				if (rc)
+					(void)chipone_send(f, w, sizeof(w), NULL, 0);
+			}
 			break;
 		}
 		rc = chipone_wait_finger_lost(f, -1);
