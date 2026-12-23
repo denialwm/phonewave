@@ -51,7 +51,11 @@ PHONE
 else
   apex=${PHONEWAVE_CAMERA_APEX:?supply the phone vendor APEX or set PHONEWAVE_CAMERA_HOST}
 fi
-python3 "$extract" --apex "$(realpath "$apex")" -d "$tmp/data" >&2
+# The upstream tool prints install instructions for a different distribution.
+if ! python3 "$extract" --apex "$(realpath "$apex")" -d "$tmp/data" >"$tmp/extract.log" 2>&1; then
+  cat "$tmp/extract.log" >&2
+  exit 1
+fi
 files=(gs201-dcphy.bin imx386-uw.bin s5kgn1-main.bin s5k3j1-front.bin s5kgm5-tele.bin)
 for name in "${files[@]}"; do
   [[ -s $tmp/data/$name ]] || { echo "missing camera file: $name" >&2; exit 1; }
