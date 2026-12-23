@@ -49,6 +49,7 @@ last.
 | Headphone jack | not started | 2026-11-09, devices-310, probe | The codec reports the jack (Headphone Jack, Mic Jack, an input device); no playback or capture route in the UCM profile. Reixo0's patches 0068 and on |
 | Mobile data | works | 2026-11-09, devices-310, probe | 5G on Iliad, APN iliad; pings over the data bearer alone |
 | SMS | works | 2026-11-09, devices-310, user | dmail |
+| SIM contacts | works | 2026-12-23, devices-615, probe | dmail `Contacts1` on a SIM with room for 250 and 14 bytes a name: added, changed and deleted one, read back from the card after each restart of dmail |
 | Calls | works | 2026-11-08, devices-304, user | Incoming over VoLTE: rings, wakes the screen and shows Calls over the lock screen; answered from it |
 | Call audio | partial | 2026-11-08, devices-310, user / 2026-11-25, devices-399, probe | Two-way speech on speakers and speaker mic. After a reboot, the Voice Call profile loaded the stock Fluence echo canceller twice and returned to HiFi both times. Far-end echo on devices-399 awaits a listening test. |
 | VoLTE | works | 2026-11-09, devices-310, user | dmail registers IMS on Iliad; calls ring and connect over it |

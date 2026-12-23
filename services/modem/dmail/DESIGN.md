@@ -342,7 +342,8 @@ A name must fit the SIM's record, often 14 to 30 bytes; a number has at most
 
 With one SIM in use (Dual SIM, above), only its contacts are reachable.
 
-Unproven until read and written on a phone: all three.
+Checked on nx809j over QMI, 2026-12-23: a contact added, changed and deleted,
+read back from the card after each restart of dmail. AT and SIT are unproven.
 
 ## Voice
 
