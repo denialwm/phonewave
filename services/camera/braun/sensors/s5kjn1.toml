@@ -1,0 +1,5 @@
+# Samsung S5KJN1. Gain is code / 1, as its kernel driver has it (1 to 64).
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1 }
+max_gain = 16
