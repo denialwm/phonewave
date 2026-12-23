@@ -15,6 +15,7 @@ pub const SIGNAL_INFO: u16 = 0x4f;
 const CONFIG_SIGNAL_INFO: u16 = 0x50;
 pub const SIGNAL_INFO_IND: u16 = 0x51;
 pub const NETWORK_REJECT: u16 = 0x68;
+const CONFIG_SIGNAL_INFO_V2: u16 = 0x6c;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const RADIO_GSM: u8 = 4;
@@ -121,10 +122,18 @@ pub async fn serving(nas: &Client) -> Result<Serving, Error> {
     parse_serving(&nas.call(Message::request(SERVING_SYSTEM), TIMEOUT).await?)
 }
 
-/// Signal strength, 0 to 100: RSRP on LTE, RSSI on 2G and 3G.
+/// Signal strength, 0 to 100: RSRP on 5G NR and LTE, RSSI on 2G and 3G.
 pub fn parse_signal(msg: &Message) -> Option<u8> {
     let percent =
         |value: i32, low: i32, high: i32| ((value - low) * 100 / (high - low)).clamp(0, 100) as u8;
+    // 5G NR Signal Strength (TLV 0x17): i16 RSRP (1 dBm) + i16 SNR (0.1 dB);
+    // i16::MIN (-32768) or non-negative values mark an inactive/unavailable NR leg.
+    if let Some(nr) = msg.tlv(0x17).filter(|v| v.len() >= 4) {
+        let rsrp = i16::from_le_bytes([nr[0], nr[1]]);
+        if rsrp != i16::MIN && rsrp < 0 {
+            return Some(percent(rsrp.into(), -140, -98));
+        }
+    }
     if let Some(lte) = msg.tlv(0x14).filter(|v| v.len() >= 4) {
         let rsrp = i16::from_le_bytes([lte[2], lte[3]]);
         return Some(percent(rsrp.into(), -140, -98));
@@ -285,7 +294,19 @@ pub async fn report_changes(nas: &Client) -> Result<(), Error> {
     let msg = Message::request(CONFIG_SIGNAL_INFO)
         .with(0x10, rssi)
         .with(0x16, rsrp);
-    nas.call(msg, TIMEOUT).await.map(drop)
+    nas.call(msg, TIMEOUT).await?;
+    // Configure 5G NR RSRP threshold reporting (TLV 0x35) via Config Signal
+    // Info v2 when the modem supports it; v2 thresholds are in 0.1 dBm units.
+    // Ignore QMI errors on LTE-only modems that do not implement v2.
+    let mut nr5g_rsrp = vec![4];
+    for t in [-1300i16, -1190, -1080, -980] {
+        nr5g_rsrp.extend(t.to_le_bytes());
+    }
+    let v2 = Message::request(CONFIG_SIGNAL_INFO_V2).with(0x35, nr5g_rsrp);
+    match nas.call(v2, TIMEOUT).await {
+        Ok(_) | Err(Error::Qmi(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The SIM's home network, MCC and MNC.
@@ -350,6 +371,38 @@ mod tests {
         let gsm = Message::request(SIGNAL_INFO).with(0x12, [(-82i8) as u8]);
         assert_eq!(parse_signal(&gsm), Some(50));
         assert_eq!(parse_signal(&Message::request(SIGNAL_INFO)), None);
+    }
+
+    #[test]
+    fn signal_reads_nr5g_rsrp_and_ignores_unavailable_sentinel() {
+        // 5G SA: RSRP -119 dBm (50%), SNR 12.0 dB.
+        let mut nr = Vec::new();
+        nr.extend((-119i16).to_le_bytes());
+        nr.extend((120i16).to_le_bytes());
+        let sa = Message::request(SIGNAL_INFO).with(0x17, nr);
+        assert_eq!(parse_signal(&sa), Some(50));
+
+        // 5G NR strong signal (-85 dBm) clamps to 100%, preferred over LTE.
+        let mut strong = Vec::new();
+        strong.extend((-85i16).to_le_bytes());
+        strong.extend((200i16).to_le_bytes());
+        let both = Message::request(SIGNAL_INFO)
+            .with(0x14, [0xc0, 0xf6, 0x89, 0xff, 0, 0])
+            .with(0x17, strong);
+        assert_eq!(parse_signal(&both), Some(100));
+
+        // 5G NR sentinel i16::MIN (-32768) falls back to LTE RSRP.
+        let mut unavail = Vec::new();
+        unavail.extend(i16::MIN.to_le_bytes());
+        unavail.extend(i16::MIN.to_le_bytes());
+        let nsa_idle = Message::request(SIGNAL_INFO)
+            .with(0x14, [0xc0, 0xf6, 0x89, 0xff, 0, 0])
+            .with(0x17, unavail.as_slice());
+        assert_eq!(parse_signal(&nsa_idle), Some(50));
+        assert_eq!(
+            parse_signal(&Message::request(SIGNAL_INFO).with(0x17, unavail)),
+            None
+        );
     }
 
     #[test]
