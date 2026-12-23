@@ -711,7 +711,7 @@ last.
 | Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
-| Fingerprint | partial | 2026-12-23, 7.3.7-devices50-hawao, probe | Chipone side sensor through TrustZone's `fngap64` and `chipone-worker`: detection, capture and the resident session work. Adding a finger needs the PIN in TrustZone, which is not enabled; enrolment and unlock untested |
+| Fingerprint | works | 2026-12-23, 7.3.7-devices50-hawao, user | Chipone side sensor through TrustZone's `fngap64` and `chipone-worker`: a finger added in Settings, matches in about 0.2 s. The PIN is in TrustZone's Gatekeeper (`gatekeeper=qseecom`), which adding a finger needs. Refusing another finger, deleting, a restart and suspend not checked yet |
 | Suspend | partial | 2026-12-05, 7.3.7+, probe | Deep sleep, 5 of 5 forced on a charger, UFS resumes clean; nothing suspends the phone on its own yet (`70-phone-no-sleep.conf`) |
 | Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
 | Denial | works | 2026-12-07, 7.3.7+, user |  |

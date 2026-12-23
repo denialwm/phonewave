@@ -74,6 +74,10 @@ its tail's `phone.conf`, and fprintd then requires the storage
   JIIOV's calibration and template chunks, from the folders their workers
   use. Those workers then register only their other listeners
   (`goodix/shared-gpfs.h`).
+- `qseecom-secure-storage` does the same over `/dev/qseecom_app` for phones
+  whose keymaster64 uses legacy QSEECOM listeners (`secure-storage=qseecom`,
+  `gatekeeper=qseecom`). On `hawao` it also serves the Chipone app's database
+  (`chipone/chipone-gpfs.h`).
 - `goodix-gatekeeper.socket` at `/run/gatekeeper/worker.sock`, one
   `goodix-gatekeeper-worker` per connection. Denial uses the native PIN
   wherever this socket exists. Its record keeps the opaque handle and SID,
@@ -119,7 +123,7 @@ needs a worker for its trusted app, which the helper starts as
 ## Tests
 
 Every build of the recipe runs the host tests of the wire formats
-and the JIIOV worker's file service under ASan and UBSan. The helper's
+and the JIIOV and Chipone workers' file services under ASan and UBSan. The helper's
 tests run with `cargo test` in `uff/helper/`, the Goodix ones with
 `goodix/test_*.py`, the Gatekeeper worker's and its Trusty backend's with
 `gatekeeper/test_gatekeeper.py` (the recipe runs those too). `uff/` names the tests that run on a phone.
