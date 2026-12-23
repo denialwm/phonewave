@@ -11,6 +11,7 @@ Status:
 - **broken**: worked before, or should, and fails now.
 - **untested**: nobody has tried it yet.
 - **not started**: work is needed before it can be tried.
+- **in progress**: support is being developed and is not ready to test yet.
 - **none**: the device doesn't have it.
 - **?**: not recorded yet.
 
@@ -796,7 +797,7 @@ last.
 | Rotation | works | 2026-12-20, 7.3.7+, probe | steinerd reads the SLPI sensor core (bmi3x0 accelerometer and gyroscope); orientation is reported, with no `steinerd/top` override |
 | Light and proximity | partial | 2026-12-20, 7.3.7+, probe | tcs3701 ambient light through steinerd; no proximity (`HasProximity=false`), as on a tablet |
 | Compass and gyroscope | partial | 2026-12-20, 7.3.7+, probe | Gyroscope from bmi3x0 is offered by steinerd; no compass is exposed (`HasCompass=false`) |
-| Fingerprint | not started | | FPC1264 behind the TEE; support is being worked on separately |
+| Fingerprint | in progress | | FPC1264 behind the TEE; support is under development |
 | Suspend | untested | | s2idle power use looks higher than Android (about 1.6 % per hour) |
 | Cooling | untested | | Thermal zones and cooling devices are present; no load test has been run |
 | Denial | works | 2026-12-20, 7.3.7+, probe | Denial is installed and running on the shared system |
