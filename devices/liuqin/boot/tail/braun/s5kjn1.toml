@@ -1,0 +1,6 @@
+# The Pad 6 Pro's rear camera: the Q-Tech S5KJN1 50 MP module (binned to
+# 4080x3060) with a GT9764 focus actuator.
+role = "main"
+[focus]
+travel = [0, 1023]
+start = 511
