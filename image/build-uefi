@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Assemble a bootable GPT disk image (FAT32 ESP + Btrfs root) for any UEFI
+# arm64 device in Phonewave, without requiring root privileges.
+#
+# Usage:
+#   image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img
+#       [--esp-mb 256] [--root-mb AUTO] [--bootloader PATH]
+#
+#   DEVICE        codename under devices/<codename>/ (must have boot.type = "uefi")
+#   BOOT_BUNDLE   directory produced by devices/<codename>/boot/build-boot.sh
+#                 (vmlinuz-*, *.dtb, loader/entries/*.conf, SHA256SUMS)
+#   MODULES_ROOT  directory containing lib/modules/<release>/ (or usr/lib/modules/)
+#   ROOTFS_DIR    unpacked Phonewave rootfs (e.g. $PHONEWAVE_CACHE/image/out/root)
+#   OUTPUT.img    output GPT raw disk image
+#
+# Needs: sfdisk, mkfs.fat (dosfstools), mcopy/mmd (mtools), mkfs.btrfs, dd.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+
+esp_mb=256
+root_mb=0
+bootloader=
+
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --esp-mb) esp_mb=${2:?--esp-mb requires a value}; shift 2 ;;
+        --root-mb) root_mb=${2:?--root-mb requires a value}; shift 2 ;;
+        --bootloader) bootloader=${2:?--bootloader requires a value}; shift 2 ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+
+[ "${#args[@]}" -eq 5 ] || {
+    echo "usage: image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img [--esp-mb N] [--root-mb N] [--bootloader PATH]" >&2
+    exit 2
+}
+
+device=${args[0]}
+bundle=${args[1]}
+modules_root=${args[2]}
+rootfs_dir=${args[3]}
+output=${args[4]}
+
+[ -f "$repo/devices/$device/device.toml" ] || { echo "unknown device: $device" >&2; exit 1; }
+[ -f "$bundle/SHA256SUMS" ] || { echo "boot bundle missing SHA256SUMS: $bundle" >&2; exit 1; }
+[ -d "$rootfs_dir" ] || { echo "rootfs directory not found: $rootfs_dir" >&2; exit 1; }
+
+for tool in sfdisk mkfs.fat mmd mcopy mkfs.btrfs dd; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing required tool: $tool" >&2; exit 1; }
+done
+
+(cd "$bundle" && sha256sum -c --quiet SHA256SUMS)
+
+if [ -z "$bootloader" ]; then
+    for cand in \
+        "$rootfs_dir/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" \
+        /usr/lib/systemd/boot/efi/systemd-bootaa64.efi; do
+        if [ -f "$cand" ]; then
+            bootloader=$cand
+            break
+        fi
+    done
+fi
+[ -n "$bootloader" ] && [ -f "$bootloader" ] || {
+    echo "systemd-bootaa64.efi not found; pass --bootloader PATH" >&2
+    exit 1
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Stage a clean copy of the rootfs with the device overlay and kernel modules.
+stage_root=$work/root
+cp -a --reflink=auto "$rootfs_dir" "$stage_root"
+make -s -C "$repo" install-device DEVICE="$device" DESTDIR="$stage_root"
+
+mod_src=
+if [ -d "$modules_root/lib/modules" ]; then
+    mod_src="$modules_root/lib/modules"
+elif [ -d "$modules_root/usr/lib/modules" ]; then
+    mod_src="$modules_root/usr/lib/modules"
+else
+    echo "modules_root has neither lib/modules nor usr/lib/modules: $modules_root" >&2
+    exit 1
+fi
+mkdir -p "$stage_root/usr/lib/modules"
+cp -a --reflink=auto "$mod_src/." "$stage_root/usr/lib/modules/"
+
+esp_uuid=$(cat /proc/sys/kernel/random/uuid)
+root_uuid=$(cat /proc/sys/kernel/random/uuid)
+root_partuuid=$(cat /proc/sys/kernel/random/uuid)
+esp_partuuid=$(cat /proc/sys/kernel/random/uuid)
+disk_guid=$(cat /proc/sys/kernel/random/uuid)
+esp_fat_id=$(printf '%08X' "$((0x${esp_uuid%%-*} & 0xFFFFFFFF))")
+
+cat > "$stage_root/etc/fstab" <<EOF
+UUID=$root_uuid  /      btrfs  rw,noatime,compress=zstd:3,ssd,discard=async  0  0
+UUID=${esp_fat_id:0:4}-${esp_fat_id:4:4}  /boot  vfat   rw,relatime,fmask=0077,dmask=0077  0  2
+EOF
+
+# Build the FAT32 ESP image.
+esp_img=$work/esp.img
+truncate -s "${esp_mb}M" "$esp_img"
+mkfs.fat -F 32 -i "$esp_fat_id" -n "DENIAL-ESP" "$esp_img" >/dev/null
+mmd -i "$esp_img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
+mcopy -i "$esp_img" "$bootloader" ::/EFI/BOOT/BOOTAA64.EFI
+
+entry_default=
+for f in "$bundle"/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+        SHA256SUMS) continue ;;
+        *) mcopy -i "$esp_img" "$f" "::/$(basename "$f")" ;;
+    esac
+done
+for entry in "$bundle"/loader/entries/*.conf; do
+    [ -f "$entry" ] || continue
+    base=$(basename "$entry")
+    [ -n "$entry_default" ] || entry_default=$base
+    sed "s/<ROOT_PARTUUID>/$root_partuuid/g" "$entry" > "$work/$base"
+    mcopy -i "$esp_img" "$work/$base" "::/loader/entries/$base"
+done
+cat > "$work/loader.conf" <<EOF
+default $entry_default
+timeout 3
+console-mode max
+EOF
+mcopy -i "$esp_img" "$work/loader.conf" ::/loader/loader.conf
+
+# Build the Btrfs root image.
+if [ "$root_mb" -eq 0 ]; then
+    used_mb=$(du -s -B1M "$stage_root" | cut -f1)
+    root_mb=$((used_mb + used_mb / 4 + 512))
+fi
+root_img=$work/root.img
+truncate -s "${root_mb}M" "$root_img"
+mkfs.btrfs -q -f -U "$root_uuid" -L "denial-root" --rootdir "$stage_root" "$root_img"
+
+# Assemble the GPT disk image (1 MiB alignment + 1 MiB backup GPT tail).
+total_mb=$((1 + esp_mb + root_mb + 2))
+rm -f "$output"
+truncate -s "${total_mb}M" "$output"
+sfdisk -q "$output" <<EOF
+label: gpt
+label-id: $disk_guid
+unit: sectors
+
+start=2048, size=$((esp_mb * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=$esp_partuuid, name="ESP"
+start=$((2048 + esp_mb * 2048)), size=$((root_mb * 2048)), type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, uuid=$root_partuuid, name="denial-root"
+EOF
+
+dd if="$esp_img" of="$output" bs=1M seek=1 conv=notrunc status=none
+dd if="$root_img" of="$output" bs=1M seek=$((1 + esp_mb)) conv=notrunc status=none
+
+echo "built UEFI GPT image: $output (${total_mb} MiB, root PARTUUID=$root_partuuid)"
