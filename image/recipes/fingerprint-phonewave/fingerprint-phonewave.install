@@ -18,7 +18,8 @@ post_upgrade() {
     g6-resident.service \
     gf3626-resident.service \
     fpc-resident.service \
-    fpc-qtee-resident.service >/dev/null 2>&1 || true
+    fpc-qtee-resident.service \
+    chipone-resident.service >/dev/null 2>&1 || true
 
   if [ "$fprintd_was_active" = 1 ]; then
     systemctl start fprintd.service >/dev/null 2>&1 || true
