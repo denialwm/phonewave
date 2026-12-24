@@ -19,6 +19,11 @@ static inline void put_le32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
+static inline uint16_t get_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
 static inline uint32_t get_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] |
@@ -224,6 +229,45 @@ int lpi_build_acd_event_cfg(struct lpi_buf *out, uint32_t context_id,
 	return lpi_buf_append_raw(out, cfg, sizeof(cfg));
 }
 
+int lpi_build_pdk_event_cfg(struct lpi_buf *out, uint32_t event_mode)
+{
+	uint8_t cfg[4];
+
+	put_le32(cfg + 0, event_mode);
+	return lpi_buf_append_raw(out, cfg, sizeof(cfg));
+}
+
+int lpi_build_pdk_params(struct lpi_buf *out, uint32_t pdk_miid,
+			 uint32_t model_id, uint32_t confidence)
+{
+	uint8_t buf_cfg[12];
+	uint8_t conf_cfg[12];
+	int ret;
+
+	/*
+	 * PARAM_ID_DETECTION_ENGINE_MULTI_MODEL_BUFFERING_CONFIG (0x0800124f):
+	 *   model_id, hist_buffer_duration_msec=2000, pre_roll_duration_msec=500
+	 */
+	put_le32(buf_cfg + 0, model_id);
+	put_le32(buf_cfg + 4, 2000);
+	put_le32(buf_cfg + 8, 500);
+	ret = lpi_buf_append_param(out, pdk_miid, AR_PID_DE_MULTI_MODEL_BUF_CFG,
+				   buf_cfg, sizeof(buf_cfg));
+	if (ret)
+		return ret;
+
+	/*
+	 * PARAM_ID_DETECTION_ENGINE_MULTI_MODEL_CONFIDENCE_LEVELS (0x08001250):
+	 *   model_id, num_kw_levels=1, kw_conf_level (u32 / u8[4])
+	 */
+	put_le32(conf_cfg + 0, model_id);
+	put_le32(conf_cfg + 4, 1);
+	put_le32(conf_cfg + 8, confidence > 100 ? 100 : confidence);
+	return lpi_buf_append_param(out, pdk_miid,
+				    AR_PID_DE_MULTI_MODEL_CONF_LEVELS,
+				    conf_cfg, sizeof(conf_cfg));
+}
+
 void lpi_parse_event(const struct q6apm_lpi_event *raw,
 		     struct lpi_parsed_event *out)
 {
@@ -256,6 +300,9 @@ void lpi_parse_event(const struct q6apm_lpi_event *raw,
 			c->detect_ts = ((uint64_t)dth << 32) | dtl;
 			off += 20;
 		}
+	} else if (raw->event_id == AR_EID_DE_GENERIC_INFO && psz >= 4) {
+		out->is_pdk = true;
+		out->pdk_status = get_le16(raw->payload + 0);
 	}
 }
 

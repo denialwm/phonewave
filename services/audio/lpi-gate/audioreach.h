@@ -13,8 +13,12 @@
 #define AR_PID_HW_EP_MF_CFG			0x08001017u
 #define AR_PID_CODEC_DMA_INTF_CFG		0x08001063u
 #define AR_PID_REG_MULTI_SOUND_MODEL		0x0800124eu
+#define AR_PID_DE_MULTI_MODEL_BUF_CFG		0x0800124fu
+#define AR_PID_DE_MULTI_MODEL_CONF_LEVELS	0x08001250u
+#define AR_PID_DE_GENERIC_EVENT_CFG		0x0800104eu
 
 #define AR_EID_ACD_DETECTION			0x0800133du
+#define AR_EID_DE_GENERIC_INFO			0x0800104fu
 
 #define AR_ACD_CTX_SPEECH			0x08001335u
 #define AR_ACD_CTX_NOISY_SPL			0x08001337u
@@ -42,9 +46,11 @@ struct lpi_acd_ctx_event {
 
 struct lpi_parsed_event {
 	bool is_acd;
+	bool is_pdk;
 	uint32_t module_iid;
 	uint32_t event_id;
 	uint64_t timestamp_ns;
+	uint16_t pdk_status;
 	size_t num_contexts;
 	struct lpi_acd_ctx_event contexts[LPI_MAX_ACD_EVENTS];
 };
@@ -66,6 +72,13 @@ int lpi_build_acd_model_param(struct lpi_buf *out, uint32_t acd_miid,
 /* Build EVENT_ID_ACD_DETECTION_EVENT registration config */
 int lpi_build_acd_event_cfg(struct lpi_buf *out, uint32_t context_id,
 			    uint32_t threshold, uint32_t step);
+
+/* Build EVENT_ID_DETECTION_ENGINE_GENERIC_INFO registration config (STAGE1_PDK) */
+int lpi_build_pdk_event_cfg(struct lpi_buf *out, uint32_t event_mode);
+
+/* Build STAGE1_PDK multi-model buffering + confidence level params */
+int lpi_build_pdk_params(struct lpi_buf *out, uint32_t pdk_miid,
+			 uint32_t model_id, uint32_t confidence);
 
 /* Parse a kernel struct q6apm_lpi_event */
 void lpi_parse_event(const struct q6apm_lpi_event *raw,
