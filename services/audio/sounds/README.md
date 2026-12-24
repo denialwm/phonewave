@@ -1,36 +1,53 @@
 # denial-sounds
 
-Denial's own tones: ringtones, notification sounds and alarms, made here
-from sines. A small synthesizer writes them as 48 kHz, 16 bit stereo WAV
-files on the computer that builds the package; a phone gets the files and
-none of the program.
+Denial's own tones: ringtones, notification sounds and alarms. They are Rust
+code, not sound files: a small synthesizer makes a tone from sines when it is
+played, a notification sound in 8 to 50 ms on a Snapdragon 8 Elite Gen 5 and a
+ringtone in a quarter of a second at most.
 
-| Folder under `/usr/share/sounds/denial/` | Tones |
+| Kind | Tones, the default first |
 |---|---|
-| `ringtones/` | Denial, Aurora, Carousel, Lantern, Meadow, Night Train, Telephone, Tide |
-| `notifications/` | Message, Notification, Bloom, Drop, Glass, Knock, Pebble, Spark |
-| `alarms/` | Dawn, Chime, Bells, Pulse, Classic, Horizon |
+| `ringtones` | Denial, Arcade, Aurora, Carousel, Comet, Harbor, Lantern, Meadow, Night Train, Telephone, Tide |
+| `notifications` | Message, Notification, Bloom, Bubble, Chirp, Drop, Glass, Hum, Knock, Pebble, Ping, Ripple, Spark, Token |
+| `alarms` | Dawn, Bells, Chime, Classic, Horizon, Pulse |
 
-A tone's name is its file's name. `Denial`, `Message`, `Notification` and
-`Dawn` are the defaults: they stay, under these names. A person's own tones
-go in the same three folders under `$XDG_DATA_HOME/sounds/denial/`.
+In Denial's settings one of them is `denial:` and its name, such as
+`denial:Tide`. A name belongs to one tone, whatever its kind. `Denial`,
+`Message`, `Notification` and `Dawn` are the defaults and keep their names.
 
-Who plays them: calls-manager (`services/modem/calls-manager`) the ringtone,
-denial-clockd (denial-apps) the alarms, and deniald the notification sounds,
-the message tone included.
+## Who plays them
 
-- `Denial.wav` is compiled from calls-manager's `src/ringtone.rs`, the tone it
-  rings with when this package is missing. The package's version follows this
-  folder's commits, so a change to that tone needs one here too.
-- Dawn, Chime, Bells, Pulse and Classic are Clock's built-in tones, note for
-  note (denial-apps, `libraries/denial-clock/src/audio.rs`). A change goes in
-  both places.
+As a library, `denial_sounds::make(name)` returns the samples, 48 kHz, 16 bit
+stereo. What must always ring has them built in:
+[calls-manager](../../modem/calls-manager) for calls and denial-apps'
+denial-clockd for alarms. Their packages' versions do not follow this folder's
+commits.
+
+As a program, for deniald's notifications and for Settings:
+
+```sh
+denial-sounds list notifications
+denial-sounds play Spark --volume=0.2
+```
+
+`play` hands the samples to `pw-play`, with the options after the name, and
+becomes it, so ending the process ends the sound.
+
+A person's own tones are files in `ringtones/`, `notifications/` and `alarms/`
+under `$XDG_DATA_HOME/sounds/denial/`; this program does not read them.
+
+## Adding one
+
+Write a function in `src/ringtones.rs`, `src/notifications.rs` or
+`src/alarms.rs` with the instruments of `src/synth.rs` and add it to its list
+in `src/lib.rs`. An alarm also needs its variant in denial-apps'
+`libraries/denial-clock/src/model.rs`, whose tests say when one is missing.
+
 - Ringtones and alarms are loops: notes, echoes and room that run past the end
   go on at the start, so the seam is not heard.
-- The other ringtones are as loud as Denial, the notification sounds are
-  equally loud, and no peak is cut (`src/loudness.rs`, ITU-R BS.1770).
+- The ringtones are equally loud, the notification sounds too, and no peak is
+  cut (`src/loudness.rs`, ITU-R BS.1770).
 
-`make` writes the files to `target/tones`, `make check` formats, lints and
-measures every tone (length, peak, loudness, balance, offset, seam, end), and
-`make install DESTDIR=... PREFIX=/usr` installs them. To see the numbers:
+`make check` formats, lints and measures every tone (length, peak, loudness,
+balance, offset, seam, end). To see the numbers:
 `cargo test --release -- --nocapture --test-threads=1`.

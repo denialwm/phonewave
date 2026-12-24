@@ -3,8 +3,8 @@
 
 use std::f32::consts::{PI, TAU};
 
+use crate::SAMPLE_RATE;
 use crate::loudness::loudest;
-use crate::wav::SAMPLE_RATE;
 
 const RATE: f32 = SAMPLE_RATE as f32;
 
@@ -111,6 +111,62 @@ pub const WOOD: Voice = Voice {
     spread: 0.0,
 };
 
+/// A sine that dies away, turned on from frame to frame: a notification does
+/// not wait for a sine and an exponential of every partial of every frame.
+struct Turn {
+    at: (f64, f64),
+    step: (f64, f64),
+    heard: bool,
+}
+
+impl Turn {
+    fn new(weight: f32) -> Self {
+        Self {
+            at: (f64::from(weight), 0.0),
+            step: (0.0, 0.0),
+            heard: false,
+        }
+    }
+
+    fn tune(&mut self, frequency: f32, decay: f32, heard: bool) {
+        let (sin, cos) = (std::f64::consts::TAU * f64::from(frequency / RATE)).sin_cos();
+        let kept = f64::from(-decay / RATE).exp();
+        self.step = (cos * kept, sin * kept);
+        self.heard = heard;
+    }
+
+    fn next(&mut self) -> f32 {
+        let ((x, y), (cos, sin)) = (self.at, self.step);
+        self.at = (x * cos - y * sin, x * sin + y * cos);
+        if self.heard { y as f32 } else { 0.0 }
+    }
+}
+
+/// A plucked gut string, rounder than steel.
+pub const GUT: Voice = Voice {
+    partials: &[
+        Partial(1.0, 0.60, 2.2),
+        Partial(2.0, 0.24, 3.4),
+        Partial(3.0, 0.10, 5.4),
+        Partial(4.0, 0.04, 8.0),
+        Partial(5.0, 0.02, 12.0),
+    ],
+    attack: 0.004,
+    spread: 0.4,
+};
+
+/// An old game's square wave, its corners rounded off.
+pub const CHIP: Voice = Voice {
+    partials: &[
+        Partial(1.0, 0.70, 5.0),
+        Partial(3.0, 0.19, 6.5),
+        Partial(5.0, 0.08, 9.0),
+        Partial(7.0, 0.03, 13.0),
+    ],
+    attack: 0.003,
+    spread: 0.6,
+};
+
 /// A stereo tone being made. In a loop, what runs past the end goes on at
 /// the start, so the last frame leads into the first.
 pub struct Tone {
@@ -170,26 +226,35 @@ impl Tone {
         // Until its slowest partial is 60 dB down.
         let slowest = voice.partials.iter().fold(f32::MAX, |s, p| s.min(p.2));
         let seconds = 6.9 / slowest;
-        let mut turns = vec![(0.0f32, 0.0f32); voice.partials.len()];
+        let mut strings: Vec<[Turn; 2]> = voice
+            .partials
+            .iter()
+            .map(|&Partial(_, weight, _)| [Turn::new(weight), Turn::new(weight)])
+            .collect();
+        let mut tuned = f32::NAN;
         for offset in 0..(seconds * RATE) as usize {
             let t = offset as f32 / RATE;
             let bend = if glide > 0.0 { (-t / glide).exp() } else { 0.0 };
-            let base = hz(note + (from - note) * bend);
-            let gate = rise(t / voice.attack) * rise((seconds - t) / 0.05);
-            let (mut l, mut r) = (0.0, 0.0);
-            for (turn, &Partial(multiple, weight, decay)) in turns.iter_mut().zip(voice.partials) {
-                let frequency = base * multiple;
-                // Nothing near what 48 kHz can hold.
-                if frequency < 15_000.0 {
-                    let envelope = weight * (-decay * t).exp();
-                    l += turn.0.sin() * envelope;
-                    r += turn.1.sin() * envelope;
+            // Tuned again only while it slides.
+            let pitch = note + (from - note) * if bend > 1e-4 { bend } else { 0.0 };
+            if pitch != tuned {
+                tuned = pitch;
+                for (sides, &Partial(multiple, _, decay)) in strings.iter_mut().zip(voice.partials)
+                {
+                    let frequency = hz(pitch) * multiple;
+                    // Nothing near what 48 kHz can hold.
+                    let heard = frequency < 15_000.0;
+                    let apart = voice.spread * 0.5;
+                    sides[0].tune(frequency - apart, decay, heard);
+                    sides[1].tune(frequency + apart, decay, heard);
                 }
-                let apart = voice.spread * 0.5;
-                turn.0 = (turn.0 + TAU * (frequency - apart) / RATE) % TAU;
-                turn.1 = (turn.1 + TAU * (frequency + apart) / RATE) % TAU;
             }
-            let level = level * gate;
+            let (mut l, mut r) = (0.0, 0.0);
+            for [left, right] in &mut strings {
+                l += left.next();
+                r += right.next();
+            }
+            let level = level * rise(t / voice.attack) * rise((seconds - t) / 0.05);
             self.add(first + offset, l * level * pan_left, r * level * pan_right);
         }
     }
@@ -203,8 +268,9 @@ impl Tone {
             let t = offset as f32 / RATE;
             let envelope = level * (PI * t / seconds).sin().powi(2);
             let voice = |apart: f32| {
-                let turn = TAU * (frequency + apart) * t;
-                turn.sin() + 0.16 * (2.0 * turn).sin() + 0.05 * (3.0 * turn).sin()
+                let (sin, cos) = (TAU * (frequency + apart) * t).sin_cos();
+                // The second and the third harmonic follow from the first.
+                sin + 0.16 * (2.0 * sin * cos) + 0.05 * (3.0 * sin - 4.0 * sin * sin * sin)
             };
             self.add(
                 first + offset,
@@ -349,7 +415,7 @@ impl Room {
             // The highs die first, as in a furnished room.
             *low += 0.35 * (out - *low);
             line[*at] = x + *low * *keep;
-            *at = (*at + 1) % line.len();
+            *at = if *at + 1 == line.len() { 0 } else { *at + 1 };
             sum += out;
         }
         let mut y = sum / self.combs.len() as f32;
@@ -358,7 +424,7 @@ impl Room {
             let into = y + held * 0.5;
             line[*at] = into;
             y = held - into * 0.5;
-            *at = (*at + 1) % line.len();
+            *at = if *at + 1 == line.len() { 0 } else { *at + 1 };
         }
         y
     }

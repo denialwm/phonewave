@@ -43,7 +43,7 @@ pub fn loudest(left: &[f32], right: &[f32], window: f32) -> f64 {
         .zip(weighted_squares(right))
         .map(|(l, r)| l + r)
         .collect();
-    let window = ((window * crate::wav::SAMPLE_RATE as f32) as usize).min(squares.len());
+    let window = ((window * crate::SAMPLE_RATE as f32) as usize).min(squares.len());
     if window == 0 {
         return f64::NEG_INFINITY;
     }

@@ -1,37 +1,35 @@
-//! The alarms: loops. Dawn, Chime, Bells, Pulse and Classic are the tones
-//! Clock has built in, note for note (denial-apps, `libraries/denial-clock`,
-//! `src/audio.rs`): an alarm sounds the same with and without this package.
-//! Change them there and here together.
+//! The alarms: loops. Dawn, Bells, Chime, Classic and Pulse are the tones
+//! Clock has always had, note for note.
 
 use std::f32::consts::TAU;
 
+use crate::SAMPLE_RATE;
 use crate::synth::{KALIMBA, KEYS, Tone};
-use crate::wav::SAMPLE_RATE;
 
-/// LUFS over the whole loop, for the tones that are not Clock's: what
-/// Clock's five measure, about.
+/// LUFS over the whole loop, for the tones that are not Clock's first five:
+/// about what those measure.
 pub const LOUDNESS: f64 = -17.5;
 
 type Render = fn(&mut [f32], &mut [f32], f32);
 
 pub fn dawn() -> Vec<i16> {
-    built_in(4.0, render_dawn)
+    phrase(4.0, render_dawn)
 }
 
 pub fn chime() -> Vec<i16> {
-    built_in(3.6, render_chime)
+    phrase(3.6, render_chime)
 }
 
 pub fn bells() -> Vec<i16> {
-    built_in(4.0, render_bells)
+    phrase(4.0, render_bells)
 }
 
 pub fn pulse() -> Vec<i16> {
-    built_in(2.4, render_pulse)
+    phrase(2.4, render_pulse)
 }
 
 pub fn classic() -> Vec<i16> {
-    built_in(2.0, render_classic)
+    phrase(2.0, render_classic)
 }
 
 /// Morning light over water: a rising line that fills up over its eight
@@ -61,8 +59,8 @@ pub fn horizon() -> Vec<i16> {
     tone.finish(LOUDNESS, f32::MAX)
 }
 
-/// One phrase as Clock renders it at full volume.
-fn built_in(seconds: f32, render: Render) -> Vec<i16> {
+/// One phrase whose end leads into its start.
+fn phrase(seconds: f32, render: Render) -> Vec<i16> {
     let frames = (seconds * SAMPLE_RATE as f32) as usize;
     let mut left = vec![0.0; frames];
     let mut right = vec![0.0; frames];

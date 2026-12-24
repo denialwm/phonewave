@@ -1,6 +1,6 @@
 use super::*;
+use crate::SAMPLE_RATE;
 use crate::loudness::loudest;
-use crate::wav::SAMPLE_RATE;
 
 struct Measured {
     seconds: f32,
@@ -120,9 +120,15 @@ fn notifications_are_short_equally_loud_and_end_in_silence() {
 }
 
 #[test]
-fn names_are_the_contract_defaults() {
-    assert_eq!(RINGTONES[0].0, "Denial");
-    assert_eq!(NOTIFICATIONS[0].0, "Message");
-    assert_eq!(NOTIFICATIONS[1].0, "Notification");
-    assert_eq!(ALARMS[0].0, "Dawn");
+fn a_name_is_one_tone_and_the_defaults_come_first() {
+    let mut names: Vec<&str> = Kind::ALL.into_iter().flat_map(Kind::tones).collect();
+    // What deniald, Settings and the Messages notifier call them.
+    assert_eq!(Kind::Ringtones.tones().next(), Some("Denial"));
+    assert_eq!(names[RINGTONES.len()..][..2], ["Message", "Notification"]);
+    assert_eq!(Kind::Alarms.tones().next(), Some("Dawn"));
+    let count = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), count);
+    assert!(make("Knock").is_some() && make("knock").is_none());
 }

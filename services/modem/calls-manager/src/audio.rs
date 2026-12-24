@@ -19,9 +19,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use denial_sounds::{CHANNELS, SAMPLE_RATE};
 use tone_decoder::Tone;
-
-use crate::ringtone::{CHANNELS, Ringtone, SAMPLE_RATE};
 
 const PA_SAMPLE_S16LE: c_int = 3;
 const PA_VOLUME_NORM: u32 = 65_536;
@@ -44,7 +43,8 @@ const RAMP_SECS: f32 = 0.015;
 
 /// What a ringing call sounds like: a loop of interleaved stereo.
 pub enum Sound {
-    BuiltIn(Arc<Ringtone>),
+    /// One of Denial's own.
+    BuiltIn(Arc<[i16]>),
     /// A file's tone that is ready, and its sample rate.
     File(Tone, u32),
 }
@@ -62,8 +62,8 @@ impl Sound {
         match self {
             Self::BuiltIn(tone) => {
                 for sample in out {
-                    *sample = tone.pcm[*at];
-                    *at = (*at + 1) % tone.pcm.len();
+                    *sample = tone[*at];
+                    *at = (*at + 1) % tone.len();
                 }
             }
             Self::File(tone, _) => tone.read(at, out),
@@ -1341,9 +1341,7 @@ mod tests {
 
     #[test]
     fn the_built_in_tone_goes_around() {
-        let sound = Sound::BuiltIn(Arc::new(Ringtone {
-            pcm: vec![1, 2, 3, 4],
-        }));
+        let sound = Sound::BuiltIn(Arc::new([1, 2, 3, 4]));
         let (mut at, mut out) = (2, [0; 6]);
         sound.read(&mut at, &mut out);
         assert_eq!((out, at), ([3, 4, 1, 2, 3, 4], 0));

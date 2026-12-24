@@ -1,8 +1,8 @@
 //! The ringtones: loops, all as loud as Denial's own.
 
-use crate::synth::{GLASS, KALIMBA, KEYS, MARIMBA, MUSIC_BOX, SOFT_SYNTH, Tone};
+use crate::synth::{CHIP, GLASS, GUT, KALIMBA, KEYS, MARIMBA, MUSIC_BOX, SOFT_SYNTH, Tone};
 
-/// LUFS over the whole loop: about what calls-manager's built-in tone measures.
+/// LUFS over the whole loop: about what Denial's own measures.
 pub const LOUDNESS: f64 = -12.5;
 
 const WHOLE: f32 = f32::MAX;
@@ -202,5 +202,99 @@ pub fn telephone() -> Vec<i16> {
         }
     }
     tone.room(0.9, 0.18);
+    tone.finish(LOUDNESS, WHOLE)
+}
+
+/// A guitar picked with the thumb and two fingers, D major. 100 beats a
+/// minute, four bars.
+pub fn harbor() -> Vec<i16> {
+    const EIGHTH: f32 = 60.0 / 100.0 / 2.0;
+    let mut tone = Tone::looped(EIGHTH * 32.0);
+    // Bass, then the three strings above it: D, B minor, G, A.
+    #[rustfmt::skip]
+    let chords: [[f32; 5]; 4] = [
+        [50.0, 57.0, 62.0, 66.0, 69.0],
+        [47.0, 54.0, 62.0, 66.0, 71.0],
+        [43.0, 55.0, 62.0, 67.0, 71.0],
+        [45.0, 57.0, 61.0, 64.0, 69.0],
+    ];
+    for (bar, chord) in chords.iter().enumerate() {
+        for (i, string) in [0, 2, 3, 4, 1, 3, 2, 3].into_iter().enumerate() {
+            let level = if i % 4 == 0 { 0.36 } else { 0.26 };
+            let pan = string as f32 * 0.12 - 0.24;
+            let start = (bar * 8 + i) as f32 * EIGHTH;
+            tone.play(&GUT, start, chord[string] + 12.0, level, pan);
+        }
+    }
+    // The tune over it.
+    #[rustfmt::skip]
+    let tune: [(usize, f32); 14] = [
+        (0, 90.0), (3, 88.0), (4, 86.0), (6, 81.0),
+        (8, 83.0), (11, 86.0), (12, 85.0), (14, 83.0),
+        (16, 83.0), (19, 86.0), (20, 88.0),
+        (24, 88.0), (27, 85.0), (28, 81.0),
+    ];
+    for &(at, note) in &tune {
+        tone.play(&GUT, at as f32 * EIGHTH, note, 0.34, 0.15);
+    }
+    tone.room(1.2, 0.22);
+    tone.finish(LOUDNESS, WHOLE)
+}
+
+/// The next level, C major. 132 beats a minute, four bars.
+pub fn arcade() -> Vec<i16> {
+    const SIXTEENTH: f32 = 60.0 / 132.0 / 4.0;
+    let mut tone = Tone::looped(SIXTEENTH * 64.0);
+    #[rustfmt::skip]
+    let tune: [(usize, f32); 25] = [
+        (0, 76.0), (2, 79.0), (4, 84.0), (7, 83.0), (10, 79.0), (12, 81.0), (14, 79.0),
+        (16, 77.0), (18, 81.0), (20, 84.0), (23, 86.0), (26, 84.0), (28, 81.0),
+        (32, 76.0), (34, 79.0), (36, 84.0), (39, 88.0), (42, 86.0), (44, 84.0), (46, 81.0),
+        (48, 83.0), (51, 79.0), (54, 83.0), (56, 86.0), (60, 83.0),
+    ];
+    for &(at, note) in &tune {
+        tone.play(&CHIP, at as f32 * SIXTEENTH, note, 0.30, 0.1);
+    }
+    // The bass jumps an octave on every other eighth.
+    for (bar, root) in [48.0, 53.0, 57.0, 55.0].into_iter().enumerate() {
+        for step in 0..8 {
+            let start = (bar * 16 + step * 2) as f32 * SIXTEENTH;
+            let note = root + if step % 2 == 0 { 0.0 } else { 12.0 };
+            tone.play(&CHIP, start, note, 0.20, -0.15);
+        }
+    }
+    tone.echo(SIXTEENTH * 3.0, 0.22, 2);
+    tone.room(0.6, 0.12);
+    tone.finish(LOUDNESS, WHOLE)
+}
+
+/// Bells that run after each other over a pulse, A minor. 116 beats a
+/// minute, four bars: the one to hear from another room.
+pub fn comet() -> Vec<i16> {
+    const SIXTEENTH: f32 = 60.0 / 116.0 / 4.0;
+    let mut tone = Tone::looped(SIXTEENTH * 64.0);
+    #[rustfmt::skip]
+    let chords: [[f32; 4]; 4] = [
+        [81.0, 84.0, 88.0, 91.0],
+        [77.0, 84.0, 88.0, 93.0],
+        [79.0, 84.0, 88.0, 91.0],
+        [79.0, 83.0, 86.0, 91.0],
+    ];
+    // Three, three, two: it falls over itself and lands on the beat.
+    let hits = [(0, 0), (3, 2), (6, 3), (8, 1), (11, 2), (14, 3)];
+    for (bar, chord) in chords.iter().enumerate() {
+        for &(at, voice) in &hits {
+            let start = (bar * 16 + at) as f32 * SIXTEENTH;
+            let pan = voice as f32 * 0.2 - 0.3;
+            tone.play(&MUSIC_BOX, start, chord[voice], 0.36, pan);
+            tone.play(&MARIMBA, start, chord[voice] - 12.0, 0.26, -pan);
+        }
+        for beat in 0..4 {
+            let start = (bar * 16 + beat * 4) as f32 * SIXTEENTH;
+            tone.play(&SOFT_SYNTH, start, chord[0] - 24.0, 0.26, 0.0);
+        }
+    }
+    tone.echo(SIXTEENTH * 3.0, 0.26, 2);
+    tone.room(1.1, 0.20);
     tone.finish(LOUDNESS, WHOLE)
 }

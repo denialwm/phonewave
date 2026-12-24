@@ -75,19 +75,24 @@ pub fn ring_volume(settings: &Value) -> f64 {
 /// What an incoming call rings with.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ringtone {
-    /// The tone built in.
-    Default,
+    /// One of Denial's own, by name.
+    Denial(String),
     Silent,
     File(PathBuf),
 }
 
 /// The ringtone, from Denial's `sound.ringtone`: "" is the default, "none"
-/// silence, and anything else a file's absolute path.
+/// silence, `denial:NAME` one of Denial's own, and anything else a file's
+/// absolute path.
 pub fn ringtone(settings: &Value) -> Ringtone {
     match settings["sound"]["ringtone"].as_str() {
         Some("none") => Ringtone::Silent,
         Some(path) if path.starts_with('/') => Ringtone::File(path.into()),
-        _ => Ringtone::Default,
+        tone => Ringtone::Denial(
+            tone.and_then(|tone| tone.strip_prefix(denial_sounds::PREFIX))
+                .unwrap_or(denial_sounds::RINGTONE)
+                .to_owned(),
+        ),
     }
 }
 
@@ -192,10 +197,12 @@ mod tests {
     #[test]
     fn reads_the_ringtone() {
         let read = |tone: Value| ringtone(&json!({"sound": {"ringtone": tone}}));
-        assert_eq!(ringtone(&Value::Null), Ringtone::Default);
-        assert_eq!(read(json!("")), Ringtone::Default);
-        assert_eq!(read(json!(3)), Ringtone::Default);
-        assert_eq!(read(json!("Tide.wav")), Ringtone::Default);
+        let denial = |name: &str| Ringtone::Denial(name.into());
+        assert_eq!(ringtone(&Value::Null), denial("Denial"));
+        assert_eq!(read(json!("")), denial("Denial"));
+        assert_eq!(read(json!(3)), denial("Denial"));
+        assert_eq!(read(json!("Tide.wav")), denial("Denial"));
+        assert_eq!(read(json!("denial:Night Train")), denial("Night Train"));
         assert_eq!(read(json!("none")), Ringtone::Silent);
         assert_eq!(
             read(json!("/home/user/song.mp3")),

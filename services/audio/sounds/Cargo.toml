@@ -3,9 +3,12 @@ name = "denial-sounds"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Synthesizes Denial's ringtones, notification sounds and alarms"
+description = "Makes and plays Denial's ringtones, notification sounds and alarms"
 license = "MIT"
 publish = false
+
+[dependencies]
+libc = "0.2"
 
 [profile.release]
 strip = true

@@ -8,12 +8,13 @@ telephony does for the dialer. It follows dmail's `org.dmail.Voice1.Calls`:
   following live changes while ringing and restoring media volume and any
   muted streams as soon as ringing stops. A call waiting behind another does
   not ring or vibrate.
-- The ringtone is Denial's `sound.ringtone`: empty for the built-in tone,
-  `none` for silence, or the path of a WAV, FLAC, Ogg, Opus or MP3 file, such
-  as those of [denial-sounds](../../audio/sounds).
-  [tone-decoder](../../audio/tone-decoder) decodes it while it plays. A file
+- The ringtone is Denial's `sound.ringtone`: empty for the default, `none`
+  for silence, `denial:NAME` for another of Denial's own tones, or the path of
+  a WAV, FLAC, Ogg, Opus or MP3 file. Denial's own are code, built in from
+  [denial-sounds](../../audio/sounds).
+  [tone-decoder](../../audio/tone-decoder) decodes a file while it plays. One
   that is missing, damaged or not ready within 0.3 seconds leaves the call to
-  the built-in tone: a call always rings.
+  the default tone: a call always rings.
 - Unless `sound.vibrateForCalls` is false, it asks
   [hapticd](../../haptics/hapticd) for Android's default ring pattern, 1 s on
   and 1 s off, until the call is answered, turned down or missed. A silent
