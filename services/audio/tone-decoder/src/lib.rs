@@ -55,6 +55,9 @@ struct State {
     /// Interleaved stereo.
     pcm: Vec<i16>,
     rate: u32,
+    /// How much of `pcm` is the tone, once it is whole: a short one has
+    /// silence after it.
+    own: usize,
     done: bool,
     cancelled: bool,
     error: Option<String>,
@@ -131,6 +134,22 @@ impl Tone {
         }
         out[filled..].fill(0);
     }
+
+    /// As [`Tone::read`], but once: false when the tone has ended, with
+    /// silence after it.
+    pub fn read_once(&self, at: &mut usize, out: &mut [i16]) -> bool {
+        let state = self.shared.state();
+        let own = if state.done {
+            state.own
+        } else {
+            state.pcm.len()
+        };
+        let part = out.len().min(own.saturating_sub(*at));
+        out[..part].copy_from_slice(&state.pcm[*at..*at + part]);
+        out[part..].fill(0);
+        *at += part;
+        !state.done || *at < own
+    }
 }
 
 impl Drop for Tone {
@@ -171,6 +190,7 @@ impl Drop for End<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state();
         let rate = state.rate;
+        state.own = state.pcm.len();
         if !state.pcm.is_empty() && state.pcm.len() < (SHORT * rate as f32) as usize * 2 {
             state.pcm.resize(spaced(rate), 0);
         }

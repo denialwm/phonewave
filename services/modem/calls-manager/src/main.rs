@@ -16,7 +16,6 @@
 //!
 //! Started with the graphical session by calls-manager.service.
 
-mod audio;
 mod bus;
 mod contacts;
 mod denial;
@@ -38,9 +37,9 @@ use tone_decoder::Tone;
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-use audio::{Ringer, SavedSink, Sound};
 use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
 use denial::SettingsWatch;
+use denial_sounds::player::{Player, Role, Sound, restore};
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -83,8 +82,8 @@ struct Posted {
     body: &'static str,
 }
 
+/// An output that could not be put back yet.
 struct PendingRestore {
-    sink: SavedSink,
     tries: u8,
     at: Instant,
 }
@@ -166,7 +165,7 @@ async fn run() -> zbus::Result<()> {
     // Made for the first call that rings with it, and kept.
     let mut built_in = BuiltIn::default();
     // Active ringtone audio playback while a call rings.
-    let mut ringer: Option<Ringer> = None;
+    let mut ringer: Option<Player> = None;
     // If `callaudio` switched profiles before we restored the boosted sink,
     // restore it once all calls have ended.
     let mut pending_restore: Option<PendingRestore> = None;
@@ -216,8 +215,8 @@ async fn run() -> zbus::Result<()> {
                         calls_active,
                     )
                     .await;
-                    if !calls_active && let Some(restore) = pending_restore.as_mut() {
-                        restore.at = Instant::now() + RESTORE_RETRY;
+                    if !calls_active && let Some(again) = pending_restore.as_mut() {
+                        again.at = Instant::now() + RESTORE_RETRY;
                     }
                 }
                 posted = post(&voice, &notifications, &calls, posted).await;
@@ -264,13 +263,13 @@ async fn run() -> zbus::Result<()> {
                 }
             }
             Event::RestoreSink => {
-                if let Some(mut restore) = pending_restore.take()
-                    && !audio::restore_sink(&restore.sink)
+                if let Some(mut again) = pending_restore.take()
+                    && !restore()
                 {
-                    restore.tries = restore.tries.saturating_add(1);
-                    if restore.tries < RESTORE_MAX_TRIES {
-                        restore.at = Instant::now() + RESTORE_RETRY;
-                        pending_restore = Some(restore);
+                    again.tries = again.tries.saturating_add(1);
+                    if again.tries < RESTORE_MAX_TRIES {
+                        again.at = Instant::now() + RESTORE_RETRY;
+                        pending_restore = Some(again);
                     }
                 }
             }
@@ -283,8 +282,8 @@ async fn run() -> zbus::Result<()> {
                     false,
                 )
                 .await;
-                if let Some(restore) = pending_restore.take() {
-                    let _ = audio::restore_sink(&restore.sink);
+                if pending_restore.take().is_some() {
+                    let _ = restore();
                 }
                 return Ok(());
             }
@@ -315,8 +314,8 @@ async fn run() -> zbus::Result<()> {
         };
         let restore_due = async {
             match (!calls_active, pending_restore.as_ref()) {
-                (true, Some(restore)) => {
-                    Timer::at(restore.at).await;
+                (true, Some(again)) => {
+                    Timer::at(again.at).await;
                     Some(Event::RestoreSink)
                 }
                 _ => future::pending().await,
@@ -373,8 +372,8 @@ struct Chosen {
 
 /// Opens the file a call is about to ring with. None while it rings already,
 /// and for a tone that needs no file.
-fn chosen_tone(settings: &Json, ringer: Option<&Ringer>) -> Option<Chosen> {
-    if ringer.is_some() || denial::ring_volume(settings) <= 0.0 {
+fn chosen_tone(settings: &Json, ringer: Option<&Player>) -> Option<Chosen> {
+    if ringer.is_some() || Role::Ringtone.volume(settings) <= 0.0 {
         return None;
     }
     let denial::Ringtone::File(path) = denial::ringtone(settings) else {
@@ -418,11 +417,11 @@ fn sound(settings: &Json, chosen: Option<Chosen>, built_in: &mut BuiltIn) -> Sou
     }) = chosen
     {
         match tone.ready(deadline) {
-            Ok(rate) => return Sound::File(tone, rate),
+            Ok(rate) => return Sound::file(tone, rate),
             Err(error) => eprintln!("calls-manager: ringtone {}: {error}", path.display()),
         }
     }
-    Sound::BuiltIn(match denial::ringtone(settings) {
+    Sound::tone(match denial::ringtone(settings) {
         denial::Ringtone::Denial(name) => built_in.get(&name),
         _ => built_in.get(denial_sounds::RINGTONE),
     })
@@ -432,19 +431,18 @@ fn sound(settings: &Json, chosen: Option<Chosen>, built_in: &mut BuiltIn) -> Sou
 /// `sound.ringtone` and `sound.ringVolume`. A call keeps the tone it began
 /// with, unless that becomes silence.
 fn sync_ringtone(
-    ringer: &mut Option<Ringer>,
+    ringer: &mut Option<Player>,
     built_in: &mut BuiltIn,
     pending_restore: &mut Option<PendingRestore>,
     settings: &Json,
     chosen: Option<Chosen>,
 ) {
-    let volume = denial::ring_volume(settings);
+    let volume = Role::Ringtone.volume(settings);
     if volume <= 0.0 || denial::ringtone(settings) == denial::Ringtone::Silent {
         if let Some(active) = ringer.take()
-            && let Some(saved) = active.stop()
+            && !active.stop()
         {
             *pending_restore = Some(PendingRestore {
-                sink: saved,
                 tries: 0,
                 at: Instant::now() + RESTORE_RETRY,
             });
@@ -454,7 +452,9 @@ fn sync_ringtone(
     if let Some(active) = ringer.as_mut() {
         active.set_volume(volume);
     } else {
-        *ringer = Ringer::start(sound(settings, chosen, built_in), volume);
+        *ringer = Player::start(sound(settings, chosen, built_in), Role::Ringtone, volume)
+            .inspect_err(|error| eprintln!("calls-manager: the ringtone: {error}"))
+            .ok();
     }
 }
 
@@ -483,15 +483,14 @@ async fn stop_vibration(haptics: &Haptics1Proxy<'_>, playing: &mut Option<(u64, 
 async fn stop_ringing(
     haptics: &Haptics1Proxy<'_>,
     playing: &mut Option<(u64, Instant)>,
-    ringer: &mut Option<Ringer>,
+    ringer: &mut Option<Player>,
     pending_restore: &mut Option<PendingRestore>,
     call_continues: bool,
 ) {
     if let Some(active) = ringer.take()
-        && let Some(saved) = active.stop()
+        && !active.stop()
     {
         *pending_restore = Some(PendingRestore {
-            sink: saved,
             tries: 0,
             at: Instant::now()
                 + if call_continues {
@@ -703,8 +702,10 @@ fn desktop_entry(id: &str) -> Option<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use denial_sounds::player::Source;
     use serde_json::json;
+
+    use super::*;
 
     fn chosen(settings: Json) -> Option<Chosen> {
         chosen_tone(&settings, None)
@@ -726,7 +727,7 @@ mod tests {
             let settings = json!({"sound": {"ringtone": path}});
             let sound = sound(&settings, chosen(settings.clone()), &mut built_in);
             assert!(
-                matches!(sound, Sound::BuiltIn(tone) if tone[..] == [7; 4]),
+                matches!(sound.source, Source::Tone(tone) if tone[..] == [7; 4]),
                 "{path}"
             );
             assert!(began.elapsed() < TONE_WAIT * 2, "{path}");
@@ -738,9 +739,10 @@ mod tests {
         let mut built_in = BuiltIn::default();
         let mut ring = |tone: &str| {
             let settings = json!({"sound": {"ringtone": tone}});
-            match sound(&settings, chosen(settings.clone()), &mut built_in) {
-                Sound::BuiltIn(tone) => tone,
-                Sound::File(..) => panic!("{tone} is no file"),
+            let sound = sound(&settings, chosen(settings.clone()), &mut built_in);
+            match sound.source {
+                Source::Tone(tone) => tone,
+                _ => panic!("{tone} is no file"),
             }
         };
         let tide = ring("denial:Tide");
@@ -763,6 +765,7 @@ mod tests {
         // A busy computer is not what this tests.
         chosen.deadline += Duration::from_secs(20);
         let sound = sound(&settings, Some(chosen), &mut BuiltIn::default());
-        assert!(matches!(sound, Sound::File(_, 44_100)));
+        assert!(matches!(sound.source, Source::File(_)));
+        assert_eq!(sound.rate, 44_100);
     }
 }

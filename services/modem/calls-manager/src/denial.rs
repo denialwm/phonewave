@@ -1,6 +1,6 @@
 //! What calls-manager reads from Denial's settings: the calls app, the
-//! language, the ringtone, the ring volume and whether calls vibrate, plus an
-//! inotify watcher to follow live changes while a call is ringing.
+//! language, the ringtone and whether calls vibrate, plus an inotify watcher to
+//! follow live changes while a call is ringing.
 
 use std::ffi::{CString, OsString};
 use std::io;
@@ -12,9 +12,6 @@ use async_io::Async;
 use serde_json::Value;
 
 const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
-
-/// Default incoming-call ring volume when Denial's settings do not specify one.
-pub const DEFAULT_RING_VOLUME: f64 = 0.8;
 
 /// File replaced atomically or written in place.
 const WATCH_EVENTS: u32 = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE;
@@ -60,16 +57,6 @@ pub fn calls_app(settings: &Value) -> String {
         .filter(|app| !app.is_empty())
         .unwrap_or(DEFAULT_CALLS_APP)
         .to_owned()
-}
-
-/// Incoming-call ring volume (0.0 = silent, 1.0 = full), from Denial's
-/// `sound.ringVolume`.
-pub fn ring_volume(settings: &Value) -> f64 {
-    settings["sound"]["ringVolume"]
-        .as_f64()
-        .filter(|value| value.is_finite())
-        .map(|value| value.clamp(0.0, 1.0))
-        .unwrap_or(DEFAULT_RING_VOLUME)
 }
 
 /// What an incoming call rings with.
@@ -219,20 +206,5 @@ mod tests {
         assert!(!vibrate_for_calls(
             &json!({"sound": {"vibrateForCalls": false}})
         ));
-    }
-
-    #[test]
-    fn reads_and_clamps_ring_volume() {
-        assert_eq!(ring_volume(&Value::Null), DEFAULT_RING_VOLUME);
-        assert_eq!(ring_volume(&json!({})), DEFAULT_RING_VOLUME);
-        assert_eq!(ring_volume(&json!({"sound": {}})), DEFAULT_RING_VOLUME);
-        assert_eq!(ring_volume(&json!({"sound": {"ringVolume": 0.0}})), 0.0);
-        assert_eq!(ring_volume(&json!({"sound": {"ringVolume": 0.45}})), 0.45);
-        assert_eq!(ring_volume(&json!({"sound": {"ringVolume": -0.5}})), 0.0);
-        assert_eq!(ring_volume(&json!({"sound": {"ringVolume": 2.5}})), 1.0);
-        assert_eq!(
-            ring_volume(&json!({"sound": {"ringVolume": "loud"}})),
-            DEFAULT_RING_VOLUME
-        );
     }
 }

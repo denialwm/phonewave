@@ -211,3 +211,23 @@ fn waiting_ends_at_the_deadline() {
     tone.read(&mut at, &mut out);
     assert_eq!((at, out), (2, [7, 7, 0, 0, 0, 0]));
 }
+
+#[test]
+fn a_tone_played_once_ends_without_the_silence_of_a_loop() {
+    let pcm: Vec<i16> = (1..=2_000).collect();
+    let file = Temporary::new("once.wav", &wav(48_000, 2, &pcm));
+    let tone = Tone::open(&file.0);
+    tone.ready(Instant::now() + SOON).unwrap();
+    let (mut at, mut heard) = (0, Vec::new());
+    loop {
+        let mut out = [7i16; 600];
+        let more = tone.read_once(&mut at, &mut out);
+        heard.extend(out);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(heard[..2_000], pcm);
+    assert_eq!(heard.len(), 2_400);
+    assert!(heard[2_000..].iter().all(|&x| x == 0));
+}

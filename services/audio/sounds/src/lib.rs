@@ -8,7 +8,11 @@ mod alarms;
 mod denial;
 mod loudness;
 mod notifications;
+pub mod player;
+mod pulse;
 mod ringtones;
+pub mod settings;
+mod shared;
 mod synth;
 
 /// Frames a second of every tone.
