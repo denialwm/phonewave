@@ -635,6 +635,34 @@ pub(crate) struct Tracked {
     pub(crate) connected: i64,
     /// Turned down here, with Hangup while it rang.
     pub(crate) declined: bool,
+    /// True once the network provides in-band early media or active speech.
+    pub(crate) inband_audio: bool,
+}
+
+fn merge_inband_audio(previous: Option<bool>, call: &voice::Call) -> bool {
+    if call.state == voice::State::Active {
+        return true;
+    }
+    call.inband_audio.or(previous).unwrap_or(false)
+}
+
+fn early_media_ids(calls: &[Tracked]) -> Vec<u8> {
+    let mut ids: Vec<u8> = calls
+        .iter()
+        .filter(|t| {
+            t.inband_audio
+                && matches!(
+                    t.call.state,
+                    voice::State::Dialing
+                        | voice::State::Alerting
+                        | voice::State::Active
+                        | voice::State::Held
+                )
+        })
+        .map(|t| t.call.id)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn bus_call(t: &Tracked) -> bus::Call {
@@ -687,13 +715,25 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         if connected == 0 && call.state == voice::State::Active {
             connected = now();
         }
-        if was.map(|t| t.call.state) != Some(call.state) {
-            log(format!("call {}: {}", call.id, call.state.as_str()));
+        let inband_audio = merge_inband_audio(was.map(|t| t.inband_audio), &call);
+        if was.map(|t| t.call.state) != Some(call.state)
+            || was.map(|t| t.inband_audio) != Some(inband_audio)
+        {
+            if matches!(call.state, voice::State::Dialing | voice::State::Alerting) {
+                log(format!(
+                    "call {}: {} (early-media={inband_audio})",
+                    call.id,
+                    call.state.as_str()
+                ));
+            } else {
+                log(format!("call {}: {}", call.id, call.state.as_str()));
+            }
         }
         let tracked = Tracked {
             started: was.map_or_else(now, |t| t.started),
             connected,
             declined: was.is_some_and(|t| t.declined),
+            inband_audio,
             call,
         };
         match tracked.call.state {
@@ -710,6 +750,7 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         }
     }
     *calls = kept;
+    d.bus.publish_early_media(early_media_ids(calls));
     d.bus.publish_calls(calls.iter().map(bus_call).collect());
     for t in &ended {
         d.bus.call_ended(&bus_call(t));
@@ -2587,5 +2628,56 @@ mod tests {
         drop(cancel);
         assert!(!waiter.join().unwrap());
         std::fs::remove_file(&state).unwrap();
+    }
+
+    #[test]
+    fn tracks_early_media_across_call_lifecycle() {
+        let mut call = voice::Call {
+            id: 1,
+            state: voice::State::Dialing,
+            incoming: false,
+            number: "10010".into(),
+            inband_audio: None,
+        };
+        // Dialing without Alerting Type TLV: no early media yet.
+        let inband = merge_inband_audio(None, &call);
+        assert!(!inband);
+
+        // SIP 180 Alerting with UE alerting type (0x01): still local ringback.
+        call.state = voice::State::Alerting;
+        call.inband_audio = Some(false);
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(!inband);
+        let tracked = Tracked {
+            call: call.clone(),
+            started: 100,
+            connected: 0,
+            declined: false,
+            inband_audio: inband,
+        };
+        assert!(early_media_ids(&[tracked]).is_empty());
+
+        // SIP 183 Alerting with network alerting type (0x00): early media arrives.
+        call.inband_audio = Some(true);
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(inband);
+
+        // Subsequent indication omitting the optional TLV retains early media.
+        call.inband_audio = None;
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(inband);
+        let tracked = Tracked {
+            call: call.clone(),
+            started: 100,
+            connected: 0,
+            declined: false,
+            inband_audio: inband,
+        };
+        assert_eq!(early_media_ids(&[tracked]), vec![1]);
+
+        // Active call always counts as in-band even if TLV was never seen.
+        call.state = voice::State::Active;
+        call.inband_audio = None;
+        assert!(merge_inband_audio(Some(false), &call));
     }
 }

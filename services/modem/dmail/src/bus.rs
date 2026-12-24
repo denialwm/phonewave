@@ -677,6 +677,7 @@ pub type Call = (u8, String, String, String, i64);
 
 pub struct Voice {
     calls: Vec<Call>,
+    early_media: Vec<u8>,
     commands: Sender<Command>,
     store: Arc<Mutex<Store>>,
 }
@@ -688,6 +689,15 @@ impl Voice {
     #[zbus(property)]
     fn calls(&self) -> Vec<Call> {
         self.calls.clone()
+    }
+
+    /// Ids of calls whose audio path is supplied in-band by the network
+    /// (early media during dialing/alerting, or active speech). Empty while
+    /// an outgoing call alerts without early media so callaudio can play a
+    /// local ringback tone instead of locking the Voice Call profile early.
+    #[zbus(property)]
+    fn early_media(&self) -> Vec<u8> {
+        self.early_media.clone()
     }
 
     /// Returns the new call's id.
@@ -1073,6 +1083,7 @@ enum Out {
     Modem(ModemProps),
     Data(DataProps),
     Calls(Vec<Call>),
+    EarlyMedia(Vec<u8>),
     DeliveryReports(bool),
     MessageReceived(u64, String),
     MessageChanged(u64, String),
@@ -1152,6 +1163,7 @@ impl Bus {
                 PATH,
                 Voice {
                     calls: Vec::new(),
+                    early_media: Vec::new(),
                     commands: commands.clone(),
                     store,
                 },
@@ -1235,6 +1247,11 @@ impl Bus {
     /// Sets Voice1.Calls, announcing a change.
     pub fn publish_calls(&self, calls: Vec<Call>) {
         self.send(Out::Calls(calls));
+    }
+
+    /// Sets Voice1.EarlyMedia, announcing a change.
+    pub fn publish_early_media(&self, ids: Vec<u8>) {
+        self.send(Out::EarlyMedia(ids));
     }
 
     pub fn call_ended(&self, c: &Call) {
@@ -1406,6 +1423,14 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             if v.calls != calls {
                 v.calls = calls;
                 v.calls_changed(iface.signal_emitter()).await?;
+            }
+        }
+        Out::EarlyMedia(ids) => {
+            let iface = server.interface::<_, Voice>(PATH).await?;
+            let mut v = iface.get_mut().await;
+            if v.early_media != ids {
+                v.early_media = ids;
+                v.early_media_changed(iface.signal_emitter()).await?;
             }
         }
         Out::DeliveryReports(enabled) => {
