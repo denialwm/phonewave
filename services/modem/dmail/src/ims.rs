@@ -48,8 +48,11 @@ const CALL_EMBEDDED: u8 = 1;
 const TECHNOLOGY_LINK_LOCAL: u16 = 0x8888;
 
 const WDS_START_NETWORK: u16 = 0x20;
+const WDS_GET_PROFILE_LIST: u16 = 0x2a;
+const WDS_GET_PROFILE_SETTINGS: u16 = 0x2b;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
 const WDS_SET_IP_FAMILY: u16 = 0x4d;
+const PROFILE_TYPE_3GPP: u8 = 0;
 const QOS: u32 = 0x04;
 const QOS_BIND_MUX: u16 = 0x2b;
 const QOS_BIND_SUBSCRIPTION: u16 = 0x2d;
@@ -216,6 +219,54 @@ fn bearer_indication(txn: u16, token: &[u8], address: Option<IpAddr>) -> Message
     ind.kind = Kind::Indication;
     ind.txn = txn;
     ind
+}
+
+/// Parses TLV 0x01 of WDS_GET_PROFILE_LIST: count, then (type, index, name_len, name).
+fn parse_profile_indices(msg: &Message) -> Vec<(u8, u8)> {
+    let Some(&[count, ref rest @ ..]) = msg.tlv(0x01) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(usize::from(count));
+    let mut tail = rest;
+    for _ in 0..count {
+        let &[ptype, index, name_len, ref next @ ..] = tail else {
+            break;
+        };
+        let Some(after) = next.get(usize::from(name_len)..) else {
+            break;
+        };
+        out.push((ptype, index));
+        tail = after;
+    }
+    out
+}
+
+/// Parses TLV 0x14 (APN name) from WDS_GET_PROFILE_SETTINGS.
+fn parse_profile_apn(msg: &Message) -> Option<&str> {
+    let raw = msg.tlv(0x14)?;
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    std::str::from_utf8(trimmed).ok()
+}
+
+/// Finds the 3GPP WDS profile whose APN matches `apn` (case-insensitive),
+/// falling back to `BEARER_PROFILE` if none matches or the query fails.
+async fn find_profile(wds: &Client, apn: &str) -> u8 {
+    let list_req = Message::request(WDS_GET_PROFILE_LIST).with(0x10, [PROFILE_TYPE_3GPP]);
+    let Ok(list_reply) = wds.call(list_req, TIMEOUT).await else {
+        return BEARER_PROFILE;
+    };
+    for (ptype, index) in parse_profile_indices(&list_reply) {
+        if ptype != PROFILE_TYPE_3GPP {
+            continue;
+        }
+        let get_req = Message::request(WDS_GET_PROFILE_SETTINGS).with(0x01, [ptype, index]);
+        if let Ok(settings) = wds.call(get_req, TIMEOUT).await
+            && parse_profile_apn(&settings).is_some_and(|a| a.eq_ignore_ascii_case(apn))
+        {
+            return index;
+        }
+    }
+    BEARER_PROFILE
 }
 
 /// The running session's address: IPv6 in TLV 0x25 with its prefix length.
@@ -719,6 +770,7 @@ impl<'a> Ims<'a> {
             let _ = data::stop(&old.wds, old.handle).await;
         }
         let mut refused = Vec::new();
+        let mut profile = None;
         for family in [IPV6, IPV4] {
             let wds = wds_on(
                 self.endpoint,
@@ -727,9 +779,20 @@ impl<'a> Ims<'a> {
                 family,
             )
             .await?;
+            let bearer_profile = match profile {
+                Some(idx) => idx,
+                None => {
+                    let idx = find_profile(&wds, BEARER_APN).await;
+                    if idx != BEARER_PROFILE {
+                        log(format!("using modem profile {idx} for APN {BEARER_APN:?}"));
+                    }
+                    profile = Some(idx);
+                    idx
+                }
+            };
             let msg = Message::request(WDS_START_NETWORK)
                 .with(0x19, [family])
-                .with(0x31, [BEARER_PROFILE])
+                .with(0x31, [bearer_profile])
                 .with(0x32, [NO_PROFILE])
                 .with(0x35, [CALL_EMBEDDED]);
             let reply = wds
@@ -854,5 +917,26 @@ mod tests {
         let down = bearer_indication(4, &[1, 2, 3, 4], None);
         assert_eq!(down.tlv(0x02), Some(&DCM_DOWN[..]));
         assert_eq!(down.tlv(0x11), None);
+    }
+
+    #[test]
+    fn parses_wds_profile_list_and_apn() {
+        // Five 3GPP profiles as reported on China Unicom 460-01:
+        // [1] 3GNET, [2] 3GWAP, [3] WONET, [4] IMS, [5] SOS.
+        let list = Message::request(WDS_GET_PROFILE_LIST).with(
+            0x01,
+            [
+                5, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 5, 3, b'S', b'O', b'S',
+            ],
+        );
+        assert_eq!(
+            parse_profile_indices(&list),
+            vec![(0, 1), (0, 2), (0, 3), (0, 4), (0, 5)]
+        );
+        let ims = Message::request(WDS_GET_PROFILE_SETTINGS).with(0x14, *b"IMS");
+        assert_eq!(parse_profile_apn(&ims), Some("IMS"));
+        assert!(parse_profile_apn(&ims).is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN)));
+        let nul_apn = Message::request(WDS_GET_PROFILE_SETTINGS).with(0x14, *b"ims\0");
+        assert_eq!(parse_profile_apn(&nul_apn), Some("ims"));
     }
 }
