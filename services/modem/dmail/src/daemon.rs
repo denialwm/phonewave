@@ -1420,8 +1420,11 @@ impl Life {
         }
         if let Some((data::Status::Disconnected, why)) = data::parse_status(&msg) {
             // The end of a session dmail stopped itself can come in after
-            // the next one started.
-            if why.client_end() {
+            // the next one started, and on 5G SA the modem may report 3GPP
+            // cause 36 (regular deactivation) instead of client end (3, 2000).
+            if why.client_end()
+                || matches!(data::status(&self.m.wds).await, Ok(data::Status::Connected))
+            {
                 return;
             }
             log(format!("the network ended the data session: {why}"));

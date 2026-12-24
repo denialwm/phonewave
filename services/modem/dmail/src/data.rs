@@ -315,6 +315,16 @@ pub async fn settings(wds: &Client) -> Result<Settings, Error> {
     parse_settings(&wds.call(msg, TIMEOUT).await?)
 }
 
+/// Queries this WDS client's current packet service status.
+pub async fn status(wds: &Client) -> Result<Status, Error> {
+    let reply = wds
+        .call(Message::request(WDS_PACKET_SERVICE_STATUS), TIMEOUT)
+        .await?;
+    parse_status(&reply)
+        .map(|(status, _)| status)
+        .ok_or(Error::Malformed("packet service status"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Disconnected,
@@ -377,5 +387,13 @@ mod tests {
         assert_eq!(by_apn.tlv(0x14), Some(&b"3gnet"[..]));
         assert_eq!(by_apn.tlv(0x31), None);
         assert_eq!(by_apn.tlv(0x19), Some(&[IPV4][..]));
+    }
+
+    #[test]
+    fn parses_pkt_srvc_status_response() {
+        let connected = Message::request(WDS_PACKET_SERVICE_STATUS).with(0x01, [2]);
+        assert_eq!(parse_status(&connected).unwrap().0, Status::Connected);
+        let disconnected = Message::request(WDS_PACKET_SERVICE_STATUS).with(0x01, [1]);
+        assert_eq!(parse_status(&disconnected).unwrap().0, Status::Disconnected);
     }
 }
