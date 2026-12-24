@@ -59,9 +59,10 @@ systemctl --user start video-wallpaper
 ```
 
 The user unit starts with the graphical session when that file exists, and a
-restart of it takes up another video. To go back to the still wallpaper, stop
-the unit and remove the file. `video-wallpaper FILE [OUTPUT]` plays a file
-without the configuration.
+restart of it takes up another video. `video-wallpaper stop` goes back to the
+still wallpaper: it removes the file, keeping any lines beside the video's in
+`video-wallpaper.conf.off` for the next one, and stops the unit.
+`video-wallpaper FILE [OUTPUT]` plays a file without the configuration.
 
 A video that was deleted ends the unit without an error, and one that does
 not play here (exit code 65) fails it once; neither starts again by itself.

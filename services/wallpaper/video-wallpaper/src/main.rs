@@ -513,6 +513,7 @@ impl Timer {
 }
 
 const USAGE: &str = "usage: video-wallpaper [FILE [OUTPUT]]
+       video-wallpaper stop
        video-wallpaper check FILE
        video-wallpaper still FILE OUT.png [LONGEST]";
 
@@ -539,7 +540,8 @@ fn main() {
                 })
             }
         }
-        [command, ..] if command == "check" || command == "still" => usage(),
+        [command] if command == "stop" => stop(),
+        [command, ..] if command == "check" || command == "still" || command == "stop" => usage(),
         [option, ..] if option.to_string_lossy().starts_with('-') => usage(),
         [] => match Config::read() {
             Ok(Some(config)) => play(&config),
@@ -559,6 +561,24 @@ fn main() {
         _ => usage(),
     };
     std::process::exit(code);
+}
+
+/// Goes back to the still wallpaper for good: the video is forgotten first,
+/// then the unit stops.
+fn stop() -> i32 {
+    let stopped = config::forget().and_then(|()| {
+        std::process::Command::new("systemctl")
+            .args(["--user", "stop", "video-wallpaper.service"])
+            .status()
+    });
+    match stopped {
+        Ok(status) if status.success() => 0,
+        Ok(_) => 1,
+        Err(error) => {
+            eprintln!("video-wallpaper: {error}");
+            1
+        }
+    }
 }
 
 fn usage() -> i32 {
