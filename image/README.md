@@ -12,6 +12,7 @@ partition, unpack and copy files by hand. Being tried on the Motorola Edge 70
 | `init_boot.img` | every phone | the early userspace (`image/init-boot`) |
 | `ramdisk.lz4` | a phone with no `init_boot` partition | the same early userspace (`image/init-boot --ramdisk`), packed into `boot.img` after the kernel |
 | `userdata.img` | one selection | the root filesystem: Arch Linux ARM, Denial, the services |
+| `<codename>.img` | one UEFI device (`image/build-uefi`) | GPT disk image with FAT32 ESP (`systemd-boot`, `vmlinuz`, DTB) and Btrfs root with `make install-device` and kernel modules |
 
 Only the active slot's `boot` and `init_boot`, and `userdata` or `denial`. Never the
 partition table, never an `_a` partition, never a slot command.
