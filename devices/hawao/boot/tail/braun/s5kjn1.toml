@@ -1,0 +1,10 @@
+# The G42's main camera: the QTech S5KJN1 module and its DW9800V focus motor.
+role = "main"
+
+# The factory's focus points, in the module's EEPROM (big endian, << 6): 489
+# for 10 m at 0x2d and 780 for 10 cm at 0x29 on the phone this was made on,
+# with some room for other modules. Do not sweep the whole 0 to 1023: the lens
+# hits its stops, with a loud click.
+[focus]
+travel = [440, 820]
+start = 489
