@@ -49,6 +49,13 @@ treat this narrow disk-key subset as a full Android KeyMint service.
   `qcom-qti-keymint-setup.service` runs at boot after
   `goodix-secure-storage.service`, and `qcom-qti-keymint-disk.socket`
   activates `qcom-qti-keymint-disk-worker`.
+- **Qualcomm QSEECOM (`keymint=qseecom` in `phone.conf`)**: the same
+  `keymint-qcom-qti.c`, built with `KEYMINT_QTI_KM41` for the Keymaster 4.1
+  command numbers, over `/dev/qseecom_app` (`km-qti-qseecom.c` in place of
+  `km-qti-qcomtee.c`), on SM6225. It takes a `keymaster64` that says 4.1 with
+  TA version 4.540 or later. `qseecom-keymint-setup.service` runs after
+  `qseecom-secure-storage.service`, whose time listener (0xb) the TA needs to
+  make a key: without it GENERATE_KEY answers -49.
 - **Qualcomm OneKeyMint (`keymint=qcom` in `phone.conf`)**:
   `keymint-qcom-onekm.c` talks to the already-loaded `keymaster64` TA on
   SM8850 over `/dev/tee0` (`libqcomtee`) in AOSP kmr-wire CBOR behind the

@@ -65,6 +65,25 @@ its service keeps its files under `data/` of persist, as stock does, and writes
 RPMB. Back up persist before setting the first PIN. A phone that already has a
 software PIN needs `~/.local/state/denial/lock-pin` moved aside first.
 
+## Encryption
+
+The tail's `keymint=qseecom` turns on the disk-key Keymaster in
+`keymaster64` (4.1, over `/dev/qseecom_app`), and `keymint.conf` gives it the
+versions stock's HAL sends: the system's Android 13, not the vendor image's
+11, and the 2025-06-01 patches. The home and the phone's own folders are
+encrypted under the PIN's key (`services/encryption/phonewave-encryption`,
+which also says how to turn it on). UFS inline crypto (ICE v3.1.0) does the
+contents.
+
+- `qseecom-secure-storage` answers the TA's time listener (0xb). Without it
+  GENERATE_KEY fails with -49.
+- The TA takes a key only after Gatekeeper verified its user once since
+  boot: BEGIN answers -26 before that, and -33 for a key made before it.
+- An encrypted phone needs a boot image with this tail and a
+  `phonewave-keymint` with the `qseecom` backend: without either the PIN
+  does not open the folders. The data stays, and opens again once both are
+  back.
+
 ## Fingerprint
 
 The side sensor is a Chipone one or an Egistec one; only the Chipone works

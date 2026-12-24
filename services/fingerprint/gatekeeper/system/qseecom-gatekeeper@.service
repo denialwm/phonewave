@@ -1,7 +1,8 @@
 [Unit]
 Description=One QSEECOM Gatekeeper PIN request
 Requires=qseecom-secure-storage.service
-After=qseecom-secure-storage.service
+# Where the phone has it, Keymaster agrees the auth tokens' key first.
+After=qseecom-secure-storage.service qseecom-keymint-setup.service
 
 [Service]
 Type=exec

@@ -207,9 +207,10 @@ The device needs:
 |---|---|---|---|
 | QTEE, SM8550, SM8750, Eliza (`keymaster64`, numbered CBOR) | `goodix`, with `secure-storage=goodix` | `qcom-qti` | yes |
 | QTEE, SM8850 (`keymaster64`, OneKeyMint) | `goodix`, with `secure-storage=goodix` | `qcom` | no |
+| QSEECOM, SM6225 (`keymaster64` 4.1, numbered CBOR) | `qseecom`, with `secure-storage=qseecom` | `qseecom` | yes |
 | Beanpod iSEE (`tee=beanpod`) | `beanpod` | `beanpod` | yes |
 
-A TEE with a Gatekeeper here but no disk KeyMint backend (QSEECOM, Trusty,
+A TEE with a Gatekeeper here but no disk KeyMint backend (Trusty,
 Trustonic) needs one first: a client behind
 `services/keymint/disk-keymint/keymint-backend.h`, its units and
 `tail-units` lines, host tests and a selftest, as the three there. It does
@@ -228,7 +229,7 @@ gatekeeper=goodix
 keymint=qcom-qti
 ```
 
-`qcom-qti` and `beanpod` set the OS and patch levels at boot: the tail's
+`qcom-qti`, `qseecom` and `beanpod` set the OS and patch levels at boot: the tail's
 `keymint.conf` gives the ones stock Android sends (`os_version`,
 `os_patchlevel`, `vendor_patchlevel`, `boot_patchlevel`), read from the
 stock system and vbmeta; without it they come from
@@ -242,7 +243,7 @@ with the next published boot image.
 ### Checking it
 
 ```sh
-/usr/lib/phonewave-keymint/qcom-qti-keymint-selftest   # or beanpod-, qcom-onekm-
+/usr/lib/phonewave-keymint/qcom-qti-keymint-selftest   # or qseecom-, beanpod-, qcom-onekm-
 phonewave-encryption status                            # flags include 64
 ```
 

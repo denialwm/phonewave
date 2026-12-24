@@ -3,7 +3,7 @@
 [Unit]
 Description=The key of the phone's encrypted folders
 Requires=phonewave-encryption.socket
-After=phonewave-encryption.socket local-fs.target goodix-secure-storage.service beanpod-keymint-setup.service qcom-qti-keymint-setup.service qcom-onekm-keymint-setup.service goodix-gatekeeper.socket beanpod-gatekeeper.socket qcom-qti-keymint-disk.socket qcom-onekm-keymint-disk.socket beanpod-keymint-disk.socket
+After=phonewave-encryption.socket local-fs.target goodix-secure-storage.service beanpod-keymint-setup.service qcom-qti-keymint-setup.service qseecom-keymint-setup.service qcom-onekm-keymint-setup.service goodix-gatekeeper.socket qseecom-gatekeeper.socket beanpod-gatekeeper.socket qcom-qti-keymint-disk.socket qseecom-keymint-disk.socket qcom-onekm-keymint-disk.socket beanpod-keymint-disk.socket
 Before=systemd-user-sessions.service denial.service
 
 [Service]

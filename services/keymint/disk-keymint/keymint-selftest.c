@@ -104,6 +104,19 @@ int main(int argc, char **argv)
 	}
 	printf("PASS: enrolled isolated Gatekeeper test identities\n");
 
+	/* As phonewave-encryption does, verify before making the key: Qualcomm's
+	 * keymaster64 unlocks the user's secret at the first verify since boot.
+	 * Before it, BEGIN answers -26, and on SM6225 a key made then is
+	 * refused for good (-33). */
+	uint8_t hat_first[KEYMINT_HAT_SIZE] = { 0 };
+	ret = selftest_gk_verify(gk, TEST_GK_UID_A, hdl_a, hdl_a_sz, 0,
+				 "246810", hat_first, NULL);
+	keymint_clear(hat_first, sizeof(hat_first));
+	if (ret) {
+		fail("first gatekeeper verify", ret, NULL);
+		goto out;
+	}
+
 	/* 3. Generate AES-256-GCM auth-bound key (bound to sid_a). */
 	ret = keymint_backend_generate_key(km, sid_a, &key, &res);
 	if (ret) {

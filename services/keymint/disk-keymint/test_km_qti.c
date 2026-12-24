@@ -29,7 +29,9 @@ static void test_command_allowlist(void)
 		QTI_KM_CMD_FINISH,
 		QTI_KM_CMD_UPDATE_AAD,
 		QTI_KM_CMD_GENERATE_TIMESTAMP,
+#ifndef KEYMINT_QTI_KM41
 		QTI_KM_CMD_SET_VERSION,
+#endif
 	};
 	for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
 		assert(km_qti_command_allowed(allowed[i]));
@@ -45,6 +47,12 @@ static void test_command_allowlist(void)
 		0x2119u, /* IMPORT_WRAPPED_KEY */
 		0x211au, /* EARLY_BOOT_ENDED */
 		0x220bu, /* DEVICE_LOCKED */
+		0x2117u, /* Keymaster 4.1 IMPORT_WRAPPED_KEY */
+		0x211du, /* Keymaster 4.1 DEVICE_LOCKED */
+#ifdef KEYMINT_QTI_KM41
+		0x3108u, /* KeyMint GENERATE_KEY */
+		0x3121u, /* KeyMint SET_VERSION */
+#endif
 		0x310bu, /* KEYMINT_IMPORT_KEY */
 		0x3117u, /* KEYMINT_IMPORT_WRAPPED_KEY */
 		0x311du, /* GENERATE_RKP_KEY / CSR */
@@ -128,7 +136,11 @@ static void test_generate_key_signed_encoding(void)
 	}
 	assert(QCBORDecode_Finish(&ctx) == QCBOR_SUCCESS);
 	assert(saw_sid && saw_auth_type && saw_min_mac && purposes == 2);
+#ifdef KEYMINT_QTI_KM41
+	assert(!saw_attest && !saw_before && !saw_after);
+#else
 	assert(saw_attest && saw_before && saw_after);
+#endif
 
 	/* Reject zero SID. */
 	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), 0, now_ms, &len) == -EINVAL);
@@ -232,6 +244,21 @@ static void test_begin_update_finish_upgrade_roundtrip(void)
 	assert(km_qti_encode_upgrade_key(buf, sizeof(buf), &kb, &len) == 0);
 	assert(km_qti_encode_delete_key(buf, sizeof(buf), &kb, &len) == 0);
 
+#ifdef KEYMINT_QTI_KM41
+	/* Without a token or input only the operation handle is left. */
+	const uint8_t bare[] = { 0xa1, 0x18, 0x22, 0x07 };
+	assert(km_qti_encode_finish(buf, sizeof(buf), 7, NULL, 0, NULL, &len) == 0);
+	assert(len == sizeof(bare) && memcmp(buf, bare, len) == 0);
+	assert(km_qti_encode_update(buf, sizeof(buf), 7, NULL, 0, NULL, &len) == 0);
+	assert(len == sizeof(bare) && memcmp(buf, bare, len) == 0);
+
+	/* GENERATE_KEY answers with the bare blob, even one that reads as CBOR. */
+	struct keymint_key_blob bare_blob;
+	assert(km_qti_decode_generate_key(bare, sizeof(bare), &bare_blob) == 0);
+	assert(bare_blob.size == sizeof(bare) &&
+	       memcmp(bare_blob.data, bare, sizeof(bare)) == 0);
+#endif
+
 	/* Decode finish reply. */
 	QCBOREncode_Init(&enc, (UsefulBuf){ buf, sizeof(buf) });
 	QCBOREncode_OpenMap(&enc);
@@ -250,6 +277,7 @@ static void test_begin_update_finish_upgrade_roundtrip(void)
 	assert(km_qti_decode_upgrade_key(raw_blob, sizeof(raw_blob), &up) == 0);
 	assert(up.size == sizeof(raw_blob) && memcmp(up.data, raw_blob, sizeof(raw_blob)) == 0);
 
+#ifndef KEYMINT_QTI_KM41
 	QCBOREncode_Init(&enc, (UsefulBuf){ buf, sizeof(buf) });
 	QCBOREncode_OpenMap(&enc);
 	QCBOREncode_AddBytesToMapN(&enc, 23, (UsefulBufC){ kb.data, kb.size });
@@ -257,6 +285,7 @@ static void test_begin_update_finish_upgrade_roundtrip(void)
 	assert(QCBOREncode_Finish(&enc, &out) == QCBOR_SUCCESS);
 	assert(km_qti_decode_upgrade_key(out.ptr, out.len, &up) == 0);
 	assert(up.size == kb.size && memcmp(up.data, kb.data, kb.size) == 0);
+#endif
 }
 
 int main(void)

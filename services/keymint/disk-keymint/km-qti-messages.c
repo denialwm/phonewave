@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Qualcomm numbered-CBOR dialect codec for SM8550 keymaster64. */
+/* Qualcomm numbered-CBOR dialect codec for keymaster64: KeyMint 2 (SM8550), or
+ * Keymaster 4.1 with KEYMINT_QTI_KM41. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -34,6 +35,13 @@ enum {
 	QTI_K_ISSUER_SUBJECT	= 54,	/* 0x36 */
 };
 
+/* Whether UPDATE and FINISH leave out what they do not have. */
+#ifdef KEYMINT_QTI_KM41
+#define OMIT_ABSENT	true
+#else
+#define OMIT_ABSENT	false
+#endif
+
 bool km_qti_command_allowed(uint32_t cmd)
 {
 	switch (cmd) {
@@ -48,9 +56,11 @@ bool km_qti_command_allowed(uint32_t cmd)
 	case QTI_KM_CMD_BEGIN:
 	case QTI_KM_CMD_UPDATE:
 	case QTI_KM_CMD_FINISH:
-	case QTI_KM_CMD_UPDATE_AAD:
 	case QTI_KM_CMD_GENERATE_TIMESTAMP:
+#ifndef KEYMINT_QTI_KM41
+	case QTI_KM_CMD_UPDATE_AAD:
 	case QTI_KM_CMD_SET_VERSION:
+#endif
 		return true;
 	default:
 		return false;
@@ -420,6 +430,7 @@ int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
 	if (ret)
 		return ret;
 
+#ifndef KEYMINT_QTI_KM41
 	/* Empty attestation key map (key 51) and zeroed tztm arrays (keys 52, 53),
 	 * matching KeymasterSerialize::serializeKeymintGenerateKey(). */
 	QCBOREncode_OpenMapInMapN(&ctx, QTI_K_ATTEST_KEY);
@@ -437,6 +448,7 @@ int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
 	for (int i = 0; i < 9; i++)
 		QCBOREncode_AddInt64(&ctx, 0);
 	QCBOREncode_CloseArray(&ctx);
+#endif
 
 	QCBOREncode_CloseMap(&ctx);
 	return finish_encode(&ctx, out_len);
@@ -449,6 +461,13 @@ int km_qti_decode_generate_key(const uint8_t *buf, size_t len,
 		return -EINVAL;
 	keymint_clear(key_out, sizeof(*key_out));
 
+#ifdef KEYMINT_QTI_KM41
+	if (len > KEYMINT_KEY_BLOB_MAX)
+		return -EPROTO;
+	memcpy(key_out->data, buf, len);
+	key_out->size = len;
+	return 0;
+#else
 	QCBORDecodeContext ctx;
 	QCBORDecode_Init(&ctx, (UsefulBufC){ buf, len }, QCBOR_DECODE_MODE_NORMAL);
 	QCBORItem top;
@@ -484,6 +503,7 @@ int km_qti_decode_generate_key(const uint8_t *buf, size_t len,
 		return -EPROTO;
 	}
 	return 0;
+#endif
 }
 
 int km_qti_encode_begin_gcm(uint8_t *buf, size_t cap,
@@ -647,11 +667,12 @@ int km_qti_encode_update(uint8_t *buf, size_t cap, uint64_t op_handle,
 		int ret = add_param_list(&ctx, &hat, 1);
 		if (ret)
 			return ret;
-	} else {
+	} else if (!OMIT_ABSENT) {
 		QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_PARAM_COUNT, 0);
 	}
-	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
-				   (UsefulBufC){ input_size ? input : NULL, input_size });
+	if (input_size || !OMIT_ABSENT)
+		QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
+					   (UsefulBufC){ input_size ? input : NULL, input_size });
 	QCBOREncode_CloseMap(&ctx);
 	return finish_encode(&ctx, out_len);
 }
@@ -727,12 +748,14 @@ int km_qti_encode_finish(uint8_t *buf, size_t cap, uint64_t op_handle,
 		int ret = add_param_list(&ctx, &hat, 1);
 		if (ret)
 			return ret;
-	} else {
+	} else if (!OMIT_ABSENT) {
 		QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_PARAM_COUNT, 0);
 	}
-	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
-				   (UsefulBufC){ input_size ? input : NULL, input_size });
-	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_SIGNATURE, (UsefulBufC){ NULL, 0 });
+	if (input_size || !OMIT_ABSENT)
+		QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
+					   (UsefulBufC){ input_size ? input : NULL, input_size });
+	if (!OMIT_ABSENT)
+		QCBOREncode_AddBytesToMapN(&ctx, QTI_K_SIGNATURE, (UsefulBufC){ NULL, 0 });
 	QCBOREncode_CloseMap(&ctx);
 	return finish_encode(&ctx, out_len);
 }
