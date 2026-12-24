@@ -27,6 +27,8 @@ steinerd
 braun
 screen-record
 wallpaper-depth
+# A video as the wallpaper; idle until one is chosen in Settings.
+video-wallpaper
 weatherd
 phonewave-pushd
 denial-app-calls
