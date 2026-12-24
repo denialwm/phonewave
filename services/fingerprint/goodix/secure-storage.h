@@ -9,6 +9,8 @@
  * private Linux directories. */
 struct secure_store { int base, persist, data; int canonical; };
 int secure_gpfs(struct secure_store *, void *, size_t);
+int secure_fs(int root, void *, size_t);
+void secure_fs_reset(void);
 /* Only RPMB authenticated READ and READ COUNTER frames reach this transport.
  * The transport must not interpret or log frame contents. */
 typedef int (*secure_rpmb_io)(void *, unsigned, void *, uint32_t);

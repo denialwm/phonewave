@@ -6,7 +6,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bsg.h>
+#include <linux/fpc_qsee.h>
 #include <linux/qcom_qseecom.h>
+#include <poll.h>
 #include <pthread.h>
 #include <scsi/sg.h>
 #include <signal.h>
@@ -31,6 +33,8 @@
 #define QSEECOM_RPMB_LISTENER	0x2000u
 #define QSEECOM_GPFS_LISTENER	0x7000u
 #define QSEECOM_RPMB_BUF_SIZE	0x5000u
+#define FPC_QSEE_LISTENER_DEVICE	"/dev/fpc_qsee_listener"
+#define FPC_QSEE_LISTENER_MAX		(504u * 1024u)
 
 static volatile sig_atomic_t stopping;
 
@@ -163,6 +167,82 @@ static void *listener_run(void *arg)
 	return NULL;
 }
 
+struct fpc_listener {
+	struct service *service;
+	int fd;
+};
+
+static void *fpc_listener_run(void *arg)
+{
+	struct fpc_listener *l = arg;
+	struct service *s = l->service;
+	const size_t cap = sizeof(struct fpc_qsee_listener_hdr) + FPC_QSEE_LISTENER_MAX;
+	uint8_t *buf = malloc(cap);
+
+	if (!buf) {
+		stopping = 1;
+		return NULL;
+	}
+
+	while (!stopping) {
+		struct pollfd p = { .fd = l->fd, .events = POLLIN };
+		int r = poll(&p, 1, 200);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+			break;
+		if (!r)
+			continue;
+
+		ssize_t got = read(l->fd, buf, cap);
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			if (!stopping)
+				fprintf(stderr, "fpc listener read errno=%d\n", errno);
+			break;
+		}
+		if (got < (ssize_t)sizeof(struct fpc_qsee_listener_hdr)) {
+			fprintf(stderr, "fpc listener short read=%zd\n", got);
+			break;
+		}
+		struct fpc_qsee_listener_hdr hdr;
+		memcpy(&hdr, buf, sizeof(hdr));
+		if (hdr.size > FPC_QSEE_LISTENER_MAX ||
+		    got != (ssize_t)(sizeof(hdr) + hdr.size)) {
+			fprintf(stderr, "fpc listener invalid size=%u read=%zd\n",
+				hdr.size, got);
+			break;
+		}
+		uint8_t *payload = buf + sizeof(hdr);
+		int ret;
+		if (hdr.id == 0x0a)
+			ret = secure_fs(s->store.data, payload, hdr.size);
+		else if (hdr.id == 0x7000)
+			ret = secure_gpfs(&s->store, payload, hdr.size);
+		else
+			ret = -EINVAL;
+
+		struct fpc_qsee_listener_reply reply = {
+			.id = hdr.id,
+			.status = ret ? -1 : 0,
+		};
+		memcpy(buf, &reply, sizeof(reply));
+		ssize_t sent = write(l->fd, buf, sizeof(reply) + hdr.size);
+		if (sent < 0) {
+			if (errno == EINTR)
+				continue;
+			if (!stopping)
+				fprintf(stderr, "fpc listener reply errno=%d\n", errno);
+			break;
+		}
+		explicit_bzero(buf, cap);
+	}
+	explicit_bzero(buf, cap);
+	free(buf);
+	return NULL;
+}
+
 static int private_directory(const char *path)
 {
 	if (mkdir(path, 0700) && errno != EEXIST)
@@ -238,6 +318,10 @@ int main(int argc, char **argv)
 		{ .service = &s, .id = QSEECOM_RPMB_LISTENER, .size = QSEECOM_RPMB_BUF_SIZE, .fd = -1 },
 		{ .service = &s, .id = QSEECOM_GPFS_LISTENER, .size = GPFILE_SERVICE_BUF_LEN, .fd = -1 },
 	};
+	struct fpc_listener fpc = { .service = &s, .fd = -1 };
+	pthread_t fpc_thread;
+	bool fpc_started = false;
+	unsigned int listener_count = 2;
 	int ret = 1;
 
 	s.lock = open("/var/lib/qseecom-secure-storage/listener.lock",
@@ -267,7 +351,23 @@ int main(int argc, char **argv)
 	if (s.rpmb < 0 || fstat(s.rpmb, &st) || !S_ISCHR(st.st_mode))
 		goto done;
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned int attempt = 0; attempt < 50; attempt++) {
+		fpc.fd = open(FPC_QSEE_LISTENER_DEVICE, O_RDWR | O_CLOEXEC);
+		if (fpc.fd >= 0 || errno != ENOENT ||
+		    access("/sys/firmware/devicetree/base/fingerprint", F_OK))
+			break;
+		usleep(100000);
+	}
+	if (fpc.fd >= 0) {
+		/* The FPC QSEECOM driver registers 0xa and 0x7000 itself and
+		 * delivers them through this node; only RPMB is ours to register. */
+		listener_count = 1;
+		if (pthread_create(&fpc_thread, NULL, fpc_listener_run, &fpc))
+			goto done;
+		fpc_started = true;
+	}
+
+	for (unsigned i = 0; i < listener_count; i++) {
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -276,7 +376,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < listener_count; i++) {
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -285,10 +385,11 @@ int main(int argc, char **argv)
 	if (notify_ready())
 		goto done;
 
-	fprintf(stderr, "QSEECom secure storage ready: %s\n",
+	fprintf(stderr, "QSEECom secure storage ready: %s%s\n",
 		s.authenticated ?
 		"canonical protected-file commit and authenticated RPMB; key programming denied" :
-		"private Linux file overlay; stock persist and RPMB read-only");
+		"private Linux file overlay; stock persist and RPMB read-only",
+		fpc_started ? "; FPC listeners 0xa/0x7000 on /dev/fpc_qsee_listener" : "");
 
 	while (!stopping)
 		pause();
@@ -302,6 +403,13 @@ done:
 			pthread_join(listeners[i].thread, NULL);
 		}
 	}
+	if (fpc_started) {
+		pthread_join(fpc_thread, NULL);
+		fpc_started = false;
+	}
+	if (fpc.fd >= 0)
+		close(fpc.fd);
+	secure_fs_reset();
 	for (unsigned i = 0; i < 2; i++) {
 		if (listeners[i].fd >= 0)
 			close(listeners[i].fd);
