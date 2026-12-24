@@ -3,6 +3,7 @@
 use zbus::fdo;
 
 use crate::native::{self, Card};
+use crate::ringback::{self, AudioMode};
 
 /// The UCM verb a card plays calls with.
 pub const VERB: &str = "Voice Call";
@@ -33,6 +34,8 @@ pub struct CallAudio {
     hold: Option<native::Hold>,
     /// The verb's `CallPCM`, while call audio runs.
     call: Option<native::CallHold>,
+    /// Local 450 Hz ringback tone while an outgoing call alerts without early media.
+    ringback: Option<native::RingbackTone>,
 }
 
 impl CallAudio {
@@ -43,6 +46,7 @@ impl CallAudio {
             speaker: false,
             hold: None,
             call: None,
+            ringback: None,
         }
     }
 
@@ -50,9 +54,16 @@ impl CallAudio {
         self.previous.is_some()
     }
 
-    /// Starts or stops call audio; true when it changed.
-    pub fn follow(&mut self, call: bool) -> bool {
-        match (call, self.previous.take()) {
+    /// Applies the requested audio mode (idle, local ringback, or Voice Call);
+    /// returns true when `Active` changed.
+    pub fn follow(&mut self, mode: AudioMode) -> bool {
+        // Release local ringback before switching profiles so HiFi closes cleanly.
+        if mode != AudioMode::LocalRingback && self.ringback.take().is_some() {
+            eprintln!("local ringback tone off");
+        }
+
+        let want_voice = mode == AudioMode::VoiceCall;
+        let changed = match (want_voice, self.previous.take()) {
             (true, None) => match native::set_profile(self.card.index, VERB) {
                 Ok(previous) => {
                     eprintln!(
@@ -93,7 +104,23 @@ impl CallAudio {
                 self.previous = previous;
                 false
             }
+        };
+
+        if mode == AudioMode::LocalRingback && !self.active() && self.ringback.is_none() {
+            let burst = ringback::burst_samples();
+            let cycle = ringback::cycle_frames();
+            match native::RingbackTone::start(&burst, cycle, ringback::SAMPLE_RATE) {
+                Ok(tone) => {
+                    eprintln!("local 450 Hz ringback tone on");
+                    self.ringback = Some(tone);
+                }
+                Err(e) => {
+                    eprintln!("cannot start local ringback tone: {e}");
+                }
+            }
         }
+
+        changed
     }
 
     /// Prepares the verb's `CallPCM`, if it names one. The kernel starts the
