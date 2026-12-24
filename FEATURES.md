@@ -713,7 +713,7 @@ last.
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Fingerprint | works | 2026-12-23, 7.3.7-devices50-hawao, user | Chipone side sensor through TrustZone's `fngap64` and `chipone-worker`: a finger added in Settings, matches in about 0.2 s. The PIN is in TrustZone's Gatekeeper (`gatekeeper=qseecom`), which adding a finger needs. Another touch is refused, and the finger stays after a restart, where it waits for the first PIN with the encrypted folders. Deleting and suspend not checked yet |
-| Suspend | partial | 2026-12-05, 7.3.7+, probe | Deep sleep, 5 of 5 forced on a charger, UFS resumes clean; nothing suspends the phone on its own yet (`70-phone-no-sleep.conf`) |
+| Suspend | partial | 2026-12-24, 7.3.10-devices51-hawao, user | Deep sleep, the kernel's default. Denial suspends the phone when idle ("Sleep when idle", with `suspendMode` `deep`), now that the boot tail allows it (`systemd/sleep.conf.d/70-phone-sleep.conf`): 2 of 2 unplugged, 101 s and 16 min, `vmin` for about 97% of the time asleep, woken by the power key; Wi-Fi is back within a second. Not checked: calls and SMS (no SIM), alarms, a whole night, s2idle |
 | Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
 | Denial | works | 2026-12-07, 7.3.7+, user |  |
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
