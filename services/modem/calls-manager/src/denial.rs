@@ -1,6 +1,6 @@
 //! What calls-manager reads from Denial's settings: the calls app, the
-//! language and the ring volume, plus an inotify watcher to follow live
-//! changes while a call is ringing.
+//! language, the ringtone, the ring volume and whether calls vibrate, plus an
+//! inotify watcher to follow live changes while a call is ringing.
 
 use std::ffi::{CString, OsString};
 use std::io;
@@ -70,6 +70,32 @@ pub fn ring_volume(settings: &Value) -> f64 {
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.0, 1.0))
         .unwrap_or(DEFAULT_RING_VOLUME)
+}
+
+/// What an incoming call rings with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ringtone {
+    /// The tone built in.
+    Default,
+    Silent,
+    File(PathBuf),
+}
+
+/// The ringtone, from Denial's `sound.ringtone`: "" is the default, "none"
+/// silence, and anything else a file's absolute path.
+pub fn ringtone(settings: &Value) -> Ringtone {
+    match settings["sound"]["ringtone"].as_str() {
+        Some("none") => Ringtone::Silent,
+        Some(path) if path.starts_with('/') => Ringtone::File(path.into()),
+        _ => Ringtone::Default,
+    }
+}
+
+/// Whether an incoming call vibrates: Denial's `sound.vibrateForCalls`.
+pub fn vibrate_for_calls(settings: &Value) -> bool {
+    settings["sound"]["vibrateForCalls"]
+        .as_bool()
+        .unwrap_or(true)
 }
 
 /// Watches Denial's runtime and config settings folders with inotify so live
@@ -162,6 +188,31 @@ fn watch(fd: &OwnedFd, path: &Path) -> io::Result<(i32, OsString)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_the_ringtone() {
+        let read = |tone: Value| ringtone(&json!({"sound": {"ringtone": tone}}));
+        assert_eq!(ringtone(&Value::Null), Ringtone::Default);
+        assert_eq!(read(json!("")), Ringtone::Default);
+        assert_eq!(read(json!(3)), Ringtone::Default);
+        assert_eq!(read(json!("Tide.wav")), Ringtone::Default);
+        assert_eq!(read(json!("none")), Ringtone::Silent);
+        assert_eq!(
+            read(json!("/home/user/song.mp3")),
+            Ringtone::File("/home/user/song.mp3".into())
+        );
+    }
+
+    #[test]
+    fn calls_vibrate_unless_told_not_to() {
+        assert!(vibrate_for_calls(&Value::Null));
+        assert!(vibrate_for_calls(
+            &json!({"sound": {"vibrateForCalls": true}})
+        ));
+        assert!(!vibrate_for_calls(
+            &json!({"sound": {"vibrateForCalls": false}})
+        ));
+    }
 
     #[test]
     fn reads_and_clamps_ring_volume() {

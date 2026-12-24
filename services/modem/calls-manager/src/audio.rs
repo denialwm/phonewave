@@ -3,9 +3,9 @@
 //! Opens a connection only while a call rings and closes it as soon as ringing
 //! stops, so nothing stale survives an audio server restart. While ringing:
 //!
-//! - The ringtone plays on a `media.role=ringtone` stream from a circular PCM
-//!   buffer with smooth gain ramping, so looping is gapless and live ring
-//!   volume changes have no clicks or stutters.
+//! - The ringtone, built in or a file's, plays on a `media.role=ringtone`
+//!   stream from a circular PCM buffer with smooth gain ramping, so looping is
+//!   gapless and live ring volume changes have no clicks or stutters.
 //! - Other playing streams are temporarily muted so media does not talk over
 //!   or blast alongside the ringtone.
 //! - If the default output is muted or quieter than the ring volume, it is
@@ -18,6 +18,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use tone_decoder::Tone;
 
 use crate::ringtone::{CHANNELS, Ringtone, SAMPLE_RATE};
 
@@ -39,7 +41,35 @@ const PA_INVALID_INDEX: u32 = u32::MAX;
 
 /// Gain ramp duration for smooth start, stop and live volume transitions.
 const RAMP_SECS: f32 = 0.015;
-const RAMP_STEP: f32 = 1.0 / (SAMPLE_RATE as f32 * RAMP_SECS);
+
+/// What a ringing call sounds like: a loop of interleaved stereo.
+pub enum Sound {
+    BuiltIn(Arc<Ringtone>),
+    /// A file's tone that is ready, and its sample rate.
+    File(Tone, u32),
+}
+
+impl Sound {
+    fn rate(&self) -> u32 {
+        match self {
+            Self::BuiltIn(_) => SAMPLE_RATE,
+            Self::File(_, rate) => *rate,
+        }
+    }
+
+    /// Fills `out` from sample `at` on and moves it, around at the end.
+    fn read(&self, at: &mut usize, out: &mut [i16]) {
+        match self {
+            Self::BuiltIn(tone) => {
+                for sample in out {
+                    *sample = tone.pcm[*at];
+                    *at = (*at + 1) % tone.pcm.len();
+                }
+            }
+            Self::File(tone, _) => tone.read(at, out),
+        }
+    }
+}
 
 #[repr(C)]
 struct PaThreadedMainloop {
@@ -420,9 +450,12 @@ unsafe extern "C" fn on_stream_state(_stream: *mut PaStream, userdata: *mut c_vo
 
 struct WriteState {
     api: Arc<PulseApi>,
-    tone: Arc<Ringtone>,
+    sound: Sound,
+    /// The sample of `sound` that comes next.
     cursor: usize,
     current_gain: f32,
+    /// How far the gain moves per frame while it changes.
+    ramp_step: f32,
     target_gain: Arc<AtomicU32>,
 }
 
@@ -437,10 +470,6 @@ unsafe extern "C" fn on_stream_write(
     // SAFETY: WriteState lives inside Ringer until the stream is disconnected
     // and the threaded mainloop is stopped.
     let state = unsafe { &mut *userdata.cast::<WriteState>() };
-    let total_frames = state.tone.frames();
-    if total_frames == 0 {
-        return;
-    }
     let mut remaining = requested;
     while remaining >= 4 {
         let mut ptr: *mut c_void = ptr::null_mut();
@@ -458,28 +487,18 @@ unsafe extern "C" fn on_stream_write(
         // for 16-bit PCM frames; write bytes via copy_nonoverlapping or i16.
         let out = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<i16>(), frames * 2) };
         let target = f32::from_bits(state.target_gain.load(Ordering::Acquire)).clamp(0.0, 1.0);
-        let pcm = &state.tone.pcm;
-        let mut cursor = state.cursor;
+        state.sound.read(&mut state.cursor, out);
         let mut gain = state.current_gain;
         for frame in out.chunks_exact_mut(2) {
             if gain < target {
-                gain = (gain + RAMP_STEP).min(target);
+                gain = (gain + state.ramp_step).min(target);
             } else if gain > target {
-                gain = (gain - RAMP_STEP).max(target);
+                gain = (gain - state.ramp_step).max(target);
             }
-            let base = cursor * 2;
-            frame[0] = (f32::from(pcm[base]) * gain)
-                .round()
-                .clamp(-32768.0, 32767.0) as i16;
-            frame[1] = (f32::from(pcm[base + 1]) * gain)
-                .round()
-                .clamp(-32768.0, 32767.0) as i16;
-            cursor += 1;
-            if cursor >= total_frames {
-                cursor = 0;
+            for sample in frame {
+                *sample = (f32::from(*sample) * gain).round() as i16;
             }
         }
-        state.cursor = cursor;
         state.current_gain = gain;
         // SAFETY: ptr came from pa_stream_begin_write; passing free_cb = None
         // hands ownership back to libpulse.
@@ -988,9 +1007,10 @@ pub struct Ringer {
 }
 
 impl Ringer {
-    /// Starts looping `tone` at `ring_volume` (0..=1). Returns `None` on
+    /// Starts looping `sound` at `ring_volume` (0..=1). Returns `None` on
     /// audio-server error (logged to stderr).
-    pub fn start(tone: Arc<Ringtone>, ring_volume: f64) -> Option<Self> {
+    pub fn start(sound: Sound, ring_volume: f64) -> Option<Self> {
+        let rate = sound.rate();
         let api = match PulseApi::load() {
             Ok(api) => Arc::new(api),
             Err(error) => {
@@ -1016,9 +1036,10 @@ impl Ringer {
         });
         let mut write_state = Box::new(WriteState {
             api: Arc::clone(&api),
-            tone,
+            sound,
             cursor: 0,
             current_gain: 0.0,
+            ramp_step: 1.0 / (rate as f32 * RAMP_SECS),
             target_gain: Arc::clone(&target_gain),
         });
         let mut sub_state = Box::new(SubState {
@@ -1029,13 +1050,13 @@ impl Ringer {
 
         let spec = PaSampleSpec {
             format: PA_SAMPLE_S16LE,
-            rate: SAMPLE_RATE,
+            rate,
             channels: CHANNELS,
         };
         // ~50 ms target buffer so live volume steps and stop fade-outs respond quickly.
         let attr = PaBufferAttr {
             maxlength: u32::MAX,
-            tlength: (SAMPLE_RATE / 20) * u32::from(CHANNELS) * 2,
+            tlength: (rate / 20) * u32::from(CHANNELS) * 2,
             prebuf: u32::MAX,
             minreq: u32::MAX,
             fragsize: u32::MAX,
@@ -1316,6 +1337,16 @@ mod tests {
         // Media at 0% (boosted to 100%), Ring at 80%: heard = 1.0^3 * 0.8^3 = 0.8^3.
         let g_boost = pcm_gain_for(0.8, 0.0, true);
         assert!((g_boost - 0.8_f32.powi(3)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_built_in_tone_goes_around() {
+        let sound = Sound::BuiltIn(Arc::new(Ringtone {
+            pcm: vec![1, 2, 3, 4],
+        }));
+        let (mut at, mut out) = (2, [0; 6]);
+        sound.read(&mut at, &mut out);
+        assert_eq!((out, at), ([3, 4, 1, 2, 3, 4], 0));
     }
 
     #[test]
