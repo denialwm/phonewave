@@ -67,17 +67,20 @@ regulatory database, and the eight generic Cirrus CS35L41 speaker-protection
 `.wmfw`/`.bin` tunings
 (`cirrus/cs35l41-dsp1-spk-prot-10251826-{tl,tr,bl,br}.{wmfw,bin}`).
 The SM8475 ADSP, CDSP and SLPI images are not copied into the tail:
-`boot/tail/stock-firmware.conf` binds the booted slot's stock `modem`
-partition read-only (`fstype=vfat`, `folder=image`) at
-`qcom/sm8475/liuqin/dsp`, with `required="adsp.mdt cdsp.mdt slpi.mdt"` and
-their hashes in `boot/tail/stock-firmware.sha256`. The liuqin device tree
-names the DSP firmware at `qcom/sm8475/liuqin/dsp/{adsp,cdsp,slpi}.mdt`; the
-GPU zap shader remains in `qcom/sm8475/liuqin` beside that folder.
+`boot/tail/stock-firmware.conf` mounts the booted slot's stock `modem`
+partition read-only at `modem` and binds its `image` folder at
+`qcom/sm8475/liuqin/dsp`, with `required` listing the DSP images and hashes
+in `boot/tail/stock-firmware.sha256`. The liuqin device tree names the DSP
+firmware at `qcom/sm8475/liuqin/dsp/{adsp,cdsp,slpi}.mdt`; the GPU zap
+shader remains in `qcom/sm8475/liuqin` beside that folder. The same
+partition's FPC1264 TA (`fpcliu.mdt` and `.b00`-`.b08`) is bound file by
+file at `qcom/sm8475/liuqin/fpc`, where the device tree and the fingerprint
+sensor configuration expect it.
 Per-unit files never go into the public repository or vault tail:
 `cs35l41-protection` reads the unit's CAL_R values straight from the
 `persist` partition's `audio/crus_calr.bin` (4 x 4-byte little-endian
-TL/TR/BL/BR), and the fingerprint TA (`fpcliu`) likewise stays in `persist`
-and the stock `modem` partition. The build stops if either is in the tail.
+TL/TR/BL/BR), and the fingerprint TA (`fpcliu`) stays in the stock `modem`
+partition. The build stops if either is in the tail.
 
 The touchscreen driver is a module, so it loads from the boot tail after
 the root is mounted and `firmware_class.path` points at the tail's
@@ -121,6 +124,24 @@ colour tuning (CCM, locus, lens shading) is available for either module, so
 both cameras are untuned; the front camera has no calibration file.
 `rootfs/usr/lib/modprobe.d/liuqin-camera.conf` orders `camcc_sm8450` before
 `qcom_camss`.
+
+### Fingerprint
+
+The FPC1264 sensor is driven by the signed `fpcliu` TA through QSEECOM. The
+kernel's `fpc-qsee` platform driver (`CONFIG_FPC_QSEE=m`, node
+`fingerprint` with compatible `fpc,fpc1264`) controls reset, interrupt and
+the `pm8350c_l9` supply, loads the split ELF64 TA from the tail and exposes
+`/dev/fpc_qsee` and `/dev/fpc_qsee_listener`. The tail's
+`fingerprint/sensor.conf` selects `Worker=fpc-qsee`; `phone.conf` selects
+`secure-storage=qseecom` and `gatekeeper=qseecom`. `qseecom-secure-storage`
+serves the FPC file-system listeners (0xa and 0x7000) through the kernel
+listener node while keeping RPMB 0x2000 on `/dev/qseecom_app`.
+`fpc-qsee-resident.service` keeps the TA session, hardware-auth key and
+template database loaded so verification is immediate; enrollment and
+verification use the Gatekeeper authorization broker. Denial's
+`denial/fingerprint.json` identifies the side sensor; it needs no display
+mark. Templates are stored in
+`/var/lib/phonewave-fingerprint/fpc/user_0.db`.
 
 ### Sensors
 

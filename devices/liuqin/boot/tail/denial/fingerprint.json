@@ -1,0 +1,14 @@
+{
+  "sensor": "liuqin-fpc1264",
+  "output": "DSI-1",
+  "panel_name": "xiaomi,pipa-nt36532",
+  "panel_width": 1800,
+  "panel_height": 2880,
+  "x": 0,
+  "y": 0,
+  "width": 1,
+  "height": 1,
+  "max_duration_ms": 1000,
+  "settle_ms": 0,
+  "illumination_backend": "panel_fd"
+}
