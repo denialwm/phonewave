@@ -68,6 +68,8 @@ Apps and their libraries are not part of Phonewave; they live in
 | modem | [`dmail`](services/modem/dmail) | Modem service over QMI: SIM, calls, messages and mobile data, in place of ModemManager | `aston` |
 | modem | [`qmi-tools`](services/modem/qmi-tools) | Small QMI clients for cellular bring-up | `aston` |
 | audio | [`callaudio`](services/audio/callaudio) | Puts the sound card on its voice call profile while the modem has a call; call volume and mute | any with a `Voice Call` UCM verb |
+| audio | [`sounds`](services/audio/sounds) | Denial's ringtones, notification sounds and alarms, synthesized when the package is built | any |
+| audio | [`tone-decoder`](services/audio/tone-decoder) | Library: decodes and loops a tone file the person chose, for ringtones and alarms | any |
 | audio | [`voicegen`](services/audio/voicegen) | Builds a voice call profile for the kernel from the stock ACDB, on the workstation | Qualcomm AudioReach |
 | screen | [`screen-record`](services/screen/screen-record) | Records the screen through Denial, scaled on the GPU, to H.264 video | any running Denial |
 | power | [`battery-stats`](services/power/battery-stats) | Books where the battery goes: energy and hardware use per screen state, hour and build | any with a battery |

@@ -2,10 +2,11 @@
 //! the user set, as Android's telephony does for the dialer. It follows
 //! dmail's `Calls`:
 //!
-//! - While a call rings here it plays the built-in relaxing ringtone loop
-//!   (respecting Denial's `sound.ringVolume`, live while ringing) and vibrates
-//!   with hapticd playing Android's default ring pattern, 1 s on and 1 s off.
-//!   A call waiting behind another does not ring or vibrate.
+//! - While a call rings here it loops the ringtone the user chose (Denial's
+//!   `sound.ringtone`), or the built-in one, at `sound.ringVolume`, and
+//!   vibrates (`sound.vibrateForCalls`) with hapticd playing Android's default
+//!   ring pattern, 1 s on and 1 s off. All of it follows the settings while it
+//!   rings. A call waiting behind another does not ring or vibrate.
 //! - It posts the call as a notification of the calls app: ringing, an
 //!   incoming-call banner with Decline and Answer; then, while the call goes
 //!   on, a quiet one with Hang up. Answer opens the calls app on the call.
@@ -33,10 +34,12 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use futures_lite::{StreamExt, future};
+use serde_json::Value as Json;
+use tone_decoder::Tone;
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-use audio::{Ringer, SavedSink};
+use audio::{Ringer, SavedSink, Sound};
 use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
 use denial::SettingsWatch;
 use ringtone::Ringtone;
@@ -51,6 +54,9 @@ const BEATS: u32 = 15;
 /// A call is posted without waiting longer for the SIM's contacts, which
 /// dmail is still reading right after the SIM opens.
 const SIM_WAIT: Duration = Duration::from_millis(500);
+/// A chosen ringtone that cannot start this long after it is opened leaves
+/// the call to the built-in one.
+const TONE_WAIT: Duration = Duration::from_millis(300);
 /// Retry interval and cap when restoring the HiFi sink after a Voice Call ends.
 const RESTORE_RETRY: Duration = Duration::from_millis(250);
 const RESTORE_MAX_TRIES: u8 = 12;
@@ -62,7 +68,7 @@ enum Event {
     Token(u32, String),
     /// The vibration asked for runs out.
     RunsOut,
-    /// Denial's settings changed (for example `sound.ringVolume`).
+    /// Denial's settings changed while a call rings.
     Settings,
     /// Retry restoring the output sink once `callaudio` returns to HiFi.
     RestoreSink,
@@ -159,15 +165,15 @@ async fn run() -> zbus::Result<()> {
         });
     let mut events = pin!(owners.or(changes).or(invoked).or(tokens));
 
-    // Synthesized once on the first ringing call and kept ready thereafter.
-    let mut tone: Option<Arc<Ringtone>> = None;
+    // Synthesized for the first call that rings with it and kept thereafter.
+    let mut built_in: Option<Arc<Ringtone>> = None;
     // Active ringtone audio playback while a call rings.
     let mut ringer: Option<Ringer> = None;
     // If `callaudio` switched profiles before we restored the boosted sink,
     // restore it once all calls have ended.
     let mut pending_restore: Option<PendingRestore> = None;
     let mut calls_active = false;
-    // Live settings watcher for `sound.ringVolume`.
+    // Live watcher for the settings a ringing call follows.
     let mut watch: Option<SettingsWatch> = SettingsWatch::new().ok();
     // The vibration effect playing, and when it runs out.
     let mut playing: Option<(u64, Instant)> = None;
@@ -192,10 +198,17 @@ async fn run() -> zbus::Result<()> {
                     if watch.is_none() {
                         watch = SettingsWatch::new().ok();
                     }
-                    if playing.is_none() {
-                        playing = vibrate(&haptics).await;
-                    }
-                    sync_ringtone(&mut ringer, &mut tone, &mut pending_restore, true);
+                    let settings = denial::settings();
+                    // Decoding goes on while hapticd is asked.
+                    let chosen = chosen_tone(&settings, ringer.as_ref());
+                    sync_vibration(&haptics, &mut playing, &settings).await;
+                    sync_ringtone(
+                        &mut ringer,
+                        &mut built_in,
+                        &mut pending_restore,
+                        &settings,
+                        chosen,
+                    );
                 } else {
                     stop_ringing(
                         &haptics,
@@ -234,10 +247,22 @@ async fn run() -> zbus::Result<()> {
                     act(&voice, call, &action, token).await;
                 }
             }
-            Event::RunsOut => playing = vibrate(&haptics).await,
+            Event::RunsOut => {
+                playing = None;
+                sync_vibration(&haptics, &mut playing, &denial::settings()).await;
+            }
             Event::Settings => {
                 if rung.is_some() {
-                    sync_ringtone(&mut ringer, &mut tone, &mut pending_restore, true);
+                    let settings = denial::settings();
+                    let chosen = chosen_tone(&settings, ringer.as_ref());
+                    sync_vibration(&haptics, &mut playing, &settings).await;
+                    sync_ringtone(
+                        &mut ringer,
+                        &mut built_in,
+                        &mut pending_restore,
+                        &settings,
+                        chosen,
+                    );
                 }
             }
             Event::RestoreSink => {
@@ -341,28 +366,59 @@ async fn run() -> zbus::Result<()> {
     }
 }
 
-/// Starts, updates or stops ringtone playback to match `ringing` and Denial's
-/// current `sound.ringVolume`.
+/// A chosen file being decoded, and when it has to be ready.
+struct Chosen {
+    path: PathBuf,
+    tone: Tone,
+    deadline: Instant,
+}
+
+/// Opens the file a call is about to ring with. None while it rings already,
+/// and for a tone that needs no file.
+fn chosen_tone(settings: &Json, ringer: Option<&Ringer>) -> Option<Chosen> {
+    if ringer.is_some() || denial::ring_volume(settings) <= 0.0 {
+        return None;
+    }
+    let denial::Ringtone::File(path) = denial::ringtone(settings) else {
+        return None;
+    };
+    Some(Chosen {
+        tone: Tone::open(&path),
+        path,
+        deadline: Instant::now() + TONE_WAIT,
+    })
+}
+
+/// The chosen file's sound if it is ready in time, else the built-in tone.
+fn sound(chosen: Option<Chosen>, built_in: &mut Option<Arc<Ringtone>>) -> Sound {
+    if let Some(Chosen {
+        path,
+        tone,
+        deadline,
+    }) = chosen
+    {
+        match tone.ready(deadline) {
+            Ok(rate) => return Sound::File(tone, rate),
+            Err(error) => eprintln!("calls-manager: ringtone {}: {error}", path.display()),
+        }
+    }
+    Sound::BuiltIn(Arc::clone(
+        built_in.get_or_insert_with(|| Arc::new(Ringtone::generate())),
+    ))
+}
+
+/// Starts, updates or stops the ringtone of a ringing call to match Denial's
+/// `sound.ringtone` and `sound.ringVolume`. A call keeps the tone it began
+/// with, unless that becomes silence.
 fn sync_ringtone(
     ringer: &mut Option<Ringer>,
-    tone: &mut Option<Arc<Ringtone>>,
+    built_in: &mut Option<Arc<Ringtone>>,
     pending_restore: &mut Option<PendingRestore>,
-    ringing: bool,
+    settings: &Json,
+    chosen: Option<Chosen>,
 ) {
-    if !ringing {
-        if let Some(active) = ringer.take()
-            && let Some(saved) = active.stop()
-        {
-            *pending_restore = Some(PendingRestore {
-                sink: saved,
-                tries: 0,
-                at: Instant::now() + RESTORE_RETRY,
-            });
-        }
-        return;
-    }
-    let volume = denial::ring_volume(&denial::settings());
-    if volume <= 0.0 {
+    let volume = denial::ring_volume(settings);
+    if volume <= 0.0 || denial::ringtone(settings) == denial::Ringtone::Silent {
         if let Some(active) = ringer.take()
             && let Some(saved) = active.stop()
         {
@@ -377,8 +433,29 @@ fn sync_ringtone(
     if let Some(active) = ringer.as_mut() {
         active.set_volume(volume);
     } else {
-        let ringtone = Arc::clone(tone.get_or_insert_with(|| Arc::new(Ringtone::generate())));
-        *ringer = Ringer::start(ringtone, volume);
+        *ringer = Ringer::start(sound(chosen, built_in), volume);
+    }
+}
+
+/// Starts or stops the vibration of a ringing call to match Denial's
+/// `sound.vibrateForCalls`.
+async fn sync_vibration(
+    haptics: &Haptics1Proxy<'_>,
+    playing: &mut Option<(u64, Instant)>,
+    settings: &Json,
+) {
+    match (denial::vibrate_for_calls(settings), playing.is_some()) {
+        (true, false) => *playing = vibrate(haptics).await,
+        (false, true) => stop_vibration(haptics, playing).await,
+        _ => {}
+    }
+}
+
+async fn stop_vibration(haptics: &Haptics1Proxy<'_>, playing: &mut Option<(u64, Instant)>) {
+    if let Some((effect, _)) = playing.take()
+        && let Err(error) = haptics.cancel(effect).await
+    {
+        eprintln!("calls-manager: stopping the vibration: {error}");
     }
 }
 
@@ -403,11 +480,7 @@ async fn stop_ringing(
                 },
         });
     }
-    if let Some((effect, _)) = playing.take()
-        && let Err(error) = haptics.cancel(effect).await
-    {
-        eprintln!("calls-manager: stopping the vibration: {error}");
-    }
+    stop_vibration(haptics, playing).await;
 }
 
 /// Asks hapticd for the next 30 s of the ring.
@@ -605,4 +678,46 @@ fn desktop_entry(id: &str) -> Option<(String, Vec<String>)> {
         }
     }
     Some((name.unwrap_or_default(), exec?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chosen(settings: Json) -> Option<Chosen> {
+        chosen_tone(&settings, None)
+    }
+
+    #[test]
+    fn only_an_audible_file_is_opened() {
+        assert!(chosen(json!({})).is_none());
+        assert!(chosen(json!({"sound": {"ringtone": "none"}})).is_none());
+        assert!(chosen(json!({"sound": {"ringtone": "/a.ogg", "ringVolume": 0}})).is_none());
+        assert!(chosen(json!({"sound": {"ringtone": "/a.ogg"}})).is_some());
+    }
+
+    #[test]
+    fn a_file_that_cannot_play_rings_with_the_built_in_tone_at_once() {
+        for path in ["/nonexistent/gone.ogg", "/dev/zero", "/"] {
+            let began = Instant::now();
+            let mut built_in = Some(Arc::new(Ringtone { pcm: vec![0; 4] }));
+            let sound = sound(chosen(json!({"sound": {"ringtone": path}})), &mut built_in);
+            assert!(matches!(sound, Sound::BuiltIn(_)), "{path}");
+            assert!(began.elapsed() < TONE_WAIT * 2, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_file_rings_at_its_own_rate() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../audio/tone-decoder/tests/tones/sine.ogg"
+        );
+        let mut chosen = chosen(json!({"sound": {"ringtone": path}})).unwrap();
+        // A busy computer is not what this tests.
+        chosen.deadline += Duration::from_secs(20);
+        let sound = sound(Some(chosen), &mut None);
+        assert!(matches!(sound, Sound::File(_, 44_100)));
+    }
 }

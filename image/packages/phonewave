@@ -14,6 +14,8 @@ alsa-ucm-phonewave
 cs35l41-protection
 callaudio
 calls-manager
+# Ringtones, notification sounds and alarms.
+denial-sounds
 qrtr
 rmtfs
 tqftpserv

@@ -1,5 +1,9 @@
 //! Pure-Rust synthesizer for the default incoming-call ringtone.
 //!
+//! It is also `ringtones/Denial.wav` of the denial-sounds package
+//! (`services/audio/sounds`, which compiles this file): one tone, here for a
+//! phone without the package and for a chosen file that cannot play.
+//!
 //! Renders an 8-second, 48 kHz 16-bit stereo PCM loop: a calm Gmaj9 / Em9
 //! felt-marimba and glass-harp motif over a soft breathing pad and low-passed
 //! stereo shimmer tail. Every note, swell, delay tap and filter wraps modulo
@@ -18,7 +22,7 @@ pub const CHANNELS: u8 = 2;
 const LOOP_SECS: usize = 8;
 
 /// Stereo frames per loop cycle.
-pub const LOOP_FRAMES: usize = SAMPLE_RATE as usize * LOOP_SECS;
+const LOOP_FRAMES: usize = SAMPLE_RATE as usize * LOOP_SECS;
 
 /// Interleaved 16-bit stereo PCM loop (`[L0, R0, L1, R1, ...]`).
 pub struct Ringtone {
@@ -128,10 +132,6 @@ impl Ringtone {
             pcm.push(r);
         }
         Self { pcm }
-    }
-
-    pub fn frames(&self) -> usize {
-        self.pcm.len() / usize::from(CHANNELS)
     }
 }
 
@@ -260,7 +260,6 @@ mod tests {
     #[test]
     fn generates_seamless_balanced_ringtone() {
         let tone = Ringtone::generate();
-        assert_eq!(tone.frames(), LOOP_FRAMES);
         assert_eq!(tone.pcm.len(), LOOP_FRAMES * 2);
 
         let mut peak = 0i32;

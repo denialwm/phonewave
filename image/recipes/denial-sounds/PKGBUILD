@@ -1,0 +1,17 @@
+# Phonewave's denial-sounds (services/audio/sounds) for the phones: the tones,
+# made while the package is built. Build: image/pack denial-sounds
+pkgname=denial-sounds
+pkgdesc="Denial's ringtones, notification sounds and alarms"
+license=(MIT)
+_src=$startdir/../../../services/audio/sounds
+. "$startdir/../recipe.sh"
+arch=(any)
+
+build() {
+  # For the computer that builds, not for the phone.
+  make -C "$_src" all TONES="$srcdir/tones"
+}
+
+package() {
+  make -C "$_src" install DESTDIR="$pkgdir" PREFIX=/usr TONES="$srcdir/tones"
+}
