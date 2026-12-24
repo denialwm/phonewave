@@ -707,7 +707,7 @@ last.
 | GNSS | not started |  |  |
 | NFC | not started |  | Stock has it (khaje-hawao-nfc-overlay); no NFC device on perpetua |
 | Camera | partial | 2026-12-05, 7.3.7+, user | Main camera in Denial's Camera app; the other cameras not yet |
-| Video decode | not started |  | No Venus on perpetua for SM6225 |
+| Video decode | works | 2026-12-24, 7.3.10-devices52-hawao, user, probe | Venus (`qcom,sm6225-venus`, AR50_LITE) with the phone's own signed `venus.mdt` in the tail: H.264, HEVC and VP9 at 1080p decode bit-exact against software through FFmpeg's v4l2m2m decoders, looped too, H.264 at about 70 fps. Vector5 plays YouTube on it without settings. mpv needs `hwdec=v4l2m2m` (`auto-safe` stays on software): 3.2 s of CPU time instead of 7.5 s for a 4 s H.264 clip. Up to 1920x1088, no AV1. Idle, the codec suspends. No encoder: this firmware (VIDEO.VE.6.0-00051) encodes only with secure buffers. Not checked: sleep with a video open, long playback |
 | Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
