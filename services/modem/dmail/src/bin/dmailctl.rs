@@ -562,7 +562,14 @@ async fn send(number: &str, text: &str) -> Result {
         pdu::encode_submit(number, text, nanos as u8, false).map_err(|e| format!("{e:?}"))?;
     let wms = client(service::WMS).await?;
     for (part, n) in parts.iter().zip(1..) {
-        match wms::raw_send(&wms, part).await? {
+        let mut res = wms::raw_send(&wms, part, true).await?;
+        if let (Err(dmail::qmi::Error::Qmi(_)), None) = &res {
+            let fallback = wms::raw_send(&wms, part, false).await?;
+            if fallback.0.is_ok() {
+                res = fallback;
+            }
+        }
+        match res {
             (Ok(reference), _) => println!("part {n}/{}: sent, reference {reference}", parts.len()),
             (Err(e), cause) => {
                 return Err(format!("part {n}/{}: {e}, cause {cause:?}", parts.len()).into());

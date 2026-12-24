@@ -1860,12 +1860,14 @@ impl Life {
             }
             Command::Send(id) => {
                 let report = d.settings.delivery_reports;
+                let on_ims = self.ims == Registration::Registered;
                 let task = send(
                     d.bus.clone(),
                     d.store.clone(),
                     self.m.wms.clone(),
                     id,
                     report,
+                    on_ims,
                 );
                 d.ex.spawn(task).detach();
             }
@@ -2162,7 +2164,14 @@ async fn settle(d: &Daemon<'_>, r: &pdu::StatusReport) {
 
 /// Sends a stored outgoing message, part by part; with `report`, every part
 /// asks for a status report.
-async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, report: bool) {
+async fn send(
+    bus: Bus,
+    store: Arc<Mutex<Store>>,
+    wms: Rc<Client>,
+    id: u64,
+    report: bool,
+    on_ims: bool,
+) {
     let message = store.lock().unwrap().outgoing(id);
     let parts = match message {
         Ok(Some((peer, text))) => pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
@@ -2171,7 +2180,7 @@ async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, repo
         Err(e) => Err(e.to_string()),
     };
     let sent = match parts {
-        Ok(parts) => send_parts(&store, &wms, id, &parts, report).await,
+        Ok(parts) => send_parts(&store, &wms, id, &parts, report, on_ims).await,
         Err(e) => Err(e),
     };
     let state = match sent {
@@ -2188,16 +2197,29 @@ async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, repo
 }
 
 /// Sends the parts in order. A part asking for a report is recorded as soon
-/// as it is out, before its report can arrive.
+/// as it is out, before its report can arrive. When the modem rejects the
+/// preferred domain locally without a network RP/TP cause (for example
+/// QMI_ERR_NETWORK_NOT_READY 0x0035 on 5G SA when CS SMS is unavailable, or
+/// voice-only IMS), retries once on the alternate domain.
 async fn send_parts(
     store: &Mutex<Store>,
     wms: &Client,
     id: u64,
     parts: &[Vec<u8>],
     report: bool,
+    on_ims: bool,
 ) -> Result<(), String> {
+    let mut use_ims = on_ims;
     for part in parts {
-        match wms::raw_send(wms, part).await {
+        let mut res = wms::raw_send(wms, part, use_ims).await;
+        if let Ok((Err(qmi::Error::Qmi(_)), None)) = &res {
+            let alt = !use_ims;
+            if let Ok((Ok(reference), _)) = wms::raw_send(wms, part, alt).await {
+                use_ims = alt;
+                res = Ok((Ok(reference), None));
+            }
+        }
+        match res {
             Ok((Ok(reference), _)) => {
                 if report && let Err(e) = store.lock().unwrap().await_report(id, reference) {
                     log(format!("SMS {id}: {e}"));

@@ -76,17 +76,16 @@ pub async fn ack(wms: &Client, transaction: u32, on_ims: bool) -> Result<(), Err
     wms.call(msg, TIMEOUT).await.map(drop)
 }
 
-/// Sends one SMS-SUBMIT TPDU with its SMSC field in front. Returns the
-/// outcome, the message reference on success, and the RP and TP causes the
-/// modem reports on failure.
+/// Sends one SMS-SUBMIT TPDU with its SMSC field in front. `on_ims` selects
+/// whether the modem sends the message over IMS (required on 5G SA / VoLTE
+/// networks without CS SMS) or CS/NAS. Returns the outcome, the message
+/// reference on success, and the RP and TP causes the modem reports on failure.
 pub async fn raw_send(
     wms: &Client,
     pdu: &[u8],
+    on_ims: bool,
 ) -> Result<(Result<u16, Error>, Option<(u16, u8)>), Error> {
-    let mut data = vec![FORMAT_GW_PP];
-    data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
-    data.extend_from_slice(pdu);
-    let msg = Message::request(RAW_SEND).with(0x01, data).with(0x13, [0]);
+    let msg = raw_send_request(pdu, on_ims);
     let reply = wms.request(msg, SEND_TIMEOUT).await?;
     let cause = match reply.tlv(0x12) {
         Some(&[r0, r1, tp]) => Some((u16::from_le_bytes([r0, r1]), tp)),
@@ -97,6 +96,15 @@ pub async fn raw_send(
         _ => Err(Error::Malformed("no message reference")),
     });
     Ok((outcome, cause))
+}
+
+fn raw_send_request(pdu: &[u8], on_ims: bool) -> Message {
+    let mut data = vec![FORMAT_GW_PP];
+    data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
+    data.extend_from_slice(pdu);
+    Message::request(RAW_SEND)
+        .with(0x01, data)
+        .with(0x13, [u8::from(on_ims)])
 }
 
 /// Reads a stored message: its format and raw data.
@@ -225,5 +233,13 @@ mod tests {
             (routes[1].class, routes[1].storage, routes[1].action),
             (1, 0xff, 3)
         );
+    }
+
+    #[test]
+    fn encodes_raw_send_ims_flag() {
+        let ims = raw_send_request(&[0x00, 0x01], true);
+        assert_eq!(ims.tlv(0x13), Some(&[1][..]));
+        let cs = raw_send_request(&[0x00, 0x01], false);
+        assert_eq!(cs.tlv(0x13), Some(&[0][..]));
     }
 }
