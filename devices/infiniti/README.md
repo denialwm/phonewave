@@ -54,7 +54,9 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/denial/outputs.conf` | the panel, 1272x2772 at 60 Hz: phonewave-system copies it to `/etc/denial/outputs.conf` where the phone has none |
 | `boot/tail/phone.conf` `runtime-pm-auto=` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
-| `boot/tail/phone.conf` | turns on hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
+| `boot/tail/dmail/device.toml` | the IPA data path for the modem (dmail); optional `[ims]` table names the stock build for VoLTE |
+| `boot/tail/dmail/feature-map`, `boot/tail/systemd/system/oplus-feature-map.service` | writes the `oplusreserve1` `<Feature>` record to the kernel `project-info` feature map before dmail starts the modem |
+| `boot/tail/phone.conf` | turns on dmail, hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
 
 The display and the GPU are one DRM device (the kernel no longer passes
 `msm.separate_gpu_kms`), so Denial picks the card and the render node by
@@ -70,6 +72,26 @@ Bluetooth is the WCN7860's other half, on hci_qca over SE18's UART. The
 bootloader passes no Bluetooth address, so the controller comes up
 unconfigured: radio-addr (services/radio/radio-addr), in every image, gives
 it one from the SoC serial.
+
+## Modem
+
+dmail (services/modem/dmail) owns the modem. The tail turns it on with
+`phone.conf`'s `modem=dmail` and carries its device file,
+`boot/tail/dmail/device.toml`. The data endpoints are those of Kaanapali's IPA
+(AP to modem 2, modem to AP 24), as on the RedMagic 11 Pro and the 12R.
+`modem-setup` starts rmtfs and tqftpserv on the phone's own `modemst1`,
+`modemst2`, `fsg` and `fsc`, read-only; the kernel's `oneplus,project-info`
+device gives rmtfs the board block the OnePlus modem reads.
+
+The modem reads an XML `<Feature>` record from SMEM at start; the kernel's
+`oplus-project` driver allocates the item but does not fill it, and without
+it the modem comes up with no IMEI. `oplus-feature-map.service` runs before
+`dmail.service`, and `dmail/feature-map` reads the record from the phone's
+own `oplusreserve1` partition and writes it to
+`/sys/devices/platform/project-info/feature_map`.
+
+`[ims]` in `device.toml` names the target stock build for VoLTE; another
+regional build overrides it in `/etc/dmail/device.toml`.
 
 ## Sensors
 

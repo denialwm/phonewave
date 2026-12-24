@@ -1,0 +1,13 @@
+[Unit]
+Description=Write the OnePlus modem feature map from oplusreserve1
+After=sysinit.target local-fs.target
+Before=dmail.service
+ConditionPathExists=/sys/devices/platform/project-info
+
+[Service]
+Type=oneshot
+ExecStartPre=-/usr/bin/modprobe -q oplus-project
+ExecStart=-/bin/sh -c 'for f in /usr/lib/modules/*/dmail/feature-map; do [ -x "$f" ] && exec "$f"; done; exit 0'
+
+[Install]
+WantedBy=multi-user.target
