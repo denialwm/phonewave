@@ -706,7 +706,7 @@ last.
 | VoLTE | not started |  |  |
 | GNSS | not started |  |  |
 | NFC | not started |  | Stock has it (khaje-hawao-nfc-overlay); no NFC device on perpetua |
-| Camera | partial | 2026-12-05, 7.3.7+, user | Main camera in Denial's Camera app; the other cameras not yet |
+| Camera | partial | 2026-12-24, 7.3.10-devices54-hawao, user, probe | Main S5KJN1 4080x3072 and front Hi-1634Q 2320x1740 in the Camera app through braun, both untuned. The front sensor is Quad Bayer: its 4640x3480 mode would need a remosaic. No autofocus on the main camera in braun yet (fixed focus); the other two rear cameras not yet |
 | Video decode | works | 2026-12-24, 7.3.10-devices52-hawao, user, probe | Venus (`qcom,sm6225-venus`, AR50_LITE) with the phone's own signed `venus.mdt` in the tail: H.264, HEVC and VP9 at 1080p decode bit-exact against software through FFmpeg's v4l2m2m decoders, looped too, H.264 at about 70 fps. Vector5 plays YouTube on it without settings. mpv needs `hwdec=v4l2m2m` (`auto-safe` stays on software): 3.2 s of CPU time instead of 7.5 s for a 4 s H.264 clip. Up to 1920x1088, no AV1. Idle, the codec suspends. No encoder: this firmware (VIDEO.VE.6.0-00051) encodes only with secure buffers. Not checked: sleep with a video open, long playback |
 | Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
@@ -717,7 +717,7 @@ last.
 | Denial | works | 2026-12-07, 7.3.7+, user |  |
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
 | Android apps | ? |  | droidloomd runs |
-| Torch | works | 2026-12-05, 7.3.7+, probe | OCP81373 on a bit-banged I2C; needs the cameras' LDO7 |
+| Torch | works | 2026-12-24, 7.3.10-devices54-hawao, user | OCP81373 on the camera control bus, which it shares with the front camera; needs the cameras' LDO7 |
 
 ## ai2202: ASUS Zenfone 9 (SM8475)
 
