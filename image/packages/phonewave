@@ -29,12 +29,11 @@ screen-record
 wallpaper-depth
 weatherd
 phonewave-pushd
-denial-app-calls
 denial-app-camera
 denial-app-clock
 denial-app-files
 denial-app-gallery
-denial-app-messages
+denial-app-phone
 # Denial's store.
 denial-app-packages
 # The apps it features, by other makers.

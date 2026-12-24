@@ -902,20 +902,20 @@ removed on 2026-10-25.
   `MobileNetworkSnapshot` gains the network type; the ModemManager backend
   fills it from `AccessTechnologies`. The data tile calls `Data1.SetEnabled`,
   the SIM PIN panel calls `Modem1.UnlockPin`.
-- The Messages app replaces the samples in `src/data.rs` with
+- Phone (denial-apps `apps/phone`) shows and sends the messages of
   `org.dmail.Messages1`.
-- New-SMS notifications come from Messages, as on Android, where the default
-  SMS app posts them. Messages ships a small background service: a second
+- New-SMS notifications come from Phone, as on Android, where the default
+  SMS app posts them. Phone ships a small background service: a second
   binary in its crate, zbus only, no GPUI, started by a systemd user unit at
   login. It sleeps on D-Bus, wakes on `MessageReceived`, and posts the
   notification through `org.freedesktop.Notifications`. Tapping it opens
-  Messages. dmail itself never notifies.
-- Calls (denial-apps `apps/calls`) places and follows calls with
-  `org.dmail.Voice1` and shows its call log. Like Messages, a background
+  Phone. dmail itself never notifies.
+- Phone places and follows calls with
+  `org.dmail.Voice1` and shows its call log. Another background
   service, calls-manager (`services/modem/calls-manager`), rings on an
   incoming call and posts it as a notification.
 - The contacts apps show the SIM's contacts from `org.dmail.Contacts1` with
-  the ones in the vCard folder. Calls also adds, changes and deletes them.
+  the ones in the vCard folder. Phone also adds, changes and deletes them.
 
 ## Open
 
