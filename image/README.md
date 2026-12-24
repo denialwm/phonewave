@@ -318,6 +318,13 @@ Tools that write to a phone without checking its host key, such as
 `install-userdata`, first read its device tree's model and stop on another
 phone.
 
+systemd-networkd runs only this cable link, which is not required for
+"online", so its wait-online service is skipped (a drop-in in
+`phonewave-system`): with nothing to wait for it would time out and fail
+whenever a unit pulls in `network-online.target`, leaving the system degraded
+and the boot slot unmarked. NetworkManager-wait-online still provides that
+target.
+
 The phone routes through the computer when the computer shares its
 connection (NetworkManager's "shared" mode, say), below Wi-Fi and mobile
 data. Names resolve through systemd-resolved: NetworkManager gives it Wi-Fi's
