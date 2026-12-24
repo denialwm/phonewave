@@ -176,6 +176,14 @@ on through suspend. The tail's `phone.conf` names all three in
 which tells the controller the cable is gone, and the glue's resume fix
 (#203), without which USB does not come back after a suspend.
 
+## Denial
+
+Denial's Vulkan renderer (Stagecraft) hangs the Adreno 620 when an app
+window first appears, and the shell then draws nothing more (denial#470).
+Turning off UBWC or render-ahead does not help. The tail's
+`denial.service.d` sets `DENIAL_NO_VULKAN=1`, so Denial uses its GL
+renderer; remove it once denial#470 is fixed.
+
 ## Notes
 
 - The battery gauge is voltage-derived: the percentage is an estimate, not a
