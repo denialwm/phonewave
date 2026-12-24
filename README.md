@@ -62,6 +62,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | memory | [`zram-swap`](services/memory/zram-swap) | Compressed swap in RAM, sized from the installed memory | any |
 | radio | [`radio-addr`](services/radio/radio-addr) | Wi-Fi and Bluetooth addresses from the SoC serial, for bootloaders that pass none | `aston`, `infiniti`, `nx809j`, `pudding` |
 | wallpaper | [`wallpaper-depth`](services/wallpaper/wallpaper-depth) | Cuts the wallpaper's subject out so the lock screen clock sits behind it | any with Vulkan |
+| wallpaper | [`video-wallpaper`](services/wallpaper/video-wallpaper) | Plays a video as the wallpaper, decoded in hardware | any with a V4L2 decoder, x86_64 PCs with VA-API |
 | fingerprint | [`jiiov`](services/fingerprint/jiiov) | JIIOV JV0307 optical fingerprint | `roadstr` |
 | fingerprint | [`uff`](services/fingerprint/uff) | OPLUS UFF (Goodix G7s) optical fingerprint | `aston` |
 | modem | [`dmail`](services/modem/dmail) | Modem service over QMI: SIM, calls, messages and mobile data, in place of ModemManager | `aston` |
