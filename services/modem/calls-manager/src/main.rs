@@ -2,9 +2,10 @@
 //! the user set, as Android's telephony does for the dialer. It follows
 //! dmail's `Calls`:
 //!
-//! - While a call rings here it vibrates, with hapticd playing Android's
-//!   default ring pattern, 1 s on and 1 s off. A call waiting behind another
-//!   does not vibrate.
+//! - While a call rings here it plays the built-in relaxing ringtone loop
+//!   (respecting Denial's `sound.ringVolume`, live while ringing) and vibrates
+//!   with hapticd playing Android's default ring pattern, 1 s on and 1 s off.
+//!   A call waiting behind another does not ring or vibrate.
 //! - It posts the call as a notification of the calls app: ringing, an
 //!   incoming-call banner with Decline and Answer; then, while the call goes
 //!   on, a quiet one with Hang up. Answer opens the calls app on the call.
@@ -14,23 +15,31 @@
 //!
 //! Started with the graphical session by calls-manager.service.
 
+mod audio;
 mod bus;
 mod contacts;
 mod denial;
+mod ringtone;
 mod words;
 
 use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_io::Timer;
+use async_io::{Async, Timer};
 use futures_lite::{StreamExt, future};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
+use audio::{Ringer, SavedSink};
 use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
+use denial::SettingsWatch;
+use ringtone::Ringtone;
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -42,6 +51,9 @@ const BEATS: u32 = 15;
 /// A call is posted without waiting longer for the SIM's contacts, which
 /// dmail is still reading right after the SIM opens.
 const SIM_WAIT: Duration = Duration::from_millis(500);
+/// Retry interval and cap when restoring the HiFi sink after a Voice Call ends.
+const RESTORE_RETRY: Duration = Duration::from_millis(250);
+const RESTORE_MAX_TRIES: u8 = 12;
 
 enum Event {
     /// dmail's calls changed, or dmail came or went.
@@ -50,6 +62,12 @@ enum Event {
     Token(u32, String),
     /// The vibration asked for runs out.
     RunsOut,
+    /// Denial's settings changed (for example `sound.ringVolume`).
+    Settings,
+    /// Retry restoring the output sink once `callaudio` returns to HiFi.
+    RestoreSink,
+    /// SIGTERM or SIGINT received: clean up and exit.
+    Stop,
 }
 
 /// The notification posted for a call.
@@ -59,6 +77,12 @@ struct Posted {
     call: u8,
     /// What it says, to post again only when that changes.
     body: &'static str,
+}
+
+struct PendingRestore {
+    sink: SavedSink,
+    tries: u8,
+    at: Instant,
 }
 
 fn main() -> ExitCode {
@@ -71,7 +95,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// Captures SIGTERM and SIGINT on a non-blocking signalfd so an active ring
+/// always restores the audio sink and cancels vibration on exit.
+fn shutdown_signals() -> io::Result<Async<OwnedFd>> {
+    // SAFETY: sigset_t is initialized via sigemptyset/sigaddset and passed to
+    // pthread_sigmask and signalfd with valid pointers and flags.
+    unsafe {
+        let mut mask = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Async::new(OwnedFd::from_raw_fd(fd))
+    }
+}
+
 async fn run() -> zbus::Result<()> {
+    let signals = match shutdown_signals() {
+        Ok(signals) => Some(signals),
+        Err(error) => {
+            eprintln!("calls-manager: watching shutdown signals: {error}");
+            None
+        }
+    };
     let system = Connection::system().await?;
     let voice = Voice1Proxy::new(&system).await?;
     let haptics = Haptics1Proxy::new(&system).await?;
@@ -106,7 +158,18 @@ async fn run() -> zbus::Result<()> {
             Some(Event::Token(*args.id(), args.activation_token().clone()))
         });
     let mut events = pin!(owners.or(changes).or(invoked).or(tokens));
-    // The effect playing, and when it runs out.
+
+    // Synthesized once on the first ringing call and kept ready thereafter.
+    let mut tone: Option<Arc<Ringtone>> = None;
+    // Active ringtone audio playback while a call rings.
+    let mut ringer: Option<Ringer> = None;
+    // If `callaudio` switched profiles before we restored the boosted sink,
+    // restore it once all calls have ended.
+    let mut pending_restore: Option<PendingRestore> = None;
+    let mut calls_active = false;
+    // Live settings watcher for `sound.ringVolume`.
+    let mut watch: Option<SettingsWatch> = SettingsWatch::new().ok();
+    // The vibration effect playing, and when it runs out.
     let mut playing: Option<(u64, Instant)> = None;
     let mut posted: Option<Posted> = None;
     // Denial sends an action's activation token just before the action.
@@ -114,24 +177,37 @@ async fn run() -> zbus::Result<()> {
     // The call ringing that was last seen.
     let mut rung: Option<u8> = None;
     let mut event = Event::Calls;
+
     loop {
         match event {
             Event::Calls => {
                 let calls = voice.inner().get_property::<Vec<CallRow>>("Calls").await;
                 let calls = calls.unwrap_or_default();
+                calls_active = !calls.is_empty();
                 let ringing = calls
                     .iter()
                     .find(|call| call.3 == "incoming")
                     .map(|call| call.0);
-                match (ringing.is_some(), playing) {
-                    (true, None) => playing = vibrate(&haptics).await,
-                    (false, Some((effect, _))) => {
-                        if let Err(error) = haptics.cancel(effect).await {
-                            eprintln!("calls-manager: stopping the vibration: {error}");
-                        }
-                        playing = None;
+                if ringing.is_some() {
+                    if watch.is_none() {
+                        watch = SettingsWatch::new().ok();
                     }
-                    _ => {}
+                    if playing.is_none() {
+                        playing = vibrate(&haptics).await;
+                    }
+                    sync_ringtone(&mut ringer, &mut tone, &mut pending_restore, true);
+                } else {
+                    stop_ringing(
+                        &haptics,
+                        &mut playing,
+                        &mut ringer,
+                        &mut pending_restore,
+                        calls_active,
+                    )
+                    .await;
+                    if !calls_active && let Some(restore) = pending_restore.as_mut() {
+                        restore.at = Instant::now() + RESTORE_RETRY;
+                    }
                 }
                 posted = post(&voice, &notifications, &calls, posted).await;
                 if ringing.is_some() && ringing != rung && locked(graphical.as_ref()).await {
@@ -142,12 +218,55 @@ async fn run() -> zbus::Result<()> {
             Event::Token(id, value) => token = Some((id, value)),
             Event::Invoked(id, action) => {
                 if let Some(call) = posted.as_ref().filter(|p| p.id == id).map(|p| p.call) {
+                    if matches!(action.as_str(), "answer" | "decline") {
+                        // Stop ringing and restore the sink before answering so
+                        // the HiFi volume is back before callaudio switches profiles.
+                        stop_ringing(
+                            &haptics,
+                            &mut playing,
+                            &mut ringer,
+                            &mut pending_restore,
+                            action == "answer",
+                        )
+                        .await;
+                    }
                     let token = token.take().filter(|(of, _)| *of == id).map(|(_, t)| t);
                     act(&voice, call, &action, token).await;
                 }
             }
             Event::RunsOut => playing = vibrate(&haptics).await,
+            Event::Settings => {
+                if rung.is_some() {
+                    sync_ringtone(&mut ringer, &mut tone, &mut pending_restore, true);
+                }
+            }
+            Event::RestoreSink => {
+                if let Some(mut restore) = pending_restore.take()
+                    && !audio::restore_sink(&restore.sink)
+                {
+                    restore.tries = restore.tries.saturating_add(1);
+                    if restore.tries < RESTORE_MAX_TRIES {
+                        restore.at = Instant::now() + RESTORE_RETRY;
+                        pending_restore = Some(restore);
+                    }
+                }
+            }
+            Event::Stop => {
+                stop_ringing(
+                    &haptics,
+                    &mut playing,
+                    &mut ringer,
+                    &mut pending_restore,
+                    false,
+                )
+                .await;
+                if let Some(restore) = pending_restore.take() {
+                    let _ = audio::restore_sink(&restore.sink);
+                }
+                return Ok(());
+            }
         }
+
         let next = async { events.next().await };
         let runs_out = async {
             match playing {
@@ -158,10 +277,136 @@ async fn run() -> zbus::Result<()> {
                 None => future::pending().await,
             }
         };
-        event = match future::or(next, runs_out).await {
-            Some(event) => event,
-            None => return Ok(()),
+        let settings_changed = async {
+            match (rung.is_some(), watch.as_mut()) {
+                (true, Some(w)) => {
+                    if w.changed().await.is_ok() {
+                        Some(Event::Settings)
+                    } else {
+                        watch = None;
+                        future::pending().await
+                    }
+                }
+                _ => future::pending().await,
+            }
         };
+        let restore_due = async {
+            match (!calls_active, pending_restore.as_ref()) {
+                (true, Some(restore)) => {
+                    Timer::at(restore.at).await;
+                    Some(Event::RestoreSink)
+                }
+                _ => future::pending().await,
+            }
+        };
+        let stopped = async {
+            match signals.as_ref() {
+                Some(sig) => {
+                    let _ = sig
+                        .read_with(|fd| {
+                            let mut info = [0u8; 128];
+                            // SAFETY: reading signalfd_siginfo into a 128-byte buffer.
+                            let n = unsafe {
+                                libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), info.len())
+                            };
+                            if n >= 0 {
+                                Ok(())
+                            } else {
+                                Err(io::Error::last_os_error())
+                            }
+                        })
+                        .await;
+                    Some(Event::Stop)
+                }
+                None => future::pending().await,
+            }
+        };
+
+        let timers = future::or(runs_out, restore_due);
+        let external = future::or(settings_changed, stopped);
+        event = match future::or(next, future::or(timers, external)).await {
+            Some(event) => event,
+            None => {
+                stop_ringing(
+                    &haptics,
+                    &mut playing,
+                    &mut ringer,
+                    &mut pending_restore,
+                    false,
+                )
+                .await;
+                return Ok(());
+            }
+        };
+    }
+}
+
+/// Starts, updates or stops ringtone playback to match `ringing` and Denial's
+/// current `sound.ringVolume`.
+fn sync_ringtone(
+    ringer: &mut Option<Ringer>,
+    tone: &mut Option<Arc<Ringtone>>,
+    pending_restore: &mut Option<PendingRestore>,
+    ringing: bool,
+) {
+    if !ringing {
+        if let Some(active) = ringer.take()
+            && let Some(saved) = active.stop()
+        {
+            *pending_restore = Some(PendingRestore {
+                sink: saved,
+                tries: 0,
+                at: Instant::now() + RESTORE_RETRY,
+            });
+        }
+        return;
+    }
+    let volume = denial::ring_volume(&denial::settings());
+    if volume <= 0.0 {
+        if let Some(active) = ringer.take()
+            && let Some(saved) = active.stop()
+        {
+            *pending_restore = Some(PendingRestore {
+                sink: saved,
+                tries: 0,
+                at: Instant::now() + RESTORE_RETRY,
+            });
+        }
+        return;
+    }
+    if let Some(active) = ringer.as_mut() {
+        active.set_volume(volume);
+    } else {
+        let ringtone = Arc::clone(tone.get_or_insert_with(|| Arc::new(Ringtone::generate())));
+        *ringer = Ringer::start(ringtone, volume);
+    }
+}
+
+async fn stop_ringing(
+    haptics: &Haptics1Proxy<'_>,
+    playing: &mut Option<(u64, Instant)>,
+    ringer: &mut Option<Ringer>,
+    pending_restore: &mut Option<PendingRestore>,
+    call_continues: bool,
+) {
+    if let Some(active) = ringer.take()
+        && let Some(saved) = active.stop()
+    {
+        *pending_restore = Some(PendingRestore {
+            sink: saved,
+            tries: 0,
+            at: Instant::now()
+                + if call_continues {
+                    Duration::from_secs(1)
+                } else {
+                    RESTORE_RETRY
+                },
+        });
+    }
+    if let Some((effect, _)) = playing.take()
+        && let Err(error) = haptics.cancel(effect).await
+    {
+        eprintln!("calls-manager: stopping the vibration: {error}");
     }
 }
 
