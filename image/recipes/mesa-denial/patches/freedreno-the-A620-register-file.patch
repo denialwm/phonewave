@@ -1,0 +1,35 @@
+From: Bronson <bronsonmathews@gmail.com>
+Subject: freedreno: the A620's register file is 64 vec4
+
+The A620 went in with the A618's entry, as a6xx gen1, and kept gen1's
+96-vec4 register file when it got an entry of its own. The downstream
+driver counts it in the A650 family, whose register file Mesa sizes at
+64 vec4.
+
+At 96, ir3 can run a fragment shader of up to 48 registers as a doubled
+(128-thread) wave, which needs 96 vec4. On the Pixel 5a such a shader
+(48 registers at THREAD128, in a compositor's specialized composition
+pipeline) hung the GPU within seconds of a window opening: RBBM_STATUS
+0x00e714e5 (HLSQ, SP, UCHE, VPC, PC and RB busy), the CP parked at the
+next draw's CP_SET_DRAW_STATE, and no loop in either shader. With
+FD_DEV_FEATURES=reg_size_vec4=64 the same compositor ran 45 app launches
+without a hang, and 15 with IR3_SHADER_DEBUG=thread64; without either it
+hung on the first launch of every baseline run.
+
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -381,7 +381,13 @@
+     ], A6xxGPUInfo(
+         CHIP.A6XX,
+         [a6xx_base, a6xx_gen1, GPUProps(draw_auto_stale_stride_quirk = False,
+-                                         predicated_binning_quirk = False)],
++                                         predicated_binning_quirk = False,
++                                         # 64 like the A650, which the
++                                         # downstream driver groups it with.
++                                         # At the A630's 96, fragment shaders
++                                         # of 33-48 registers ran as 128-thread
++                                         # waves and hung the GPU.
++                                         reg_size_vec4 = 64)],
+         num_ccu = 1,
+         tile_align_w = 32,
+         tile_align_h = 16,
