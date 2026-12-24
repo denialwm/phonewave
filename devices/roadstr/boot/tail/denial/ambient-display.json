@@ -1,0 +1,5 @@
+{
+  "output": "DSI-1",
+  "switch": "/sys/module/panel_novatek_nt37706/parameters/ambient",
+  "brightness": 1112
+}
