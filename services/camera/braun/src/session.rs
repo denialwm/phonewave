@@ -33,6 +33,9 @@ const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
 const COARSE: u32 = 80;
 const FINE: u32 = 16;
 const TRAVEL: u32 = 1023;
+/// Frames the sweep waits for auto exposure to settle before it measures
+/// anyway: frames on their way to a new exposure measure noise, not focus.
+const SWEEP_HOLD: usize = 30;
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
 
@@ -143,6 +146,8 @@ struct Sweep {
     /// Frames to skip before the next measurement.
     wait: usize,
     scores: Vec<(u32, f32)>,
+    /// Frames held back while auto exposure moved.
+    held: usize,
     fine: bool,
     travel: RangeInclusive<u32>,
     coarse_step: u32,
@@ -160,6 +165,7 @@ impl Sweep {
             next: 0,
             wait: 0,
             scores: Vec::new(),
+            held: 0,
             fine: false,
             travel: lens.travel.clone(),
             coarse_step,
@@ -290,6 +296,10 @@ impl Session {
         }
         let tone = Tone::new();
         let mut since_exposure = 0;
+        // Auto exposure has had a look with nothing to change.
+        let mut settled = false;
+        // Photos asked for while the lens is still focusing.
+        let mut shots = Vec::new();
         let mut sequence = 0u64;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
@@ -320,15 +330,20 @@ impl Session {
                             *held = false;
                         }
                     }
-                    Request::Shoot(shot, size) => {
-                        self.shoot(shot, size, fds, &mut device, exposure, &rendering)
-                            .map_err(failed)?;
-                        // Back to the preview's exposure.
-                        device
-                            .expose(exposure.lines, exposure.gain)
-                            .map_err(failed)?;
-                        since_exposure = 0;
-                    }
+                    Request::Shoot(shot, size) => shots.push((shot, size, fds)),
+                }
+            }
+            // A photo waits for the focus sweep: it is taken at the lens's
+            // sharpest position.
+            if sweep.is_none() {
+                for (shot, size, fds) in shots.drain(..) {
+                    self.shoot(shot, size, fds, &mut device, exposure, &rendering)
+                        .map_err(failed)?;
+                    // Back to the preview's exposure.
+                    device
+                        .expose(exposure.lines, exposure.gain)
+                        .map_err(failed)?;
+                    since_exposure = 0;
                 }
             }
 
@@ -379,20 +394,26 @@ impl Session {
                 (preview.bgra.as_slice(), w, h, stats)
             };
             since_exposure += 1;
-            if since_exposure >= AE_EVERY
-                && let Some(next) = isp::meter(&stats, exposure, &camera)
-            {
-                exposure = next;
-                device
-                    .expose(exposure.lines, exposure.gain)
-                    .map_err(failed)?;
-                since_exposure = 0;
+            if since_exposure >= AE_EVERY {
+                match isp::meter(&stats, exposure, &camera) {
+                    Some(next) => {
+                        exposure = next;
+                        device
+                            .expose(exposure.lines, exposure.gain)
+                            .map_err(failed)?;
+                        since_exposure = 0;
+                        settled = false;
+                    }
+                    None => settled = true,
+                }
             }
             isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
-            if let Some(active) = &mut sweep
-                && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
-            {
-                sweep = None;
+            if let Some(active) = &mut sweep {
+                if !settled && active.held < SWEEP_HOLD {
+                    active.held += 1;
+                } else if step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)? {
+                    sweep = None;
+                }
             }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
