@@ -1,0 +1,11 @@
+[package]
+name = "denial-sounds"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Synthesizes Denial's ringtones, notification sounds and alarms"
+license = "MIT"
+publish = false
+
+[profile.release]
+strip = true
