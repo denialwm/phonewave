@@ -202,9 +202,14 @@ impl Netlink {
 
     /// The main table's IPv4 default routes: link index and metric.
     pub fn default_routes(&self) -> io::Result<Vec<(u32, u32)>> {
-        // struct rtmsg, all zero but the family: every IPv4 route.
+        self.default_routes_of(libc::AF_INET)
+    }
+
+    /// The main table's default routes of `family`: link index and metric.
+    pub fn default_routes_of(&self, family: i32) -> io::Result<Vec<(u32, u32)>> {
+        // struct rtmsg, all zero but the family: every route of it.
         let mut rtmsg = [0u8; 12];
-        rtmsg[0] = libc::AF_INET as u8;
+        rtmsg[0] = family as u8;
         let seq = self.send(RTM_GETROUTE, NLM_F_DUMP, &rtmsg)?;
         let mut routes = Vec::new();
         self.answers(seq, |kind, body| match kind {
@@ -217,7 +222,7 @@ impl Netlink {
                 None => Ok(()),
             }),
             RTM_NEWROUTE => {
-                routes.extend(parse_default_route(body));
+                routes.extend(parse_default_route(body, family));
                 None
             }
             _ => None,
@@ -412,12 +417,12 @@ impl Netlink {
     }
 }
 
-/// One RTM_NEWROUTE body, if it is a main-table IPv4 default route: its
-/// link index and metric.
-fn parse_default_route(body: &[u8]) -> Option<(u32, u32)> {
+/// One RTM_NEWROUTE body, if it is a main-table default route of `family`:
+/// its link index and metric.
+fn parse_default_route(body: &[u8], family: i32) -> Option<(u32, u32)> {
     let rtmsg = body.get(..12)?;
     let (dst_len, mut table, kind) = (rtmsg[1], u32::from(rtmsg[4]), rtmsg[7]);
-    if rtmsg[0] != libc::AF_INET as u8 || dst_len != 0 || kind != RTN_UNICAST {
+    if rtmsg[0] != family as u8 || dst_len != 0 || kind != RTN_UNICAST {
         return None;
     }
     let (mut oif, mut metric) = (None, 0);
@@ -536,9 +541,9 @@ mod tests {
         attr(&mut body, RTA_TABLE, &254u32.to_ne_bytes());
         attr(&mut body, RTA_OIF, &7u32.to_ne_bytes());
         attr(&mut body, RTA_PRIORITY, &10000u32.to_ne_bytes());
-        assert_eq!(parse_default_route(&body), Some((7, 10000)));
+        assert_eq!(parse_default_route(&body, libc::AF_INET), Some((7, 10000)));
         // A /24 is not a default route.
         body[1] = 24;
-        assert_eq!(parse_default_route(&body), None);
+        assert_eq!(parse_default_route(&body, libc::AF_INET), None);
     }
 }
