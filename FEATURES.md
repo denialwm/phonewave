@@ -760,3 +760,46 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## enchilada: OnePlus 6 (SDM845)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-20, 7.3.7 #16, user | android-legacy image on `boot_b` with Denial 0.7.5 on `sda17`; the shared image has not been booted yet |
+| Display | works | 2026-12-20, 7.3.7 #16, user | Samsung SOFEF00, 1080x2280 at 60 Hz over DSI |
+| Brightness | ? |  | DSI backlight |
+| Wake from screen off | works | 2026-12-20, 7.3.7 #16, user | Power key |
+| GPU | works | 2026-12-20, 7.3.7 #16, probe | Adreno 630: freedreno GLES, Turnip Vulkan; wallpaper depth runs on Turnip |
+| Touch | works | 2026-12-20, 7.3.7 #16, user | Synaptics RMI4 S3706B |
+| Keys | works | 2026-12-20, 7.3.7 #16, user | Power and volume keys, alert slider |
+| Haptics | works | 2026-12-20, 7.3.7 #16, user | PMI8998 LRA vibrator, hapticd; driver from sdm845-mainline (linux-perpetua PR #282) |
+| Storage | works | 2026-12-20, 7.3.7 #16, probe | UFS; root on `sda17` |
+| USB device | works | 2026-12-20, 7.3.7 #16, probe | g_serial console on ttyGS0; SSH over Wi-Fi |
+| USB host | not started |  | Not tried |
+| Video out (USB-C) | none |  |  |
+| Charging | works | 2026-12-20, 7.3.7 #16, probe | PMI8998 charger, healthd reads status and current |
+| Battery | works | 2026-12-20, 7.3.7 #16, probe | bq27411 fuel gauge; `energy-full-design` set in DTS |
+| Wi-Fi | works | 2026-12-20, 7.3.7 #16, user | WCN3990, ath10k |
+| Bluetooth | works | 2026-12-20, 7.3.7 #16, probe | WCN3990, hci0 up |
+| Speakers | works | 2026-12-20, 7.3.7 #16, user | max98927 on QUAT_MI2S_RX (MultiMedia1, hw:0,0), S24LE; UCM profile |
+| Microphones | works | 2026-12-20, 7.3.7 #16, user | Stereo capture on hw:0,2 (SLIMBUS_0_TX): ch0 top (AMIC3/ADC3/DEC6/TX6), ch1 bottom (AMIC4/ADC4/DEC0/TX0); TX6 enabled before TX0; WCD934x MCLK/RX_BIAS routes; S16LE |
+| Headphone jack | works | 2026-12-20, 7.3.7 #16, user | WCD9340 AIF2_PB: SLIM RX2/RX3 to RX INT1/2, hw:0,4; plug detection HPH_L 23 Ohm, HPH_R 22 Ohm; audible noise floor while the card is active |
+| Mobile data | not started |  | dmail; no SIM inserted yet |
+| SMS | not started |  | dmail; no SIM inserted yet |
+| Calls | not started |  | dmail; no SIM inserted yet |
+| Call audio | not started |  | Needs q6voice (VoiceMMode1) support in the kernel |
+| VoLTE | not started |  |  |
+| GNSS | partial | 2026-12-19, 7.3.7, probe | dmail + geoclue; engine starts and tracks satellites, no fix indoors (4 tracked in 15 s); GeoClue IP fallback gives city-level position |
+| NFC | works | 2026-12-19, 7.3.7, probe | NXP PN553 (i2c 0x28), nfc0, neard; `nfctool --list` and poll initiator |
+| Camera | works | 2026-12-20, 7.3.7 #16, user | IMX519 main + LC898217XC AF, IMX376 wide + LC898217XC AF, IMX371 front; CAMSS/CCI/regulators/pinctrl in `sdm845-oneplus-enchilada.dts`; braun preview on all three |
+| Video decode | not started |  | Not tried |
+| Rotation | ? |  | steinerd with the SDSP sensor core |
+| Light and proximity | ? |  |  |
+| Compass and gyroscope | ? |  |  |
+| Fingerprint | not started |  | Not tried yet |
+| Suspend | not started |  | No automatic suspend configured |
+| Cooling | ? |  | Thermal zones present |
+| Denial | works | 2026-12-20, 7.3.7 #16, user | Denial 0.7.5 |
+| Native apps | works | 2026-12-20, 7.3.7 #16, user | Settings, Camera |
+| Android apps | works | 2026-12-20, 7.3.7 #16, user | Droidloom 0.1.0-67; Play Store sign-in deferred (no VPN) |
+| Torch | ? |  | LEDs white:flash and yellow:flash present |

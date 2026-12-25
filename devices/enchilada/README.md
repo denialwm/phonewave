@@ -12,12 +12,19 @@ tree, with the kernel replacing the bootloader's device tree. Slot A keeps
 stock Android and is never written. The root filesystem is on `sda17`;
 `sda18` is spare.
 
+The bootloader boots the active slot. While stock Android on slot A is
+active, installing Denial needs a one-time `fastboot --set-active=b`
+(either before or after flashing `boot_b`); this only changes the active
+slot, it does not write slot A. After that slot B stays active, and
+`slot-success` marks it successful once Denial and SSH have been up for a
+minute.
+
 ## Partitions
 
-- Never switch the active slot (a), and never write vbmeta, dtbo,
+- Never write slot A (stock Android) and never write vbmeta, dtbo,
   bootloader, firmware, modem, persist, EFS or calibration partitions.
 - `boot_b` is the only boot-chain partition the boot images go to.
-- `sda17` holds the root filesystem.
+- `sda17` holds the root filesystem; `sda18` is spare.
 
 ## Installing
 
@@ -27,9 +34,12 @@ this phone):
 
 ```sh
 fastboot flash boot_b boot-NAME.img
-fastboot --set-active=b
+fastboot --set-active=b     # only when the bootloader is still on slot A
 fastboot reboot
 ```
+
+With the bootloader already on slot B, only `fastboot flash boot_b` and a
+reboot are needed.
 
 The boot image is an android-legacy image built with linux-perpetua's
 `devices/boot/android-legacy` from the stock `boot_b` template and this
@@ -50,6 +60,9 @@ The WCD9340 MCLK and RX_BIAS regulators are kept on during capture by the
 without them a capture-only stream runs with no ADC clock and data stays
 zero.
 
+The UCM profile is in `services/audio/ucm`
+(`ucm2/conf.d/sdm845/OnePlus 6.conf` -> `ucm2/Qualcomm/sdm845/enchilada/HiFi.conf`).
+
 ## Cameras
 
 The three sensors are described in `sdm845-oneplus-enchilada.dts` (CAMSS,
@@ -63,4 +76,4 @@ capture are served by braun.
 - The PM8998 RTC counts from 1970-08-05 and cannot be set; `rtc-offset`
   keeps the clock across reboots and NTP corrects it.
 - NFC is the NXP PN553; GNSS comes from the modem through dmail/geoclue.
-- There is no mainline vibrator driver for this phone yet.
+- Vibration is the PMI8998 haptics driver from sdm845-mainline; it is proposed for linux-perpetua in PR #282.
