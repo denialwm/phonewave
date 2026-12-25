@@ -17,6 +17,12 @@
 # Needs: sfdisk, mkfs.fat (dosfstools), mcopy/mmd (mtools), mkfs.btrfs, dd.
 set -euo pipefail
 
+# Re-enter a user namespace when unprivileged so subordinate UIDs/GIDs
+# produced by image/build --rootfs-only map back to their real owners.
+if [ "$(id -u)" -ne 0 ] && [ -z "${PHONEWAVE_UNSHARED:-}" ] && command -v unshare >/dev/null 2>&1; then
+    PHONEWAVE_UNSHARED=1 exec unshare --map-auto --map-root-user "$0" "$@"
+fi
+
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
@@ -156,7 +162,16 @@ root_img=$work/root.img
 truncate -s "${root_mb}M" "$root_img"
 mkfs.btrfs -q -f -U "$root_uuid" -L "denial-root" --rootdir "$stage_root" "$root_img"
 
-# Assemble the GPT disk image (1 MiB alignment + 1 MiB backup GPT tail).
+# mkfs.btrfs --rootdir can grow the image file past the initial estimate.
+# Match the GPT partition size to the actual filesystem size so the backup
+# GPT header stays valid at the end of the disk image.
+root_bytes=$(stat -c '%s' "$root_img")
+actual_root_mb=$(( (root_bytes + 1048575) / 1048576 ))
+if [ "$actual_root_mb" -gt "$root_mb" ]; then
+    root_mb=$actual_root_mb
+fi
+
+# Assemble the GPT disk image (1 MiB alignment + 2 MiB backup GPT tail).
 total_mb=$((1 + esp_mb + root_mb + 2))
 rm -f "$output"
 truncate -s "${total_mb}M" "$output"
