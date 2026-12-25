@@ -14,7 +14,22 @@ refresh_hz = [60]
 [touch]
 controller = "syna,rmi4-s3706b"
 
-# No [haptics]: there is no mainline vibrator driver for the OnePlus 6 yet.
+[haptics]
+actuator = "PMI8998 LRA"
+input_name = "pmi8998_haptics"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+# Not written from the running system on this phone: kernel updates go
+# through the bootloader's fastboot.
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true
 
 [rtc]
 # PM8998 RTC, counted from 1970-08-05; the device tree grants no
