@@ -257,6 +257,12 @@ static int ctl_open(int card, const char *id, snd_ctl_t **ctl, snd_ctl_elem_info
 
 	snd_ctl_elem_id_alloca(&elem);
 	ret = snd_ctl_ascii_elem_id_parse(elem, id);
+	if (ret < 0 && !strchr(id, '=')) {
+		char wrapped[300];
+
+		snprintf(wrapped, sizeof(wrapped), "name='%s'", id);
+		ret = snd_ctl_ascii_elem_id_parse(elem, wrapped);
+	}
 	if (ret < 0)
 		return ret;
 	snprintf(name, sizeof(name), "hw:%d", card);
