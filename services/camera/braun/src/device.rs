@@ -267,12 +267,12 @@ impl Device {
         ioctl(&self.video, v4l2::VIDIOC_QBUF, &mut buffer)
     }
 
-    /// Waits up to a second for the next frame.
+    /// Waits up to 2.5 seconds for the next frame.
     pub fn frame(&mut self) -> io::Result<Frame<'_>> {
         self.dequeue(false)
     }
 
-    /// Waits up to a second for a frame, then drains any newer frames already
+    /// Waits up to 2.5 seconds for a frame, then drains any newer frames already
     /// queued by the driver so live preview stays on the freshest frame.
     pub fn latest_frame(&mut self) -> io::Result<Frame<'_>> {
         self.dequeue(true)
@@ -288,7 +288,7 @@ impl Device {
             revents: 0,
         };
         // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        let ready = unsafe { libc::poll(&mut poll, 1, 2500) };
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
