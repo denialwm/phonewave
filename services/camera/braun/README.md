@@ -8,8 +8,10 @@ from. Apps get previews and photos; the Camera app is one.
 
 ## What the phone needs
 
-- A `qcom-camss` media graph, with each sensor's driver linked to a CSIPHY.
-  braun routes CSIPHY → `msm_csid0` → `msm_vfe0_rdi0` → `msm_vfe0_video0`.
+- A `qcom-camss` media graph, with each sensor's driver linked to a CSIPHY
+  (an intermediate `video-mux` is walked). On SM7150 / CAMSS 6350 dual-ISP,
+  braun routes that CSIPHY to a CSID and VFE RDI: PHY1 and PHY3 to
+  CSID2/VFE2, PHY2 to CSID1/VFE1, others to CSID0/VFE0.
 - Sensor drivers with 10-bit Bayer output and the standard controls:
   `exposure`, `analogue_gain`, `horizontal_blanking`, `pixel_rate`,
   `camera_orientation` and `camera_sensor_rotation`. A focus motor is a
