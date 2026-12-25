@@ -102,6 +102,17 @@ int main(int argc, char **argv)
 		fail("distinct test SIDs", -EPROTO, NULL);
 		goto out;
 	}
+	/* As in life, where a PIN is verified before a key is bound to it:
+	 * SM8350's Keymaster 4 makes no usable key for an identity that has not
+	 * been verified since it was enrolled. */
+	uint8_t hat_first[KEYMINT_HAT_SIZE] = { 0 };
+	ret = selftest_gk_verify(gk, TEST_GK_UID_A, hdl_a, hdl_a_sz, 0,
+				 "246810", hat_first, NULL);
+	keymint_clear(hat_first, sizeof(hat_first));
+	if (ret) {
+		fail("first verify of test uid A", ret, NULL);
+		goto out;
+	}
 	printf("PASS: enrolled isolated Gatekeeper test identities\n");
 
 	/* 3. Generate AES-256-GCM auth-bound key (bound to sid_a). */

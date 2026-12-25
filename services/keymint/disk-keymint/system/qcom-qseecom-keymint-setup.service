@@ -1,0 +1,21 @@
+[Unit]
+Description=Configure Qualcomm QSEECOM KeyMint and check shared auth-token HMAC
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/keymint/disk-keymint
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service
+Before=phonewave-encryption.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-keymint/qcom-qseecom-keymint-setup
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

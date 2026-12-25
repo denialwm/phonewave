@@ -3,5 +3,7 @@ keymint=beanpod	multi-user.target.wants	beanpod-keymint-setup.service
 keymint=beanpod	sockets.target.wants	beanpod-keymint-disk.socket
 keymint=qcom-qti	multi-user.target.wants	qcom-qti-keymint-setup.service
 keymint=qcom-qti	sockets.target.wants	qcom-qti-keymint-disk.socket
+keymint=qcom-qseecom	multi-user.target.wants	qcom-qseecom-keymint-setup.service
+keymint=qcom-qseecom	sockets.target.wants	qcom-qseecom-keymint-disk.socket
 keymint=qcom	multi-user.target.wants	qcom-onekm-keymint-setup.service
 keymint=qcom	sockets.target.wants	qcom-onekm-keymint-disk.socket
