@@ -36,6 +36,10 @@ pub enum Error {
 pub enum Kind {
     Orientation,
     Light,
+    RearLight,
+    Rgb,
+    RearRgb,
+    RearFlicker,
     Proximity,
     Accel,
     Gyro,
@@ -48,9 +52,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 15] = [
         Kind::Orientation,
         Kind::Light,
+        Kind::RearLight,
+        Kind::Rgb,
+        Kind::RearRgb,
+        Kind::RearFlicker,
         Kind::Proximity,
         Kind::Accel,
         Kind::Gyro,
@@ -66,6 +74,10 @@ impl Kind {
         match self {
             Kind::Orientation => "orientation",
             Kind::Light => "light",
+            Kind::RearLight => "rear-light",
+            Kind::Rgb => "rgb",
+            Kind::RearRgb => "rear-rgb",
+            Kind::RearFlicker => "rear-flicker",
             Kind::Proximity => "proximity",
             Kind::Accel => "accel",
             Kind::Gyro => "gyro",
@@ -101,6 +113,74 @@ pub enum Command {
     Resume,
 }
 
+/// One complete sample. Keep the colour vector and the other channels
+/// separate on the bus so three-axis clients can read all of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgbSample {
+    pub rgb: (f64, f64, f64),
+    pub clear: f64,
+    pub temperature: f64,
+    pub clear_raw: f64,
+    pub raw: (f64, f64, f64),
+    pub wide_raw: f64,
+}
+
+impl From<[f64; 6]> for RgbSample {
+    fn from([red, green, blue, clear, temperature, clear_raw]: [f64; 6]) -> Self {
+        Self {
+            rgb: (red, green, blue),
+            clear,
+            temperature,
+            clear_raw,
+            raw: (-1., -1., -1.),
+            wide_raw: -1.,
+        }
+    }
+}
+
+impl Default for RgbSample {
+    fn default() -> Self {
+        Self::from([-1.; 6])
+    }
+}
+
+impl RgbSample {
+    pub fn from_counts([temperature, r, g, b, clear_raw, wide_raw]: [f64; 6]) -> Self {
+        Self {
+            raw: (r, g, b),
+            clear_raw,
+            wide_raw,
+            temperature,
+            ..Self::default()
+        }
+    }
+}
+
+/// Two spectral peaks and their magnitudes, then mean, maximum and
+/// minimum level. Preserve the sensor's own scale for each channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlickerSample {
+    pub peaks: (f64, f64),
+    pub magnitudes: (f64, f64),
+    pub levels: (f64, f64, f64),
+}
+
+impl From<[f64; 7]> for FlickerSample {
+    fn from([f1, f2, m1, m2, mean, max, min]: [f64; 7]) -> Self {
+        Self {
+            peaks: (f1, f2),
+            magnitudes: (m1, m2),
+            levels: (mean, max, min),
+        }
+    }
+}
+
+impl Default for FlickerSample {
+    fn default() -> Self {
+        Self::from([-1.; 7])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Props {
     pub has_orientation: bool,
@@ -108,6 +188,15 @@ pub struct Props {
     pub has_light: bool,
     /// Lux; -1 before the first reading since the sensor started.
     pub light: f64,
+    pub has_rear_light: bool,
+    pub rear_light: f64,
+    pub rear_light_raw: f64,
+    pub has_rgb: bool,
+    pub rgb: RgbSample,
+    pub has_rear_rgb: bool,
+    pub rear_rgb: RgbSample,
+    pub has_rear_flicker: bool,
+    pub rear_flicker: FlickerSample,
     pub has_proximity: bool,
     pub near: bool,
     pub has_accel: bool,
@@ -147,6 +236,15 @@ impl Default for Props {
             orientation: Orientation::Undefined,
             has_light: false,
             light: -1.0,
+            has_rear_light: false,
+            rear_light: -1.0,
+            rear_light_raw: -1.0,
+            has_rgb: false,
+            rgb: RgbSample::default(),
+            has_rear_rgb: false,
+            rear_rgb: RgbSample::default(),
+            has_rear_flicker: false,
+            rear_flicker: FlickerSample::default(),
             has_proximity: false,
             near: false,
             has_accel: false,
@@ -249,6 +347,112 @@ impl Sensors {
     #[zbus(property)]
     fn light(&self) -> f64 {
         self.props().light
+    }
+
+    #[zbus(property)]
+    fn has_rear_light(&self) -> bool {
+        self.props().has_rear_light
+    }
+
+    /// Rear illuminance in lux, independent of the screen-facing sensor.
+    #[zbus(property)]
+    fn rear_light(&self) -> f64 {
+        self.props().rear_light
+    }
+
+    #[zbus(property)]
+    fn has_rgb(&self) -> bool {
+        self.props().has_rgb
+    }
+
+    #[zbus(property)]
+    fn rgb(&self) -> (f64, f64, f64) {
+        self.props().rgb.rgb
+    }
+
+    #[zbus(property)]
+    fn rgb_clear(&self) -> f64 {
+        self.props().rgb.clear
+    }
+
+    #[zbus(property)]
+    fn rgb_temperature(&self) -> f64 {
+        self.props().rgb.temperature
+    }
+
+    #[zbus(property)]
+    fn rgb_clear_raw(&self) -> f64 {
+        self.props().rgb.clear_raw
+    }
+
+    #[zbus(property)]
+    fn has_rear_rgb(&self) -> bool {
+        self.props().has_rear_rgb
+    }
+
+    #[zbus(property)]
+    fn rear_rgb(&self) -> (f64, f64, f64) {
+        self.props().rear_rgb.rgb
+    }
+
+    #[zbus(property)]
+    fn rear_rgb_clear(&self) -> f64 {
+        self.props().rear_rgb.clear
+    }
+
+    #[zbus(property)]
+    fn rear_rgb_temperature(&self) -> f64 {
+        self.props().rear_rgb.temperature
+    }
+
+    #[zbus(property)]
+    fn rear_rgb_clear_raw(&self) -> f64 {
+        self.props().rear_rgb.clear_raw
+    }
+
+    #[zbus(property)]
+    fn rear_light_raw(&self) -> f64 {
+        self.props().rear_light_raw
+    }
+
+    #[zbus(property)]
+    fn rgb_raw(&self) -> (f64, f64, f64) {
+        self.props().rgb.raw
+    }
+
+    #[zbus(property)]
+    fn rgb_wide_raw(&self) -> f64 {
+        self.props().rgb.wide_raw
+    }
+
+    #[zbus(property)]
+    fn rear_rgb_raw(&self) -> (f64, f64, f64) {
+        self.props().rear_rgb.raw
+    }
+
+    #[zbus(property)]
+    fn rear_rgb_wide_raw(&self) -> f64 {
+        self.props().rear_rgb.wide_raw
+    }
+
+    #[zbus(property)]
+    fn has_rear_flicker(&self) -> bool {
+        self.props().has_rear_flicker
+    }
+
+    #[zbus(property)]
+    fn rear_flicker(&self) -> (f64, f64) {
+        self.props().rear_flicker.peaks
+    }
+
+    #[zbus(property)]
+    fn rear_flicker_magnitudes(&self) -> (f64, f64) {
+        self.props().rear_flicker.magnitudes
+    }
+
+    #[zbus(property)]
+    fn rear_flicker_levels(&self) -> (f64, f64, f64) {
+        self.props().rear_flicker.levels
     }
 
     #[zbus(property)]
@@ -362,7 +566,7 @@ impl Sensors {
 
 /// What the daemon sends the bus thread.
 enum Out {
-    Props(Props),
+    Props(Box<Props>),
     Event(Event),
     Reply(Sender<()>),
 }
@@ -396,7 +600,7 @@ impl Bus {
     /// Sets the properties, announcing the ones that changed.
     pub fn publish(&self, props: &Props) {
         // Closed only once steinerd stops.
-        let _ = self.out.try_send(Out::Props(props.clone()));
+        let _ = self.out.try_send(Out::Props(Box::new(props.clone())));
     }
 
     /// Sends one event's signal, after the properties published before it.
@@ -510,7 +714,7 @@ async fn publish(conn: Connection, changes: Receiver<Out>) {
                         }
                     }
                 }
-                apply(&conn, p).await
+                apply(&conn, *p).await
             }
             Out::Event(event) => signal(&conn, event).await,
             Out::Reply(reply) => {
@@ -550,6 +754,69 @@ async fn apply(conn: &Connection, p: Props) -> zbus::Result<()> {
     }
     if old.light != p.light {
         s.light_changed(e).await?;
+    }
+    if old.has_rear_light != p.has_rear_light {
+        s.has_rear_light_changed(e).await?;
+    }
+    if old.rear_light != p.rear_light {
+        s.rear_light_changed(e).await?;
+    }
+    if old.has_rgb != p.has_rgb {
+        s.has_rgb_changed(e).await?;
+    }
+    if old.rgb.rgb != p.rgb.rgb {
+        s.rgb_changed(e).await?;
+    }
+    if old.rgb.clear != p.rgb.clear {
+        s.rgb_clear_changed(e).await?;
+    }
+    if old.rgb.temperature != p.rgb.temperature {
+        s.rgb_temperature_changed(e).await?;
+    }
+    if old.rgb.clear_raw != p.rgb.clear_raw {
+        s.rgb_clear_raw_changed(e).await?;
+    }
+    if old.has_rear_rgb != p.has_rear_rgb {
+        s.has_rear_rgb_changed(e).await?;
+    }
+    if old.rear_rgb.rgb != p.rear_rgb.rgb {
+        s.rear_rgb_changed(e).await?;
+    }
+    if old.rear_rgb.clear != p.rear_rgb.clear {
+        s.rear_rgb_clear_changed(e).await?;
+    }
+    if old.rear_rgb.temperature != p.rear_rgb.temperature {
+        s.rear_rgb_temperature_changed(e).await?;
+    }
+    if old.rear_rgb.clear_raw != p.rear_rgb.clear_raw {
+        s.rear_rgb_clear_raw_changed(e).await?;
+    }
+    if old.rear_light_raw != p.rear_light_raw {
+        s.rear_light_raw_changed(e).await?;
+    }
+    if old.rgb.raw != p.rgb.raw {
+        s.rgb_raw_changed(e).await?;
+    }
+    if old.rgb.wide_raw != p.rgb.wide_raw {
+        s.rgb_wide_raw_changed(e).await?;
+    }
+    if old.rear_rgb.raw != p.rear_rgb.raw {
+        s.rear_rgb_raw_changed(e).await?;
+    }
+    if old.rear_rgb.wide_raw != p.rear_rgb.wide_raw {
+        s.rear_rgb_wide_raw_changed(e).await?;
+    }
+    if old.has_rear_flicker != p.has_rear_flicker {
+        s.has_rear_flicker_changed(e).await?;
+    }
+    if old.rear_flicker.peaks != p.rear_flicker.peaks {
+        s.rear_flicker_changed(e).await?;
+    }
+    if old.rear_flicker.magnitudes != p.rear_flicker.magnitudes {
+        s.rear_flicker_magnitudes_changed(e).await?;
+    }
+    if old.rear_flicker.levels != p.rear_flicker.levels {
+        s.rear_flicker_levels_changed(e).await?;
     }
     if old.has_proximity != p.has_proximity {
         s.has_proximity_changed(e).await?;

@@ -1,0 +1,19 @@
+# OnePlus 9 Pro, Chinese model LE2120, project 19815.
+codename = "lemonadep"
+model = "OnePlus 9 Pro (LE2120)"
+chassis = "handset"
+soc = "sm8350"
+dtb = "qcom/sm8350-oneplus-lemonadep.dtb"
+
+[display]
+# Fixed internal panel timing.
+panel = "samsung,amb670yf01"
+resolution = [1080, 2412]
+refresh_hz = [120]
+
+[touch]
+controller = "syna,s3908"
+
+[haptics]
+actuator = "awinic,aw8697"
+input_name = "aw8697-haptics"

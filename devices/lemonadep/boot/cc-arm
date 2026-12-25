@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Link only against the AArch64 release, including its dynamic loader,
+# startup objects and GCC runtime. The host needs no AArch64 system SDK.
+set -eu
+cc=(clang --target=aarch64-linux-gnu --sysroot="$DENIAL_SYSROOT")
+shared=0
+args=()
+for arg; do
+    case "$arg" in
+        -E|-S|-c|-M|-MM) exec "${cc[@]}" "$@" -g0 ;;
+        -###|--version|-v|--help) exec "${cc[@]}" "$@" ;;
+        -shared|-r) shared=1 ;;
+        # The release lacks the static -lgcc archive referenced by the
+        # unversioned linker script. Rust requests -lgcc_s explicitly.
+        -lgcc_s) arg=-l:libgcc_s.so.1 ;;
+    esac
+    args+=("$arg")
+done
+lib=$DENIAL_SYSROOT/usr/lib
+start=()
+if ((shared == 0)); then
+    start=("$lib/Scrt1.o" -pie "-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1")
+fi
+exec "${cc[@]}" -fuse-ld=lld -nostdlib -L"$lib" "${start[@]}" "$lib/crti.o" "${args[@]}" -g0 \
+    -Wl,--as-needed -l:libgcc_s.so.1 -lc "$lib/crtn.o"

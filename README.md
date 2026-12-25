@@ -50,6 +50,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | `roadstr` | Motorola Edge 70 | Eliza |
 | `iceland` | OnePlus Pad 4 | Kaanapali (SM8850) |
 | `infiniti` | OnePlus 15 | Kaanapali (SM8850) |
+| [`lemonadep`](devices/lemonadep/) | OnePlus 9 Pro LE2120 | SM8350 |
 | `pong` | Nothing Phone (2) | SM8475 |
 | `rtwo` | Motorola Edge 40 Pro | SM8550 |
 

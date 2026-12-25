@@ -9,7 +9,7 @@ use async_io::Timer;
 use futures_lite::{StreamExt, future};
 use steinerd::bus::{Kind, NAME, PATH};
 use steinerd::pb::{Reader, Value};
-use steinerd::ssc::{Core, attr};
+use steinerd::ssc::{Attributes, Core, attr};
 use steinerd::usf::{self, Hub, Registry};
 use zbus::MatchRule;
 use zbus::fdo::PropertiesProxy;
@@ -21,7 +21,8 @@ const INTERFACE: &str = "org.steinerd.Sensors1";
 
 const USAGE: &str = "usage: steinerctl status
        steinerctl watch [SENSOR]...      every sensor without one: orientation,
-                                         light, proximity, accel, gyro, compass,
+                                         light, rear-light, rgb, rear-rgb, rear-flicker,
+                                         proximity, accel, gyro, compass,
                                          pressure, steps, pickup, double-twist,
                                          significant-motion
        steinerctl list [DATA_TYPE]...    sensors the core offers
@@ -41,6 +42,10 @@ const TYPES: &[&str] = &[
     "mag_cal",
     "proximity",
     "ambient_light",
+    "ambient_light_rear",
+    "rgb",
+    "rgb_rear",
+    "flicker_rear",
     "gravity",
     "rotv",
     "game_rv",
@@ -88,24 +93,26 @@ async fn properties() -> Result<(zbus::Connection, PropertiesProxy<'static>), Bo
 }
 
 fn show(name: &str, value: &OwnedValue) -> String {
-    let vector = value
-        .try_clone()
-        .ok()
-        .and_then(|v| <(f64, f64, f64)>::try_from(v).ok());
+    use zbus::zvariant::Value::{F64, Structure};
+    if let Structure(s) = &**value {
+        return match s.fields() {
+            [F64(a), F64(b)] => format!("{name}={a:.2},{b:.2}"),
+            [F64(x), F64(y), F64(z)] => format!("{name}={x:.2},{y:.2},{z:.2}"),
+            _ => format!("{name}={value:?}"),
+        };
+    }
     let text = match (
         value.downcast_ref::<bool>(),
         value.downcast_ref::<f64>(),
         value.downcast_ref::<&str>(),
         value.downcast_ref::<u8>(),
         value.downcast_ref::<u64>(),
-        vector,
     ) {
         (Ok(b), ..) => b.to_string(),
         (_, Ok(f), ..) => format!("{f:.1}"),
         (_, _, Ok(s), ..) => s.to_owned(),
         (_, _, _, Ok(n), ..) => n.to_string(),
-        (_, _, _, _, Ok(n), _) => n.to_string(),
-        (.., Some((x, y, z))) => format!("{x:.2},{y:.2},{z:.2}"),
+        (_, _, _, _, Ok(n)) => n.to_string(),
         _ => format!("{value:?}"),
     };
     format!("{name}={text}")
@@ -196,6 +203,30 @@ async fn list(types: &[&str]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// A periodic request to an on-change sensor can be fatal to the ADSP.
+// Verify the actual attributes, even if the caller names a known type.
+fn raw_rate(
+    data_type: &str,
+    hz: Option<f32>,
+    attrs: &Attributes,
+) -> Result<Option<f32>, &'static str> {
+    match data_type {
+        "flicker_rear" => {
+            if hz.is_some() || !attrs.oplus_optical(data_type) {
+                return Err("expected an on-change TCS3408 with no rate");
+            }
+            Ok(None)
+        }
+        _ if hz.is_some_and(|rate| {
+            !rate.is_finite() || rate <= 0.0 || !attrs.continuous(data_type)
+        }) =>
+        {
+            Err("a positive rate requires a continuous sensor")
+        }
+        _ => Ok(hz),
+    }
+}
+
 /// Streams one sensor straight from the core and prints each event's fields.
 async fn raw(data_type: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
     let core = Core::connect(Duration::from_secs(3)).await?;
@@ -204,11 +235,11 @@ async fn raw(data_type: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
         .await?
         .first()
         .ok_or("no such sensor")?;
-    // A rate sent to an on-change sensor is a fatal error on the ADSP
-    // (sns_stream_service req_bound), which takes the phone down with it.
-    if hz.is_some() && core.attributes(uid).await?.on_change() {
-        return Err(format!("{data_type} reports on change and takes no rate").into());
-    }
+    let hz = if hz.is_some() || data_type == "flicker_rear" {
+        raw_rate(data_type, hz, &core.attributes(uid).await?)?
+    } else {
+        None
+    };
     core.enable(uid, hz).await?;
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
@@ -368,4 +399,35 @@ async fn usf_raw(arg: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
     }
     hub.stop(info.id, handle).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steinerd::ssc::AttrValue::*;
+    use zbus::zvariant::Value;
+
+    #[test]
+    fn raw_flicker_checks_tcs3408_identity_and_stream_type() {
+        let mut attrs = Attributes(vec![
+            (attr::TYPE, vec![Str("flicker_rear".into())]),
+            (attr::STREAM_TYPE, vec![Int(1)]),
+            (attr::AVAILABLE, vec![Bool(true)]),
+            (attr::VENDOR, vec![Str("oplus".into())]),
+            (attr::NAME, vec![Str("tcs3408".into())]),
+        ]);
+        assert_eq!(raw_rate("flicker_rear", None, &attrs), Ok(None));
+        assert!(raw_rate("flicker_rear", Some(5.), &attrs).is_err());
+        attrs.0[1].1 = vec![Int(0)];
+        assert!(raw_rate("flicker_rear", None, &attrs).is_err());
+        attrs.0[1].1 = vec![Int(1)];
+        attrs.0[3].1 = vec![Str("other".into())];
+        assert!(raw_rate("flicker_rear", None, &attrs).is_err());
+    }
+
+    #[test]
+    fn show_optical_samples() {
+        let sample = Value::from((1.5, 2.5));
+        assert_eq!(show("F", &sample.try_to_owned().unwrap()), "F=1.50,2.50");
+    }
 }

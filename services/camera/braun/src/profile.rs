@@ -3,6 +3,8 @@
 //! A sensor profile holds the facts of a sensor model on any phone: its
 //! black and white level and how its analogue gain codes map to gain. They
 //! come with braun, one file per driver name, in `/usr/share/braun/sensors`.
+//! The boot image may carry additional models in `braun/sensors` for a
+//! root filesystem that predates their drivers.
 //!
 //! A calibration file holds what one phone's module adds: its role among
 //! the phone's cameras, how wide it sees, the focus travel worth sweeping, the colour of its
@@ -95,17 +97,24 @@ fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> 
 
 /// The profile of sensor model `model` (its driver's name), if braun has one.
 pub fn sensor(model: &str) -> Result<Option<SensorProfile>, String> {
-    load(&Path::new(SENSORS).join(model).with_extension("toml"))
+    let file = Path::new(model).with_extension("toml");
+    if let Some(profile) = load(&Path::new(SENSORS).join(&file))? {
+        return Ok(Some(profile));
+    }
+    from_boot(&Path::new("sensors").join(file))
 }
 
 /// The device's calibration of camera `id`, if it has one: /etc's, which
 /// overrides, else the one the boot image's tail carries.
 pub fn calibration(id: &str) -> Result<Option<Calibration>, String> {
     let file = Path::new(id).with_extension("toml");
-    let etc = Path::new(CALIBRATION).join(&file);
-    if etc.exists() {
-        return load(&etc);
+    if let Some(calibration) = load(&Path::new(CALIBRATION).join(&file))? {
+        return Ok(Some(calibration));
     }
+    from_boot(&file)
+}
+
+fn from_boot<T: for<'de> Deserialize<'de>>(file: &Path) -> Result<Option<T>, String> {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         return Ok(None);
     };

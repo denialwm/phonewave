@@ -1,0 +1,9 @@
+[Unit]
+Description=OnePlus 9 Pro ALSA use cases
+Before=sound.target
+
+[Mount]
+What=overlay
+Where=/usr/share/alsa/ucm2
+Type=overlay
+Options=ro,nosuid,nodev,noexec,lowerdir=/usr/lib/modules/%v/ucm2:/usr/share/alsa/ucm2
