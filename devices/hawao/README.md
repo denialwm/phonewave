@@ -60,6 +60,17 @@ needs a C library for the target: on a host whose cross compiler has none
   (the vault's stock/vendor_boot.img).
 - `userdata` holds the root. Do not boot Android: it would format it.
 
+The lock PIN is in TrustZone (`boot/tail/phone.conf`, `gatekeeper=qseecom`):
+its service keeps its files under `data/` of persist, as stock does, and writes
+RPMB. Back up persist before setting the first PIN. A phone that already has a
+software PIN needs `~/.local/state/denial/lock-pin` moved aside first.
+
+## Fingerprint
+
+The side sensor is a Chipone one or an Egistec one; only the Chipone works
+(`boot/tail/fingerprint/sensor.conf`, `services/fingerprint/chipone`). Stock
+writes which one a phone has to persist's `fps/vendor_id`.
+
 ## Installing
 
 On a phone that runs the factory package

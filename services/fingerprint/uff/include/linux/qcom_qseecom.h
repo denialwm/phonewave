@@ -6,13 +6,15 @@
 #include <linux/types.h>
 
 /*
- * /dev/qseecom_app: root-only userspace bridge to preloaded Qualcomm QSEECOM
- * trusted applications and QSEECOM listener callbacks (e.g. RPMB / GPFS).
+ * /dev/qseecom_app: root-only userspace bridge to Qualcomm QSEECOM trusted
+ * applications, preloaded or loaded through it, and QSEECOM listener
+ * callbacks (e.g. RPMB / GPFS).
  */
 #define QCOM_QSEECOM_IOC_MAGIC		0x97
 #define QCOM_QSEECOM_APP_NAME_MAX	64
-#define QCOM_QSEECOM_MAX_SEND_BUF	(64 * 1024)
+#define QCOM_QSEECOM_MAX_SEND_BUF	(1024 * 1024)
 #define QCOM_QSEECOM_MAX_LISTENER_BUF	(1024 * 1024)
+#define QCOM_QSEECOM_MAX_APP_IMG	(8 * 1024 * 1024)
 
 struct qcom_qseecom_lookup {
 	char name[QCOM_QSEECOM_APP_NAME_MAX];
@@ -40,6 +42,19 @@ struct qcom_qseecom_listener_buf {
 	__s32 status;
 };
 
+/*
+ * A signed app image: its .mdt, then its .b00, .b01, ... segments in order,
+ * as one buffer. TZ authenticates it; app_id returns the loaded app's ID.
+ * The app stays loaded until it is unloaded or the file is closed.
+ */
+struct qcom_qseecom_load {
+	__u64 img_ptr;
+	__u32 mdt_len;
+	__u32 img_len;
+	__u32 app_id;
+	__u32 reserved;
+};
+
 #define QCOM_QSEECOM_IOC_LOOKUP \
 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 1, struct qcom_qseecom_lookup)
 #define QCOM_QSEECOM_IOC_SEND \
@@ -50,5 +65,10 @@ struct qcom_qseecom_listener_buf {
 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 4, struct qcom_qseecom_listener_buf)
 #define QCOM_QSEECOM_IOC_LISTENER_REPLY \
 	_IOW(QCOM_QSEECOM_IOC_MAGIC, 5, struct qcom_qseecom_listener_buf)
+#define QCOM_QSEECOM_IOC_LOAD_APP \
+	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 6, struct qcom_qseecom_load)
+/* Unloads an app this file loaded with QCOM_QSEECOM_IOC_LOAD_APP, by its ID */
+#define QCOM_QSEECOM_IOC_UNLOAD_APP \
+	_IOW(QCOM_QSEECOM_IOC_MAGIC, 7, __u32)
 
 #endif /* _UAPI_LINUX_QCOM_QSEECOM_H */
