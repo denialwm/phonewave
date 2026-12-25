@@ -115,7 +115,8 @@ and radio data.
   focus), 0.6x ultrawide `imx355` (3280x2464 on `csiphy1`), 2x telemacro
   `s5k5e9` (2592x1944 2-lane D-PHY on `csiphy0` + `dw9800v` focus), and front
   `ov16a1q` (2304x1728 binned on `csiphy3`).
-- Suspend: `s2idle` default (`mem_sleep_default=s2idle`) with UFS `spm_lvl=5`,
+- Suspend: allowed by `boot/tail/systemd/sleep.conf.d/`, `s2idle` default
+  (`mem_sleep_default=s2idle`) with UFS `spm_lvl=5`,
   SLPI `smp2p-sleepstate`, QCE disabled for interconnect `sync_state`, and
   CS35L41 IRQ pull-ups (`gpio44`/`gpio79`); DDR (`0xd4`), ADSP, SLPI island,
   CDSP, and modem all sleep cleanly across RTC-woken `s2idle` cycles (`cxsd`
