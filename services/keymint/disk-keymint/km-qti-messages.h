@@ -23,6 +23,27 @@
 #include <stdint.h>
 
 /* Strictly allowlisted Qualcomm keymaster64 TEE command IDs. */
+#ifdef KEYMINT_QTI_KM41
+/* Keymaster 4.1, as libqtikeymaster4 sends them: the fields are KeyMint 2's,
+ * but AAD goes in UPDATE's parameters, there is no attestation key in
+ * GENERATE_KEY, absent fields are left out, and GENERATE_KEY and UPGRADE_KEY
+ * answer with the bare key blob. */
+#define QTI_KM_CMD_GET_DATE_SUPPORT		0x0215u
+#define QTI_KM_CMD_GENERATE_KEY			0x2108u
+#define QTI_KM_CMD_DELETE_KEY			0x210du
+#define QTI_KM_CMD_BEGIN			0x210fu
+#define QTI_KM_CMD_UPDATE			0x2111u
+#define QTI_KM_CMD_UPDATE_AAD			QTI_KM_CMD_UPDATE
+#define QTI_KM_CMD_FINISH			0x2112u
+#define QTI_KM_CMD_ABORT			0x2113u
+#define QTI_KM_CMD_UPGRADE_KEY			0x2114u
+#define QTI_KM_CMD_CONFIGURE			0x2116u
+#define QTI_KM_CMD_GENERATE_TIMESTAMP		0x2118u	/* VERIFY_AUTHORIZATION */
+#define QTI_KM_CMD_GET_HMAC_SHARING_PARAMETERS	0x220eu
+#define QTI_KM_CMD_COMPUTE_SHARED_HMAC		0x220fu
+
+#define QTI_KM_VERSION				41u
+#else
 #define QTI_KM_CMD_GET_DATE_SUPPORT		0x0215u
 #define QTI_KM_CMD_DELETE_KEY			0x210du
 #define QTI_KM_CMD_ABORT			0x2113u
@@ -38,7 +59,8 @@
 #define QTI_KM_CMD_GENERATE_TIMESTAMP		0x311cu
 #define QTI_KM_CMD_SET_VERSION			0x3121u
 
-#define QTI_KM_VERSION_2			200u
+#define QTI_KM_VERSION				200u
+#endif
 #define QTI_KM_MAX_MSG_SIZE			40960u
 
 bool km_qti_command_allowed(uint32_t cmd);

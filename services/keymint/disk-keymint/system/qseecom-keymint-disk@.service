@@ -1,0 +1,24 @@
+[Unit]
+Description=One disk-key KeyMint request (Qualcomm QSEECOM)
+Requires=qseecom-secure-storage.service qseecom-keymint-setup.service
+After=qseecom-secure-storage.service qseecom-keymint-setup.service
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/lib/phonewave-keymint/qseecom-keymint-disk-worker
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=35
+RuntimeMaxSec=35
+LimitCORE=0
+LimitMEMLOCK=1M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/qseecom_app rw
+# The kernel opens /dev/qseecom_app only for it
+CapabilityBoundingSet=CAP_SYS_ADMIN

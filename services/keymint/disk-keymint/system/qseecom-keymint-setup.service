@@ -1,0 +1,24 @@
+[Unit]
+Description=Configure Qualcomm QSEECOM Keymaster and check shared auth-token HMAC
+Documentation=https://github.com/denialwm/phonewave/tree/main/services/keymint/disk-keymint
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service
+# The agreement keys the auth tokens: before anything makes or checks one
+# (qseecom-gatekeeper@.service waits for it on its side).
+Before=phonewave-encryption.service chipone-resident.service fprintd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/phonewave-keymint/qseecom-keymint-setup
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/qseecom_app rw
+# The kernel opens /dev/qseecom_app only for it
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,41 @@
+# Resident Chipone fingerprint session on Qualcomm QSEE: keeps the phone's
+# fngap64 loaded with its auth token key and template database, so a match
+# starts at once and the sensor sleeps between requests.
+[Unit]
+Description=Chipone fingerprint session
+After=qseecom-secure-storage.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/dev/qseecom_app
+ConditionPathExists=/run/stock-firmware/image/fngap64.mdt
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/chipone-worker serve -
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+LimitCORE=0
+UMask=0077
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+# /dev/qseecom_app asks for it
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target

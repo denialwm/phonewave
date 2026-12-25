@@ -1,4 +1,4 @@
-# QSEECOM protected-file (GPFS 0x7000) and RPMB (0x2000) listener callbacks
+# QSEECOM protected-file (GPFS 0x7000), RPMB (0x2000) and time (0xb) callbacks
 # over /dev/qseecom_app for Qualcomm devices whose preloaded keymaster64 uses
 # legacy QSEECOM listeners. Keeps protected files where stock keeps them under
 # persist's data/ and commits authenticated RPMB writes (key programming is
@@ -6,7 +6,7 @@
 [Unit]
 Description=QSEECOM protected-file storage and RPMB callbacks
 RequiresMountsFor=/run/persist
-Before=fprintd.service
+Before=fprintd.service phonewave-encryption.service qseecom-keymint-setup.service
 ConditionPathExists=/dev/qseecom_app
 
 [Service]
@@ -14,7 +14,8 @@ Type=notify
 NotifyAccess=main
 User=root
 ExecStart=/usr/lib/phonewave-fingerprint/qseecom-secure-storage
-StateDirectory=qseecom-secure-storage
+# The second is where the Chipone app's database lives
+StateDirectory=qseecom-secure-storage phonewave-fingerprint
 StateDirectoryMode=0700
 UMask=0077
 TimeoutStartSec=15

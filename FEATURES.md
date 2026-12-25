@@ -688,7 +688,7 @@ last.
 | Touch | works | 2026-12-07, 7.3.7+, user | FT5x06-compatible |
 | Keys | ? |  | Power (pm8941_pwrkey), volume down (pm8941_resin), volume up (gpio-keys) register |
 | Haptics | works | 2026-12-18, 7.3.7+, user | gpio-vibrator (gpio25); a force-feedback rumble buzzes. Taps last at least 38 ms (hapticd `min_duration_ms`): shorter ones barely move the motor (stock plays 50 ms or more) |
-| Storage | works | 2026-12-07, 7.3.7+, probe | UFS; powered down in suspend as stock (spm level 5) |
+| Storage | works | 2026-12-24, 7.3.10-devices51-hawao, user | UFS; powered down in suspend as stock (spm level 5). The home and the phone's own folders (`folders.d`) are encrypted with fscrypt (`phonewave-encryption`), sealed under TrustZone's Keymaster 4.1 (`keymint=qseecom`, `keymaster64` over `/dev/qseecom_app`) and Argon2id of the lock PIN (`qseecom-gatekeeper`, 30 s from the fifth wrong PIN in the selftest); set up on an installed phone, opened with the PIN after a restart, also after changing the PIN. Contents go through the UFS ICE: `fscrypt: AES-256-XTS using blk-crypto (native)`. Not checked: a recovery key, Droidloom's data (none on this phone) |
 | USB device | works | 2026-12-07, 7.3.7+, probe | SSH over USB |
 | USB host | not started |  | dwc3 is peripheral-only in the device tree and nothing switches VBUS on (the SGM41542's boost); the TUSB320-compatible SGM7220 reports a host cable |
 | Video out (USB-C) | none |  |  |
@@ -711,7 +711,7 @@ last.
 | Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
-| Fingerprint | not started |  | Needs Motorola's vendor stack (khaje-hawao-fps-overlay) |
+| Fingerprint | works | 2026-12-23, 7.3.7-devices50-hawao, user | Chipone side sensor through TrustZone's `fngap64` and `chipone-worker`: a finger added in Settings, matches in about 0.2 s. The PIN is in TrustZone's Gatekeeper (`gatekeeper=qseecom`), which adding a finger needs. Another touch is refused, and the finger stays after a restart, where it waits for the first PIN with the encrypted folders. Deleting and suspend not checked yet |
 | Suspend | partial | 2026-12-05, 7.3.7+, probe | Deep sleep, 5 of 5 forced on a charger, UFS resumes clean; nothing suspends the phone on its own yet (`70-phone-no-sleep.conf`) |
 | Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
 | Denial | works | 2026-12-07, 7.3.7+, user |  |
