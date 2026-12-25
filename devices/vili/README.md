@@ -106,6 +106,9 @@ and radio data.
   and `fpc/fpccet.elf` over QTEE (`Contact=sensor`), paired with `keymaster64`
   hardware Gatekeeper over `/dev/qseecom_app` (`qseecom-secure-storage.service`
   and `qseecom-gatekeeper.socket`).
+- Encryption: the home's key is sealed in TrustZone (`keymint=qcom-qseecom`,
+  `boot/tail/keymint.conf`) and file contents go through the UFS inline
+  crypto engine, which needs a kernel that describes it (646 or later).
 - Cameras: SM8350 Titan 580 CAMSS/CCI/CAMCC with PM8008 (`pm8008i@8`, no IRQ)
   driving all four sensors through `braun` (`boot/tail/braun/`): 1x main
   `s5khm2` (4000x3000 9-in-1 binned, 3-trio C-PHY on `csiphy2` + `dw9800v`
