@@ -15,9 +15,6 @@ use crate::v4l2::{
     self, Buffer, ExportBuffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl,
 };
 
-const CSID: &str = "msm_csid0";
-const RDI: &str = "msm_vfe0_rdi0";
-const VIDEO: &str = "msm_vfe0_video0";
 /// The most CSIPHYs and CSIDs a camss SoC has; links to the ones a graph
 /// lacks are off already.
 const CSIPHYS: u32 = 8;
@@ -80,28 +77,52 @@ impl Device {
         };
         let sensor = graph.node(&camera.entity)?;
         let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
-            Pipeline::QcomCamss => {
+            Pipeline::QcomCamss { csid, rdi, video } => {
                 for index in 0..CSIPHYS {
-                    graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
+                    graph.link(&format!("msm_csiphy{index}"), 1, csid, 0, false)?;
                 }
-                for index in 1..CSIDS {
-                    graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
+                for index in 0..CSIDS {
+                    let name = format!("msm_csid{index}");
+                    if name != *csid {
+                        graph.link(&name, 1, rdi, 0, false)?;
+                    }
                 }
-                graph.link(&camera.phy, 1, CSID, 0, true)?;
-                graph.link(CSID, 1, RDI, 0, true)?;
-
+                if let Some(mux) = &camera.mux {
+                    let mux_entity = graph.entity(&mux.entity)?;
+                    let inputs: Vec<(String, u16, u16)> = graph
+                        .data_sources(mux_entity)
+                        .into_iter()
+                        .map(|(source, source_pad, sink_pad)| {
+                            (source.name.clone(), source_pad, sink_pad)
+                        })
+                        .collect();
+                    // video-mux is EBUSY if another sink stays enabled.
+                    for (source, source_pad, sink_pad) in &inputs {
+                        graph.link(source, *source_pad, &mux.entity, *sink_pad, false)?;
+                    }
+                    graph.link(&camera.entity, 0, &mux.entity, mux.sink, true)?;
+                }
+                graph.link(&camera.phy, 1, csid, 0, true)?;
+                graph.link(csid, 1, rdi, 0, true)?;
                 format(&sensor, 0)?;
+                if let Some(mux) = &camera.mux {
+                    let mux_entity = graph.entity(&mux.entity)?;
+                    let mux_node = graph.node(&mux.entity)?;
+                    for pad in graph.pad_indices(mux_entity) {
+                        format(&mux_node, pad)?;
+                    }
+                }
                 let phy = graph.node(&camera.phy)?;
                 format(&phy, 0)?;
                 format(&phy, 1)?;
-                let csid = graph.node(CSID)?;
-                format(&csid, 0)?;
-                format(&csid, 1)?;
-                let rdi = graph.node(RDI)?;
-                format(&rdi, 0)?;
-                format(&rdi, 1)?;
+                let csid_node = graph.node(csid)?;
+                format(&csid_node, 0)?;
+                format(&csid_node, 1)?;
+                let rdi_node = graph.node(rdi)?;
+                format(&rdi_node, 0)?;
+                format(&rdi_node, 1)?;
                 (
-                    graph.node(VIDEO)?,
+                    graph.node(video)?,
                     camera.bayer.fourcc(),
                     camera.width as usize * 5 / 4,
                     0,

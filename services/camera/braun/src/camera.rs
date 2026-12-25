@@ -26,12 +26,48 @@ const MTK_SENINF: &str = "mtk-seninf";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pipeline {
     /// Qualcomm CAMSS: packed MIPI RAW10 (5 bytes per 4 pixels).
-    QcomCamss,
+    QcomCamss {
+        csid: String,
+        rdi: String,
+        video: String,
+    },
     /// MediaTek ISP 6s: unpacked 10-bit left-aligned in 16-bit LE (`S*14`, `>> 4`).
     MtkSeninf { camsv: String, video: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// SM7150 / CAMSS 6350 dual-ISP wiring (four PHYs, three VFEs).
+/// PHY1 and PHY3 share CSID2/VFE2; PHY2 uses CSID1/VFE1; others CSID0/VFE0.
+/// CAMSS does not expose CSIPHY→CSID links until userspace enables them,
+/// so this is a table rather than a walk of the media graph.
+pub fn qcom_camss_for_phy(phy: &str) -> Pipeline {
+    match phy {
+        "msm_csiphy1" | "msm_csiphy3" => Pipeline::QcomCamss {
+            csid: "msm_csid2".into(),
+            rdi: "msm_vfe2_rdi0".into(),
+            video: "msm_vfe2_video0".into(),
+        },
+        "msm_csiphy2" => Pipeline::QcomCamss {
+            csid: "msm_csid1".into(),
+            rdi: "msm_vfe1_rdi0".into(),
+            video: "msm_vfe1_video0".into(),
+        },
+        _ => Pipeline::QcomCamss {
+            csid: "msm_csid0".into(),
+            rdi: "msm_vfe0_rdi0".into(),
+            video: "msm_vfe0_video0".into(),
+        },
+    }
+}
+
+/// An intermediate `video-mux` between the sensor and its CSIPHY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mux {
+    pub entity: String,
+    pub sink: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Facing {
     Front,
     Back,
@@ -226,6 +262,8 @@ pub struct Camera {
     pub media: PathBuf,
     /// The entity the sensor sends to: its CSIPHY or SENINF.
     pub phy: String,
+    /// When the sensor reaches its CSIPHY through a `video-mux`.
+    pub mux: Option<Mux>,
     pub pipeline: Pipeline,
     pub facing: Facing,
     pub role: Option<Role>,
@@ -288,7 +326,7 @@ impl Camera {
     #[inline]
     pub fn sample(&self, row: &[u8], x: usize) -> f32 {
         match self.pipeline {
-            Pipeline::QcomCamss => {
+            Pipeline::QcomCamss { .. } => {
                 let group = x / 4 * 5;
                 let low = (row[group + 4] >> (2 * (x % 4))) & 3;
                 ((row[group + x % 4] as u32) << 2 | low as u32) as f32
@@ -467,13 +505,12 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
                 start: min + (max - min) / 2,
             })
         });
-    let phy_entity = graph
-        .sinks_of(entity)
-        .into_iter()
-        .next()
-        .ok_or("not linked to a receiver")?;
-    let phy = phy_entity.name.clone();
-    let pipeline = if graph.driver == MTK_SENINF {
+    let (phy, mux, pipeline) = if graph.driver == MTK_SENINF {
+        let phy_entity = graph
+            .sinks_of(entity)
+            .into_iter()
+            .next()
+            .ok_or("not linked to a receiver")?;
         let camsv_entity = graph
             .sinks_of(phy_entity)
             .into_iter()
@@ -484,12 +521,18 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
             .into_iter()
             .next()
             .ok_or("camsv not linked to a video node")?;
-        Pipeline::MtkSeninf {
-            camsv: camsv_entity.name.clone(),
-            video: video_entity.name.clone(),
-        }
+        (
+            phy_entity.name.clone(),
+            None,
+            Pipeline::MtkSeninf {
+                camsv: camsv_entity.name.clone(),
+                video: video_entity.name.clone(),
+            },
+        )
     } else {
-        Pipeline::QcomCamss
+        let (phy, mux) = qcom_phy_of(graph, entity)?;
+        let pipeline = qcom_camss_for_phy(&phy);
+        (phy, mux, pipeline)
     };
 
     Ok(Camera {
@@ -499,6 +542,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         entity: entity.name.clone(),
         media: media.to_path_buf(),
         phy,
+        mux,
         pipeline,
         facing,
         role: None,
@@ -522,6 +566,32 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         tuned: false,
         notes,
     })
+}
+
+/// The CSIPHY this sensor reaches, walking through a `video-mux` when the
+/// kernel put one in between.
+fn qcom_phy_of(graph: &Graph, sensor: &Entity) -> Result<(String, Option<Mux>), String> {
+    let (sink, _, sink_pad) = graph
+        .data_sinks(sensor)
+        .into_iter()
+        .next()
+        .ok_or("not linked to a receiver")?;
+    if sink.name.starts_with("msm_csiphy") {
+        return Ok((sink.name.clone(), None));
+    }
+    let phy = graph
+        .data_sinks(sink)
+        .into_iter()
+        .find(|(entity, _, _)| entity.name.starts_with("msm_csiphy"))
+        .ok_or("mux not linked to a CSIPHY")?
+        .0;
+    Ok((
+        phy.name.clone(),
+        Some(Mux {
+            entity: sink.name.clone(),
+            sink: sink_pad,
+        }),
+    ))
 }
 
 /// The kernel's rotation is the counter-clockwise correction.
@@ -604,7 +674,7 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GainModel, clockwise};
+    use super::{GainModel, Pipeline, clockwise, qcom_camss_for_phy};
 
     #[test]
     fn gain_models() {
@@ -633,5 +703,53 @@ mod tests {
         assert_eq!(clockwise(90), 270);
         assert_eq!(clockwise(0), 0);
         assert_eq!(clockwise(180), 180);
+    }
+
+    #[test]
+    fn qcom_camss_for_phy1_is_csid2_vfe2() {
+        match qcom_camss_for_phy("msm_csiphy1") {
+            Pipeline::QcomCamss { csid, rdi, video } => {
+                assert_eq!(csid, "msm_csid2");
+                assert_eq!(rdi, "msm_vfe2_rdi0");
+                assert_eq!(video, "msm_vfe2_video0");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn qcom_camss_for_phy2_is_csid1_vfe1() {
+        match qcom_camss_for_phy("msm_csiphy2") {
+            Pipeline::QcomCamss { csid, rdi, video } => {
+                assert_eq!(csid, "msm_csid1");
+                assert_eq!(rdi, "msm_vfe1_rdi0");
+                assert_eq!(video, "msm_vfe1_video0");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn qcom_camss_for_phy3_is_csid2_vfe2() {
+        match qcom_camss_for_phy("msm_csiphy3") {
+            Pipeline::QcomCamss { csid, rdi, video } => {
+                assert_eq!(csid, "msm_csid2");
+                assert_eq!(rdi, "msm_vfe2_rdi0");
+                assert_eq!(video, "msm_vfe2_video0");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn qcom_camss_for_other_phy_is_csid0_vfe0() {
+        match qcom_camss_for_phy("msm_csiphy0") {
+            Pipeline::QcomCamss { csid, rdi, video } => {
+                assert_eq!(csid, "msm_csid0");
+                assert_eq!(rdi, "msm_vfe0_rdi0");
+                assert_eq!(video, "msm_vfe0_video0");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

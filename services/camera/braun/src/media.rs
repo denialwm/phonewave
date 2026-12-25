@@ -126,6 +126,7 @@ pub struct Entity {
 struct Pad {
     id: u32,
     entity: u32,
+    index: u32,
     sink: bool,
 }
 
@@ -245,6 +246,7 @@ impl Graph {
                 .map(|pad| Pad {
                     id: pad.id,
                     entity: pad.entity_id,
+                    index: pad.index,
                     sink: pad.flags & PAD_FL_SINK != 0,
                 })
                 .collect(),
@@ -283,14 +285,52 @@ impl Graph {
 
     /// The entities `entity`'s source pads send to.
     pub fn sinks_of(&self, entity: &Entity) -> Vec<&Entity> {
+        self.data_sinks(entity)
+            .into_iter()
+            .map(|(sink, _, _)| sink)
+            .collect()
+    }
+
+    /// Data links from `entity`'s source pads: sink entity, source pad, sink pad.
+    pub fn data_sinks(&self, entity: &Entity) -> Vec<(&Entity, u16, u16)> {
         self.links
             .iter()
             .filter(|link| link.flags & LNK_FL_LINK_TYPE == LNK_FL_DATA_LINK)
-            .filter(|link| {
-                self.pad(link.source)
-                    .is_some_and(|pad| pad.entity == entity.id && !pad.sink)
+            .filter_map(|link| {
+                let source = self.pad(link.source)?;
+                if source.entity != entity.id || source.sink {
+                    return None;
+                }
+                let sink = self.pad(link.sink)?;
+                let dest = self.by_id(sink.entity)?;
+                Some((dest, source.index as u16, sink.index as u16))
             })
-            .filter_map(|link| self.pad(link.sink).and_then(|pad| self.by_id(pad.entity)))
+            .collect()
+    }
+
+    /// Data links onto `entity`'s sink pads: source entity, source pad, sink pad.
+    pub fn data_sources(&self, entity: &Entity) -> Vec<(&Entity, u16, u16)> {
+        self.links
+            .iter()
+            .filter(|link| link.flags & LNK_FL_LINK_TYPE == LNK_FL_DATA_LINK)
+            .filter_map(|link| {
+                let sink = self.pad(link.sink)?;
+                if sink.entity != entity.id || !sink.sink {
+                    return None;
+                }
+                let source = self.pad(link.source)?;
+                let src = self.by_id(source.entity)?;
+                Some((src, source.index as u16, sink.index as u16))
+            })
+            .collect()
+    }
+
+    /// Pad indices of `entity`, in graph order.
+    pub fn pad_indices(&self, entity: &Entity) -> Vec<u32> {
+        self.pads
+            .iter()
+            .filter(|pad| pad.entity == entity.id)
+            .map(|pad| pad.index)
             .collect()
     }
 
