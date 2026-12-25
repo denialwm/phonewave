@@ -33,3 +33,6 @@ SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_behaviour", RUN+
 # Only touch controllers still at 13: others on this driver boot faster (the
 # AI2202 FT3658U at 240 Hz), and forcing 18 there causes ghost touches.
 ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", ATTR{report_rate}=="13", ATTR{report_rate}="18"
+# The Synaptics S3908 touchscreen (Pixel 7 Pro) is the touch wake source
+# across system sleep; wakeup is off in the driver until user space asks.
+SUBSYSTEM=="spi", DRIVER=="synaptics-tcm", ATTR{power/wakeup}="enabled"
