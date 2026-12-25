@@ -2,9 +2,10 @@
 # Checks phonewave-tail, the generator that turns on what a boot tail asks
 # for, against every device's tail and the packages' tail-units rules:
 # each phone.conf line has a rule, each rule's units exist, no tail links a
-# package's unit itself. Then on fake tails: links into a fake root, a
-# template instance, a missing unit, a FILE:KEY=VALUE rule and the
-# hexagonrpcd fallback for boot images packed before phone.conf.
+# package's unit itself, and a front camera is on the device's panel. Then on
+# fake tails: links into a fake root, a template instance, a missing unit, a
+# FILE:KEY=VALUE rule and the hexagonrpcd fallback for boot images packed
+# before phone.conf.
 set -eu
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(cd -- "$here/../.." && pwd)
@@ -49,6 +50,22 @@ for tail in "$repo"/devices/*/boot/tail; do
 		[ -z "$links" ] || bad "$device links package files itself: $links"
 	fi
 	"$gen" --tail "$tail" --rules "$work/rules" --print > /dev/null || bad "$device: generator failed"
+	# The camera is on the panel, and the panel is the device's.
+	if [ -f "$tail/denial/front-camera.json" ]; then
+		python3 - "$tail" <<'EOF' || bad "$device: denial/front-camera.json"
+import json, os, sys, tomllib
+
+tail = sys.argv[1]
+place = json.load(open(f"{tail}/denial/front-camera.json"))
+panel = [place["panel_width"], place["panel_height"]]
+assert 0 < place["center_x"] < panel[0] and 0 < place["center_y"] < panel[1], place
+assert place.get("under_display", True) is True, place
+device = f"{tail}/../../device.toml"
+if os.path.exists(device):
+    resolution = tomllib.load(open(device, "rb"))["display"]["resolution"]
+    assert panel == resolution, (panel, resolution)
+EOF
+	fi
 done
 
 # Fake tails.
