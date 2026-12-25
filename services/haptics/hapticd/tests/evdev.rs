@@ -163,6 +163,7 @@ fn kernel_evdev_upload_play_stop_and_cleanup() {
             gain_max: None,
             effects: None,
             min_duration_ms: 0,
+            min_intensity: 0.0,
         }],
         ..Config::default()
     };

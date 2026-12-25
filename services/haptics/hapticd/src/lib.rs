@@ -77,6 +77,10 @@ pub struct Config {
     /// device ID (for ERM motors that need a spin-up floor).
     #[serde(default)]
     pub min_duration_ms: BTreeMap<String, u32>,
+    /// Minimum nonzero intensity (0..=1) for udev-tagged devices, by device ID.
+    /// Nonzero step intensities remap linearly into `min_intensity..=1.0`.
+    #[serde(default)]
+    pub min_intensity: BTreeMap<String, f64>,
 }
 
 impl Config {
@@ -98,7 +102,7 @@ impl Config {
         for (key, value) in parse(admin)? {
             match (key.as_str(), config.get_mut(&key), value) {
                 (
-                    "effects" | "min_duration_ms",
+                    "effects" | "min_duration_ms" | "min_intensity",
                     Some(serde_json::Value::Object(base)),
                     serde_json::Value::Object(over),
                 ) => base.extend(over),
@@ -127,6 +131,20 @@ pub struct DeviceConfig {
     /// Minimum duration in ms for nonzero steps.
     #[serde(default)]
     pub min_duration_ms: u32,
+    /// Minimum nonzero intensity (0..=1); nonzero steps remap linearly into
+    /// `min_intensity..=1.0`.
+    #[serde(default)]
+    pub min_intensity: f64,
+}
+
+/// Remaps a nonzero step intensity into `min_intensity..=1.0` while leaving
+/// zero pauses untouched.
+pub fn scale_intensity(intensity: f64, min_intensity: f64) -> f64 {
+    if intensity <= 0.0 || min_intensity <= 0.0 {
+        return intensity;
+    }
+    let floor = min_intensity.clamp(0.0, 1.0);
+    floor + intensity * (1.0 - floor)
 }
 
 pub fn validate_pattern(steps: &[Step]) -> Result<(), String> {

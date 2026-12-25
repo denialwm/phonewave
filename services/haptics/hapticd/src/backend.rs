@@ -27,6 +27,8 @@ pub struct Device {
     pub effects: BTreeMap<String, Waveform>,
     /// Minimum duration in ms for nonzero steps.
     pub min_duration_ms: u32,
+    /// Minimum nonzero intensity (0..=1) for ERM stiction compensation.
+    pub min_intensity: f64,
 }
 
 /// A force-feedback input tagged for hapticd, as udev describes it.
@@ -69,6 +71,7 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
             &found,
             config.effects.get(&found.id),
             config.min_duration_ms.get(&found.id).copied().unwrap_or(0),
+            config.min_intensity.get(&found.id).copied().unwrap_or(0.0),
         ) {
             Ok(device) => {
                 devices.insert(found.id, device);
@@ -102,6 +105,7 @@ pub fn open_tagged(
     found: &Tagged,
     effects: Option<&String>,
     min_duration_ms: u32,
+    min_intensity: f64,
 ) -> io::Result<Device> {
     let mut device = open(&DeviceConfig {
         id: found.id.clone(),
@@ -111,12 +115,18 @@ pub fn open_tagged(
         gain_max: None,
         effects: effects.cloned(),
         min_duration_ms,
+        min_intensity,
     })?;
     device.tagged = true;
     Ok(device)
 }
 
 fn open(config: &DeviceConfig) -> io::Result<Device> {
+    if !config.min_intensity.is_finite() || !(0.0..=1.0).contains(&config.min_intensity) {
+        return Err(io::Error::other(
+            "min_intensity must be finite, within 0..=1",
+        ));
+    }
     let effects =
         parse_effects(config.effects.as_deref().unwrap_or("")).map_err(io::Error::other)?;
     let (backend, intensity): (Box<dyn Backend>, bool) = match config.backend.as_str() {
@@ -151,6 +161,7 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
         tagged: false,
         effects,
         min_duration_ms: config.min_duration_ms,
+        min_intensity: config.min_intensity,
     })
 }
 
