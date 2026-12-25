@@ -248,16 +248,22 @@ impl Device {
 
     /// Waits up to a second for the next frame.
     pub fn frame(&mut self) -> io::Result<Frame<'_>> {
-        self.dequeue(false)
+        self.dequeue(false, 1000)
     }
 
     /// Waits up to a second for a frame, then drains any newer frames already
     /// queued by the driver so live preview stays on the freshest frame.
     pub fn latest_frame(&mut self) -> io::Result<Frame<'_>> {
-        self.dequeue(true)
+        self.dequeue(true, 1000)
     }
 
-    fn dequeue(&mut self, drain: bool) -> io::Result<Frame<'_>> {
+    /// Waits up to `timeout_ms` for a frame. Used to tell a stream that is
+    /// producing frames from one the sensor never started.
+    pub fn ready(&mut self, timeout_ms: i32) -> io::Result<Frame<'_>> {
+        self.dequeue(false, timeout_ms)
+    }
+
+    fn dequeue(&mut self, drain: bool, timeout_ms: i32) -> io::Result<Frame<'_>> {
         if let Some(index) = self.held.take() {
             self.queue(index)?;
         }
@@ -267,7 +273,7 @@ impl Device {
             revents: 0,
         };
         // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
