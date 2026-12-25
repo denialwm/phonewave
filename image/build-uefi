@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # Assemble a bootable GPT disk image (FAT32 ESP + Btrfs root) for any UEFI
-# arm64 device in Phonewave, without requiring root privileges.
+# device in Phonewave, or a generic UEFI DenialOS image (x86_64 or aarch64),
+# without requiring root privileges.
 #
 # Usage:
-#   image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img
-#       [--esp-mb 256] [--root-mb AUTO] [--bootloader PATH]
-#       [--firmware-dir PATH] [--overlay-dir PATH]
+#   Device mode:
+#     image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img
+#         [--esp-mb 256] [--root-mb AUTO] [--bootloader PATH]
+#         [--firmware-dir PATH] [--overlay-dir PATH]
+#
+#   Generic mode (x86_64 or aarch64, using kernel + initramfs inside ROOTFS_DIR/boot):
+#     image/build-uefi --generic [--arch x86_64|aarch64] ROOTFS_DIR OUTPUT.img
+#         [--esp-mb 512] [--root-mb AUTO] [--bootloader PATH]
+#         [--firmware-dir PATH] [--overlay-dir PATH]
 #
 #   DEVICE        codename under devices/<codename>/ (must have boot.type = "uefi")
 #   BOOT_BUNDLE   directory produced by devices/<codename>/boot/build-boot.sh
@@ -31,45 +38,84 @@ root_mb=0
 bootloader=
 firmware_dir=
 overlay_dir=
+generic=
+arch=
 
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        --generic) generic=1; [ "$esp_mb" -eq 256 ] && esp_mb=512; shift ;;
+        --arch) arch=${2:?--arch requires a value}; shift 2 ;;
         --esp-mb) esp_mb=${2:?--esp-mb requires a value}; shift 2 ;;
         --root-mb) root_mb=${2:?--root-mb requires a value}; shift 2 ;;
         --bootloader) bootloader=${2:?--bootloader requires a value}; shift 2 ;;
         --firmware-dir) firmware_dir=${2:?--firmware-dir requires a value}; shift 2 ;;
         --overlay-dir) overlay_dir=${2:?--overlay-dir requires a value}; shift 2 ;;
-        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) args+=("$1"); shift ;;
     esac
 done
 
-[ "${#args[@]}" -eq 5 ] || {
-    echo "usage: image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img [--esp-mb N] [--root-mb N] [--bootloader PATH]" >&2
-    exit 2
-}
+if [ -n "$generic" ]; then
+    [ "${#args[@]}" -eq 2 ] || {
+        echo "usage: image/build-uefi --generic [--arch x86_64|aarch64] ROOTFS_DIR OUTPUT.img [--esp-mb N] [--root-mb N] [--bootloader PATH]" >&2
+        exit 2
+    }
+    device=
+    bundle=
+    modules_root=
+    rootfs_dir=${args[0]}
+    output=${args[1]}
+else
+    [ "${#args[@]}" -eq 5 ] || {
+        echo "usage: image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img [--esp-mb N] [--root-mb N] [--bootloader PATH]" >&2
+        exit 2
+    }
+    device=${args[0]}
+    bundle=${args[1]}
+    modules_root=${args[2]}
+    rootfs_dir=${args[3]}
+    output=${args[4]}
+    [ -f "$repo/devices/$device/device.toml" ] || { echo "unknown device: $device" >&2; exit 1; }
+    [ -f "$bundle/SHA256SUMS" ] || { echo "boot bundle missing SHA256SUMS: $bundle" >&2; exit 1; }
+    (cd "$bundle" && sha256sum -c --quiet SHA256SUMS)
+fi
 
-device=${args[0]}
-bundle=${args[1]}
-modules_root=${args[2]}
-rootfs_dir=${args[3]}
-output=${args[4]}
-
-[ -f "$repo/devices/$device/device.toml" ] || { echo "unknown device: $device" >&2; exit 1; }
-[ -f "$bundle/SHA256SUMS" ] || { echo "boot bundle missing SHA256SUMS: $bundle" >&2; exit 1; }
 [ -d "$rootfs_dir" ] || { echo "rootfs directory not found: $rootfs_dir" >&2; exit 1; }
 
 for tool in sfdisk mkfs.fat mmd mcopy mkfs.btrfs dd; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
-(cd "$bundle" && sha256sum -c --quiet SHA256SUMS)
+if [ -z "$arch" ]; then
+    if [ -n "$generic" ] && [ -f "$rootfs_dir/usr/lib/systemd/boot/efi/systemd-bootx64.efi" ]; then
+        arch=x86_64
+    else
+        arch=aarch64
+    fi
+fi
+
+case "$arch" in
+    x86_64)
+        efi_bin=systemd-bootx64.efi
+        efi_boot_name=BOOTX64.EFI
+        root_part_type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
+        ;;
+    aarch64)
+        efi_bin=systemd-bootaa64.efi
+        efi_boot_name=BOOTAA64.EFI
+        root_part_type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE
+        ;;
+    *)
+        echo "unsupported --arch: $arch (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+esac
 
 if [ -z "$bootloader" ]; then
     for cand in \
-        "$rootfs_dir/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" \
-        /usr/lib/systemd/boot/efi/systemd-bootaa64.efi; do
+        "$rootfs_dir/usr/lib/systemd/boot/efi/$efi_bin" \
+        "/usr/lib/systemd/boot/efi/$efi_bin"; do
         if [ -f "$cand" ]; then
             bootloader=$cand
             break
@@ -77,7 +123,7 @@ if [ -z "$bootloader" ]; then
     done
 fi
 [ -n "$bootloader" ] && [ -f "$bootloader" ] || {
-    echo "systemd-bootaa64.efi not found; pass --bootloader PATH" >&2
+    echo "$efi_bin not found; pass --bootloader PATH" >&2
     exit 1
 }
 
@@ -87,19 +133,22 @@ trap 'rm -rf "$work"' EXIT
 # Stage a clean copy of the rootfs with the device overlay and kernel modules.
 stage_root=$work/root
 cp -a --reflink=auto "$rootfs_dir" "$stage_root"
-make -s -C "$repo" install-device DEVICE="$device" DESTDIR="$stage_root"
 
-mod_src=
-if [ -d "$modules_root/lib/modules" ]; then
-    mod_src="$modules_root/lib/modules"
-elif [ -d "$modules_root/usr/lib/modules" ]; then
-    mod_src="$modules_root/usr/lib/modules"
-else
-    echo "modules_root has neither lib/modules nor usr/lib/modules: $modules_root" >&2
-    exit 1
+if [ -z "$generic" ]; then
+    make -s -C "$repo" install-device DEVICE="$device" DESTDIR="$stage_root"
+
+    mod_src=
+    if [ -d "$modules_root/lib/modules" ]; then
+        mod_src="$modules_root/lib/modules"
+    elif [ -d "$modules_root/usr/lib/modules" ]; then
+        mod_src="$modules_root/usr/lib/modules"
+    else
+        echo "modules_root has neither lib/modules nor usr/lib/modules: $modules_root" >&2
+        exit 1
+    fi
+    mkdir -p "$stage_root/usr/lib/modules"
+    cp -a --reflink=auto "$mod_src/." "$stage_root/usr/lib/modules/"
 fi
-mkdir -p "$stage_root/usr/lib/modules"
-cp -a --reflink=auto "$mod_src/." "$stage_root/usr/lib/modules/"
 
 if [ -n "$firmware_dir" ]; then
     [ -d "$firmware_dir" ] || { echo "firmware_dir not found: $firmware_dir" >&2; exit 1; }
@@ -129,23 +178,61 @@ esp_img=$work/esp.img
 truncate -s "${esp_mb}M" "$esp_img"
 mkfs.fat -F 32 -i "$esp_fat_id" -n "DENIAL-ESP" "$esp_img" >/dev/null
 mmd -i "$esp_img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
-mcopy -i "$esp_img" "$bootloader" ::/EFI/BOOT/BOOTAA64.EFI
+mcopy -i "$esp_img" "$bootloader" "::/EFI/BOOT/$efi_boot_name"
 
 entry_default=
-for f in "$bundle"/*; do
-    [ -f "$f" ] || continue
-    case "$(basename "$f")" in
-        SHA256SUMS) continue ;;
-        *) mcopy -i "$esp_img" "$f" "::/$(basename "$f")" ;;
-    esac
-done
-for entry in "$bundle"/loader/entries/*.conf; do
-    [ -f "$entry" ] || continue
-    base=$(basename "$entry")
-    [ -n "$entry_default" ] || entry_default=$base
-    sed "s/<ROOT_PARTUUID>/$root_partuuid/g" "$entry" > "$work/$base"
-    mcopy -i "$esp_img" "$work/$base" "::/loader/entries/$base"
-done
+if [ -n "$generic" ]; then
+    kernel_src=
+    for cand in "$stage_root/boot/vmlinuz-linux" "$stage_root/boot/Image"; do
+        [ -f "$cand" ] && { kernel_src=$cand; break; }
+    done
+    [ -n "$kernel_src" ] || { echo "no kernel image found in $stage_root/boot" >&2; exit 1; }
+    kernel_name=$(basename "$kernel_src")
+    mcopy -i "$esp_img" "$kernel_src" "::/$kernel_name"
+
+    initrd_lines=()
+    for ucode in intel-ucode.img amd-ucode.img; do
+        if [ -f "$stage_root/boot/$ucode" ]; then
+            mcopy -i "$esp_img" "$stage_root/boot/$ucode" "::/$ucode"
+            initrd_lines+=("initrd  /$ucode")
+        fi
+    done
+    for initrd in "$stage_root/boot/initramfs-linux.img" "$stage_root/boot/initramfs-linux-fallback.img"; do
+        [ -f "$initrd" ] || continue
+        mcopy -i "$esp_img" "$initrd" "::/$(basename "$initrd")"
+    done
+    if [ -f "$stage_root/boot/initramfs-linux.img" ]; then
+        initrd_lines+=("initrd  /initramfs-linux.img")
+    fi
+
+    entry_default=denialos.conf
+    {
+        echo "title   DenialOS ($arch)"
+        echo "linux   /$kernel_name"
+        for line in "${initrd_lines[@]}"; do
+            echo "$line"
+        done
+        echo "options root=PARTUUID=$root_partuuid rootfstype=btrfs rootflags=compress=zstd:3 rootwait rw quiet loglevel=3"
+    } > "$work/$entry_default"
+    mcopy -i "$esp_img" "$work/$entry_default" "::/loader/entries/$entry_default"
+    # Keep /boot clean in rootfs since /boot mounts the FAT32 ESP at runtime.
+    rm -rf "$stage_root/boot"/*
+else
+    for f in "$bundle"/*; do
+        [ -f "$f" ] || continue
+        case "$(basename "$f")" in
+            SHA256SUMS) continue ;;
+            *) mcopy -i "$esp_img" "$f" "::/$(basename "$f")" ;;
+        esac
+    done
+    for entry in "$bundle"/loader/entries/*.conf; do
+        [ -f "$entry" ] || continue
+        base=$(basename "$entry")
+        [ -n "$entry_default" ] || entry_default=$base
+        sed "s/<ROOT_PARTUUID>/$root_partuuid/g" "$entry" > "$work/$base"
+        mcopy -i "$esp_img" "$work/$base" "::/loader/entries/$base"
+    done
+fi
 cat > "$work/loader.conf" <<EOF
 default $entry_default
 timeout 3
@@ -181,7 +268,7 @@ label-id: $disk_guid
 unit: sectors
 
 start=2048, size=$((esp_mb * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=$esp_partuuid, name="ESP"
-start=$((2048 + esp_mb * 2048)), size=$((root_mb * 2048)), type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, uuid=$root_partuuid, name="denial-root"
+start=$((2048 + esp_mb * 2048)), size=$((root_mb * 2048)), type=$root_part_type, uuid=$root_partuuid, name="denial-root"
 EOF
 
 dd if="$esp_img" of="$output" bs=1M seek=1 conv=notrunc status=none

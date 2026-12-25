@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Build the images that install a phone (or a shared rootfs for UEFI devices).
-# Usage: image/build [--droidloom] [--local-builds | --published] [--dev-access [--setup]] [--rootfs-only]
+# Build the images that install a phone (or a generic/shared UEFI rootfs).
+# Usage: image/build [--droidloom] [--local-builds | --published] [--dev-access [--setup]] [--rootfs-only] [--generic] [--arch x86_64|aarch64]
 #
 #   --droidloom   include Droidloom
 #   --rootfs-only build only the unpacked rootfs ($PHONEWAVE_CACHE/image/out/root),
 #                 skipping Android init_boot.img and ext4 userdata.img packing.
+#   --generic     build a generic UEFI DenialOS rootfs (without phone-only
+#                 packages/hooks) into $PHONEWAVE_CACHE/image/out-generic-<arch>/root.
+#                 Implies --rootfs-only and --published.
+#   --arch ARCH   target architecture: aarch64 (default) or x86_64 (with --generic).
 #   --local-builds  Denial and Droidloom from this workstation's newest
 #                 tools/build outputs (builds/*/PROJECT/latest), in place of
 #                 the published releases. For trying the streams' heads.
@@ -38,24 +42,41 @@ denial_key=AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
 
 inside=
 [ "${1:-}" = --inside ] && { inside=1; shift; }
-droidloom= local_builds= published= dev_access= setup= rootfs_only=
-for arg; do
-  case $arg in
-    --droidloom) droidloom=1 ;;
-    --local-builds) local_builds=1 ;;
-    --published) published=1 ;;
-    --dev-access) dev_access=1 ;;
-    --setup) setup=1 ;;
-    --rootfs-only) rootfs_only=1 ;;
-    *) echo "unknown option $arg" >&2; exit 2 ;;
+droidloom= local_builds= published= dev_access= setup= rootfs_only= generic=
+arch=aarch64
+while [ $# -gt 0 ]; do
+  case $1 in
+    --droidloom) droidloom=1; shift ;;
+    --local-builds) local_builds=1; shift ;;
+    --published) published=1; shift ;;
+    --dev-access) dev_access=1; shift ;;
+    --setup) setup=1; shift ;;
+    --rootfs-only) rootfs_only=1; shift ;;
+    --generic) generic=1; rootfs_only=1; published=1; shift ;;
+    --arch) arch=${2:?--arch requires a value}; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
+case $arch in
+  aarch64|x86_64) ;;
+  *) echo "unsupported --arch: $arch (expected aarch64 or x86_64)" >&2; exit 2 ;;
+esac
+[ -n "$generic" ] || [ "$arch" = aarch64 ] ||
+  { echo "--arch x86_64 requires --generic" >&2; exit 2; }
 [ -z "$local_builds" ] || [ -z "$published" ] ||
   { echo "--local-builds and --published exclude each other" >&2; exit 2; }
+host_arch=$(uname -m)
 shared=$cache/image
-out=$shared/out
+if [ -n "$generic" ]; then
+  out=$shared/out-generic-$arch
+  pkgcache=$shared/pkg-$arch
+  gnupg=$shared/gnupg-$arch
+else
+  out=$shared/out
+  pkgcache=$shared/pkg
+  gnupg=$shared/gnupg
+fi
 qemu=${PHONEWAVE_QEMU:-$(command -v qemu-aarch64-static || echo "$shared/qemu/usr/bin/qemu-aarch64-static")}
-gnupg=$shared/gnupg
 root=$out/root
 
 verify_with() {  # KEYRING FILE: FILE.sig is a good signature by a key in KEYRING
@@ -68,25 +89,27 @@ verify_with() {  # KEYRING FILE: FILE.sig is a good signature by a key in KEYRIN
 }
 
 host() {
-  mkdir -p "$shared/qemu" "$shared/pkg" "$out"
+  mkdir -p "$shared/qemu" "$pkgcache" "$out"
   # The init_boot comes last: what it needs is checked first.
   [ -n "$rootfs_only" ] || "$here/init-boot" --check
-  [ -z "${PHONEWAVE_QEMU:-}" ] || [ -x "$qemu" ] || { echo "PHONEWAVE_QEMU: no $qemu" >&2; exit 1; }
+  if [ "$arch" != "$host_arch" ]; then
+    [ -z "${PHONEWAVE_QEMU:-}" ] || [ -x "$qemu" ] || { echo "PHONEWAVE_QEMU: no $qemu" >&2; exit 1; }
 
-  if [ ! -x "$qemu" ] && [ -z "${PHONEWAVE_QEMU:-}" ]; then
-    local version file
-    version=$(curl -sSf https://archlinux.org/packages/extra/x86_64/qemu-user-static/json/ |
-      python -c 'import json,sys; d=json.load(sys.stdin); e=d["epoch"]; print((f"{e}:" if e else "") + d["pkgver"] + "-" + d["pkgrel"])')
-    file=qemu-user-static-$version-x86_64.pkg.tar.zst
-    (cd "$shared/qemu" &&
-      curl -sSfLO "https://geo.mirror.pkgbuild.com/extra/os/x86_64/$file" &&
-      curl -sSfLO "https://geo.mirror.pkgbuild.com/extra/os/x86_64/$file.sig")
-    verify_with /usr/share/pacman/keyrings/archlinux.gpg "$shared/qemu/$file" ||
-      { echo "bad signature on $file" >&2; exit 1; }
-    bsdtar -xf "$shared/qemu/$file" -C "$shared/qemu" usr/bin/qemu-aarch64-static
+    if [ ! -x "$qemu" ] && [ -z "${PHONEWAVE_QEMU:-}" ]; then
+      local version file
+      version=$(curl -sSf https://archlinux.org/packages/extra/x86_64/qemu-user-static/json/ |
+        python -c 'import json,sys; d=json.load(sys.stdin); e=d["epoch"]; print((f"{e}:" if e else "") + d["pkgver"] + "-" + d["pkgrel"])')
+      file=qemu-user-static-$version-x86_64.pkg.tar.zst
+      (cd "$shared/qemu" &&
+        curl -sSfLO "https://geo.mirror.pkgbuild.com/extra/os/x86_64/$file" &&
+        curl -sSfLO "https://geo.mirror.pkgbuild.com/extra/os/x86_64/$file.sig")
+      verify_with /usr/share/pacman/keyrings/archlinux.gpg "$shared/qemu/$file" ||
+        { echo "bad signature on $file" >&2; exit 1; }
+      bsdtar -xf "$shared/qemu/$file" -C "$shared/qemu" usr/bin/qemu-aarch64-static
+    fi
   fi
 
-  if [ ! -d "$shared/alarm-keyring" ]; then
+  if [ "$arch" = aarch64 ] && [ ! -d "$shared/alarm-keyring" ]; then
     local db file dir
     db=$(mktemp)
     curl -sSfL "$alarm_mirror/aarch64/core/core.db" -o "$db"
@@ -109,8 +132,10 @@ host() {
   # Our packages, as a repository listed before Arch's: those image/pack
   # builds, or with --published the ones phones update from.
   rm -rf "$out/repo"
-  local name ours
-  if [ -n "$published" ]; then
+  local name ours=
+  if [ -n "$generic" ]; then
+    ours=''
+  elif [ -n "$published" ]; then
     ours='[denial-phone]
 SigLevel = Required TrustedOnly
 Server = https://packages.denialwm.org/phone/$arch'
@@ -143,17 +168,36 @@ Server = file://$out/repo"
     # calls the old copy in its cache corrupted: this repository's packages
     # are local, so none stays there.
     local file
-    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$pkgcache/${file##*/}"; done
   fi
 
-  cat > "$out/pacman.conf" <<EOF
+  if [ "$arch" = x86_64 ]; then
+    cat > "$out/pacman.conf" <<EOF
+[options]
+Architecture = x86_64
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
+ParallelDownloads = 5
+DisableSandbox
+
+[denial]
+SigLevel = Required TrustedOnly
+Server = https://packages.denialwm.org/arch/\$arch
+
+[core]
+Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch
+[extra]
+Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch
+EOF
+  else
+    cat > "$out/pacman.conf" <<EOF
 [options]
 Architecture = aarch64
 SigLevel = Required DatabaseOptional
 LocalFileSigLevel = Optional
 ParallelDownloads = 5
 DisableSandbox
-Include = $here/rootfs/etc/pacman.d/phonewave-noextract.conf
+$([ -n "$generic" ] || echo "Include = $here/rootfs/etc/pacman.d/phonewave-noextract.conf")
 
 $ours
 
@@ -170,6 +214,7 @@ Server = $alarm_mirror/\$arch/\$repo
 SigLevel = Required TrustedOnly
 Server = https://packages.denialwm.org/arch/\$arch
 EOF
+  fi
   [ -z "$droidloom" ] || droidloom_repo >> "$out/pacman.conf"
 
   local flags=()
@@ -179,6 +224,8 @@ EOF
   [ -n "$dev_access" ] && flags+=(--dev-access)
   [ -n "$setup" ] && flags+=(--setup)
   [ -n "$rootfs_only" ] && flags+=(--rootfs-only)
+  [ -n "$generic" ] && flags+=(--generic)
+  flags+=(--arch "$arch")
   local status=0
   PHONEWAVE_CACHE=$cache PHONEWAVE_VAULT=$vault PHONEWAVE_QEMU=$qemu \
     unshare --map-auto --map-root-user --mount --pid --fork --mount-proc \
@@ -187,7 +234,7 @@ EOF
   # --published build would meet them under the published files' names and
   # call them corrupted.
   if [ -z "$published" ]; then
-    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$pkgcache/${file##*/}"; done
   fi
   [ "$status" = 0 ] || exit "$status"
 
@@ -238,14 +285,20 @@ EOF
 }
 
 inside() {
-  mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-  printf '%s' ':qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:'"$qemu"':FP' \
-    > /proc/sys/fs/binfmt_misc/register
+  if [ "$arch" != "$host_arch" ]; then
+    mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+    printf '%s' ':qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:'"$qemu"':FP' \
+      > /proc/sys/fs/binfmt_misc/register
+  fi
 
   if ! gpg --homedir "$gnupg" --list-keys "$denial_key" >/dev/null 2>&1; then
     rm -rf "$gnupg"
     pacman-key --gpgdir "$gnupg" --init
-    pacman-key --gpgdir "$gnupg" --populate-from "$shared/alarm-keyring" --populate archlinuxarm
+    if [ "$arch" = x86_64 ]; then
+      pacman-key --gpgdir "$gnupg" --populate archlinux
+    else
+      pacman-key --gpgdir "$gnupg" --populate-from "$shared/alarm-keyring" --populate archlinuxarm
+    fi
     pacman-key --gpgdir "$gnupg" --add "$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc"
     pacman-key --gpgdir "$gnupg" --lsign-key "$denial_key"
   fi
@@ -269,11 +322,22 @@ inside() {
   mount -t tmpfs tmpfs "$root/tmp"
 
   local list=()
-  mapfile -t list < <(grep -hv '^\s*\(#\|$\)' "$here/packages/base" "$here/packages/phonewave")
-  [ -n "$droidloom" ] && list+=(droidloom-runtime droidloom-image)
-  [ -n "$droidloom" ] && { [ -n "$published" ] || compgen -G "$out/repo/droidloom-gapps-*" > /dev/null; } &&
-    list+=(droidloom-gapps)
-  pacman -r "$root" --config "$out/pacman.conf" --gpgdir "$gnupg" --cachedir "$shared/pkg" \
+  if [ -n "$generic" ]; then
+    mapfile -t list < <(grep -hv '^\s*\(#\|$\)' "$here/packages/generic")
+    if [ "$arch" = x86_64 ]; then
+      list+=(archlinux-keyring linux linux-firmware mkinitcpio intel-ucode amd-ucode
+             vulkan-radeon vulkan-intel vulkan-nouveau)
+    else
+      list+=(archlinuxarm-keyring linux-aarch64 linux-firmware mkinitcpio
+             vulkan-freedreno vulkan-panfrost)
+    fi
+  else
+    mapfile -t list < <(grep -hv '^\s*\(#\|$\)' "$here/packages/base" "$here/packages/phonewave")
+    [ -n "$droidloom" ] && list+=(droidloom-runtime droidloom-image)
+    [ -n "$droidloom" ] && { [ -n "$published" ] || compgen -G "$out/repo/droidloom-gapps-*" > /dev/null; } &&
+      list+=(droidloom-gapps)
+  fi
+  pacman -r "$root" --config "$out/pacman.conf" --gpgdir "$gnupg" --cachedir "$pkgcache" \
     --hookdir "$root/etc/pacman.d/hooks" --logfile "$out/pacman.log" \
     -Sy --noconfirm "${list[@]}"
   # This workstation's pacman may write fields the phone's does not know
@@ -304,19 +368,47 @@ inside() {
   # userspace mounts them here.
   install -d "$root/usr/lib/modules"
 
-  # The phone's pacman.conf: Arch Linux ARM's, with the Denial repositories
-  # (phonewave-system's /etc/pacman.d/denial.conf: Denial itself, and
-  # denial-phone with what image/pack builds) before Arch's, as on a phone
-  # made before, which phonewave-system's hook moves. The files that stay off
-  # a phone come the same way, from its /etc/pacman.d/phonewave-noextract.conf.
-  chroot "$root" /usr/lib/phonewave-system/pacman-repos > /dev/null
-  chroot "$root" /usr/lib/phonewave-system/pacman-noextract > /dev/null
-  rm -f "$root/etc/pacman.conf.before-denial-first" \
-    "$root/etc/pacman.conf.before-noextract-file"
-  # Droidloom's repository as its install.sh writes it, which then accepts it.
-  if [ -n "$droidloom" ]; then
-    droidloom_repo > "$root/etc/pacman.d/droidloom.conf"
-    printf '\nInclude = /etc/pacman.d/droidloom.conf\n' >> "$root/etc/pacman.conf"
+  if [ -n "$generic" ]; then
+    # Configure Denial repository, DenialOS branding (keeping ID_LIKE=arch),
+    # and core desktop services for generic UEFI installations.
+    install -Dm644 "$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc" \
+      "$root/usr/share/denialos/denial-repo-key.asc"
+    install -Dm644 /dev/stdin "$root/etc/pacman.d/denial.conf" <<'EOF'
+[denial]
+SigLevel = Required TrustedOnly
+Server = https://packages.denialwm.org/arch/$arch
+EOF
+    grep -q '^Include = /etc/pacman.d/denial.conf$' "$root/etc/pacman.conf" ||
+      printf '\nInclude = /etc/pacman.d/denial.conf\n' >> "$root/etc/pacman.conf"
+    echo "DenialOS" > "$root/etc/hostname"
+    cat > "$root/usr/lib/os-release" <<'EOF'
+NAME="DenialOS"
+PRETTY_NAME="DenialOS"
+ID=denialos
+ID_LIKE=arch
+ANSI_COLOR="38;2;23;147;209"
+HOME_URL="https://denialwm.org/"
+EOF
+    ln -sf ../usr/lib/os-release "$root/etc/os-release"
+    for svc in NetworkManager.service bluetooth.service sshd.service \
+               systemd-resolved.service systemd-timesyncd.service; do
+      chroot "$root" systemctl enable "$svc" >/dev/null 2>&1 || true
+    done
+  else
+    # The phone's pacman.conf: Arch Linux ARM's, with the Denial repositories
+    # (phonewave-system's /etc/pacman.d/denial.conf: Denial itself, and
+    # denial-phone with what image/pack builds) before Arch's, as on a phone
+    # made before, which phonewave-system's hook moves. The files that stay off
+    # a phone come the same way, from its /etc/pacman.d/phonewave-noextract.conf.
+    chroot "$root" /usr/lib/phonewave-system/pacman-repos > /dev/null
+    chroot "$root" /usr/lib/phonewave-system/pacman-noextract > /dev/null
+    rm -f "$root/etc/pacman.conf.before-denial-first" \
+      "$root/etc/pacman.conf.before-noextract-file"
+    # Droidloom's repository as its install.sh writes it, which then accepts it.
+    if [ -n "$droidloom" ]; then
+      droidloom_repo > "$root/etc/pacman.d/droidloom.conf"
+      printf '\nInclude = /etc/pacman.d/droidloom.conf\n' >> "$root/etc/pacman.conf"
+    fi
   fi
 
   # Nothing that belongs to one phone: each makes its own on first boot.
@@ -343,7 +435,9 @@ inside() {
     install -Dm644 "$wallpaper/wallpaper.json" "$root/etc/skel/.local/state/denial/wallpaper"
     install -Dm644 -t "$root/etc/skel/.cache/denial/wallpaper-depth" "$wallpaper"/wallpaper-depth/*
   fi
-  if [ -n "$dev_access" ] && [ -z "$setup" ]; then
+  if [ -n "$generic" ]; then
+    :
+  elif [ -n "$dev_access" ] && [ -z "$setup" ]; then
     chroot "$root" useradd -m -u 1000 -U \
       -G "$(grep -v '^#' "$root/usr/lib/phonewave-system/user-groups" | paste -sd,)" logix
     # What first-user writes for the account it makes.

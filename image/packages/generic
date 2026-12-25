@@ -1,0 +1,34 @@
+# Packages for a generic UEFI DenialOS image (x86_64 or aarch64).
+# Architecture-specific kernel, keyring, microcode, and Vulkan drivers are
+# added by image/build based on --arch.
+base
+sudo
+openssh
+networkmanager
+wpa_supplicant
+iw
+wireless-regdb
+bluez
+bluez-utils
+btrfs-progs
+dosfstools
+pipewire
+pipewire-audio
+pipewire-pulse
+wireplumber
+alsa-utils
+polkit
+upower
+mesa
+xorg-xwayland
+noto-fonts
+noto-fonts-emoji
+archlinux-appstream-data
+denial
+denial-flutter-engine
+denial-plugin-manager
+kitty
+nano
+less
+diffutils
+htop
