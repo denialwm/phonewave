@@ -1452,6 +1452,9 @@ impl Life {
                 }
             }
             Command::Dial(number, reply) => self.dial(number, reply).await?,
+            Command::Ussd(_, reply) => {
+                let _ = reply.try_send(Err(Error::Failed("USSD is not supported on SIT modems".into())));
+            }
             Command::Answer(id, reply) => {
                 let done = match calls::cp_id(id).filter(|_| self.calls.has(id)) {
                     Some(_) => self.call_request(id::AIMS_ANSWER, &calls::answer()).await?,

@@ -52,6 +52,7 @@ pub enum Command {
     /// Send the stored outgoing message with this id.
     Send(u64),
     Dial(String, Sender<Result<u8, Error>>),
+    Ussd(String, Sender<Result<String, Error>>),
     Answer(u8, Reply),
     Hangup(u8, Reply),
     SendDtmf(u8, String, Reply),
@@ -662,6 +663,21 @@ impl Voice {
             return Err(Error::InvalidArgs("a number is digits, +, * and #".into()));
         }
         ask(&self.commands, |reply| Command::Dial(number, reply)).await
+    }
+
+    /// Sends a USSD code (e.g. `*222#`) and returns the carrier's text reply.
+    async fn ussd(&self, code: String) -> Result<String, Error> {
+        let valid = |b: u8| b.is_ascii_digit() || b"*#".contains(&b);
+        if code.len() < 2
+            || !code.bytes().all(valid)
+            || !(code.starts_with('*') || code.starts_with('#'))
+            || !code.ends_with('#')
+        {
+            return Err(Error::InvalidArgs(
+                "a USSD code starts with * or #, ends with #, and uses digits, * and #".into(),
+            ));
+        }
+        ask(&self.commands, |reply| Command::Ussd(code, reply)).await
     }
 
     async fn answer(&self, id: u8) -> Result<(), Error> {
