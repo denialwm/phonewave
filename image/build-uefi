@@ -5,6 +5,7 @@
 # Usage:
 #   image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img
 #       [--esp-mb 256] [--root-mb AUTO] [--bootloader PATH]
+#       [--firmware-dir PATH] [--overlay-dir PATH]
 #
 #   DEVICE        codename under devices/<codename>/ (must have boot.type = "uefi")
 #   BOOT_BUNDLE   directory produced by devices/<codename>/boot/build-boot.sh
@@ -22,6 +23,8 @@ repo=$(cd "$here/.." && pwd)
 esp_mb=256
 root_mb=0
 bootloader=
+firmware_dir=
+overlay_dir=
 
 args=()
 while [ $# -gt 0 ]; do
@@ -29,7 +32,9 @@ while [ $# -gt 0 ]; do
         --esp-mb) esp_mb=${2:?--esp-mb requires a value}; shift 2 ;;
         --root-mb) root_mb=${2:?--root-mb requires a value}; shift 2 ;;
         --bootloader) bootloader=${2:?--bootloader requires a value}; shift 2 ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --firmware-dir) firmware_dir=${2:?--firmware-dir requires a value}; shift 2 ;;
+        --overlay-dir) overlay_dir=${2:?--overlay-dir requires a value}; shift 2 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) args+=("$1"); shift ;;
     esac
 done
@@ -89,6 +94,17 @@ else
 fi
 mkdir -p "$stage_root/usr/lib/modules"
 cp -a --reflink=auto "$mod_src/." "$stage_root/usr/lib/modules/"
+
+if [ -n "$firmware_dir" ]; then
+    [ -d "$firmware_dir" ] || { echo "firmware_dir not found: $firmware_dir" >&2; exit 1; }
+    mkdir -p "$stage_root/usr/lib/firmware"
+    cp -a --reflink=auto "$firmware_dir/." "$stage_root/usr/lib/firmware/"
+fi
+
+if [ -n "$overlay_dir" ]; then
+    [ -d "$overlay_dir" ] || { echo "overlay_dir not found: $overlay_dir" >&2; exit 1; }
+    cp -a --reflink=auto "$overlay_dir/." "$stage_root/"
+fi
 
 esp_uuid=$(cat /proc/sys/kernel/random/uuid)
 root_uuid=$(cat /proc/sys/kernel/random/uuid)

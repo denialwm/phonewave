@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Build the images that install a phone.
-# Usage: image/build [--droidloom] [--local-builds | --published] [--dev-access [--setup]]
+# Build the images that install a phone (or a shared rootfs for UEFI devices).
+# Usage: image/build [--droidloom] [--local-builds | --published] [--dev-access [--setup]] [--rootfs-only]
 #
 #   --droidloom   include Droidloom
+#   --rootfs-only build only the unpacked rootfs ($PHONEWAVE_CACHE/image/out/root),
+#                 skipping Android init_boot.img and ext4 userdata.img packing.
 #   --local-builds  Denial and Droidloom from this workstation's newest
 #                 tools/build outputs (builds/*/PROJECT/latest), in place of
 #                 the published releases. For trying the streams' heads.
@@ -36,7 +38,7 @@ denial_key=AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
 
 inside=
 [ "${1:-}" = --inside ] && { inside=1; shift; }
-droidloom= local_builds= published= dev_access= setup=
+droidloom= local_builds= published= dev_access= setup= rootfs_only=
 for arg; do
   case $arg in
     --droidloom) droidloom=1 ;;
@@ -44,6 +46,7 @@ for arg; do
     --published) published=1 ;;
     --dev-access) dev_access=1 ;;
     --setup) setup=1 ;;
+    --rootfs-only) rootfs_only=1 ;;
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -67,7 +70,7 @@ verify_with() {  # KEYRING FILE: FILE.sig is a good signature by a key in KEYRIN
 host() {
   mkdir -p "$shared/qemu" "$shared/pkg" "$out"
   # The init_boot comes last: what it needs is checked first.
-  "$here/init-boot" --check
+  [ -n "$rootfs_only" ] || "$here/init-boot" --check
   [ -z "${PHONEWAVE_QEMU:-}" ] || [ -x "$qemu" ] || { echo "PHONEWAVE_QEMU: no $qemu" >&2; exit 1; }
 
   if [ ! -x "$qemu" ] && [ -z "${PHONEWAVE_QEMU:-}" ]; then
@@ -175,6 +178,7 @@ EOF
   [ -n "$published" ] && flags+=(--published)
   [ -n "$dev_access" ] && flags+=(--dev-access)
   [ -n "$setup" ] && flags+=(--setup)
+  [ -n "$rootfs_only" ] && flags+=(--rootfs-only)
   local status=0
   PHONEWAVE_CACHE=$cache PHONEWAVE_VAULT=$vault PHONEWAVE_QEMU=$qemu \
     unshare --map-auto --map-root-user --mount --pid --fork --mount-proc \
@@ -186,6 +190,11 @@ EOF
     for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
   fi
   [ "$status" = 0 ] || exit "$status"
+
+  if [ -n "$rootfs_only" ]; then
+    echo "built rootfs: $root"
+    return 0
+  fi
 
   # The init_boot every phone shares.
   "$here/init-boot" "$out/init_boot.img" ${dev_access:+--dev-access}
@@ -356,6 +365,8 @@ EOF
   chmod 0755 "$root/dev" "$root/run"
   chmod 0555 "$root/proc" "$root/sys"
   chmod 1777 "$root/tmp"
+
+  [ -z "$rootfs_only" ] || return 0
 
   # Content plus a quarter, rounded to MiB. First boot grows it.
   local size
