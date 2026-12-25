@@ -1845,6 +1845,9 @@ impl AtLife {
                     let _ = reply.try_send(Err(Error::Failed(e)));
                 }
             },
+            Command::Ussd(_, reply) => {
+                let _ = reply.try_send(Err(Error::Failed("USSD is not supported on AT modems".into())));
+            }
             Command::Answer(_id, reply) => {
                 let r = self.at.cmd("ATA").await.map(|_| ()).map_err(Error::Failed);
                 let _ = reply.try_send(r);

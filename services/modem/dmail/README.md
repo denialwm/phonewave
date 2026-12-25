@@ -66,7 +66,7 @@ configures it.
 | Registration, signal, operator | NAS |
 | Data sessions: internet and IMS, over rmnet on IPA | WDS |
 | SMS | WMS |
-| Calls | Voice |
+| Calls, USSD (`Voice1.Ussd`) | Voice |
 | Carrier profile for the SIM | PDC |
 | VoLTE setup, IMS data requests, IMS registration | IMS Settings, IMSDCM, IMSA |
 

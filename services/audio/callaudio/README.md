@@ -58,7 +58,7 @@ Session bus, name `org.callaudio`, object `/org/callaudio`, interface
 | Property | Type | |
 |---|---|---|
 | `Active` | `b` | the card is on its voice call profile |
-| `Volume` | `u`, read-write | 0 to `VolumeMax`, highest is loudest; kept between calls |
+| `Volume` | `u`, read-write | 0 to `VolumeMax`, highest is loudest; persisted in `$XDG_STATE_HOME/callaudio/volume` and restored across calls, speaker toggles and restarts |
 | `VolumeMax` | `u` | |
 | `Muted` | `b`, read-write | the other side hears nothing; only during a call, and each call starts unmuted |
 | `Speaker` | `b`, read-write | the call plays on the loudspeaker: the best `Voice Call` profile with the UCM device `Speaker`, else the verb's best (the earpiece); only during a call, and each call starts on the earpiece; `NotSupported` on a card with no such profile |

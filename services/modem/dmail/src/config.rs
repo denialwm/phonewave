@@ -72,9 +72,11 @@ pub struct DataConfig {
 }
 
 /// The data port's framing: QMAPv5 on IPA v4.5 and later, QMAPv4 (QMAP
-/// with the MAPv4 checksum header and trailer) before that.
+/// with the MAPv4 checksum header and trailer) on IPA v3/v4, and plain
+/// QMAPv1 (no checksum header) on IPA v2.x such as SDM630.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qmap {
+    V1,
     V4,
     V5,
 }
@@ -82,6 +84,7 @@ pub enum Qmap {
 impl DataConfig {
     pub fn qmap(&self) -> Option<Qmap> {
         match self.qmap.as_str() {
+            "v1" => Some(Qmap::V1),
             "v4" => Some(Qmap::V4),
             "v5" => Some(Qmap::V5),
             _ => None,
@@ -235,7 +238,7 @@ impl Device {
         }
         device.endpoint()?;
         if device.data.qmap().is_none() {
-            return Err(format!("{}: qmap is \"v4\" or \"v5\"", path.display()));
+            return Err(format!("{}: qmap is \"v1\", \"v4\" or \"v5\"", path.display()));
         }
         Ok(device)
     }

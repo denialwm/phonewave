@@ -16,6 +16,7 @@ use crate::v4l2::{
 };
 
 const CSID: &str = "msm_csid0";
+const ISPIF: &str = "msm_ispif0";
 const RDI: &str = "msm_vfe0_rdi0";
 const VIDEO: &str = "msm_vfe0_video0";
 /// The most CSIPHYs and CSIDs a camss SoC has; links to the ones a graph
@@ -81,22 +82,42 @@ impl Device {
         let sensor = graph.node(&camera.entity)?;
         let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
             Pipeline::QcomCamss => {
+                let has_ispif = graph.node(ISPIF).ok();
                 for index in 0..CSIPHYS {
-                    graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false)?;
-                }
-                for index in 1..CSIDS {
-                    graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
+                    let _ = graph.link(&format!("msm_csiphy{index}"), 1, CSID, 0, false);
                 }
                 graph.link(&camera.phy, 1, CSID, 0, true)?;
-                graph.link(CSID, 1, RDI, 0, true)?;
+                if let Some(ispif) = &has_ispif {
+                    for index in 1..CSIDS {
+                        let _ = graph.link(&format!("msm_csid{index}"), 1, ISPIF, 0, false);
+                        let _ = graph.link(&format!("msm_ispif{index}"), 1, RDI, 0, false);
+                    }
+                    graph.link(CSID, 1, ISPIF, 0, true)?;
+                    graph.link(ISPIF, 1, RDI, 0, true)?;
 
-                format(&sensor, 0)?;
-                let phy = graph.node(&camera.phy)?;
-                format(&phy, 0)?;
-                format(&phy, 1)?;
-                let csid = graph.node(CSID)?;
-                format(&csid, 0)?;
-                format(&csid, 1)?;
+                    format(&sensor, 0)?;
+                    let phy = graph.node(&camera.phy)?;
+                    format(&phy, 0)?;
+                    format(&phy, 1)?;
+                    let csid = graph.node(CSID)?;
+                    format(&csid, 0)?;
+                    format(&csid, 1)?;
+                    format(ispif, 0)?;
+                    format(ispif, 1)?;
+                } else {
+                    for index in 1..CSIDS {
+                        let _ = graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false);
+                    }
+                    graph.link(CSID, 1, RDI, 0, true)?;
+
+                    format(&sensor, 0)?;
+                    let phy = graph.node(&camera.phy)?;
+                    format(&phy, 0)?;
+                    format(&phy, 1)?;
+                    let csid = graph.node(CSID)?;
+                    format(&csid, 0)?;
+                    format(&csid, 1)?;
+                }
                 let rdi = graph.node(RDI)?;
                 format(&rdi, 0)?;
                 format(&rdi, 1)?;
@@ -246,12 +267,12 @@ impl Device {
         ioctl(&self.video, v4l2::VIDIOC_QBUF, &mut buffer)
     }
 
-    /// Waits up to a second for the next frame.
+    /// Waits up to 2.5 seconds for the next frame.
     pub fn frame(&mut self) -> io::Result<Frame<'_>> {
         self.dequeue(false)
     }
 
-    /// Waits up to a second for a frame, then drains any newer frames already
+    /// Waits up to 2.5 seconds for a frame, then drains any newer frames already
     /// queued by the driver so live preview stays on the freshest frame.
     pub fn latest_frame(&mut self) -> io::Result<Frame<'_>> {
         self.dequeue(true)
@@ -267,7 +288,7 @@ impl Device {
             revents: 0,
         };
         // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        let ready = unsafe { libc::poll(&mut poll, 1, 2500) };
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

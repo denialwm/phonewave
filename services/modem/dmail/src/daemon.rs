@@ -251,6 +251,9 @@ impl Daemon<'_> {
                 Command::Dial(_, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
+                Command::Ussd(_, reply) => {
+                    let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
+                }
                 Command::Answer(_, reply)
                 | Command::Hangup(_, reply)
                 | Command::SendDtmf(_, _, reply)
@@ -1700,6 +1703,10 @@ impl Life {
             Command::Dial(number, reply) => {
                 let id = voice::dial(&self.m.voice, &number).await;
                 let _ = reply.try_send(id.map_err(call_error));
+            }
+            Command::Ussd(code, reply) => {
+                let text = voice::ussd(&self.m.voice, &code).await;
+                let _ = reply.try_send(text.map_err(call_error));
             }
             Command::Answer(id, reply) => {
                 let done = voice::answer(&self.m.voice, id).await;

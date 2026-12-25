@@ -272,7 +272,7 @@ fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
 /// at its aspect ratio, scaled to it.
 #[allow(clippy::too_many_arguments)]
 pub fn develop(
-    groups: &[Group],
+    groups: Vec<Group>,
     camera: &Camera,
     stride: usize,
     base: f32,
@@ -283,6 +283,7 @@ pub fn develop(
     out: File,
 ) -> std::io::Result<()> {
     let started = std::time::Instant::now();
+    let total_frames: usize = groups.iter().map(|group| group.frames.len()).sum();
     let (width, height) = (camera.width as usize, camera.height as usize);
     let (cells_x, cells_y) = (width / 2, height / 2);
     let levels = 5;
@@ -305,8 +306,9 @@ pub fn develop(
     for group in groups {
         let mut sum = Plane::new(width, height);
         let mut clipped = vec![false; cells_x * cells_y];
-        for frame in &group.frames {
-            let (frame_green, clip) = green(frame, stride, camera);
+        let count = group.frames.len() as f32;
+        for frame in group.frames {
+            let (frame_green, clip) = green(&frame, stride, camera);
             let (dx, dy) = align(
                 &reference,
                 &pyramid(guide(&frame_green, group.exposure), levels),
@@ -320,6 +322,9 @@ pub fn develop(
                         - camera.black;
                 }
             }
+            // Drop each raw frame as soon as it is accumulated so peak memory
+            // drops well before demosaicing allocates full-resolution RGB planes.
+            drop(frame);
             for y in 0..cells_y {
                 let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
                 for x in 0..cells_x {
@@ -330,7 +335,6 @@ pub fn develop(
         }
         // Each group in the same radiance units; longer exposures count
         // more where they hold (better signal to noise), none where clipped.
-        let count = group.frames.len() as f32;
         let weight = group.exposure * count;
         for y in 0..height {
             for x in 0..width {
@@ -350,6 +354,7 @@ pub fn develop(
             shortest_clipped = clipped;
         }
     }
+    drop(reference);
     // Clipped in every group: at least the shortest group's clip level.
     // The rest is lifted by the lens shading of its colour.
     let level = (camera.clip - camera.black) / shortest;
@@ -372,6 +377,7 @@ pub fn develop(
             };
         }
     }
+    drop(weights);
     let rgb = demosaic(&numerator, camera.bayer.cell());
     drop(numerator);
     let merged = started.elapsed();
@@ -412,6 +418,7 @@ pub fn develop(
         }
     }
     drop(rgb);
+    drop(shortest_clipped);
     let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),
@@ -428,9 +435,8 @@ pub fn develop(
         .map_err(std::io::Error::other)?;
     file.flush()?;
     eprintln!(
-        "braun: {} photo ({out_width}x{out_height}) from {} frames: merged {:.1} s, done {:.1} s",
+        "braun: {} photo ({out_width}x{out_height}) from {total_frames} frames: merged {:.1} s, done {:.1} s",
         camera.name,
-        groups.iter().map(|group| group.frames.len()).sum::<usize>(),
         merged.as_secs_f32(),
         started.elapsed().as_secs_f32()
     );
