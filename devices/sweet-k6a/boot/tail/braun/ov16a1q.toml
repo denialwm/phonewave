@@ -1,0 +1,3 @@
+# Front camera.
+role = "main"
+rotation = 90

@@ -1,0 +1,7 @@
+# The Redmi Note 12 Pro 4G main camera: S5KHM2 with a DW9800 focus actuator.
+role = "main"
+rotation = 90
+
+[focus]
+travel = [0, 1023]
+start = 512

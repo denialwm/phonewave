@@ -1,0 +1,14 @@
+# Xiaomi Redmi Note 12 Pro 4G, model 2209116AG.
+codename = "sweet-k6a"
+model = "Xiaomi Redmi Note 12 Pro 4G"
+chassis = "handset"
+soc = "sm7150"
+dtb = "qcom/sm7150-xiaomi-sweet-k6a.dtb"
+
+[display]
+panel = "xiaomi,sweet-k6a-k6-38-0e-0b"
+resolution = [1080, 2400]
+refresh_hz = [120]
+
+[touch]
+controller = "goodix,gt9896"
