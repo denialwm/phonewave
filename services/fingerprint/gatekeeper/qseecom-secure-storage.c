@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* QSEECOM secure-storage listener service (RPMB 0x2000 and GPFS 0x7000) over
- * /dev/qseecom_app. Reuses goodix/secure-storage.c for protected-file handling
- * and RPMB frame validation (key programming is always refused). */
+/* QSEECOM secure-storage listener service (RPMB 0x2000, GPFS 0x7000 and the
+ * clock 0x0b keymaster64 dates new keys with) over /dev/qseecom_app. Reuses
+ * goodix/secure-storage.c for protected-file handling, RPMB frame validation
+ * (key programming is always refused) and the time. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +31,10 @@
 #define QSEECOM_APP_DEVICE	"/dev/qseecom_app"
 #define QSEECOM_RPMB_LISTENER	0x2000u
 #define QSEECOM_GPFS_LISTENER	0x7000u
+#define QSEECOM_TIME_LISTENER	0x0bu
 #define QSEECOM_RPMB_BUF_SIZE	0x5000u
+#define QSEECOM_TIME_BUF_SIZE	(20u * 1024u)
+#define LISTENERS		3u
 
 static volatile sig_atomic_t stopping;
 
@@ -142,6 +146,8 @@ static void *listener_run(void *arg)
 			ret = s->authenticated ?
 				secure_rpmb_authenticated(buf, l->size, rpmb_io, s) :
 				secure_rpmb(buf, l->size, rpmb_io, s);
+		} else if (l->id == QSEECOM_TIME_LISTENER) {
+			ret = secure_time(buf, l->size);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}
@@ -234,9 +240,10 @@ int main(int argc, char **argv)
 		.rpmb = -1,
 		.lock = -1,
 	};
-	struct listener listeners[2] = {
+	struct listener listeners[LISTENERS] = {
 		{ .service = &s, .id = QSEECOM_RPMB_LISTENER, .size = QSEECOM_RPMB_BUF_SIZE, .fd = -1 },
 		{ .service = &s, .id = QSEECOM_GPFS_LISTENER, .size = GPFILE_SERVICE_BUF_LEN, .fd = -1 },
+		{ .service = &s, .id = QSEECOM_TIME_LISTENER, .size = QSEECOM_TIME_BUF_SIZE, .fd = -1 },
 	};
 	int ret = 1;
 
@@ -267,7 +274,7 @@ int main(int argc, char **argv)
 	if (s.rpmb < 0 || fstat(s.rpmb, &st) || !S_ISCHR(st.st_mode))
 		goto done;
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -276,7 +283,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -296,13 +303,13 @@ int main(int argc, char **argv)
 
 done:
 	stopping = 1;
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		if (listeners[i].started) {
 			pthread_kill(listeners[i].thread, SIGTERM);
 			pthread_join(listeners[i].thread, NULL);
 		}
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		if (listeners[i].fd >= 0)
 			close(listeners[i].fd);
 	}
