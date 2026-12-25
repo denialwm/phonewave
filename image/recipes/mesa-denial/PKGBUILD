@@ -20,13 +20,15 @@ pkgname=(mesa-denial vulkan-freedreno-denial vulkan-panfrost-denial vulkan-mesa-
 _commit=98a55f454dff645be1c88284634126a2c17fd416
 _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           turnip-linear-storage-images-and-wave64-compute-on-the-Adreno-722.patch
+          freedreno-the-A620-register-file.patch
           panfrost-add-the-Mali-G78.patch
           panvk-add-Valhall-v9-JM-support.patch
           panvk-run-on-Valhall-v11.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
+# 8: the A620's 64-vec4 register file and fiber count (Pixel 5a GPU hangs).
 # 7: libdisplay-info 0.4 (libdisplay-info.so.4); 6 linked .so.3, so Turnip
 # and PanVK stopped loading once pacman took the new one.
-pkgrel=7
+pkgrel=8
 pkgdesc="Open-source OpenGL drivers"
 url="https://www.mesa3d.org/"
 arch=(aarch64)

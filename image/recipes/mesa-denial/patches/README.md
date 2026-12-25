@@ -22,6 +22,15 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   `FD_DEV_FEATURES=supports_uav_ubwc=0` hides the first (UBWC off makes
   storage images linear) and `IR3_SHADER_DEBUG=thread64` the second
   (2026-12-15).
+- `freedreno-the-A620-register-file.patch`: Mesa sizes the A620's
+  register file at the A630's 96 vec4; the downstream driver counts it in
+  the A650 family, at 64. At 96 a fragment shader of 33-48 registers ran as
+  a 128-thread wave, and Denial's Vulkan renderer hung the Pixel 5a's GPU
+  within seconds of an app window opening (denial#470). Test without a
+  build: `FD_DEV_FEATURES=reg_size_vec4=64`, with fresh shader and pipeline
+  caches, since neither cache key holds it (2026-12-25). The patch also
+  raises the A620's fibers per SP to the A650's 128 * 2 * 16: at
+  128 * 16 every spilling shader wrote past its private memory.
 - `panfrost-add-the-Mali-G78.patch`: the Pixel 6's GPU (product ID 0x9202)
   is not in panfrost's model table at 98a55f45, which has its smaller
   sibling, the G68. One entry with the G68's values.
