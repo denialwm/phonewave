@@ -1,0 +1,15 @@
+[Unit]
+Description=ASUS Zenbook A16 Sunlight-Adaptive DPU 12.2 Hardware LTM
+After=steinerd.service
+Wants=steinerd.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/mount -t debugfs none /sys/kernel/debug
+ExecStart=/usr/local/bin/a16-ctl daemon ltm
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
