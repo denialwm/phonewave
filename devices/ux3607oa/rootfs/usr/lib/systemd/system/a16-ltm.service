@@ -1,7 +1,10 @@
 [Unit]
 Description=ASUS Zenbook A16 Sunlight-Adaptive DPU 12.2 Hardware LTM
+DefaultDependencies=no
 After=steinerd.service
 Wants=steinerd.service
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=simple
@@ -12,4 +15,4 @@ RestartSec=3
 TimeoutStopSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=steinerd.service
