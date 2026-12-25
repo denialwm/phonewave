@@ -25,7 +25,7 @@ _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           panvk-add-Valhall-v9-JM-support.patch
           panvk-run-on-Valhall-v11.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
-# 8: the A620's 64-vec4 register file (Pixel 5a GPU hangs).
+# 8: the A620's 64-vec4 register file and fiber count (Pixel 5a GPU hangs).
 # 7: libdisplay-info 0.4 (libdisplay-info.so.4); 6 linked .so.3, so Turnip
 # and PanVK stopped loading once pacman took the new one.
 pkgrel=8

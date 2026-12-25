@@ -1,24 +1,33 @@
 From: Bronson <bronsonmathews@gmail.com>
-Subject: freedreno: the A620's register file is 64 vec4
+Subject: freedreno: the A620's register file and fiber count
 
 The A620 went in with the A618's entry, as a6xx gen1, and kept gen1's
-96-vec4 register file when it got an entry of its own. The downstream
-driver counts it in the A650 family, whose register file Mesa sizes at
-64 vec4.
+96-vec4 register file and 128 * 16 fibers per SP when it got an entry of
+its own. The downstream driver counts it in the A650 family. Mesa gives
+the A650 a 64-vec4 register file and 128 * 2 * 16 fibers, and so do its
+A621 and A623 derivatives.
 
-At 96, ir3 can run a fragment shader of up to 48 registers as a doubled
-(128-thread) wave, which needs 96 vec4. On the Pixel 5a such a shader
-(48 registers at THREAD128, in a compositor's specialized composition
-pipeline) hung the GPU within seconds of a window opening: RBBM_STATUS
-0x00e714e5 (HLSQ, SP, UCHE, VPC, PC and RB busy), the CP parked at the
-next draw's CP_SET_DRAW_STATE, and no loop in either shader. With
-FD_DEV_FEATURES=reg_size_vec4=64 the same compositor ran 45 app launches
-without a hang, and 15 with IR3_SHADER_DEBUG=thread64; without either it
-hung on the first launch of every baseline run.
+At 96, ir3 can run a shader of up to 48 registers as a doubled
+(128-thread) wave, which needs 96 vec4. On the Pixel 5a such a fragment
+shader (48 registers at THREAD128, in a compositor's specialized
+composition pipeline) hung the GPU within seconds of a window opening:
+RBBM_STATUS 0x00e714e5, the CP parked at the next draw's
+CP_SET_DRAW_STATE, and no loop in either shader. A compute shader forced
+to THREAD128 ran correctly at footprints of 24 to 32 registers and hung
+the GPU (hang-detect interrupt) at 38 and 48, while the same shaders at
+THREAD64 ran correctly.
 
+With 128 * 16 fibers, shaders that spill wrote past the end of their
+private memory (SP translation faults on every such run, in Turnip and
+in freedreno, at either wave size); with 128 * 2 * 16 there were none.
+
+With both changes, Turnip from Mesa main ran a compute shader with a
+required subgroup size of 128 and full subgroups correctly at every
+footprint tested, spilling included; unpatched it hung the GPU at 32
+registers and above and faulted when spilling.
 --- a/src/freedreno/common/freedreno_devices.py
 +++ b/src/freedreno/common/freedreno_devices.py
-@@ -381,7 +381,13 @@
+@@ -381,7 +381,13 @@ add_gpus([
      ], A6xxGPUInfo(
          CHIP.A6XX,
          [a6xx_base, a6xx_gen1, GPUProps(draw_auto_stale_stride_quirk = False,
@@ -26,10 +35,21 @@ hung on the first launch of every baseline run.
 +                                         predicated_binning_quirk = False,
 +                                         # 64 like the A650, which the
 +                                         # downstream driver groups it with.
-+                                         # At the A630's 96, fragment shaders
-+                                         # of 33-48 registers ran as 128-thread
-+                                         # waves and hung the GPU.
++                                         # At the A630's 96, shaders of 33-48
++                                         # registers ran as 128-thread waves
++                                         # and hung the GPU.
 +                                         reg_size_vec4 = 64)],
          num_ccu = 1,
          tile_align_w = 32,
          tile_align_h = 16,
+@@ -390,7 +396,9 @@ add_gpus([
+         num_vsc_pipes = 32,
+         cs_shared_mem_size = 32 * 1024,
+         wave_granularity = 2,
+-        fibers_per_sp = 128 * 16,
++        # As on the A650: at 128 * 16, spilling shaders wrote past the end
++        # of their private memory.
++        fibers_per_sp = 128 * 2 * 16,
+         raw_magic_regs = [
+             [A6XXRegs.REG_A6XX_PC_MODE_CNTL, 0x1f],
+             [A6XXRegs.REG_A6XX_PC_POWER_CNTL, 0],
