@@ -171,8 +171,8 @@ build() {
     -DGATEKEEPER_STATE_DIRECTORY='"/var/lib/qseecom-gatekeeper"' \
     "$_src"/gatekeeper/{gatekeeper-worker,gatekeeper-qseecom}.c -ldl -o "$out/qseecom-gatekeeper-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread \
-    -I"$include" -I"$_src/goodix" -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
-    "$_src/gatekeeper/qseecom-secure-storage.c" "$_src/goodix/secure-storage.c" \
+    -I"$include" -I"$_src/goodix" -I"$_src/egis" -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
+    "$_src/gatekeeper/qseecom-secure-storage.c" "$_src/goodix/secure-storage.c" "$_src/egis/egis-gpfs.c" \
     -o "$out/qseecom-secure-storage"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
@@ -194,6 +194,8 @@ build() {
     "$_src/fpc/fpc-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/fpc-qtee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
     "$_src/gf3626/gf3626-worker.c" -o "$out/gf3626-worker"
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread -I"$include" \
+    -I"$_src/goodix" "$_src"/egis/{egis,egis-gpfs,egis-worker}.c -o "$out/egis-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
@@ -260,7 +262,7 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/goodix-sz-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
-    uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
+    uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/egis-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/qseecom-gatekeeper-worker uff/qseecom-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # The units below run on the phones whose boot tail asks for them:

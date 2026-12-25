@@ -760,3 +760,46 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## berlna: Motorola edge (2021) (SM7325)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-21, 7.3.7-devices30-berlna, user | `boot_b`; boot header v3 with the early userspace in `boot` (no init_boot) |
+| Display | works | 2026-12-21, 7.3.7-devices30-berlna, user | Tianma NT36672E with DSC, 1080x2460 at 144 Hz; the boot tail's scale is 2.75 |
+| Brightness | works | 2026-12-21, 7.3.7-devices30-berlna, user | PM7325B WLED5 (`qcom-wled`) |
+| Wake from screen off | works | 2026-12-21, 7.3.7-devices30-berlna, user | Power key; incoming calls and SMS wake it too |
+| GPU | works | 2026-12-21, 7.3.7-devices30-berlna, user | Adreno 642L at up to 550 MHz; `msm.separate_gpu_kms=1` |
+| Touch | works | 2026-12-21, 7.3.7-devices30-berlna, user | Novatek NT36675 over SPI |
+| Keys | works | 2026-12-21, 7.3.7-devices30-berlna, user | Power and volume |
+| Haptics | works | 2026-12-21, 7.3.7-devices30-berlna, user | AW8695 on the aw8697 driver (`aw8697-haptics`), 235 Hz |
+| Storage | works | 2026-12-21, 7.3.7-devices30-berlna, probe | UFS |
+| USB device | works | 2026-12-21, 7.3.7-devices30-berlna, user | USB networking and MTP |
+| USB host | ? | | |
+| Video out (USB-C) | ? | | |
+| Charging | works | 2026-12-21, 7.3.7-devices30-berlna, user | pmic-glink, `qcom_battmgr` |
+| Battery | works | 2026-12-21, 7.3.7-devices30-berlna, user | Level from `qcom_battmgr` |
+| Wi-Fi | works | 2026-12-21, 7.3.7-devices30-berlna, user | WCN6750; power saving off (it adds 1-2 s of latency) |
+| Bluetooth | partial | 2026-12-21, 7.3.7-devices30-berlna, user | Pairs; Bluetooth audio untested |
+| Speakers | works | 2026-12-21, 7.3.7-devices30-berlna, user | Through the ADSP and PipeWire, `sm7325/Motorola-Edge-2021` UCM |
+| Microphones | works | 2026-12-21, 7.3.7-devices30-berlna, user | In calls, no echo heard by the other side |
+| Headphone jack | untested | | The jack registers as `Motorola-Edge-2021 Headset Jack` |
+| Mobile data | works | 2026-12-21, 7.3.7-devices30-berlna, user | Verizon LTE through dmail |
+| SMS | works | 2026-12-21, 7.3.7-devices30-berlna, user | Send and receive. Verizon has no CS domain: SMS over IMS (dmail patches in this change) |
+| Calls | works | 2026-12-21, 7.3.7-devices30-berlna, user | Incoming while locked and outgoing |
+| Call audio | works | 2026-12-21, 7.3.7-devices30-berlna, user | Earpiece and speakerphone (`VoiceCall.conf`); the call volume is kept across boots |
+| VoLTE | works | 2026-12-21, 7.3.7-devices30-berlna, user | IMS bearer on the profile that names the IMS APN |
+| GNSS | works | 2026-12-21, 7.3.7-devices30-berlna, user | The modem's engine through dmail; started from the last fix, first fix about 11 s after boot |
+| NFC | not started | | ST21NFC on st-nci probes, but its node is disabled: st-nci writes I2C while suspended |
+| Camera | partial | 2026-12-21, 7.3.7-devices30-berlna, user | S5KHM2 main and the depth camera through braun; the ultrawide and front sensors need drivers |
+| Flashlight | works | 2026-12-21, 7.3.7-devices30-berlna, user | PM8350C flash LED, `white:flash`; the torch needs the 12.5 mA current the stock tree uses |
+| Video decode | ? | | |
+| Rotation | ? | | |
+| Light and proximity | works | 2026-12-21, 7.3.7-devices30-berlna, probe | Through the ADSP (`sensors=adsp`) |
+| Compass and gyroscope | ? | | |
+| Fingerprint | works | 2026-12-21, 7.3.7-devices30-berlna, user | Egis ET5xx over legacy QSEECOM (`services/fingerprint/egis`): enroll and unlock |
+| Suspend | works | 2026-12-21, 7.3.7-devices30-berlna, user | Calls and SMS wake it |
+| Cooling | partial | 2026-12-21, 7.3.7-devices30-berlna, probe | Thermal zones read; the `sdm-skin` 45 °C passive trip holds the CPUs at their lowest frequency, so long compiles (dex2oat) run slowly |
+| Denial | works | 2026-12-21, 7.3.7-devices30-berlna, user | |
+| Native apps | works | 2026-12-21, 7.3.7-devices30-berlna, user | |
+| Android apps | works | 2026-12-21, 7.3.7-devices30-berlna, user | Droidloom with the Play Store; a new Android data store needs its WebView selected (droidloom#183) |

@@ -1,5 +1,7 @@
 //! The `org.callaudio.CallAudio1` interface and the profile switching.
 
+use std::path::PathBuf;
+
 use zbus::fdo;
 
 use crate::native::{self, Card};
@@ -33,16 +35,65 @@ pub struct CallAudio {
     hold: Option<native::Hold>,
     /// The verb's `CallPCM`, while call audio runs.
     call: Option<native::CallHold>,
+    /// The call volume last asked for, kept in a file: the control alone
+    /// does not hold it, as the driver starts at its maximum after a boot.
+    volume: Option<u32>,
+}
+
+/// `$XDG_STATE_HOME/callaudio/volume`, or under `~/.local/state`.
+fn volume_file() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    Some(state.join("callaudio").join("volume"))
+}
+
+fn load_volume() -> Option<u32> {
+    std::fs::read_to_string(volume_file()?).ok()?.trim().parse().ok()
+}
+
+fn save_volume(level: u32) {
+    let Some(path) = volume_file() else {
+        return;
+    };
+    let saved = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, format!("{level}\n")));
+    if let Err(e) = saved {
+        eprintln!("cannot keep the call volume in {}: {e}", path.display());
+    }
 }
 
 impl CallAudio {
     pub fn new(card: Card) -> Self {
-        CallAudio {
+        let call_audio = CallAudio {
             card,
             previous: None,
             speaker: false,
             hold: None,
             call: None,
+            volume: load_volume(),
+        };
+        call_audio.apply_volume();
+        call_audio
+    }
+
+    /// Sets the kept call volume on the card, if one is kept.
+    fn apply_volume(&self) {
+        let Some(level) = self.volume else {
+            return;
+        };
+        let control = match self.control(&self.card.volume) {
+            Ok(control) => control,
+            Err(_) => return,
+        };
+        let value = (control.min + i64::from(level)).min(control.max);
+        if value != control.value
+            && let Err(e) = native::set(self.card.index, &self.card.volume, value)
+        {
+            eprintln!("cannot set the call volume: {e}");
         }
     }
 
@@ -61,6 +112,7 @@ impl CallAudio {
                     );
                     self.previous = Some(previous);
                     self.call = self.hold_call();
+                    self.apply_volume();
                     true
                 }
                 Err(e) => {
@@ -187,7 +239,12 @@ impl CallAudio {
             )));
         }
         native::set(self.card.index, &self.card.volume, value)
-            .map_err(|e| fdo::Error::IOError(e.to_string()))
+            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
+        if self.volume != Some(level) {
+            self.volume = Some(level);
+            save_volume(level);
+        }
+        Ok(())
     }
 
     #[zbus(property)]

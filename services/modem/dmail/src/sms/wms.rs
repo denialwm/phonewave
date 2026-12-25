@@ -1,6 +1,7 @@
 //! The modem's SMS service (WMS): new-message events, acks, raw send, raw
 //! read, routes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::qmi::{Client, Error, Message};
@@ -79,24 +80,94 @@ pub async fn ack(wms: &Client, transaction: u32, on_ims: bool) -> Result<(), Err
 /// Sends one SMS-SUBMIT TPDU with its SMSC field in front. Returns the
 /// outcome, the message reference on success, and the RP and TP causes the
 /// modem reports on failure.
+///
+/// On IMS first while IMS is registered (IMS_REGISTERED), else not on IMS,
+/// as proven on Iliad. When the modem refuses the first with no RP or TP
+/// cause and a QMI error that says the message did not go out (see
+/// `retry_other_way`), it goes again the other way. Any other failure (a
+/// reply without a message reference, a timeout, another QMI error) may
+/// follow a send that went out, so it is not retried. A
+/// network with no circuit-switched domain, such as Verizon's, takes SMS over
+/// IMS only; the modem took 38 s to refuse a send not on IMS there (berlna,
+/// 2026-12-21).
 pub async fn raw_send(
     wms: &Client,
     pdu: &[u8],
 ) -> Result<(Result<u16, Error>, Option<(u16, u8)>), Error> {
+    let ims_first = IMS_REGISTERED.load(Ordering::Relaxed);
+    let first = raw_send_on(wms, pdu, ims_first).await?;
+    if retry_other_way(&first, ims_first) {
+        return Ok(raw_send_on(wms, pdu, !ims_first).await?.into_pair());
+    }
+    Ok(first.into_pair())
+}
+
+/// A raw send's answer: the message reference or the error, the RP and TP
+/// causes, and whether the reply carried a cause TLV at all (one that can't
+/// be read still means the network may have answered).
+#[derive(Debug)]
+struct SendReply {
+    outcome: Result<u16, Error>,
+    cause: Option<(u16, u8)>,
+    cause_tlv: bool,
+}
+
+impl SendReply {
+    fn parse(reply: &Message) -> Self {
+        let cause_tlv = reply.tlv(0x12).is_some();
+        let cause = match reply.tlv(0x12) {
+            Some(&[r0, r1, tp]) => Some((u16::from_le_bytes([r0, r1]), tp)),
+            _ => None,
+        };
+        let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
+            Some(&[r0, r1]) => Ok(u16::from_le_bytes([r0, r1])),
+            _ => Err(Error::Malformed("no message reference")),
+        });
+        Self { outcome, cause, cause_tlv }
+    }
+
+    fn into_pair(self) -> (Result<u16, Error>, Option<(u16, u8)>) {
+        (self.outcome, self.cause)
+    }
+}
+
+/// QMI_ERR_MESSAGE_NOT_SENT and QMI_ERR_MESSAGE_DELIVERY_FAILURE.
+const NOT_SENT: u16 = 0x0037;
+const DELIVERY_FAILURE: u16 = 0x0038;
+
+/// Whether a failed send may go again the other way: only when the modem
+/// says it did not send it and the reply has no cause TLV (a cause would
+/// mean the network saw it). MESSAGE_NOT_SENT goes again either way.
+/// DELIVERY_FAILURE goes again only after a send not on IMS: that is how a
+/// network with no circuit-switched domain refuses one (Verizon, berlna,
+/// 2026-12-21), and nothing else is known to be safe to repeat.
+fn retry_other_way(reply: &SendReply, on_ims: bool) -> bool {
+    if reply.cause_tlv {
+        return false;
+    }
+    match reply.outcome {
+        Err(Error::Qmi(NOT_SENT)) => true,
+        Err(Error::Qmi(DELIVERY_FAILURE)) => !on_ims,
+        _ => false,
+    }
+}
+
+/// Whether the modem's IMS is registered: the daemon keeps it.
+pub static IMS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+async fn raw_send_on(
+    wms: &Client,
+    pdu: &[u8],
+    on_ims: bool,
+) -> Result<SendReply, Error> {
     let mut data = vec![FORMAT_GW_PP];
     data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
     data.extend_from_slice(pdu);
-    let msg = Message::request(RAW_SEND).with(0x01, data).with(0x13, [0]);
+    let msg = Message::request(RAW_SEND)
+        .with(0x01, data)
+        .with(0x13, [on_ims as u8]);
     let reply = wms.request(msg, SEND_TIMEOUT).await?;
-    let cause = match reply.tlv(0x12) {
-        Some(&[r0, r1, tp]) => Some((u16::from_le_bytes([r0, r1]), tp)),
-        _ => None,
-    };
-    let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
-        Some(&[r0, r1]) => Ok(u16::from_le_bytes([r0, r1])),
-        _ => Err(Error::Malformed("no message reference")),
-    });
-    Ok((outcome, cause))
+    Ok(SendReply::parse(&reply))
 }
 
 /// Reads a stored message: its format and raw data.
@@ -225,5 +296,41 @@ mod tests {
             (routes[1].class, routes[1].storage, routes[1].action),
             (1, 0xff, 3)
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// A raw send reply: QMI result (0 or 1 and an error), then TLVs.
+    fn reply(error: Option<u16>, tlvs: &[(u8, &[u8])]) -> SendReply {
+        let (r, e) = error.map_or((0u16, 0u16), |e| (1, e));
+        let mut result = r.to_le_bytes().to_vec();
+        result.extend_from_slice(&e.to_le_bytes());
+        let mut msg = Message::request(RAW_SEND).with(0x02, result);
+        for &(t, v) in tlvs {
+            msg = msg.with(t, v.to_vec());
+        }
+        SendReply::parse(&msg)
+    }
+
+    #[test]
+    fn retries_only_a_send_the_modem_did_not_make() {
+        // Verizon's refusal of a send not on IMS, and a plain not-sent.
+        assert!(retry_other_way(&reply(Some(DELIVERY_FAILURE), &[]), false));
+        assert!(retry_other_way(&reply(Some(NOT_SENT), &[]), false));
+        assert!(retry_other_way(&reply(Some(NOT_SENT), &[]), true));
+        // DELIVERY_FAILURE on IMS is not known to be unsent.
+        assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[]), true));
+        // The network answered, readably or not: it saw the message.
+        assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[(0x12, &[41, 0, 0])]), false));
+        assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[(0x12, &[41])]), false));
+        // Other modem errors and a success without a reference may follow a send.
+        assert!(!retry_other_way(&reply(Some(0x0003), &[]), false));
+        assert!(!retry_other_way(&reply(None, &[]), false));
+        assert!(!retry_other_way(&reply(None, &[(0x01, &[7, 0])]), false));
+        let sent = reply(None, &[(0x01, &[7, 0])]);
+        assert_eq!(sent.outcome.ok(), Some(7));
     }
 }
