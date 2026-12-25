@@ -47,6 +47,8 @@ pub struct GainModel {
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
     pub role: Option<Role>,
+    /// Overrides missing or wrong `V4L2_CID_CAMERA_ORIENTATION`.
+    pub facing: Option<crate::camera::Facing>,
     /// The zoom at which the main camera shows what this one does: 0.6 for
     /// an ultrawide that sees as far around as the main camera at 0.6x.
     pub zoom: Option<f32>,
@@ -210,6 +212,14 @@ mod tests {
             }
         }
         assert!(seen > 0);
+    }
+
+    #[test]
+    fn ov16a1q_facing_front() {
+        let c: super::Calibration =
+            toml::from_str("facing = \"front\"\nrole = \"main\"\n").unwrap();
+        assert_eq!(c.facing, Some(crate::camera::Facing::Front));
+        assert_eq!(c.role, Some(crate::camera::Role::Main));
     }
 
     #[test]

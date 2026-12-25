@@ -31,7 +31,8 @@ pub enum Pipeline {
     MtkSeninf { camsv: String, video: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Facing {
     Front,
     Back,
@@ -531,6 +532,10 @@ fn clockwise(correction: u32) -> u32 {
 
 fn calibrate(camera: &mut Camera, calibration: &Calibration) {
     camera.role = calibration.role;
+    if let Some(facing) = calibration.facing {
+        camera.facing = facing;
+        camera.mirror = camera.facing == Facing::Front;
+    }
     camera.zoom = calibration
         .zoom
         .or((calibration.role == Some(Role::Main)).then_some(1.0));
