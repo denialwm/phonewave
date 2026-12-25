@@ -31,6 +31,10 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   caches, since neither cache key holds it (2026-12-25). The patch also
   raises the A620's fibers per SP to the A650's 128 * 2 * 16: at
   128 * 16 every spilling shader wrote past its private memory.
+- `freedreno-the-A740-SP_DBG_ECO_CNTL.patch`: upstream c534b8df8331,
+  in Mesa 26.3.1 but not yet in 98a55f45. With the old value even simple
+  Vulkan content hangs the Adreno 740 at random (droidloom#195). Droidloom's
+  Android Mesa carries the same change. Drop it when `_commit` moves past it.
 - `panfrost-add-the-Mali-G78.patch`: the Pixel 6's GPU (product ID 0x9202)
   is not in panfrost's model table at 98a55f45, which has its smaller
   sibling, the G68. One entry with the G68's values.
