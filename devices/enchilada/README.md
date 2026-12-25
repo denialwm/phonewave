@@ -43,7 +43,9 @@ reboot are needed.
 
 The boot image is an android-legacy image built with linux-perpetua's
 `devices/boot/android-legacy` from the stock `boot_b` template and this
-device's initramfs.
+device's initramfs. The shared image has not been booted on this phone yet:
+its boot tail needs an android-legacy writer (`devices/boot/android-legacy`
+has no `--tail`), so there is no `boot/` here yet.
 
 ## Audio
 
@@ -58,7 +60,7 @@ order it was built and the reverse order records exact digital silence.
 The WCD9340 MCLK and RX_BIAS regulators are kept on during capture by the
 `AIF*_CAP` -> `MCLK`/`RX_BIAS` routes in the kernel's WCD9340 DAPM map;
 without them a capture-only stream runs with no ADC clock and data stays
-zero.
+zero. Those routes are a local kernel patch, not yet in linux-perpetua.
 
 The UCM profile is in `services/audio/ucm`
 (`ucm2/conf.d/sdm845/OnePlus 6.conf` -> `ucm2/Qualcomm/sdm845/enchilada/HiFi.conf`).
@@ -68,12 +70,14 @@ The UCM profile is in `services/audio/ucm`
 The three sensors are described in `sdm845-oneplus-enchilada.dts` (CAMSS,
 CSID, CSIPHY, fixed camera regulators and pinctrl): front IMX371 on
 CSIPHY2, rear primary IMX519 on CSIPHY0 with LC898217XC autofocus, rear
-secondary IMX376 on CSIPHY1 with LC898217XC autofocus. Camera preview and
-capture are served by braun.
+secondary IMX376 on CSIPHY1 with LC898217XC autofocus. The camera stack is
+merged in linux-perpetua (PR #215); preview and capture are served by braun.
 
 ## Notes
 
 - The PM8998 RTC counts from 1970-08-05 and cannot be set; `rtc-offset`
   keeps the clock across reboots and NTP corrects it.
 - NFC is the NXP PN553; GNSS comes from the modem through dmail/geoclue.
-- Vibration is the PMI8998 haptics driver from sdm845-mainline; it is proposed for linux-perpetua in PR #282.
+- Vibration is the PMI8998 LRA haptics driver from sdm845-mainline, whose
+  input device is `pmi8998_haptics`; it is proposed for linux-perpetua in
+  PR #282.
