@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use async_io::Timer;
 use futures_lite::{StreamExt, future};
 use zbus::Connection;
+use zbus::fdo::PropertiesProxy;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::Value;
 
 use bus::{CallRow, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
@@ -70,7 +72,18 @@ fn main() -> ExitCode {
 
 async fn run() -> zbus::Result<()> {
     let system = Connection::system().await?;
-    let voice = Voice1Proxy::new(&system).await?;
+    // Not cached: zbus's cache gives up for good, and its change stream with
+    // it, when dmail is not on the bus yet as this starts.
+    let voice = Voice1Proxy::builder(&system)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let properties = PropertiesProxy::builder(&system)
+        .destination(voice.inner().destination().to_owned())?
+        .path(voice.inner().path().to_owned())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
     let haptics = Haptics1Proxy::new(&system).await?;
     let session = Connection::session().await?;
     let notifications = NotificationsProxy::new(&session).await?;
@@ -87,7 +100,10 @@ async fn run() -> zbus::Result<()> {
         .receive_owner_changed()
         .await?
         .map(|_| Event::Calls);
-    let changes = voice.receive_calls_changed().await.map(|_| Event::Calls);
+    let changes = properties
+        .receive_properties_changed()
+        .await?
+        .map(|_| Event::Calls);
     let invoked = notifications
         .receive_action_invoked()
         .await?
