@@ -115,8 +115,10 @@ the unit's persist calibration; without it the amplifiers stay muted.
 ### Display
 
 The liuqin NT36532 panel mode list offers 60, 90 and 120 Hz on kernels
-with the liuqin panel compatible. The default is 120 Hz. The two slower
-modes extend the vertical front porch at the same DSI link rate.
+with the liuqin panel compatible. The default is 120 Hz. At 60 Hz the
+panel uses a longer vertical front porch. At 90 Hz it keeps the 120 Hz
+vertical timing and extends the horizontal front porch to 250 pixels per
+DSI link.
 
 ### Cameras
 
