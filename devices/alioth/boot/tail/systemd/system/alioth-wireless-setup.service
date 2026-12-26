@@ -1,0 +1,12 @@
+[Unit]
+Description=Configure alioth Wi-Fi factory MAC and Bluetooth NVM calibration
+After=local-fs.target
+Before=NetworkManager.service bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'exec "/usr/lib/modules/$(uname -r)/alioth-wireless/alioth-wireless-setup.sh"'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Battery temperature watchdog and optional charge-limit helper for alioth.
+#
+# Mainline qcom_pm8150b_charger does not implement JEITA thermal charging
+# limits (only battery over-voltage protection). Throttle USB input current
+# limit (ICL, current_max) when battery temperature climbs, and restore it
+# below the hysteresis threshold without exceeding the active USB/TCPM limit.
+# Fail closed (lowest ICL) if battery temp cannot be read.
+set -uo pipefail
+
+if [[ -n "${ALIOTH_GUARD_BATT:-}" ]]; then
+  BATT="$ALIOTH_GUARD_BATT"
+elif [[ -d /sys/class/power_supply/qcom-battery ]]; then
+  BATT=/sys/class/power_supply/qcom-battery
+else
+  BATT=/sys/class/power_supply/battery
+fi
+CHG="${ALIOTH_GUARD_CHG:-/sys/class/power_supply/pm8150b-charger}"
+TCPM="${ALIOTH_GUARD_TCPM:-}"
+if [[ -z "$TCPM" ]]; then
+  for d in /sys/class/power_supply/tcpm-source-psy-*; do
+    [[ -d "$d" ]] && { TCPM="$d"; break; }
+  done
+fi
+INTERVAL="${ALIOTH_GUARD_INTERVAL:-10}"
+
+# Thresholds in tenths of a degree C -> USB input current limit in uA.
+HOT1="${ALIOTH_GUARD_HOT1:-400}"   ; ICL1="${ALIOTH_GUARD_ICL1:-1500000}"
+HOT2="${ALIOTH_GUARD_HOT2:-430}"   ; ICL2="${ALIOTH_GUARD_ICL2:-1000000}"
+HOT3="${ALIOTH_GUARD_HOT3:-450}"   ; ICL3="${ALIOTH_GUARD_ICL3:-500000}"
+RESTORE_TEMP="${ALIOTH_GUARD_RESTORE:-380}"
+ICL_FULL="${ALIOTH_GUARD_ICL_FULL:-3300000}"
+# Optional charge cap (percent, 0 = disabled). Uses hysteresis of 5%.
+CHARGE_MAX="${ALIOTH_GUARD_CHARGE_MAX:-0}"
+CHARGE_HYST="${ALIOTH_GUARD_CHARGE_HYST:-5}"
+
+log() { echo "alioth-charge-guard: $*" >&2; }
+
+read_int() {
+  local v
+  v="$(cat "$1" 2>/dev/null)" || return 1
+  [[ "$v" =~ ^-?[0-9]+$ ]] || return 1
+  printf '%s\n' "$v"
+}
+
+active_usb_type() {
+  local s
+  s="$(cat "$CHG/usb_type" 2>/dev/null)" || return 1
+  if [[ "$s" =~ \[([^]]+)\] ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+negotiated_cap() {
+  local cap="$ICL_FULL" t="" tcpm_c=""
+  t="$(active_usb_type || true)"
+  case "$t" in
+    SDP) cap=500000 ;;
+    CDP) cap=1500000 ;;
+    DCP) cap=2000000 ;;
+    PD|PD_PPS)
+      if [[ -n "$TCPM" ]] && tcpm_c="$(read_int "$TCPM/current_max")" && (( tcpm_c > 0 )); then
+        cap="$tcpm_c"
+      fi
+      ;;
+    *)
+      if [[ -n "$TCPM" ]] && tcpm_c="$(read_int "$TCPM/current_max")" && (( tcpm_c > 0 )); then
+        cap="$tcpm_c"
+      fi
+      ;;
+  esac
+  (( cap > ICL_FULL )) && cap="$ICL_FULL"
+  (( cap < ICL3 )) && cap="$ICL3"
+  printf '%s\n' "$cap"
+}
+
+set_icl() {
+  echo "$1" >"$CHG/current_max" 2>/dev/null \
+    || { log "failed to write $CHG/current_max ($1 uA)"; return 1; }
+}
+
+set_behaviour() {
+  [[ -w "$CHG/charge_behaviour" ]] || return 0
+  echo "$1" >"$CHG/charge_behaviour" 2>/dev/null \
+    || { log "failed to write $CHG/charge_behaviour ($1)"; return 1; }
+}
+
+cur_icl=-1
+cur_beh=""
+apply() {
+  [[ "$1" == "$cur_icl" ]] && return 0
+  set_icl "$1" || return 1
+  cur_icl="$1"
+  log "ICL -> $(( $1 / 1000 )) mA ($2)"
+}
+
+apply_charge_cap() {
+  (( CHARGE_MAX <= 0 )) && return 0
+  local cap="" resume=0
+  cap="$(read_int "$BATT/capacity")" || return 0
+  resume=$(( CHARGE_MAX - CHARGE_HYST ))
+  (( resume < 0 )) && resume=0
+  if (( cap >= CHARGE_MAX )) && [[ "$cur_beh" != "inhibit-charge" ]]; then
+    if set_behaviour "inhibit-charge"; then
+      cur_beh="inhibit-charge"
+      log "charge_behaviour -> inhibit-charge (battery ${cap}% >= ${CHARGE_MAX}%)"
+    fi
+  elif (( cap <= resume )) && [[ "$cur_beh" != "auto" ]]; then
+    if set_behaviour "auto"; then
+      cur_beh="auto"
+      log "charge_behaviour -> auto (battery ${cap}% <= ${resume}%)"
+    fi
+  fi
+}
+
+decide() {
+  local t cap target reason
+  cap="$(negotiated_cap)"
+  if ! t="$(read_int "$BATT/temp")"; then
+    apply "$ICL3" "unreadable battery temp; defaulting to hottest tier"
+    apply_charge_cap
+    return
+  fi
+  if (( t >= HOT3 )); then
+    target="$ICL3"; reason="battery $((t/10)).$((t%10))C >= $((HOT3/10))C"
+  elif (( t >= HOT2 )); then
+    target="$ICL2"; reason="battery $((t/10)).$((t%10))C >= $((HOT2/10))C"
+  elif (( t >= HOT1 )); then
+    target="$ICL1"; reason="battery $((t/10)).$((t%10))C >= $((HOT1/10))C"
+  elif (( t < RESTORE_TEMP )); then
+    target="$cap"; reason="battery $((t/10)).$((t%10))C < $((RESTORE_TEMP/10))C (cap $((cap/1000)) mA)"
+  else
+    apply_charge_cap
+    return
+  fi
+  (( target > cap )) && target="$cap"
+  apply "$target" "$reason"
+  apply_charge_cap
+}
+
+restore_and_exit() {
+  trap - TERM INT EXIT
+  local cap
+  cap="$(negotiated_cap)"
+  [[ "$cur_icl" != "$cap" && "$cur_icl" != -1 ]] && set_icl "$cap"
+  [[ "$cur_beh" == "inhibit-charge" ]] && set_behaviour "auto"
+  exit 0
+}
+trap restore_and_exit TERM INT EXIT
+
+if [[ "${1:-}" == --once ]]; then
+  decide
+  trap - TERM INT EXIT
+  exit 0
+fi
+
+log "started: poll ${INTERVAL}s, batt=$BATT, throttle $((HOT1/10))/$((HOT2/10))/$((HOT3/10))C, restore <$((RESTORE_TEMP/10))C, charge_max=${CHARGE_MAX}%"
+while :; do
+  decide
+  sleep "$INTERVAL"
+done

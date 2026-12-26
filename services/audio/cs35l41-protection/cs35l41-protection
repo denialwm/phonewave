@@ -171,5 +171,5 @@ echo "speaker protection on, calibration CAL_R$r"
 # that read the UCM profile before the speakers were ready offers no
 # speakers, and does not read it again by itself.
 for u in $(loginctl list-users --no-legend | awk '{print $2}'); do
-	systemctl --user -M "$u@" try-restart wireplumber.service callaudio.service || true
+	systemctl --user -M "$u@" try-restart --no-block wireplumber.service callaudio.service || true
 done

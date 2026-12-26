@@ -36,3 +36,5 @@ ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", ATTR{report_rate}=
 # The Synaptics S3908 touchscreen (Pixel 7 Pro) is the touch wake source
 # across system sleep; wakeup is off in the driver until user space asks.
 SUBSYSTEM=="spi", DRIVER=="synaptics-tcm", ATTR{power/wakeup}="enabled"
+# Allow session users to send consumer IR via lirc (/dev/lirc*).
+SUBSYSTEM=="lirc", GROUP="video", MODE="0660", TAG+="uaccess"

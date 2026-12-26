@@ -1,0 +1,7 @@
+[data]
+ipa_netdev = "mhi_hwip0"
+dpm = { ep_type = "pcie", iface = 4, rx = 101, tx = 100 }
+qmap = "v1"
+dl_datagrams = 32
+dl_datagram_size = 31744
+mtu_max = 1500

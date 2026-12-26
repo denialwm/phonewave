@@ -19,9 +19,25 @@ modem_named() {
 for _ in {1..150}; do
 	shannon=(/sys/bus/spi/drivers/shannon-ctrl/spi*)
 	[[ -e ${shannon[0]} ]] && break
+	mhi_pci=(/sys/bus/pci/drivers/mhi-pci-generic/0*)
+	[[ -e ${mhi_pci[0]} ]] && break
 	modem_named && break
 	sleep 0.2
 done
+
+# An external PCIe/MHI modem (for example SDX55M): a device unit loads
+# mhi_pci_generic and serves Sahara/EFS; wait until QMI and QRTR DMS are up.
+if [[ -e ${mhi_pci[0]} ]]; then
+	port=/dev/wwan0qmi0
+	for _ in {1..110}; do
+		if [[ -e $port ]] && qrtr-lookup 2>/dev/null | awk '$1 == 2 { ok = 1 } END { exit !ok }'; then
+			exit 0
+		fi
+		sleep 0.5
+	done
+	echo "modem-setup: timed out waiting for $port and QRTR DMS" >&2
+	exit 1
+fi
 
 # A Samsung Shannon modem (DESIGN.md, SIT): its control device sits on SPI,
 # and the kernel boots the CP on a devlink reload. Its ports exist only while
