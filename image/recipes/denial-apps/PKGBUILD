@@ -62,6 +62,8 @@ package_denial-app-clock() {
 
 package_denial-app-files() {
   pkgdesc='File manager for Denial'
+  # bsdtar takes archives out.
+  depends=("${depends[@]}" libarchive)
   _package_app files Files
 }
 
