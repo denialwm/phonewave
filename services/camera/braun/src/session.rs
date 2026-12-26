@@ -99,6 +99,12 @@ pub fn cameras(refresh: bool) -> Arc<Vec<Arc<Camera>>> {
             if camera.lens.is_some() { ", focus" } else { "" },
             if camera.tuned { ", tuned" } else { "" },
         );
+        if camera.processing.centre_meter || camera.processing.denoise {
+            eprintln!(
+                "braun: {}: centre metering={}, denoise={}",
+                camera.id, camera.processing.centre_meter, camera.processing.denoise
+            );
+        }
         for note in &camera.notes {
             eprintln!("braun: {}: {note}", camera.id);
         }
@@ -262,6 +268,8 @@ impl Session {
                 }
             }
         });
+        let mut filter = crate::denoise::Filter::default();
+        let mut filtered = Vec::new();
         let mut exposure = Exposure::of(20_000.0, &camera);
         device
             .expose(exposure.lines, exposure.gain)
@@ -378,6 +386,7 @@ impl Session {
                 let preview = cpu_preview.insert(preview);
                 (preview.bgra.as_slice(), w, h, stats)
             };
+            let frame_exposure = exposure;
             since_exposure += 1;
             if since_exposure >= AE_EVERY
                 && let Some(next) = isp::meter(&stats, exposure, &camera)
@@ -395,9 +404,20 @@ impl Session {
                 sweep = None;
             }
             // A client still reading every slot misses this frame.
-            if let Some(slot) = held.iter().position(|held| !held)
-                && shared.write(slot * slot_bytes, bgra)
-            {
+            if let Some(slot) = held.iter().position(|held| !held) {
+                // Keep autofocus on the original image. The GPU mapping is
+                // read-only, so reuse one staging buffer for filtered frames.
+                let pixels = if camera.processing.denoise {
+                    filtered.clear();
+                    filtered.extend_from_slice(bgra);
+                    filter.apply::<4>(&mut filtered, pw, frame_exposure);
+                    &filtered[..]
+                } else {
+                    bgra
+                };
+                if !shared.write(slot * slot_bytes, pixels) {
+                    continue;
+                }
                 held[slot] = true;
                 sequence += 1;
                 let frame = Reply::Frame {
@@ -441,19 +461,10 @@ impl Session {
         let stride = device.stride();
         let socket = self.socket.clone();
         let rendering = *rendering;
-        let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
         std::thread::spawn(move || {
             let reply = match photo::develop(
-                &groups,
-                &camera,
-                stride,
-                base,
-                exposure.digital,
-                zoom,
-                size,
-                &rendering,
-                jpeg,
+                &groups, &camera, stride, exposure, zoom, size, &rendering, jpeg,
             ) {
                 Ok(()) => Reply::Saved(shot),
                 Err(error) => Reply::Failed(shot, format!("developing the photo: {error}")),

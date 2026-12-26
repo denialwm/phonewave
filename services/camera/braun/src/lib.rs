@@ -12,6 +12,8 @@ pub mod bus;
 #[cfg(feature = "service")]
 pub mod camera;
 #[cfg(feature = "service")]
+pub mod denoise;
+#[cfg(feature = "service")]
 pub mod device;
 #[cfg(feature = "service")]
 pub mod gpu;

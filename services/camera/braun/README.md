@@ -109,6 +109,12 @@ with the look, and the tone. The same pass gathers the statistics:
   tones, highlights rolling off, and light past clipping reaching white. A
   cell near clipping goes to white only when it is near grey (a light
   source); a saturated colour that clips keeps its colour.
+- **Noise reduction** is optional per module. Set `denoise = true` in its
+  `.isp` file to filter each preview after metering and focus scoring, and
+  each merged photo before resizing and JPEG encoding. The four nearest
+  neighbours smooth chroma more than luminance. The strength rises with
+  gain and in shadows, falls near edges and is lower on the merged photo.
+  The filter keeps no previous frames. The optional raw file is unchanged.
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
   travel, then fine around the best position. It runs when the camera opens
   and on every focus request.
