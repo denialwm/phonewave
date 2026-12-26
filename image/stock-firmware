@@ -14,9 +14,9 @@
 #   target    where the kernel looks for it, under RELEASE_DIR/firmware/
 # (required is then relative to target), or a layout of several:
 #   mounts    NAME=SOURCE ...: SOURCE mounted read-only (erofs, else ext4
-#             without its journal) at /run/stock-firmware/NAME. SOURCE is a
-#             partition's label, or super/LOGICAL for a logical partition
-#             inside super.
+#             without its journal, else vfat) at /run/stock-firmware/NAME.
+#             SOURCE is a partition label or super/LOGICAL for a logical
+#             partition inside super.
 #   copies    MOUNT/PATH=FILE ...: a file copied into
 #             /run/stock-firmware/copies, for one the kernel wants by
 #             another name.
@@ -152,6 +152,7 @@ else
 		mkdir -p "$mnt/$name"
 		mount -t erofs -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			mount -t ext4 -o ro,noload "$dev" "$mnt/$name" 2>/dev/null ||
+			mount -t vfat -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			say "cannot mount $source"
 		label="$label${label:+, }$source"
 	done
@@ -178,7 +179,7 @@ fi
 
 missing=
 for f in $required; do
-	[ -e "$where/$f" ] || missing="$missing $f"
+	[ -s "$where/$f" ] || missing="$missing $f"
 done
 if [ -n "$missing" ]; then
 	say "$label lacks$missing. Flash stock firmware $release for this phone."
