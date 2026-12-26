@@ -768,7 +768,7 @@ last.
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Boot | works | 2026-12-20, 7.3.7+, probe | Shared Phonewave root on `denial` (`sda36`); the boot image carries kernel, legacy-lz4 early userspace and the erofs tail on the stock version 4 header and unsigned AVB footer; `boot/tail/stock-firmware.conf` binds the booted slot's stock `modem` partition at `qcom/sm8475/liuqin/dsp` for ADSP/CDSP/SLPI firmware |
-| Display | works | 2026-12-20, 7.3.7+, probe | Novatek NT36532 (`xiaomi,pipa-nt36532`), 1800x2880 at 120 Hz over bonded dual-DSI DSC; the bootloader splash framebuffer remains until MSM DRM takes over |
+| Display | works | 2026-12-20, 7.3.7+, probe | Novatek NT36532, 1800x2880 at 120 Hz over bonded dual-DSI DSC. The bootloader splash framebuffer remains until MSM DRM takes over |
 | Brightness | works | 2026-12-20, 7.3.7+, probe | KTZ8866 backlight (`/sys/class/backlight/ktz8866-backlight`, 0 to 2047); the panel's external VSP/VSN rails are enabled by the device tree |
 | Wake from screen off | works | 2026-12-20, 7.3.7+, probe | Power key (`pmic_pwrkey`); the device tree also exposes the hall switches as `SW_LID` and `SW_TABLET_MODE` |
 | GPU | works | 2026-12-20, 7.3.7+, probe | Adreno 730; zap shader `qcom/sm8475/liuqin/a730_zap.mbn` and SQE/GMU firmware in the tail |

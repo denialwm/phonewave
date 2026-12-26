@@ -6,11 +6,10 @@ soc = "sm8475"
 dtb = "qcom/sm8475-xiaomi-liuqin.dtb"
 
 [display]
-# Novatek NT36532 (pipa), 11-inch 1800x2880, bonded dual-DSI DSC.
-panel = "xiaomi,pipa-nt36532"
+# Novatek NT36532, 11-inch 1800x2880, bonded dual-DSI DSC.
+panel = "xiaomi,liuqin-nt36532"
 resolution = [1800, 2880]
-# The kernel's pipa panel description exposes one 120 Hz mode.
-refresh_hz = [120]
+refresh_hz = [120, 90, 60]
 
 [touch]
 # Novatek NT36532 TDDI touch on SPI4.
