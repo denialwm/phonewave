@@ -204,7 +204,12 @@ on `rtc-offset` (`services/clock/rtc-offset`), which stores the offset in
 
 ### USB role
 
-`&usb_1` is an OTG dual-role port with UCSI on the ADSP (`pmic-glink`),
+Perpetua v7.4 configures the controller for high-speed peripheral mode.
+With the inherited role switch removed, UCSI reports the port and partner
+while the USB network gadget stays active. The OTG result below applies
+only to the earlier dual-role setup.
+
+`&usb_1` on the earlier 7.3.7+ test kernel is an OTG dual-role port with UCSI on the ADSP (`pmic-glink`),
 `role-switch-default-mode = "host"`, SuperSpeed and the QMP combo PHY. The
 ADSP's UCSI firmware is not loaded when early userspace starts, so the shared
 init (`image/initramfs/init`) claims the peripheral role through the role
