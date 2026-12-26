@@ -76,14 +76,21 @@ impl Exposure {
     /// The longest time first, then analogue gain, then digital gain, for
     /// `total` microseconds x gain.
     pub fn of(total: f32, camera: &Camera) -> Self {
-        let longest = camera.max_lines as f32 * camera.line_us;
-        let time = total.clamp(camera.min_lines as f32 * camera.line_us, longest);
-        let step = camera.line_step;
-        let lines = ((time / camera.line_us) as u32 / step * step)
-            .clamp(camera.min_lines, camera.max_lines);
-        let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
-        // The gain the sensor will really apply.
-        let gain = camera.applied_gain(gain);
+        let lines_for = |time: f32| {
+            let step = camera.line_step;
+            let lines = ((time / camera.line_us) as u32).min(camera.max_lines);
+            (lines / step * step).max(camera.min_lines)
+        };
+        let lines = lines_for(total);
+        let requested = total / (lines as f32 * camera.line_us);
+        let gain = camera.applied_gain(requested.clamp(1.0, camera.max_gain));
+        // Digital gain cannot undo clipping. If the nearest analogue code
+        // rounded up (e.g. 1.5x to 2x), shorten the integration instead.
+        let lines = if gain > requested {
+            lines_for(total / gain)
+        } else {
+            lines
+        };
         let digital = (total / (lines as f32 * camera.line_us * gain)).clamp(1.0, MAX_DIGITAL);
         Self {
             lines,
@@ -927,6 +934,122 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
 #[cfg(test)]
 mod tests {
     use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+
+    fn camera() -> super::Camera {
+        use crate::camera::{Bayer, Colour, Facing, Pipeline};
+        use crate::profile::GainModel;
+        super::Camera {
+            id: String::new(),
+            model: String::new(),
+            name: String::new(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: 4080,
+            height: 3060,
+            bayer: Bayer::Grbg,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.514,
+            min_lines: 8,
+            max_lines: 3142,
+            line_step: 1,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 1.0,
+            }),
+            gain_codes: 1..=64,
+            max_gain: 16.0,
+            rotation: 0,
+            mirror: false,
+            lens: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn rounded_gain_does_not_overexpose_the_sensor() {
+        let mut camera = camera();
+        for step in [1, 2, 4] {
+            camera.line_step = step;
+            let longest = camera.line_us * (camera.max_lines / step * step) as f32;
+            assert_eq!(super::Exposure::of(longest * 20.0, &camera).lines % step, 0);
+            for scale in [1.5, 1.51, 1.99, 2.5, 5.6, 15.75] {
+                let target = longest * scale;
+                let e = super::Exposure::of(target, &camera);
+                assert_eq!(e.lines % step, 0);
+                assert_eq!(camera.applied_gain(e.gain), e.gain);
+                assert!(e.on_sensor(&camera) <= target + 0.1, "{target} {e:?}");
+                assert!(
+                    target - e.on_sensor(&camera) <= step as f32 * camera.line_us * e.gain + 0.1
+                );
+                assert!((e.total(&camera) / target - 1.0).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn meter_converges_between_integer_gain_steps() {
+        let camera = camera();
+        let longest = camera.line_us * camera.max_lines as f32;
+        let target = longest * 1.6;
+        let mut e = super::Exposure::of(longest * 2.0, &camera);
+        for _ in 0..12 {
+            let mean = lift(
+                super::TARGET_MEAN * e.on_sensor(&camera) / target,
+                e.digital,
+            );
+            let stats = super::Stats {
+                mean,
+                high: mean,
+                zones: vec![],
+                counts: vec![],
+            };
+            if let Some(next) = super::meter(&stats, e, &camera) {
+                e = next;
+            } else {
+                assert!((mean / super::TARGET_MEAN - 1.0).abs() < 0.08, "{e:?}");
+                return;
+            }
+        }
+        panic!("unstable exposure {e:?}");
+    }
+
+    #[test]
+    fn reciprocal_gain_preserves_codes_and_exposure_limits() {
+        let mut camera = camera();
+        camera.gain = Some(crate::profile::GainModel {
+            m0: 0.0,
+            c0: 1024.0,
+            m1: -1.0,
+            c1: 1024.0,
+        });
+        camera.gain_codes = 0..=1008;
+        camera.line_us = 5.289;
+        camera.min_lines = 1;
+        camera.max_lines = 6278;
+        let longest = camera.line_us * camera.max_lines as f32;
+        assert_eq!(super::Exposure::of(0.0, &camera).lines, 1);
+        for i in 100..=1600 {
+            let target = longest * i as f32 / 100.0;
+            let e = super::Exposure::of(target, &camera);
+            assert_eq!(camera.applied_gain(e.gain), e.gain);
+            assert!((e.total(&camera) / target - 1.0).abs() < 1e-5);
+        }
+        let e = super::Exposure::of(longest * 150.0, &camera);
+        assert_eq!(
+            (e.lines, e.gain, e.digital),
+            (6278, 16.0, super::MAX_DIGITAL)
+        );
+    }
 
     #[test]
     fn curve_goes_through_its_points() {
