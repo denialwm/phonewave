@@ -1,0 +1,5 @@
+# OmniVision OV02B1B. Gain is code / 16 from 0x10; black level is 64.
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 16 }
+max_gain = 16
