@@ -1,5 +1,6 @@
 //! Spatial noise reduction after tone mapping. Use the same cross-shaped
-//! neighbourhood for RGB photos and BGRA previews, with no frame history.
+//! neighbourhood for RGB photos and BGRA previews. Only previews can
+//! average a pair of consecutive frames after focus settles.
 
 use crate::isp::Exposure;
 
@@ -34,6 +35,51 @@ impl Filter {
             filter_row::<N>(above, row, &tail[..stride], dst, strength);
             std::mem::swap(&mut above, &mut row);
             rest = tail;
+        }
+    }
+}
+
+/// One unblended preview frame. Never feed the average back into the
+/// history, so small movements cannot leave a multi-frame trail.
+#[derive(Default)]
+pub(crate) struct Pair {
+    last: Vec<u8>,
+}
+
+impl Pair {
+    pub(crate) fn reset(&mut self) {
+        self.last.clear();
+    }
+
+    pub(crate) fn blend(&mut self, pixels: &mut [u8], exposure: Exposure) {
+        let gain = exposure.gain * exposure.digital;
+        if gain < 2. {
+            self.reset();
+            return;
+        }
+        if self.last.len() != pixels.len() {
+            self.reset();
+            self.last.extend_from_slice(pixels);
+            return;
+        }
+        let limit = (6. + gain.min(12.)) as u8;
+        for (pixel, previous) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.last.as_chunks_mut::<4>().0)
+        {
+            let old = std::mem::replace(previous, *pixel);
+            // Reject motion and changes in colour even at equal luminance.
+            let change = pixel[0]
+                .abs_diff(old[0])
+                .max(pixel[1].abs_diff(old[1]))
+                .max(pixel[2].abs_diff(old[2]));
+            if change <= limit {
+                for c in 0..3 {
+                    pixel[c] = pixel[c].midpoint(old[c]);
+                }
+            }
         }
     }
 }
@@ -76,11 +122,16 @@ fn filter_row<const N: usize>(
         let edge = (i16::from(range) - strength).max(0) >> 2;
         let weight = (strength + shadow - edge).clamp(0, 24);
         let luma = (weight / 2 - (y.abs() >> 4)).max(0);
+        // At higher gains isolated colour noise can itself trip the edge
+        // gate. Give chroma a wider transition while leaving the original
+        // luma correction and strong colour boundaries alone.
+        let extra = (strength / 2).min(12);
+        let weight = (weight + extra.min((96 - i16::from(range)).max(0) >> 2)).min(28);
         if N == 4 {
             dst[x][3] = p[3];
         }
         for c in 0..3 {
-            // Weights in 32nds. The largest product is 24 * 1020.
+            // Weights in 32nds. The largest product is 28 * 1020.
             let correction = (delta[c] * weight + y * (luma - weight) + 64) >> 7;
             dst[x][c] = (i16::from(p[c]) + correction).clamp(0, 255) as u8;
         }
@@ -100,6 +151,25 @@ mod tests {
         gain: 16.,
         digital: 2.,
     };
+
+    #[test]
+    fn blend_uses_only_the_last_frame_and_rejects_motion() {
+        let mut pair = Pair::default();
+        let mut run = |mut p: [u8; 4]| {
+            pair.blend(&mut p, HIGH);
+            p
+        };
+        assert_eq!(run([50; 4]), [50; 4]);
+        assert_eq!(run([60; 4]), [55, 55, 55, 60]);
+        assert_eq!(run([70; 4]), [65, 65, 65, 70]);
+        assert_eq!(run([160, 70, 65, 255]), [160, 70, 65, 255]);
+        pair.reset();
+        let mut p = [154, 68, 60, 255];
+        pair.blend(&mut p, HIGH);
+        assert_eq!(p, [154, 68, 60, 255]);
+        pair.blend(&mut p, LOW);
+        assert!(pair.last.is_empty());
+    }
 
     #[test]
     fn flat_fields_lose_more_chroma_than_luma_noise() {

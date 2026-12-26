@@ -114,7 +114,10 @@ with the look, and the tone. The same pass gathers the statistics:
   each merged photo before resizing and JPEG encoding. The four nearest
   neighbours smooth chroma more than luminance. The strength rises with
   gain and in shadows, falls near edges and is lower on the merged photo.
-  The filter keeps no previous frames. The optional raw file is unchanged.
+  At 2x gain or higher, stable preview pixels can also use the preceding
+  frame once focus and exposure settle. Motion, zoom and orientation changes
+  prevent blending across the change. JPEG keeps its own burst pipeline.
+  The optional raw file is unchanged.
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
   travel, then fine around the best position. It runs when the camera opens
   and on every focus request.

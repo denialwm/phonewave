@@ -270,6 +270,8 @@ impl Session {
         });
         let mut filter = crate::denoise::Filter::default();
         let mut filtered = Vec::new();
+        let mut pair = crate::denoise::Pair::default();
+        let mut previous_rotation = camera.rotation;
         let mut exposure = Exposure::of(20_000.0, &camera);
         device
             .expose(exposure.lines, exposure.gain)
@@ -317,7 +319,12 @@ impl Session {
                     Request::Open(next) if next != id => return Ok(Stop::Open(next)),
                     Request::Open(_) => {}
                     Request::Close => return Ok(Stop::Close),
-                    Request::Zoom(zoom) => self.zoom = zoom,
+                    Request::Zoom(zoom) => {
+                        if self.zoom != zoom {
+                            pair.reset();
+                            self.zoom = zoom;
+                        }
+                    }
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
                             sweep = Some(Sweep::coarse(x, y, lens));
@@ -340,6 +347,11 @@ impl Session {
                 }
             }
 
+            // A half turn preserves the buffer size but changes every pixel's position.
+            if previous_rotation != device.camera.rotation {
+                pair.reset();
+                previous_rotation = device.camera.rotation;
+            }
             let frame = device.latest_frame().map_err(failed)?;
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
@@ -411,6 +423,11 @@ impl Session {
                     filtered.clear();
                     filtered.extend_from_slice(bgra);
                     filter.apply::<4>(&mut filtered, pw, frame_exposure);
+                    if sweep.is_none() && since_exposure >= AE_EVERY {
+                        pair.blend(&mut filtered, frame_exposure);
+                    } else {
+                        pair.reset();
+                    }
                     &filtered[..]
                 } else {
                     bgra
@@ -429,6 +446,8 @@ impl Session {
                 if proto::send(self.socket.as_fd(), &frame.encode(), &[]).is_err() {
                     return Ok(Stop::Gone);
                 }
+            } else {
+                pair.reset();
             }
         }
     }
