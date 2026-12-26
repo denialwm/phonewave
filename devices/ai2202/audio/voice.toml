@@ -1,0 +1,41 @@
+# The Zenfone 9 voice call profile, qcom/sm8475/ASUS-AI2202-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side
+# settings it adds. The kernel q6apm voice session runs the result.
+
+acdb = "AI2202_acdb_cal.acdb"
+firmware = "qcom/sm8475/ASUS-AI2202-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "WSA_CODEC_DMA_RX_0"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000001],  # DEVICERX: SPEAKER
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# 0x48ad (0x070010d9) is a dynamic ADSP module not served on Linux; bypass it.
+drop = [0x48ad]
+join = [0x41b8, 1, 0x41b9, 2]
+converters = [0x41cb, 0x425f]
+endpoint = 0x43b1
+format = [48000, 16, 2]
+codec_dma = [2, 1]
+gain = [0x41c1, 12]
+limiter = 0x41c4
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD000008],  # DEVICEPP_TX: VOICE_FLUENCE_SMECNS
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# 0x41a0 (0x07001031, smecns_v2_module_fvxi.so.1) is a dynamic ADSP module; bypass it.
+drop = [0x41a0]
+join = [0x41a1, 1, 0x41a3, 2]
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]

@@ -35,6 +35,8 @@ I2S_INTF_CFG = 0x08001019
 MFC = 0x07001015
 MFC_OUTPUT_MEDIA_FORMAT = 0x08001024
 CODEC_DMA_INTF_CFG = 0x08001063
+PARAM_ID_GAIN = 0x08001006
+PARAM_ID_MODULE_ENABLE = 0x08001026
 VCPM_VSID, VCPM_TX_CHANNELS, VCPM_CAL_KEYS = 0x080011BC, 0x08001310, 0x0800116B
 VCPM_CAL_TABLE = 0x08001163
 VOLUME_LEVEL, VOLUME_BOOST, BWE = 0x08001166, 0x080011B6, 0x08001167
@@ -256,6 +258,13 @@ def build(voice, recording, channels, levels):
             lpaif, interface = side['codec_dma']
             data += param(side['endpoint'], CODEC_DMA_INTF_CFG,
                           u32s(lpaif, interface, (1 << count) - 1))
+        if 'gain' in side:
+            miid, db = side['gain']
+            q13 = min(0xffff, round(8192 * (10 ** (db / 20.0))))
+            data += param(miid, PARAM_ID_MODULE_ENABLE, u32s(1))
+            data += param(miid, PARAM_ID_GAIN, struct.pack('<HH', q13, 0))
+            if 'limiter' in side:
+                data += param(side['limiter'], PARAM_ID_MODULE_ENABLE, u32s(1))
         command(SET, graph, APM, data)
         command(PREPARE, graph)
         command(START, graph)
