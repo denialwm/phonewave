@@ -114,14 +114,21 @@ the unit's persist calibration; without it the amplifiers stay muted.
 
 ### Cameras
 
-braun finds the rear S5KJN1 (4080x3060, GBRG, CSIPHY3) with its GT9764
+braun finds the rear S5KJN1 (4080x3060, GRBG, CSIPHY3) with its GT9764
 focus motor and the front IMX596 (2592x1952, RGGB, CSIPHY2). Sensor profiles
 are in `services/camera/braun/sensors/`: S5KJN1 gain is `code / 1` (codes
 1..64, auto exposure capped at 16x), IMX596 gain is
 `1024 / (1024 - code)` (codes 0..1008, cap 16x). The tail calibrates the rear
-camera as `main` and its focus travel as `0..1023` starting at 511. No stock
-colour tuning (CCM, locus, lens shading) is available for either module, so
-both cameras are untuned; the front camera has no calibration file.
+camera as `main` and its focus travel as `0..1023` starting at 511.
+
+Both modules use the stock AWB daylight and blackbody references, the bright
+non-flash IPE CC13 matrices and three BPS LSC41 shading grids. The grids
+cover the full sensor and average the two greens. The stock stream-on word
+at 0x0100 enables both flips. Linux leaves both off, so the grids are turned
+180 degrees in sensor space. The portrait corrections are 270 degrees
+clockwise for the rear camera and 90 for the front. Only the front preview
+is mirrored. These are module profiles without individual EEPROM trims.
+
 `rootfs/usr/lib/modprobe.d/liuqin-camera.conf` orders `camcc_sm8450` before
 `qcom_camss`.
 
