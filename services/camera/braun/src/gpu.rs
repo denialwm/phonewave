@@ -1056,13 +1056,13 @@ impl GpuSession {
         for z in 0..zone_count {
             let base = 256 + z * 4;
             zones.push([
-                stats_raw[base] as f64 / 65536.0,
-                stats_raw[base + 1] as f64 / 65536.0,
-                stats_raw[base + 2] as f64 / 65536.0,
+                stats_raw[base] as i32 as f64 / 65536.0,
+                stats_raw[base + 1] as i32 as f64 / 65536.0,
+                stats_raw[base + 2] as i32 as f64 / 65536.0,
             ]);
             counts.push(stats_raw[base + 3]);
         }
-        let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
+        let luminance = stats_raw[256 + zone_count * 4] as i32 as f64 / 512.0;
         let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
         let stats = isp::stats_from_raw(&histogram, zones, counts, luminance, stats_cells);
 

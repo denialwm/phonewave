@@ -33,6 +33,7 @@ struct Params {
 //   [0..256]: 256-bin highlight histogram
 //   [256..1024]: 16x12 zones, 4 u32s each: [r_q16, g_q16, b_q16, count]
 //   [1024]: total luminance scaled by 512
+// The colour sums and the luminance are signed (i32).
 @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
@@ -50,6 +51,8 @@ const NEUTRAL_TO: f32 = 0.4;
 const TONE_RANGE: f32 = 4.0;
 const TONE_BIT_BASE: u32 = 0x39000000u;
 const TONE_BIT_SHIFT: u32 = 16u;
+// At most this many cells across and down go into a preview pixel.
+const AVERAGED: u32 = 2u;
 
 fn read_byte(off: u32) -> u32 {
     return (raw_words[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu;
@@ -69,6 +72,35 @@ fn pick4(p00: f32, p10: f32, p01: f32, p11: f32, dx: u32, dy: u32) -> f32 {
     return select(top, bot, dy != 0u);
 }
 
+// The samples [R, G1, G2, B] of a Bayer cell.
+fn read_cell(cell_x: u32, cell_y: u32, stride: u32, is_mtk: bool) -> vec4<f32> {
+    let left = cell_x * 2u;
+    let row0 = cell_y * 2u * stride;
+    let row1 = row0 + stride;
+    let dx = params.cell_dx;
+    let dy = params.cell_dy;
+    if is_mtk {
+        let w0 = raw_words[(row0 + left * 2u) >> 2u];
+        let w1 = raw_words[(row1 + left * 2u) >> 2u];
+        let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
+        let p10 = f32(min((w0 >> 20u), 1023u));
+        let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
+        let p11 = f32(min((w1 >> 20u), 1023u));
+        return vec4<f32>(
+            pick4(p00, p10, p01, p11, dx.x, dy.x),
+            pick4(p00, p10, p01, p11, dx.y, dy.y),
+            pick4(p00, p10, p01, p11, dx.z, dy.z),
+            pick4(p00, p10, p01, p11, dx.w, dy.w),
+        );
+    }
+    return vec4<f32>(
+        read_sample_qcom(select(row0, row1, dy.x != 0u), left + dx.x),
+        read_sample_qcom(select(row0, row1, dy.y != 0u), left + dx.y),
+        read_sample_qcom(select(row0, row1, dy.z != 0u), left + dx.z),
+        read_sample_qcom(select(row0, row1, dy.w != 0u), left + dx.w),
+    );
+}
+
 fn shading_at(cell_x: u32, cell_y: u32, cells_x: u32, cells_y: u32) -> vec3<f32> {
     let u = (f32(cell_x) + 0.5) / f32(cells_x) * f32(SHADING_COLS - 1u);
     let v = (f32(cell_y) + 0.5) / f32(cells_y) * f32(SHADING_ROWS - 1u);
@@ -83,6 +115,11 @@ fn shading_at(cell_x: u32, cell_y: u32, cells_x: u32, cells_y: u32) -> vec3<f32>
     let top = mix(params.shading[i00].xyz, params.shading[i10].xyz, fx);
     let bot = mix(params.shading[i01].xyz, params.shading[i11].xyz, fx);
     return mix(top, bot, fy);
+}
+
+// A signed sum's term: two's complement, read back as i32.
+fn signed(v: f32) -> u32 {
+    return bitcast<u32>(i32(round(v)));
 }
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
@@ -132,36 +169,23 @@ fn main(
 
         let cell_x = first_x + x * step;
         let cell_y = first_y + y * step;
-        let left = cell_x * 2u;
-        let top = cell_y * 2u;
-        let row0 = top * stride;
-        let row1 = (top + 1u) * stride;
-
-        var r0: f32;
-        var g1: f32;
-        var g2: f32;
-        var b0: f32;
-        if is_mtk {
-            let w0 = raw_words[(row0 + left * 2u) >> 2u];
-            let w1 = raw_words[(row1 + left * 2u) >> 2u];
-            let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
-            let p10 = f32(min((w0 >> 20u), 1023u));
-            let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
-            let p11 = f32(min((w1 >> 20u), 1023u));
-            r0 = pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x);
-            g1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
-            g2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);
-            b0 = pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w);
-        } else {
-            let r_row = select(row0, row1, params.cell_dy.x != 0u);
-            let g1_row = select(row0, row1, params.cell_dy.y != 0u);
-            let g2_row = select(row0, row1, params.cell_dy.z != 0u);
-            let b_row = select(row0, row1, params.cell_dy.w != 0u);
-            r0 = read_sample_qcom(r_row, left + params.cell_dx.x);
-            g1 = read_sample_qcom(g1_row, left + params.cell_dx.y);
-            g2 = read_sample_qcom(g2_row, left + params.cell_dx.z);
-            b0 = read_sample_qcom(b_row, left + params.cell_dx.w);
+        // Average the cells the preview would skip: less noise to turn into
+        // colour. `peak` is the brightest single sample.
+        let across = min(step, AVERAGED);
+        var sum = vec4<f32>(0.0);
+        var peak = 0.0;
+        for (var j = 0u; j < across; j += 1u) {
+            for (var i = 0u; i < across; i += 1u) {
+                let cell = read_cell(cell_x + i, cell_y + j, stride, is_mtk);
+                sum += cell;
+                peak = max(peak, max(max(cell.x, cell.y), max(cell.z, cell.w)));
+            }
         }
+        let mean = sum / f32(across * across);
+        let r0 = mean.x;
+        let g1 = mean.y;
+        let g2 = mean.z;
+        let b0 = mean.w;
         let brightest = max(max(r0, g1), max(g2, b0));
 
         let black = params.levels.x;
@@ -174,9 +198,11 @@ fn main(
             shade = shading_at(cell_x, cell_y, cells_x, cells_y);
         }
 
-        let r = max(r0 - black, 0.0) * scale * shade.x;
-        let g = max((g1 + g2) * 0.5 - black, 0.0) * scale * shade.y;
-        let b = max(b0 - black, 0.0) * scale * shade.z;
+        // Below black stays negative: cut at zero, the noise of a dark scene
+        // averages to light in every channel, and white balance tints it.
+        let r = (r0 - black) * scale * shade.x;
+        let g = ((g1 + g2) * 0.5 - black) * scale * shade.y;
+        let b = (b0 - black) * scale * shade.z;
 
         let wb = params.wb_dig.xyz;
         let digital = params.wb_dig.w;
@@ -185,16 +211,16 @@ fn main(
         // Sample AE/AWB statistics on a 4x4 grid (~15k-32k cells per frame).
         if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
             let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
-            atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
+            atomicAdd(&stats[1024u], signed(clamp(luma, -TONE_RANGE, TONE_RANGE) * 512.0));
             let hbin = min(u32(max(brightest - black, 0.0) * scale * 255.0), 255u);
             atomicAdd(&stats[hbin], 1u);
-            if brightest < clip {
+            if peak < clip {
                 let zx = x * ZONES_X / width;
                 let zy = y * ZONES_Y / height;
                 let base = 256u + (zy * ZONES_X + zx) * 4u;
-                atomicAdd(&stats[base + 0u], u32(r * 65536.0 + 0.5));
-                atomicAdd(&stats[base + 1u], u32(g * 65536.0 + 0.5));
-                atomicAdd(&stats[base + 2u], u32(b * 65536.0 + 0.5));
+                atomicAdd(&stats[base + 0u], signed(r * 65536.0));
+                atomicAdd(&stats[base + 1u], signed(g * 65536.0));
+                atomicAdd(&stats[base + 2u], signed(b * 65536.0));
                 atomicAdd(&stats[base + 3u], 1u);
             }
         }
