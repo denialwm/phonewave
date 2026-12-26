@@ -471,6 +471,8 @@ built here; `--dev-access --setup` beside it keeps SSH for the lab.
 
 ## Generic UEFI images
 
+In development: we publish no PC image yet.
+
 `image/build --generic --arch x86_64|aarch64` builds a standalone DenialOS
 rootfs for standard UEFI machines without phone-only packages (`phonewave-system`
 is omitted; `packages/generic` lists the desktop/hardware set instead: distro
