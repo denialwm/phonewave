@@ -16,7 +16,8 @@ use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X
 
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
 const WORKGROUP_SIZE: u32 = 16;
-const STATS_U32S: usize = 256 + ZONES_X * ZONES_Y * 4 + 1;
+const CENTRE_OFFSET: usize = 256 + ZONES_X * ZONES_Y * 4 + 1;
+const STATS_U32S: usize = CENTRE_OFFSET + 256;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -881,8 +882,10 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
-        let flags =
-            u32::from(camera.mirror) | (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2);
+        let flags = u32::from(camera.mirror)
+            | (u32::from(is_mtk) << 1)
+            | (u32::from(has_shading) << 2)
+            | (u32::from(camera.processing.centre_meter) << 3);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -1064,7 +1067,14 @@ impl GpuSession {
         }
         let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
         let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
-        let stats = isp::stats_from_raw(&histogram, zones, counts, luminance, stats_cells);
+        let stats = isp::stats_from_raw(
+            &histogram,
+            zones,
+            counts,
+            luminance,
+            stats_cells,
+            stats_raw[CENTRE_OFFSET..].try_into().unwrap(),
+        );
 
         // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
         let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };

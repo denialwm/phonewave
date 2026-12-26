@@ -258,6 +258,7 @@ pub struct Camera {
     /// as the scene is.
     pub mirror: bool,
     pub lens: Option<Lens>,
+    pub processing: profile::Processing,
     pub colour: Colour,
     /// The calibration has its colour.
     pub tuned: bool,
@@ -364,6 +365,11 @@ pub fn discover() -> Discovery {
         if ids.iter().filter(|id| **id == camera.id).count() > 1 {
             let phy = camera.phy.strip_prefix("msm_").unwrap_or(&camera.phy);
             camera.id = format!("{}-{phy}", camera.model);
+        }
+        match profile::processing(&camera.id) {
+            Ok(Some(options)) => camera.processing = options,
+            Ok(None) => {}
+            Err(error) => camera.notes.push(format!("{error}: ignored")),
         }
         match profile::calibration(&camera.id) {
             Ok(Some(calibration)) => calibrate(camera, &calibration),
@@ -518,6 +524,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         rotation: clockwise(rotation as u32),
         mirror: facing == Facing::Front,
         lens,
+        processing: Default::default(),
         colour: Colour::untuned(),
         tuned: false,
         notes,
