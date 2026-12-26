@@ -297,7 +297,7 @@ pub fn daemon_hotkeys() -> i32 {
                     )
                     .unwrap_or_else(|| "?".to_string());
                     notify_desktop(
-                        &format!("Zenbook A16 — {}", label),
+                        &format!("Zenbook A16: {}", label),
                         &format!("Battery {}% (charge limit {}%)", cap, limit),
                     );
                 }

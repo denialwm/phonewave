@@ -18,7 +18,7 @@ use sys::{
 
 fn usage() {
     print!(
-        r#"a16-ctl — ASUS Zenbook A16 (UX3607OA / Qualcomm Glymur) control utility
+        r#"a16-ctl: ASUS Zenbook A16 (UX3607OA / Qualcomm Glymur) control utility
 
 Usage:
   a16-ctl [command] [args...]

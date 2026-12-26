@@ -260,7 +260,7 @@ fn bios_get() -> i32 {
         let lbl = f.vals.iter().find(|(_, v)| *v == cur).map(|(k, _)| (*k).to_string()).unwrap_or_else(|| format!("raw:{}", cur));
         let choices: Vec<&str> = f.vals.iter().map(|(k, _)| *k).collect();
         let tag = if f.writable { "" } else { " [RO]" };
-        println!("  {:<20} = {:<10}  ({}){}  — {}", f.key, lbl, choices.join("|"), tag, f.desc);
+        println!("  {:<20} = {:<10}  ({}){}  {}", f.key, lbl, choices.join("|"), tag, f.desc);
     }
     0
 }
@@ -313,7 +313,7 @@ fn bios_set(args: &[String]) -> i32 {
             let _ = write_efivar("MyasusAutoInstall", "607005d5-3f75-4b2e-98f0-85ba66797a3e", ma_attrs, &[*new_val]);
         }
     }
-    println!("Updated Setup[{}] (+0x{:04x}): {} -> {} ({}) — takes effect on next reboot.", f.key, f.off, old_val, new_val, val_s);
+    println!("Updated Setup[{}] (+0x{:04x}): {} -> {} ({}), takes effect on next reboot.", f.key, f.off, old_val, new_val, val_s);
     0
 }
 
