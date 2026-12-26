@@ -167,6 +167,15 @@ deep sleep, so the device tree sets `qcom,no-deep-sleep`
 (denialwm/linux-perpetua#110). With deep sleep on, it stops answering
 after two seconds of idle and the next command crashes it.
 
+Without deep sleep the controller never drops its XO request, so while
+Bluetooth is on the SoC never reaches AOSS sleep (`qcom_stats/aosd` stays
+at 0). `phone.conf`'s `bluetooth-suspend=idle-off` turns Bluetooth off for
+each system suspend while nothing is connected
+(`image/rootfs/usr/lib/phonewave-system/bluetooth-suspend`), and back on
+after the resume. A 60 s s2idle with Wi-Fi associated then spends 48 s in
+AOSS sleep instead of none. With a device connected Bluetooth stays on, and
+so does the XO.
+
 ## Clock
 
 The PM8150's RTC keeps counting while the phone is off, but from a base of
