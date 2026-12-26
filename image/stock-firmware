@@ -179,7 +179,7 @@ fi
 
 missing=
 for f in $required; do
-	[ -e "$where/$f" ] || missing="$missing $f"
+	[ -s "$where/$f" ] || missing="$missing $f"
 done
 if [ -n "$missing" ]; then
 	say "$label lacks$missing. Flash stock firmware $release for this phone."
