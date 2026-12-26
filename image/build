@@ -217,12 +217,12 @@ EOF
   ls -la "$out"
 }
 
-# Droidloom's repository: unsigned packages over HTTPS, as Droidloom ships.
+# Droidloom's repository, its database and packages signed with Denial's key,
+# which the image and the phone already trust.
 droidloom_repo() {
   cat <<'EOF'
 [droidloom]
-# Droidloom currently publishes unsigned packages over HTTPS.
-SigLevel = Never
+SigLevel = Required
 Server = https://denialwm.github.io/droidloom/aarch64
 CacheServer = https://github.com/denialwm/droidloom/releases/download/packages
 EOF
