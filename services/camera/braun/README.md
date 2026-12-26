@@ -84,8 +84,11 @@ The shutter keeps the orientation at capture. Without orientation readings,
 the mount correction alone applies. This follows the physical device, even
 when the desktop has locked screen rotation.
 
-Every frame becomes an upright BGRA preview up to 1024 cells across, one
-2x2 cell per pixel, then lens shading, white balance, the colour matrix
+Every frame becomes an upright BGRA preview up to 1024 cells across. Each
+pixel averages the block of 2x2 cells it covers (16 cells for the IMX481's
+full frame), as binning would, so the preview is not grainier than the
+sensor; clipping is judged on the block's brightest cell. Then lens
+shading, white balance, the colour matrix
 with the look, and the tone. The same pass gathers the statistics:
 
 - **Lens shading:** the calibration's gain maps, interpolated in mired
