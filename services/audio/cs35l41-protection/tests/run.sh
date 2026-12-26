@@ -1,7 +1,7 @@
 #!/bin/bash
 # cs35l41-protection against a fake amixer that keeps the controls' values
 # and adds the protection firmware's controls once its preload switch is on:
-# both calibration formats set every control and the ready file; a bad
+# the calibration formats set every control and the ready file; a bad
 # calibration, or levels above the ceiling, leave every amplifier muted
 # before any firmware loads; another card and a phone without the conf are
 # left alone.
@@ -116,6 +116,34 @@ ready pixel && bad "pixel: ready with a level above analog_max"
 echo Dp > "$work/pixel/proc/asound/card0/id"
 run pixel || bad "another card: exit status"
 [[ -s $work/pixel/fake/log ]] && bad "another card: controls written"
+
+phone calr XiaomiPad6Pro
+cat > "$work/calr/usr/lib/modules/$rel/cs35l41-protection.conf" <<'EOF'
+card=XiaomiPad6Pro
+ready=/run/test-speakers/ready
+amplifiers=("TL " "TR " "BL " "BR ")
+calibration=calr
+calibration_files=(/run/persist/audio/crus_calr.bin)
+analog=18
+digital=817
+dre=1
+soft_ramp=4ms
+EOF
+python3 -c 'import struct, sys; open(sys.argv[1], "wb").write(struct.pack("<4I", 9163, 9420, 9000, 9100))' \
+	"$work/calr/run/persist/audio/crus_calr.bin"
+run calr || bad "calr: $(cat "$work/calr/out")"
+ready calr || bad "calr: no ready file"
+[[ $(last calr "TL DSP1 Protection cd CAL_R") == 0x00,0x00,0x23,0xcb ]] || bad "calr: TL CAL_R"
+[[ $(last calr "TR DSP1 Protection cd CAL_CHECKSUM") == 0x00,0x00,0x24,0xcd ]] || bad "calr: TR CAL_CHECKSUM"
+grep -q 'CAL_AMBIENT' "$work/calr/fake/log" && bad "calr: CAL_AMBIENT written without ambient"
+[[ $(last calr "BL PCM Soft Ramp") == 4ms && $(last calr "BR DRE Switch") == 1 ]] || bad "calr: DRE or soft ramp"
+[[ $(last calr "TL Analog PCM Volume") == 18 && $(last calr "BR Digital PCM Volume") == 817 ]] || bad "calr: levels"
+[[ $(grep -c . "$work/calr/fake/log") == 56 ]] || bad "calr: $(grep -c . "$work/calr/fake/log") writes, not 56"
+
+printf '\x01\x02\x03' > "$work/calr/run/persist/audio/crus_calr.bin"
+run calr && bad "calr: a short calibration passed"
+ready calr && bad "calr: ready after a short calibration"
+[[ $(last calr "TL Digital PCM Volume") == 0 && $(last calr "BR Digital PCM Volume") == 0 ]] || bad "calr: not muted"
 
 phone none P6
 run none || bad "no conf: exit status"

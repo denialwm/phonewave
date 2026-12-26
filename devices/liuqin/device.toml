@@ -1,0 +1,36 @@
+# Xiaomi Pad 6 Pro (liuqin), Qualcomm SM8475.
+codename = "liuqin"
+model = "Xiaomi Pad 6 Pro"
+chassis = "tablet"
+soc = "sm8475"
+dtb = "qcom/sm8475-xiaomi-liuqin.dtb"
+
+[display]
+# Novatek NT36532, 11-inch 1800x2880, bonded dual-DSI DSC.
+panel = "xiaomi,liuqin-nt36532"
+resolution = [1800, 2880]
+refresh_hz = [120, 90, 60]
+
+[touch]
+# Novatek NT36532 TDDI touch on SPI4.
+controller = "novatek,NVT-ts-spi"
+
+# No [haptics]: the tablet has no vibration motor.
+
+# The PMIC RTC counts from an arbitrary base and Linux cannot set it, so
+# rtc-offset keeps time across reboots.
+[rtc]
+driver = "rtc-pm8xxx"
+compatible = "qcom,pmk8350-rtc"
+settable = false
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+[boot]
+partitions = ["boot"]
+running = true
+bootloader = true

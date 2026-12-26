@@ -15,6 +15,8 @@ define(`AR_MODULE_WRSH',
 `                AR_TKN_U32_MODULE_DST_IN_PORT_ID STR($8)'
 `                AR_TKN_U32_MODULE_SRC_INSTANCE_ID STR($4)'
 `                AR_TKN_U32_MODULE_DST_INSTANCE_ID STR($10)'
+ifdef(`PCM_BITS_PER_SAMPLE', `                AR_TKN_U32_MODULE_FMT_BITS_PER_SAMPLE STR(PCM_BITS_PER_SAMPLE)
+')dnl
 `        }'
 `}'
 `'

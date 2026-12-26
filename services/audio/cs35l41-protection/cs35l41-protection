@@ -19,7 +19,12 @@
 #     pixel       one file of six u32 per amplifier, in order: CAL_R,
 #                 CAL_STATUS, CAL_CHECKSUM, CAL_AMBIENT, analog gain,
 #                 digital volume
-#   calibration_files  the files, as an array (one per amplifier for xiaomi)
+#     calr        one file of four-byte little-endian CAL_R per amplifier, in
+#                 amplifier order, as the Xiaomi Pad 6 Pro's persist
+#                 audio/crus_calr.bin has them; CAL_STATUS=1 and
+#                 CAL_CHECKSUM=CAL_R+1, CAL_AMBIENT left at the firmware
+#   calibration_files  the files, as an array (one per amplifier for xiaomi,
+#                 one in all for pixel and calr)
 #   analog, digital    the levels, where the calibration has none
 #   analog_max, digital_max  the highest levels the calibration may ask for
 #   dre, soft_ramp     DRE Switch and PCM Soft Ramp, where stock sets them
@@ -76,6 +81,7 @@ systemctl start run-persist.mount 2>/dev/null || true
 # Each amplifier's CAL_R, CAL_STATUS, CAL_CHECKSUM, CAL_AMBIENT, analog gain
 # and digital volume, checked as stock checks them.
 cal=()
+ambient_write=1
 case $calibration in
 xiaomi)
 	(( ${#calibration_files[@]} == ${#amplifiers[@]} )) ||
@@ -101,6 +107,21 @@ xiaomi)
 		cal+=("$r" "$st" "$ck" "$amb" "$analog" "$digital")
 	done
 	;;
+calr)
+	f=$root${calibration_files[0]}
+	[[ -r $f ]] || fail "no factory calibration at $f"
+	size=$(wc -c <"$f" | tr -d ' ')
+	[[ $size == $(( 4 * ${#amplifiers[@]} )) ]] ||
+		fail "$f is not ${#amplifiers[@]} amplifiers' calibration"
+	for i in "${!amplifiers[@]}"; do
+		r=$(od -An -tu4 -j $(( 4 * i )) -N4 "$f" | tr -d ' \n')
+		[[ $r =~ ^[0-9]+$ ]] || fail "malformed calibration at $f"
+		(( r > 0 && r <= 2147483647 )) ||
+			fail "$(name "${amplifiers[i]}"): invalid factory calibration ($r)"
+		cal+=("$r" 1 "$((r + 1))" 0 "$analog" "$digital")
+	done
+	ambient_write=0
+	;;
 pixel)
 	f=$root${calibration_files[0]}
 	[[ -r $f ]] || fail "no factory calibration at $f"
@@ -113,7 +134,7 @@ pixel)
 	cal=("${v[@]}")
 	;;
 *)
-	fail "$conf: calibration $calibration is neither xiaomi nor pixel"
+	fail "$conf: calibration $calibration is not xiaomi, pixel or calr"
 	;;
 esac
 for i in "${!amplifiers[@]}"; do
@@ -144,7 +165,8 @@ for i in "${!amplifiers[@]}"; do
 	c "${a}DSP1 Protection cd CAL_R" "$(be "$r")"
 	c "${a}DSP1 Protection cd CAL_STATUS" "$(be "$st")"
 	c "${a}DSP1 Protection cd CAL_CHECKSUM" "$(be "$ck")"
-	c "${a}DSP1 Protection cd CAL_AMBIENT" "$(be "$amb")"
+	[[ $ambient_write == 0 ]] ||
+		c "${a}DSP1 Protection cd CAL_AMBIENT" "$(be "$amb")"
 	[[ $(g "${a}DSP1 Protection cd CAL_R") == "$(be "$r")" &&
 	   $(g "${a}DSP1 Protection cd CAL_STATUS") == "$(be "$st")" &&
 	   $(g "${a}DSP1 Protection cd CAL_CHECKSUM") == "$(be "$ck")" ]] ||
@@ -171,5 +193,5 @@ echo "speaker protection on, calibration CAL_R$r"
 # that read the UCM profile before the speakers were ready offers no
 # speakers, and does not read it again by itself.
 for u in $(loginctl list-users --no-legend | awk '{print $2}'); do
-	systemctl --user -M "$u@" try-restart wireplumber.service callaudio.service || true
+	systemctl --user -M "$u@" try-restart --no-block wireplumber.service callaudio.service || true
 done

@@ -11,6 +11,7 @@ Status:
 - **broken**: worked before, or should, and fails now.
 - **untested**: nobody has tried it yet.
 - **not started**: work is needed before it can be tried.
+- **in progress**: support is being developed and is not ready to test yet.
 - **none**: the device doesn't have it.
 - **?**: not recorded yet.
 
@@ -761,3 +762,48 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## liuqin: Xiaomi Pad 6 Pro (SM8475)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-20, 7.3.7+, probe | Shared Phonewave root on `denial` (`sda36`); the boot image carries kernel, legacy-lz4 early userspace and the erofs tail on the stock version 4 header and unsigned AVB footer; `boot/tail/stock-firmware.conf` binds the booted slot's stock `modem` partition at `qcom/sm8475/liuqin/dsp` for ADSP/CDSP/SLPI firmware |
+| Display | works | 2026-12-20, 7.3.7+, probe | Novatek NT36532, 1800x2880 at 120 Hz over bonded dual-DSI DSC. The bootloader splash framebuffer remains until MSM DRM takes over |
+| Brightness | works | 2026-12-20, 7.3.7+, probe | KTZ8866 backlight (`/sys/class/backlight/ktz8866-backlight`, 0 to 2047); the panel's external VSP/VSN rails are enabled by the device tree |
+| Wake from screen off | works | 2026-12-20, 7.3.7+, probe | Power key (`pmic_pwrkey`); the device tree also exposes the hall switches as `SW_LID` and `SW_TABLET_MODE` |
+| GPU | works | 2026-12-20, 7.3.7+, probe | Adreno 730; zap shader `qcom/sm8475/liuqin/a730_zap.mbn` and SQE/GMU firmware in the tail |
+| Touch | works | 2026-12-20, 7.3.7+, probe | Novatek NT36532 TDDI on SPI4 (`novatek,NVT-ts-spi`), touchscreen and gesture input devices registered |
+| Keys | works | 2026-12-20, 7.3.7+, probe | Power key (`pmic_pwrkey`), volume down (`pmic_resin`), volume up (PM8350 GPIO) |
+| Haptics | none | | No vibration motor |
+| Storage | works | 2026-12-20, 7.3.7+, probe |  |
+| USB device | works | 2026-12-26, 7.4.0-liuqin-fix8, probe | High-speed peripheral with USB networking and SSH |
+| USB host | not started | 2026-12-26, 7.4.0-liuqin-fix8, probe | Peripheral-only on v7.4. A USB mouse worked on the earlier dual-role 7.3.7+ test kernel |
+| Video out (USB-C) | untested | | DisplayPort alternate mode remains unverified |
+| Charging | works | 2026-12-20, 7.3.7+, probe | `qcom_battmgr` over PMIC GLINK reports the USB charger and battery |
+| Battery | works | 2026-12-20, 7.3.7+, probe | `qcom_battmgr-bat`, `M81_8600mah`; reports capacity, voltage, current, temperature and health |
+| Wi-Fi | works | 2026-12-20, 7.3.7+, probe | WCN6855 (QCA6490) on PCIe0 with ath11k; firmware in the tail, interface `wlp1s0` |
+| Bluetooth | works | 2026-12-20, 7.3.7+, probe | WCN6855 on UART20 (`qcom,wcn6855-bt`) |
+| Speakers | works | 2026-12-20, 7.3.7+, probe | Four CS35L41 with `cs35l41-protection` loading the stock protection DSP and the unit's persist CAL_R; the UCM `HiFi` (stereo) and `HiFi Quad` (4.0) profiles wait for `/run/liuqin-speakers/ready` |
+| Microphones | works | 2026-12-20, 7.3.7+, probe | WCD9380 AMIC1 on ADC1 over SoundWire to `TX_CODEC_DMA_TX_3`; UCM provides the `Mic` capture device |
+| Headphone jack | none | | No 3.5 mm jack; MBHC thresholds are present only to keep WCD938x initialization quiet |
+| Mobile data | none | | Wi-Fi tablet |
+| SMS | none | | Wi-Fi tablet |
+| Calls | none | | No cellular modem |
+| Call audio | none | | No cellular modem |
+| VoLTE | none | | No cellular modem |
+| GNSS | none | | No GNSS device |
+| NFC | none | | No NFC device |
+| Camera | works | 2026-12-20, 7.3.7+, probe | Rear S5KJN1 4080x3060 with GT9764 focus and front IMX596 2592x1952 through CAMSS/IFE680; braun has mount corrections and module-specific white balance, colour matrices and lens shading |
+| Video decode | works | 2026-12-20, 7.3.7+, probe | Iris2 decoder `/dev/video3` (encoder `/dev/video4`) with `vpu20_4v.mbn` in the tail |
+| Rotation | works | 2026-12-20, 7.3.7+, probe | steinerd reads the SLPI sensor core (bmi3x0 accelerometer and gyroscope); orientation is reported, with no `steinerd/top` override |
+| Light and proximity | partial | 2026-12-20, 7.3.7+, probe | tcs3701 ambient light through steinerd; no proximity (`HasProximity=false`), as on a tablet |
+| Compass and gyroscope | partial | 2026-12-20, 7.3.7+, probe | Gyroscope from bmi3x0 is offered by steinerd; no compass is exposed (`HasCompass=false`) |
+| Fingerprint | works | 2026-12-24, 7.3.7+, user | FPC1264 through QSEECOM and `fpc-qsee-resident.service`: `qseecom-secure-storage` serves the FPC file listeners (0xa/0x7000), `qseecom-gatekeeper` holds the lock PIN, and the `fpcliu` TA is bound from the stock `modem` partition. Settings enrolls and `fprintd-verify` matches; templates persist in `/var/lib/phonewave-fingerprint/fpc/user_0.db` |
+| Suspend | partial | 2026-12-23, 7.3.7+, user | s2idle (`mem_sleep_default=s2idle`): power-key suspend/resume works; RTC-woken cycles resume with USB gadget and Wi-Fi back, but an intermittent `ufs_phy_gdsc status stuck at 'off'` GDSC warning remains on resume (about 1 in 5 cycles, with or without `RETAIN_FF_ENABLE`, `POLL_CFG_GDSCR` or `ACTIVE_WAKEUP`; UFS `no_phy_retention` makes suspend fail with `alarmtimer.0.auto` -16). Power use not measured |
+| Cooling | works | 2026-12-23, 7.3.7+, probe | All 13 CPU thermal zones and both GPU zones have passive cooling maps and 250 ms passive polling; GPU cooling (`devfreq-3d00000.gpu`) caps 900 to 862 MHz at 86 C and 815 MHz at 90 C. CPU cooling (`cpufreq-cpu0/4/7`) verified with `emul_temp`: cpu0-thermal at 91/96 C drives `cooling_device0` to states 1/2 and caps policy0 to 1920/1804.8 MHz; cpu7-middle-thermal at 96 C drives `cooling_device2` to state 1 and caps policy7 to 2995.2 MHz; all return to 0 when the emulated temperature is cleared |
+| Denial | works | 2026-12-20, 7.3.7+, probe | Denial is installed and running on the shared system |
+| Native apps | works | 2026-12-20, 7.3.7+, probe | Native applications start on Denial |
+| Android apps | works | 2026-12-20, 7.3.7+, user | Droidloom Android apps run normally on the tablet |
+| Flashlight | works | 2026-12-20, 7.3.7+, probe | PM8350C LED controller exposes `white:flash` (`leds-qcom-flash`) |
+| Pen | works | 2026-12-20, 7.3.7+, user | Novatek NT36532 pen input (`NVTCapacitivePen`) works with a stylus |
+| Keyboard cover | untested | 2026-12-20, 7.3.7+, probe | Nanosic WN8030 keyboard bridge enumerates Keyboard, Consumer, Mouse and Touch input devices; key and touchpad use has not been verified (no keyboard to test with) |
