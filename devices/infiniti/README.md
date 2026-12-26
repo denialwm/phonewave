@@ -51,10 +51,19 @@ has proved itself. A kernel under test can still start from RAM with
 
 | File | What it does |
 | --- | --- |
-| `boot/tail/denial/outputs.conf` | the panel, 1272x2772 at 60 Hz: phonewave-system copies it to `/etc/denial/outputs.conf` where the phone has none |
+| `boot/tail/denial/ambient-display.json` | the always-on display: the panel driver's `ambient` switch, and the backlight code Denial fades to before the panel takes its own always-on level |
+| `boot/tail/denial/outputs.conf` | the panel, 1272x2772 at 120 Hz: phonewave-system copies it to `/etc/denial/outputs.conf` where the phone has none |
 | `boot/tail/phone.conf` `runtime-pm-auto=` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
 | `boot/tail/phone.conf` | turns on hexagonrpcd and the USB runtime PM; steinerd starts over D-Bus |
+
+Always-on display: the AA601's driver keeps the panel powered through an
+always-on blank and puts it in its low power always-on mode, which shows the
+last frame from the panel's memory at a level of its own (`ambient_brightness`,
+high or low) in its ultra low power state (`ambient_low_power`) while the
+display hardware is off, through system suspend too. Denial sets the switch for
+each always-on blank, lights the output once a minute for the clock, and clears
+it on wake. The image lets the video group write it.
 
 The display and the GPU are one DRM device (the kernel no longer passes
 `msm.separate_gpu_kms`), so Denial picks the card and the render node by

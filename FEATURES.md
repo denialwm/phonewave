@@ -637,8 +637,8 @@ last.
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Boot | works | 2026-12-13, devices-1, probe | The shared image from slot A: `boot_a` and `init_boot_a` written, the root on a `denial` partition beside Android's `userdata`; slot-success marks slot A (README: Booting) |
-| Display | works | 2026-12-13, devices-1, user | AA601, DSI command mode with DSC 1.2, at 60, 90, 120, 144 and 165 Hz; no garbage between the bootloader's logo and the first frame |
-| Brightness | works | 2026-12-13, devices-1, user | 16-bit DCS brightness |
+| Display | works | 2026-12-21, devices-19, user; 2026-12-17, devices-12, user; 2026-12-13, devices-1, user | AA601, DSI command mode with DSC 1.2, at 60, 90, 120, 144 and 165 Hz, each checked; Denial runs it at 120 Hz. At 60, 90 and 120 Hz a static picture is refreshed at 1 Hz (linux-perpetua#172). Always-on display in the panel's low power mode at its high or low level, with or without its ultra low power state (`ambient_brightness`, `ambient_low_power`), about 76 mW above a dark panel with both (linux-perpetua#172), through system suspend too; no garbage between the bootloader's logo and the first frame |
+| Brightness | works | 2026-12-17, devices-12, user; 2026-12-13, devices-1, user | 16-bit DCS brightness, 1 to 4094; above 3515 is the high brightness range (linux-perpetua#172) |
 | Wake from screen off | works | 2026-12-13, devices-1, user | Double tap wakes it too |
 | GPU | works | 2026-12-13, devices-1, user | Adreno 840, freedreno and Turnip; Denial renders on it |
 | Touch | works | 2026-12-13, devices-1, user | Synaptics S3910 |
