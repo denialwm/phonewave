@@ -43,6 +43,20 @@ pub struct GainModel {
     pub c1: f32,
 }
 
+/// Optional per-module processing. Keep this separate so an older service
+/// can still parse the strict colour and mount calibration.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Processing {
+    pub centre_meter: bool,
+    pub denoise: bool,
+}
+
+pub fn processing(id: &str) -> Result<Option<Processing>, String> {
+    let file = Path::new(id).with_extension("isp");
+    calibration_path(&file).map_or(Ok(None), |path| load(&path))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
@@ -102,19 +116,28 @@ pub fn sensor(model: &str) -> Result<Option<SensorProfile>, String> {
 /// overrides, else the one the boot image's tail carries.
 pub fn calibration(id: &str) -> Result<Option<Calibration>, String> {
     let file = Path::new(id).with_extension("toml");
-    let etc = Path::new(CALIBRATION).join(&file);
+    calibration_path(&file).map_or(Ok(None), |path| load(&path))
+}
+
+fn calibration_path(file: &Path) -> Option<std::path::PathBuf> {
+    let etc = Path::new(CALIBRATION).join(file);
     if etc.exists() {
-        return load(&etc);
+        return Some(etc);
     }
-    let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
-        return Ok(None);
-    };
-    load(
-        &Path::new("/usr/lib/modules")
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    Some(
+        Path::new("/usr/lib/modules")
             .join(release.trim())
             .join("braun")
             .join(file),
     )
+}
+
+/// A device may opt in to turning the stream with the tablet.
+pub fn follow_orientation() -> bool {
+    calibration_path(Path::new("orientation"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|source| source.trim() == "steinerd")
 }
 
 impl Calibration {
@@ -200,7 +223,15 @@ mod tests {
             };
             for entry in entries {
                 let path = entry.unwrap().path();
+                if path.ends_with("orientation") {
+                    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "steinerd");
+                    continue;
+                }
                 let text = std::fs::read_to_string(&path).unwrap();
+                if path.extension().is_some_and(|ext| ext == "isp") {
+                    let _: super::Processing = toml::from_str(&text).unwrap();
+                    continue;
+                }
                 let calibration: Calibration = toml::from_str(&text)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
                 calibration
