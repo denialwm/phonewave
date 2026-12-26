@@ -1,5 +1,5 @@
-// Vulkan compute preview ISP for braun: reads raw 10-bit Bayer frames
-// (Qualcomm packed MIPI RAW10 or MediaTek unpacked 16-bit LE S*14 >> 4),
+// Vulkan compute preview ISP for braun: reads raw Bayer frames (Qualcomm
+// packed MIPI RAW10 or RAW12, or MediaTek unpacked 16-bit LE S*14 >> 4),
 // applies lens shading, white balance, digital gain lift, clipped-light
 // highlight rolloff, CCM + look, filmic tone LUT, rotation/mirror, and
 // gathers AE/AWB statistics in a single pass.
@@ -10,12 +10,14 @@ struct Params {
     // [stride, first_x, first_y, step]
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
-    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading
+    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
+    // bit 3 = is_raw12
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
     cell_dy: vec4<u32>,
-    // [black, scale, clip, knee]
+    // [black, scale, clip, knee] in the frame's codes; clip - knee is the
+    // ramp over which a clipping cell goes to white.
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
@@ -44,7 +46,6 @@ const ZONES_X: u32 = 16u;
 const ZONES_Y: u32 = 12u;
 const SHADING_COLS: u32 = 17u;
 const SHADING_ROWS: u32 = 13u;
-const CLIP_RAMP: f32 = 120.0;
 const NEUTRAL_FROM: f32 = 0.2;
 const NEUTRAL_TO: f32 = 0.4;
 const TONE_RANGE: f32 = 4.0;
@@ -61,6 +62,14 @@ fn read_sample_qcom(row_off: u32, x: u32) -> f32 {
     let hi = read_byte(group + sub);
     let lo = (read_byte(group + 4u) >> (sub * 2u)) & 3u;
     return f32((hi << 2u) | lo);
+}
+
+fn read_sample_raw12(row_off: u32, x: u32) -> f32 {
+    let group = row_off + (x >> 1u) * 3u;
+    let sub = x & 1u;
+    let hi = read_byte(group + sub);
+    let lo = (read_byte(group + 2u) >> (sub * 4u)) & 15u;
+    return f32((hi << 4u) | lo);
 }
 
 fn pick4(p00: f32, p10: f32, p01: f32, p11: f32, dx: u32, dy: u32) -> f32 {
@@ -117,6 +126,7 @@ fn main(
     let mirror = (flags & 1u) != 0u;
     let is_mtk = (flags & 2u) != 0u;
     let has_shading = (flags & 4u) != 0u;
+    let is_raw12 = (flags & 8u) != 0u;
 
     let x = wid.x * 16u + lid.x;
     let y = wid.y * 16u + lid.y;
@@ -152,6 +162,15 @@ fn main(
             g1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
             g2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);
             b0 = pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w);
+        } else if is_raw12 {
+            let r_row = select(row0, row1, params.cell_dy.x != 0u);
+            let g1_row = select(row0, row1, params.cell_dy.y != 0u);
+            let g2_row = select(row0, row1, params.cell_dy.z != 0u);
+            let b_row = select(row0, row1, params.cell_dy.w != 0u);
+            r0 = read_sample_raw12(r_row, left + params.cell_dx.x);
+            g1 = read_sample_raw12(g1_row, left + params.cell_dx.y);
+            g2 = read_sample_raw12(g2_row, left + params.cell_dx.z);
+            b0 = read_sample_raw12(b_row, left + params.cell_dx.w);
         } else {
             let r_row = select(row0, row1, params.cell_dy.x != 0u);
             let g1_row = select(row0, row1, params.cell_dy.y != 0u);
@@ -200,7 +219,7 @@ fn main(
         }
 
         if brightest > knee {
-            let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
+            let clipping = clamp((brightest - knee) / (clip - knee), 0.0, 1.0);
             let cr = r0 >= knee;
             let cg = g1 >= knee || g2 >= knee;
             let cb = b0 >= knee;
