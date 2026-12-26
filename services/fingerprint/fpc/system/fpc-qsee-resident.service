@@ -1,0 +1,33 @@
+# Resident FPC1264 fingerprint session on Qualcomm QSEECOM: keeps fpcliu loaded,
+# hardware auth token key initialized from keymaster64, and template DB loaded
+# so verify is immediate and the sensor sleeps between requests.
+[Unit]
+Description=FPC1264 QSEECOM fingerprint session
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/fpc_qsee
+ConditionPathExists=/dev/fpc_qsee_listener
+ConditionPathExists=/dev/qseecom_app
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/fpc-qsee-worker serve -
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/fpc_qsee rw
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target
