@@ -205,18 +205,13 @@ on `rtc-offset` (`services/clock/rtc-offset`), which stores the offset in
 ### USB role
 
 Perpetua v7.4 configures the controller for high-speed peripheral mode.
-With the inherited role switch removed, UCSI reports the port and partner
-while the USB network gadget stays active. The OTG result below applies
-only to the earlier dual-role setup.
+UCSI reports the port and partner while the USB network gadget stays
+active. SSH over USB is the recovery and installation path. The tablet
+does not need an early userspace role override.
 
-`&usb_1` on the earlier 7.3.7+ test kernel is an OTG dual-role port with UCSI on the ADSP (`pmic-glink`),
-`role-switch-default-mode = "host"`, SuperSpeed and the QMP combo PHY. The
-ADSP's UCSI firmware is not loaded when early userspace starts, so the shared
-init (`image/initramfs/init`) claims the peripheral role through the role
-switch while waiting for the UDC; the gadget binds for the whole boot and
-the connector driver takes the port back over after `switch_root`. SSH over USB is the supported recovery/installation path. USB host (OTG)
-works with a USB mouse through a USB-C OTG adapter. DisplayPort alternate
-mode is present in the device tree but not yet verified on this tablet.
+A USB mouse worked through an OTG adapter on an earlier dual-role
+7.3.7+ test kernel. The current configuration has no host mode.
+DisplayPort alternate mode remains unverified.
 
 ## Install and partitions
 

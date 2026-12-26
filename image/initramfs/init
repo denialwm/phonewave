@@ -54,16 +54,6 @@ mac=$(echo -n "$codename" | md5sum | sed 's/^\(..\)\(..\)\(..\)\(..\).*/02:\1:\2
 host_addr=$mac:01 dev_addr=$mac:02
 rescue_flag=/etc/phone-rescue
 mark() { echo "phone-init: $*" > /dev/kmsg; }
-# A dual-role controller whose connector driver runs on a remote processor
-# loads its firmware after this image; until it reports a role the controller
-# registers no UDC and stays in its host default.  Claim the peripheral role
-# while waiting for the UDC.  Boards without a role switch have no such file.
-claim_device_role() {
-	for role_path in /sys/class/usb_role/*/role; do
-		[ -w "$role_path" ] || continue
-		echo device > "$role_path" 2>/dev/null || true
-	done
-}
 mark "started on $(uname -r)"
 # What this init_boot is, for phonewave-boot: /run moves into the system.
 mkdir -p /run/phonewave-boot
@@ -122,7 +112,6 @@ rescue() {
 	for i in $(seq 30); do
 		udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
 		[ -n "$udc" ] && break
-		claim_device_role
 		sleep 1
 	done
 	[ -n "$udc" ] && [ -z "$(cat $g/UDC)" ] && echo "$udc" > $g/UDC
@@ -252,12 +241,10 @@ else
 	mark "no boot partition holds the modules of $release"
 fi
 
-# Bind the gadget now: the host sees the phone during the whole boot, and
-# the connector driver takes the port back over after switch_root.
+# Bind the gadget now: the host sees the phone during the whole boot.
 for i in $(seq 10); do
 	udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
 	[ -n "$udc" ] && { echo "$udc" > $g/UDC; break; }
-	claim_device_role
 	sleep 1
 done
 mark "root $root, gadget on ${udc:-no UDC}; starting systemd"
