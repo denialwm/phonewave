@@ -51,6 +51,9 @@ const R8: u32 = u32::from_le_bytes(*b"R8  ");
 const GR88: u32 = u32::from_le_bytes(*b"GR88");
 /// How often a stopped capture asks Denial again whether the output is on.
 const RETRY: Duration = Duration::from_millis(250);
+/// How far the repeats of a still screen stay behind the clock, so a frame
+/// still on its way from Denial finds its tick unwritten.
+const REPEAT_DELAY: Duration = Duration::from_millis(50);
 
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31D7;
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
@@ -690,6 +693,8 @@ struct ConstantRate {
     start_ns: Option<u64>,
     emitted: u64,
     repeated: u64,
+    /// The last tick written repeats an earlier frame.
+    repeating: bool,
 }
 
 impl ConstantRate {
@@ -700,8 +705,10 @@ impl ConstantRate {
     }
 
     /// Whether a frame presented at `time_ns` starts a tick not yet written.
+    /// One that comes after repeats took its tick goes into the next: it may
+    /// be the last change for a while.
     fn wants(&self, time_ns: u64) -> bool {
-        self.start_ns.is_none() || self.tick(time_ns) >= self.emitted
+        self.start_ns.is_none() || self.repeating || self.tick(time_ns) >= self.emitted
     }
 
     /// Opening of the first tick not yet written. Denial fills a request on
@@ -724,12 +731,14 @@ impl ConstantRate {
         let count = self.tick(time_ns).saturating_sub(self.emitted);
         self.emitted += count;
         self.repeated += count;
+        self.repeating |= count > 0;
         count
     }
 
     fn push(&mut self, time_ns: u64) {
         self.start_ns.get_or_insert(time_ns);
         self.emitted += 1;
+        self.repeating = false;
     }
 }
 
@@ -1047,6 +1056,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         start_ns: None,
         emitted: 0,
         repeated: 0,
+        repeating: false,
     };
     let mut in_flight: Option<(frame_v1::ExtImageCopyCaptureFrameV1, usize)> = None;
     // A captured buffer, scaled once the next capture has been requested.
@@ -1138,7 +1148,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         connection.flush()?;
         if let Some(guard) = queue.prepare_read() {
             let wait = if in_flight.is_some() {
-                Duration::from_millis(100)
+                Duration::from_nanos(2 * rate.period_ns)
             } else {
                 Duration::from_nanos(next_request_ns.saturating_sub(monotonic_ns()))
             };
@@ -1154,6 +1164,11 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         queue.dispatch_pending(&mut state)?;
 
         let Some(result) = state.frame.take() else {
+            // Nothing moves: the repeats are written as time passes. Left to
+            // the next frame, all of them would reach the encoder at once, and
+            // captures would wait for a free image until it is through.
+            let settled = monotonic_ns().saturating_sub(REPEAT_DELAY.as_nanos() as u64);
+            encoder.repeat(rate.fill(settled));
             continue;
         };
         let (frame, index) = in_flight.take().expect("frame result without a frame");
