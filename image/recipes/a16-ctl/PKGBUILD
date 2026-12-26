@@ -5,11 +5,14 @@ license=(MIT)
 _src=$startdir/../../../devices/ux3607oa/a16-ctl
 . "$startdir/../recipe.sh"
 depends=(glibc gcc-libs)
+optdepends=('v4l-utils: the infrared camera for face unlock')
+
+_cc="aarch64-linux-gnu-gcc --sysroot=$sysroot -B$sysroot/usr/lib"
 
 build() {
-  make -C "$_src" TARGET=$TARGET CC="$CC"
+  make -C "$_src" TARGET=$TARGET CC="$_cc"
 }
 
 package() {
-  make -C "$_src" install TARGET=$TARGET CC="$CC" DESTDIR="$pkgdir"
+  make -C "$_src" install TARGET=$TARGET CC="$_cc" DESTDIR="$pkgdir"
 }
