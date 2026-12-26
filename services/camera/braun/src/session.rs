@@ -143,7 +143,7 @@ struct Sweep {
     /// Frames to skip before the next measurement.
     wait: usize,
     scores: Vec<(u32, f32)>,
-    fine: bool,
+    coarse_peak: Option<u32>,
     travel: RangeInclusive<u32>,
     coarse_step: u32,
     fine_step: u32,
@@ -156,15 +156,47 @@ impl Sweep {
         Self {
             x,
             y,
-            positions: lens.travel.clone().step_by(coarse_step as usize).collect(),
+            positions: Self::positions(lens.travel.clone(), coarse_step),
             next: 0,
             wait: 0,
             scores: Vec::new(),
-            fine: false,
+            coarse_peak: None,
             travel: lens.travel.clone(),
             coarse_step,
             fine_step: (FINE * span / TRAVEL).max(1),
         }
+    }
+
+    fn positions(range: RangeInclusive<u32>, step: u32) -> Vec<u32> {
+        let end = *range.end();
+        let mut positions: Vec<_> = range.step_by(step as usize).collect();
+        if positions.last() != Some(&end) {
+            positions.push(end);
+        }
+        positions
+    }
+
+    /// Return the chosen focus, or set up a finer pass around the peak.
+    fn finish_pass(&mut self, focus: u32) -> Option<u32> {
+        let &(best, score) = self.scores.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+        // A flat patch gives no reason to move to either end of the range.
+        if self.scores.iter().all(|&(_, s)| s == score) {
+            return Some(self.coarse_peak.unwrap_or(focus));
+        }
+        if self.coarse_peak.is_some() {
+            return Some(best);
+        }
+        self.coarse_peak = Some(best);
+        let radius = self.coarse_step.div_ceil(2);
+        let start = best.saturating_sub(radius).max(*self.travel.start());
+        let end = best.saturating_add(radius).min(*self.travel.end());
+        self.positions = Self::positions(start..=end, self.fine_step);
+        if let Err(index) = self.positions.binary_search(&best) {
+            self.positions.insert(index, best);
+        }
+        self.scores.clear();
+        self.next = 0;
+        None
     }
 }
 
@@ -485,27 +517,12 @@ fn step_sweep(
             isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y),
         ));
     }
-    if sweep.next == sweep.positions.len() {
-        let best = sweep
-            .scores
-            .iter()
-            .fold((sweep.positions[0], f32::MIN), |a, &b| {
-                if b.1 > a.1 { b } else { a }
-            })
-            .0;
-        if sweep.fine {
-            *focus = best;
-            device.focus(best)?;
-            return Ok(true);
-        }
-        sweep.fine = true;
-        let start = best
-            .saturating_sub(sweep.coarse_step / 2)
-            .max(*sweep.travel.start());
-        let end = (best + sweep.coarse_step / 2).min(*sweep.travel.end());
-        sweep.positions = (start..=end).step_by(sweep.fine_step as usize).collect();
-        sweep.scores.clear();
-        sweep.next = 0;
+    if sweep.next == sweep.positions.len()
+        && let Some(best) = sweep.finish_pass(*focus)
+    {
+        device.focus(best)?;
+        *focus = best;
+        return Ok(true);
     }
     let at = sweep.positions[sweep.next];
     device.focus(at)?;
@@ -570,4 +587,61 @@ fn keep_raw(
         rendering.ccm.map(|value| value.to_string()).join(" "),
     );
     notes.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lens, Sweep};
+
+    fn sweep(min: u32, max: u32) -> Sweep {
+        let lens = Lens {
+            entity: String::new(),
+            travel: min..=max,
+            start: min + (max - min) / 2,
+        };
+        Sweep::coarse(0.5, 0.5, &lens)
+    }
+
+    #[test]
+    fn coarse_covers_both_stops_even_for_short_travel() {
+        for (min, max) in [(0, 1023), (37, 821), (17, 19), (10, 10)] {
+            let pass = sweep(min, max);
+            assert_eq!(pass.positions.first(), Some(&min));
+            assert_eq!(pass.positions.last(), Some(&max));
+            assert!(pass.positions.windows(2).all(|p| p[0] < p[1]));
+        }
+    }
+
+    #[test]
+    fn fine_rechecks_the_coarse_peak_and_reaches_the_stops() {
+        for peak in [480, 0, 1023] {
+            let mut pass = sweep(0, 1023);
+            for _ in 0..2 {
+                pass.scores = pass
+                    .positions
+                    .iter()
+                    .map(|&p| (p, 1024.0 - p.abs_diff(peak) as f32))
+                    .collect();
+                if pass.coarse_peak.is_some() {
+                    assert_eq!(pass.finish_pass(511), Some(peak));
+                } else {
+                    assert_eq!(pass.finish_pass(511), None);
+                    assert!(pass.positions.contains(&peak));
+                    assert!(pass.positions.windows(2).all(|p| p[0] < p[1]));
+                    assert!(pass.positions.iter().all(|p| pass.travel.contains(p)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_scores_keep_the_last_focus() {
+        let mut pass = sweep(0, 1023);
+        pass.scores = pass.positions.iter().map(|&p| (p, 0.0)).collect();
+        assert_eq!(pass.finish_pass(611), Some(611));
+        pass.scores[6].1 = 1.0;
+        assert_eq!(pass.finish_pass(611), None);
+        pass.scores = pass.positions.iter().map(|&p| (p, 0.5)).collect();
+        assert_eq!(pass.finish_pass(611), Some(480));
+    }
 }
