@@ -60,10 +60,24 @@ place = json.load(open(f"{tail}/denial/front-camera.json"))
 panel = [place["panel_width"], place["panel_height"]]
 assert 0 < place["center_x"] < panel[0] and 0 < place["center_y"] < panel[1], place
 assert place.get("under_display", True) is True, place
+assert 0 < place.get("radius", 1) < panel[0] / 2, place
 device = f"{tail}/../../device.toml"
 if os.path.exists(device):
     resolution = tomllib.load(open(device, "rb"))["display"]["resolution"]
     assert panel == resolution, (panel, resolution)
+EOF
+	fi
+	if [ -f "$tail/denial/screen-corners.json" ]; then
+		python3 - "$tail" <<'EOF' || bad "$device: denial/screen-corners.json"
+import json, os, sys, tomllib
+
+tail = sys.argv[1]
+corners = json.load(open(f"{tail}/denial/screen-corners.json"))
+assert 0 < corners["radius"] <= corners["panel_width"] / 2, corners
+device = f"{tail}/../../device.toml"
+if os.path.exists(device):
+    resolution = tomllib.load(open(device, "rb"))["display"]["resolution"]
+    assert corners["panel_width"] == min(resolution), (corners, resolution)
 EOF
 	fi
 done

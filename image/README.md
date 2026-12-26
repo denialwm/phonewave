@@ -407,10 +407,18 @@ its setup instead of the lock screen. No "configured" flag.
   `denial/front-camera.json`, copied to `/etc/denial` at boot as well: the
   panel's size and the middle of the camera, in pixels from the top left of the
   upright phone, and `"under_display": true` where the camera is behind the
-  pixels. Denial's island sits around it. Take the numbers from the phone (the
-  island's Position in Settings, counted from the line of the clock, 25 px
-  times the scale) or from Android's `config_mainBuiltInDisplayCutout`. A
-  camera in the frame needs no file.
+  pixels. Denial's island sits around it, and the clock is level with it. A
+  camera in a corner needs its `"radius"` as well, so the clock starts after
+  it. Take the numbers from the phone (the island's Position in Settings, which
+  without the file counts from the line of the clock, 25 px times the scale) or
+  from Android's `config_mainBuiltInDisplayCutout`. A camera in the frame needs
+  no file.
+- Round corners: a phone says how round its screen's top corners are in its
+  tail, `denial/screen-corners.json`, copied to `/etc/denial` at boot too: the
+  panel's width and the radius, in pixels. The clock and the battery stay clear
+  of them. Android has the radius as `rounded_corner_radius`; one in dp counts
+  times the density over 160. Without the file they are 20 px times the scale
+  from the sides.
 - Denial may turn Wi-Fi power save off while a screen is lit
   (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after
