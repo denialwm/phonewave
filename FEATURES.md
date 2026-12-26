@@ -654,13 +654,13 @@ last.
 | Battery | works | 2026-12-14, devices-4, probe | Level, status and threshold from the battery manager (linux-perpetua #102) |
 | Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
 | Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
-| Speakers | partial | 2026-12-13, devices-1, user | Two TFA9865 with NXP's speaker protection on the ADSP work on the board kernel; wait for linux-perpetua #146, #147 and #148 and the phone's audio PR |
-| Microphones | partial | 2026-12-13, devices-1, user | WCD9395, two microphones, work on the board kernel; wait for linux-perpetua #148 and the phone's audio PR |
+| Speakers | works | 2026-12-16, devices-10, user | Two TFA9865 behind NXP's TFA DSP speaker protection on the ADSP, configured from the stock ACDB; tfadsp-calibration gives it the factory speaker resistance from persist, which the kernel keeps across playbacks with linux-perpetua #166 |
+| Microphones | works | 2026-12-16, devices-10, user | WCD9395's AMIC1 and AMIC5 |
 | Headphone jack | none | | |
 | Mobile data | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | SMS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | Calls | partial | 2026-12-13, devices-1, user | Work through dmail on the board kernel; wait for linux-perpetua #144 and the phone's modem PR |
-| Call audio | partial | 2026-12-13, devices-1, user | Earpiece, speaker and two microphones on the board kernel; waits for linux-perpetua #144 and #148 and the phone's PRs |
+| Call audio | partial | 2026-12-16, devices-10, user | Earpiece, speaker and two microphones (Fluence Endfire) through the voice profile; waits for the phone's modem PR (#55) |
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
