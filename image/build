@@ -369,8 +369,9 @@ inside() {
   install -d "$root/usr/lib/modules"
 
   if [ -n "$generic" ]; then
-    # Configure Denial repository and core desktop services for generic UEFI
-    # installations.
+    # Configure Denial repository, Arch mirrors (x86_64 ships mirrorlist all
+    # commented out), first-boot pacman keyring init, Denial first-start setup
+    # (denial-setup -> first-user), and core desktop services.
     install -Dm644 "$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc" \
       "$root/usr/share/denialos/denial-repo-key.asc"
     install -Dm644 /dev/stdin "$root/etc/pacman.d/denial.conf" <<'EOF'
@@ -380,8 +381,75 @@ Server = https://packages.denialwm.org/arch/$arch
 EOF
     grep -q '^Include = /etc/pacman.d/denial.conf$' "$root/etc/pacman.conf" ||
       printf '\nInclude = /etc/pacman.d/denial.conf\n' >> "$root/etc/pacman.conf"
+
+    if [ "$arch" = x86_64 ]; then
+      install -Dm644 /dev/stdin "$root/etc/pacman.d/mirrorlist" <<'EOF'
+## DenialOS default Arch Linux x86_64 mirrors
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
+EOF
+      populate_key=archlinux
+    else
+      populate_key=archlinuxarm
+    fi
+
+    # First-boot pacman keyring initialization + Denial repo key trust.
+    install -Dm755 /dev/stdin "$root/usr/lib/denialos/pacman-keyring" <<EOF
+#!/bin/sh
+set -eu
+pacman-key --init
+pacman-key --populate $populate_key
+pacman-key --add /usr/share/denialos/denial-repo-key.asc
+pacman-key --lsign-key AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
+EOF
+    install -Dm644 /dev/stdin "$root/usr/lib/systemd/system/pacman-keyring.service" <<'EOF'
+[Unit]
+Description=Initialize pacman keyring and trust DenialOS repository key
+ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
+After=systemd-random-seed.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/denialos/pacman-keyring
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # First-start Denial setup session (same flow as phones: denial.service
+    # starts as denial-setup and creates the owner's account via first-user).
+    install -Dm644 "$here/rootfs/usr/lib/sysusers.d/phonewave-setup.conf" \
+      "$root/usr/lib/sysusers.d/phonewave-setup.conf"
+    install -Dm755 "$here/rootfs/usr/lib/phonewave-system/setup-session" \
+      "$root/usr/lib/phonewave-system/setup-session"
+    install -Dm755 "$here/rootfs/usr/lib/phonewave-system/first-user" \
+      "$root/usr/lib/phonewave-system/first-user"
+    install -Dm644 "$here/rootfs/usr/lib/phonewave-system/user-groups" \
+      "$root/usr/lib/phonewave-system/user-groups"
+    if [ -f "$here/rootfs/usr/lib/phonewave-system/wifi-country" ]; then
+      install -Dm755 "$here/rootfs/usr/lib/phonewave-system/wifi-country" \
+        "$root/usr/lib/phonewave-system/wifi-country"
+    fi
+    install -Dm644 "$here/rootfs/usr/share/polkit-1/rules.d/47-phone-setup.rules" \
+      "$root/usr/share/polkit-1/rules.d/47-phone-setup.rules"
+    install -Dm644 "$here/rootfs/usr/share/polkit-1/rules.d/48-phone-settings.rules" \
+      "$root/usr/share/polkit-1/rules.d/48-phone-settings.rules"
+    if [ -d "$here/rootfs/etc/skel/.config/denial" ]; then
+      install -d "$root/etc/skel/.config"
+      cp -a "$here/rootfs/etc/skel/.config/denial" "$root/etc/skel/.config/"
+    fi
+    install -Dm644 "$here/rootfs/usr/lib/systemd/system/denial.service" \
+      "$root/usr/lib/systemd/system/denial.service"
+    install -Dm644 /dev/stdin "$root/etc/systemd/system/denial.service.d/desktop.conf" <<'EOF'
+[Service]
+Environment=DENIAL_SHELL_PROFILE=desktop
+EOF
+    chroot "$root" systemd-sysusers
+    chroot "$root" /usr/lib/phonewave-system/setup-session
+
     for svc in NetworkManager.service bluetooth.service sshd.service \
-               systemd-resolved.service systemd-timesyncd.service; do
+               systemd-resolved.service systemd-timesyncd.service \
+               pacman-keyring.service denial.service; do
       chroot "$root" systemctl enable "$svc" >/dev/null 2>&1 || true
     done
   else
