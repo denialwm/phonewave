@@ -1,0 +1,10 @@
+# The Pixel 7 Pro's main camera: the Samsung S5KGN1 at 24 mm equivalent and
+# its AK7375 focus motor, on the wide lens the app calls 1x.
+role = "main"
+zoom = 1.0
+
+[focus]
+# Keep the full AK7375 range for close subjects. Start near the measured
+# contrast peak for printed text at reading distance on Cheetah.
+travel = [0, 4095]
+start = 896

@@ -18,9 +18,11 @@ const BLACK: f32 = 64.0;
 const WHITE: f32 = 1000.0;
 /// Auto exposure uses at most this much analogue gain.
 const MAX_ANALOGUE: f32 = 16.0;
-/// The graphs braun can route: Qualcomm CAMSS and MediaTek ISP 6s SENINF+CAMSV.
+/// The graphs braun can route: Qualcomm CAMSS, MediaTek ISP 6s SENINF+CAMSV
+/// and gs201-csis (sensor to CSIS link to CSIS WDMA).
 const CAMSS: &str = "qcom-camss";
 const MTK_SENINF: &str = "mtk-seninf";
+const CSIS: &str = "gs201-csis";
 
 /// How raw frames are routed and laid out in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +31,8 @@ pub enum Pipeline {
     QcomCamss,
     /// MediaTek ISP 6s: unpacked 10-bit left-aligned in 16-bit LE (`S*14`, `>> 4`).
     MtkSeninf { camsv: String, video: String },
+    /// gs201-csis: packed MIPI RAW10 (5 bytes per 4 pixels).
+    Csis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +228,7 @@ pub struct Camera {
     /// The sensor's media entity and the graph it is in.
     pub entity: String,
     pub media: PathBuf,
-    /// The entity the sensor sends to: its CSIPHY or SENINF.
+    /// The entity the sensor sends to: its CSIPHY, SENINF or CSIS link.
     pub phy: String,
     pub pipeline: Pipeline,
     pub facing: Facing,
@@ -288,7 +292,7 @@ impl Camera {
     #[inline]
     pub fn sample(&self, row: &[u8], x: usize) -> f32 {
         match self.pipeline {
-            Pipeline::QcomCamss => {
+            Pipeline::QcomCamss | Pipeline::Csis => {
                 let group = x / 4 * 5;
                 let low = (row[group + 4] >> (2 * (x % 4))) & 3;
                 ((row[group + x % 4] as u32) << 2 | low as u32) as f32
@@ -332,7 +336,7 @@ pub fn discover() -> Discovery {
             .iter()
             .filter(|entity| entity.function == ENT_F_CAM_SENSOR)
         {
-            if graph.driver != CAMSS && graph.driver != MTK_SENINF {
+            if graph.driver != CAMSS && graph.driver != MTK_SENINF && graph.driver != CSIS {
                 skipped.push(format!(
                     "{}: braun cannot route {} graphs",
                     entity.name, graph.driver
@@ -488,6 +492,8 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
             camsv: camsv_entity.name.clone(),
             video: video_entity.name.clone(),
         }
+    } else if graph.driver == CSIS {
+        Pipeline::Csis
     } else {
         Pipeline::QcomCamss
     };

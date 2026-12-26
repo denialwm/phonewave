@@ -1,0 +1,4 @@
+# The Pixel 7 Pro's ultrawide: the Sony IMX386 sees 12 mm equivalent against
+# the main camera's 24 mm, so it shows what the main camera does at 0.5x.
+role = "ultrawide"
+zoom = 0.5
