@@ -56,8 +56,11 @@ VENDOR_FW=$V/firmware/tail
 FW=$T/device/firmware
 ADSP=$FW/qcom/sm7250/google/barbet/adsp
 ATH=$FW/ath10k/WCN3990/hw1.0
-mkdir -p "$ADSP" "$ATH/barbet" "$FW/qca"
+CDSP=$FW/qcom/sm7250/google/barbet/cdsp
+mkdir -p "$ADSP" "$CDSP" "$ATH/barbet" "$FW/qca"
 install -m644 "$VENDOR_FW/adsp.mdt" "$VENDOR_FW"/adsp.b* "$ADSP/"
+# The compute DSP, which phone.conf's remoteproc-start= starts.
+install -m644 "$VENDOR_FW/cdsp.mdt" "$VENDOR_FW"/cdsp.b* "$CDSP/"
 # tqftpserv scans every remoteproc's firmware folder, so the WLAN firmware
 # the modem asks for is found beside the ADSP's files.
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.mbn"

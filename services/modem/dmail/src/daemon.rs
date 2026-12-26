@@ -21,6 +21,7 @@ use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, no
 use crate::config::{self, Device, Qmap, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
+use crate::phonebook::Phonebook;
 use crate::qmi::{self, Client, Message, service};
 use crate::qrtr::{Addr, Event as QrtrEvent, Lookup, Service};
 use crate::sim::{self, Pin};
@@ -262,6 +263,7 @@ impl Daemon<'_> {
                     self.location.remove(&name);
                     let _ = reply.try_send(Ok(()));
                 }
+                Command::Contacts(request) => request.refuse_closed(),
                 Command::NameLost(name) => {
                     self.location.remove(&name);
                 }
@@ -407,6 +409,7 @@ impl Daemon<'_> {
             ims: Registration::Off,
             gnss: None,
             events,
+            phonebook: None,
             _tasks: tasks,
         };
         life.find_gnss(self).await;
@@ -417,6 +420,7 @@ impl Daemon<'_> {
             log(e);
         }
         if life.sim == Sim::Ready {
+            life.open_phonebook(self);
             life.read_number(&mut props).await;
         }
         life.refresh_network(self, &mut props).await;
@@ -490,6 +494,7 @@ impl Daemon<'_> {
         self.bus
             .update_location(|p| *p = LocationProps::with_state("unavailable"));
         life.end_session().await;
+        life.close_phonebook(self);
         // The modem's calls went with it.
         life.update_calls(self, Vec::new()).await;
         self.publish_data(if self.settings.data_enabled {
@@ -986,6 +991,8 @@ struct Life {
     /// The modem's GNSS engine, if it has one.
     gnss: Option<Gnss>,
     events: Sender<Event>,
+    /// The open SIM's.
+    phonebook: Option<Phonebook>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -1155,6 +1162,7 @@ impl Life {
             self.sim_ready(d, props).await;
         } else {
             props.number.clear();
+            self.close_phonebook(d);
             self.end_session().await;
             self.refresh_network(d, props).await;
             self.connect(d).await;
@@ -1163,10 +1171,25 @@ impl Life {
 
     /// What follows the SIM becoming usable.
     async fn sim_ready(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
+        self.open_phonebook(d);
         self.read_number(props).await;
         self.refresh_network(d, props).await;
         self.import_stored(d).await;
         self.connect(d).await;
+    }
+
+    /// Reads the SIM that just opened.
+    fn open_phonebook(&mut self, d: &Daemon<'_>) {
+        let files = sim::SimFiles(self.m.uim.clone());
+        self.phonebook = Some(Phonebook::open(d.ex, d.bus.clone(), files));
+        d.bus.contacts_changed();
+    }
+
+    /// Forgets what was read from a SIM no longer open.
+    fn close_phonebook(&mut self, d: &Daemon<'_>) {
+        if self.phonebook.take().is_some() {
+            d.bus.contacts_changed();
+        }
     }
 
     /// The open SIM's own number, for Modem1.Number.
@@ -1746,6 +1769,10 @@ impl Life {
                     log(format!("location: {e:?}"));
                 }
             }
+            Command::Contacts(request) => match &self.phonebook {
+                Some(book) => book.ask(request),
+                None => request.refuse_closed(),
+            },
             // This modem fetches no MMS.
             Command::Unlocked => {}
             Command::Hold(id, hold, reply) => {
@@ -1846,6 +1873,7 @@ impl Life {
         self.retry = FIRST_RETRY;
         self.apn = None;
         self.sim = Sim::Missing;
+        self.close_phonebook(d);
         props.number.clear();
         if let Err(e) = self.open_sim(d, props).await {
             log(e);

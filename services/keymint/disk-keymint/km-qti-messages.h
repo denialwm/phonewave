@@ -37,8 +37,16 @@
 #define QTI_KM_CMD_UPDATE_AAD			0x311bu
 #define QTI_KM_CMD_GENERATE_TIMESTAMP		0x311cu
 #define QTI_KM_CMD_SET_VERSION			0x3121u
+/* The same four on Keymaster 4 (SM8350), before KeyMint renumbered them. It
+ * has no UPDATE_AAD and no GENERATE_TIMESTAMP: the associated data travels
+ * among the parameters of UPDATE or FINISH. */
+#define QTI_KM4_CMD_GENERATE_KEY		0x2108u
+#define QTI_KM4_CMD_BEGIN			0x210fu
+#define QTI_KM4_CMD_UPDATE			0x2111u
+#define QTI_KM4_CMD_FINISH			0x2112u
 
 #define QTI_KM_VERSION_2			200u
+#define QTI_KM_VERSION_4			4u	/* Keymaster, not KeyMint */
 #define QTI_KM_MAX_MSG_SIZE			40960u
 
 bool km_qti_command_allowed(uint32_t cmd);
@@ -60,9 +68,11 @@ int km_qti_encode_timestamp(uint8_t *buf, size_t cap, uint64_t challenge,
 int km_qti_decode_timestamp(const uint8_t *buf, size_t len,
 	struct km_timestamp_token *out);
 
-int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
+/* keymaster4 leaves out the attestation fields KeyMint added. */
+int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap, bool keymaster4,
 	uint64_t secure_user_id, uint64_t creation_time_ms, size_t *out_len);
-int km_qti_decode_generate_key(const uint8_t *buf, size_t len,
+/* Keymaster 4 answers with the key blob alone, not in a map. */
+int km_qti_decode_generate_key(const uint8_t *buf, size_t len, bool keymaster4,
 	struct keymint_key_blob *key_out);
 
 int km_qti_encode_begin_gcm(uint8_t *buf, size_t cap,
@@ -76,13 +86,16 @@ int km_qti_encode_update_aad(uint8_t *buf, size_t cap, uint64_t op_handle,
 	const uint8_t *aad, size_t aad_size,
 	const uint8_t auth_token[KEYMINT_HAT_SIZE], size_t *out_len);
 
+/* aad only for Keymaster 4; KeyMint takes it through UPDATE_AAD. */
 int km_qti_encode_update(uint8_t *buf, size_t cap, uint64_t op_handle,
+	const uint8_t *aad, size_t aad_size,
 	const uint8_t *input, size_t input_size,
 	const uint8_t auth_token[KEYMINT_HAT_SIZE], size_t *out_len);
 int km_qti_decode_update(const uint8_t *buf, size_t len, size_t *consumed,
 	uint8_t *output, size_t output_cap, size_t *output_size);
 
 int km_qti_encode_finish(uint8_t *buf, size_t cap, uint64_t op_handle,
+	const uint8_t *aad, size_t aad_size,
 	const uint8_t *input, size_t input_size,
 	const uint8_t auth_token[KEYMINT_HAT_SIZE], size_t *out_len);
 int km_qti_decode_finish(const uint8_t *buf, size_t len,

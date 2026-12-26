@@ -140,9 +140,12 @@ update that brings a new one. Updates leave units alone after that, so what
 the user turns off stays off. A device turns on the services its hardware
 has from its boot image's tail ("The kernel's modules").
 
-Phones update from two signed repositories at `packages.denialwm.org`:
-`[denial]` (`arch/$arch`), Denial's releases, and `[denial-phone]`
-(`phone/$arch`), every package `recipes/` builds. Denial's
+Phones update from three signed repositories at `packages.denialwm.org`:
+`[denial]` (`arch/$arch`), Denial's releases, `[denial-phone]`
+(`phone/$arch`), every package `recipes/` builds, and `[denial-featured]`
+(the same folder), the recipes with `groups=(denial-featured)`: apps by other
+makers, which Packages features (`featured/`) and which are not Denial's own
+updates. Denial's
 `tools/denial-builder phone-packages` builds `[denial-phone]` from Phonewave,
 denial-apps and gpui `main` on the package builder, signs it with the
 Denial key and publishes it. A recipe whose versions are all published
@@ -151,7 +154,7 @@ already is downloaded, not built. The image itself installs the packages
 `tools/phone-install HOST RECIPE...` puts a recipe's packages on a running
 phone.
 
-pacman.conf includes both from `/etc/pacman.d/denial.conf`, a
+pacman.conf includes them from `/etc/pacman.d/denial.conf`, a
 phonewave-system file, before Arch Linux ARM's repositories:
 `usr/lib/phonewave-system/pacman-repos` puts the line there, from the image
 build and, on a phone made earlier, from a pacman hook on the
@@ -400,6 +403,14 @@ its setup instead of the lock screen. No "configured" flag.
   how in its tail, `denial/ambient-display.json`, which phonewave-system
   copies to `/etc/denial` at boot; the panel driver's `ambient` switch is the
   video group's. Without the file Denial has no always-on display.
+- Front camera: a phone with its camera in the screen says where in its tail,
+  `denial/front-camera.json`, copied to `/etc/denial` at boot as well: the
+  panel's size and the middle of the camera, in pixels from the top left of the
+  upright phone, and `"under_display": true` where the camera is behind the
+  pixels. Denial's island sits around it. Take the numbers from the phone (the
+  island's Position in Settings, counted from the line of the clock, 25 px
+  times the scale) or from Android's `config_mainBuiltInDisplayCutout`. A
+  camera in the frame needs no file.
 - Denial may turn Wi-Fi power save off while a screen is lit
   (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after

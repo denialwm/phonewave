@@ -17,7 +17,9 @@ Private inputs live in the vault,
 `${PHONEWAVE_VAULT:-/mnt/development/denial-os/device-vault}/nx809j`:
 record.md, the add-device record; boot/ the built images and the devices231
 boot image they take their header from; firmware/tail/ the firmware the tail
-carries, laid out as its firmware/; backups/ this unit's partition copies
+carries, laid out as its firmware/, except the Wi-Fi program (`amss.bin`,
+`aux_ucode.bin`, `m3.bin`), which build-boot.sh takes from the Pad 4's
+(`iceland/firmware/tail`); backups/ this unit's partition copies
 (`backups/manifest.json`), the old root (nx809j-before-image-20261106) and
 Android's storage (droidloom-20261109, a `phone-backup`), Denial's wallpaper
 and appearance settings (denial-appearance-20261109, a tar of the files

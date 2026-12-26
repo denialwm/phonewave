@@ -1,0 +1,31 @@
+# Kikite, Pulsar-DT's music player: the arm64 package of their own release,
+# unchanged, with our signature. It brings its own Flutter engine, so a
+# Denial update never touches it. A new release is a new pkgver and checksum
+# here, after a try on a phone; SHA256SUMS.txt of the release has the
+# checksum.
+# Its group puts it in the denial-featured repository, not denial-phone
+# (Denial's tools/denial-phone-repository).
+# Build: image/pack kikite
+pkgname=kikite
+pkgver=0.0.99
+pkgrel=1
+pkgdesc='Music player for OpenSubsonic, Onzoku and local folders'
+url=https://github.com/Pulsar-DT/kikite
+license=(GPL-3.0-only)
+arch=(aarch64)
+groups=(denial-featured)
+depends=(mpv wayland libxkbcommon libdrm fontconfig vulkan-icd-loader gcc-libs glibc
+         vulkan-driver xdg-desktop-portal xdg-utils
+         # Its database asks xdg-user-dir for the Documents folder; without it nothing
+         # Kikite saves is kept.
+         xdg-user-dirs)
+options=(!strip !debug)
+source=("kikite-$pkgver-arm64.pkg.tar.zst::$url/releases/download/v$pkgver/kikite-linux-arm64.pkg.tar.zst")
+sha256sums=(d472d9006c6ed0f2c9ed2660e3850914f2f20ce010b898317cc6664dc6326235)
+noextract=("${source[0]%%::*}")
+
+package() {
+  bsdtar -xf "$srcdir/${noextract[0]}" -C "$pkgdir" usr
+  # Where its source is, as the GPL asks of who hands out the program.
+  echo "$url/tree/v$pkgver" > "$pkgdir/usr/share/licenses/kikite/SOURCE"
+}

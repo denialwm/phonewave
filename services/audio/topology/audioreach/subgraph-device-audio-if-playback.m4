@@ -86,7 +86,7 @@ AR_CONTAINER(CONTAINER_INDEX, CONT_IID_START, CONT_CAP, CONT_STACK_SIZE, CONT_PO
 dnl LOG module: connects stream mixer to AUDIO_IF_SINK
 dnl AR_MODULE_LOG(idx, sg, cont, iid, maxip, maxop, src-port, dst-port, log-code, log-tap, log-mode, dst-iid)
 AR_MODULE_LOG(MOD_INDEX, SG_INDEX, CONTAINER_INDEX,
-	LOG_MODULE_IID, 1, 1, 1, 2, 0x00001586, 1, 0, AUDIO_IF_MODULE_IID)
+	LOG_MODULE_IID, 1, 1, 1, 2, 0x000019ab, 1, 0, AUDIO_IF_MODULE_IID)
 
 dnl AUDIO_IF_SINK module: the serial-interface HW endpoint
 dnl AR_MODULE_AUDIO_IF_SINK(idx, sg, cont, iid, maxip, maxop, src-port, dst-port,

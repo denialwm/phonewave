@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::bus::SimContact;
+
 /// Numbers match on their last 9 digits...
 const MATCH_DIGITS: usize = 9;
 /// ...or whole when either has fewer than 7, as dmail files conversations.
@@ -19,6 +21,14 @@ pub fn name_of(number: &str) -> Option<String> {
         let text = std::fs::read(path).ok()?;
         find(&String::from_utf8_lossy(&text), number)
     })
+}
+
+/// The name of the first of the SIM's contacts with `number`.
+pub fn on_sim(contacts: Vec<SimContact>, number: &str) -> Option<String> {
+    contacts
+        .into_iter()
+        .find(|(_, name, theirs)| !name.is_empty() && same_number(theirs, number))
+        .map(|(_, name, _)| name)
 }
 
 /// The vCard files in `folder` and one level down, hidden ones left out,
@@ -185,6 +195,16 @@ mod tests {
         item1.TEL;TYPE=CELL,VOICE:+39 351\r\n 123 4567\r\nEND:VCARD\r\n\
         BEGIN:VCARD\nVERSION:4.0\nN:Lovelace;Ada;;;\n\
         TEL;VALUE=uri;TYPE=\"voice,cell\":tel:+44-20-7946-0958;ext=1\nEND:VCARD\n";
+
+    #[test]
+    fn finds_names_on_the_sim() {
+        let sim = vec![
+            (1, String::new(), "+393511234567".into()),
+            (2, "Ada".into(), "3511234567".into()),
+        ];
+        assert_eq!(on_sim(sim.clone(), "+393511234567").as_deref(), Some("Ada"));
+        assert_eq!(on_sim(sim, "4040"), None);
+    }
 
     #[test]
     fn finds_names_by_number() {

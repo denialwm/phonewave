@@ -3,6 +3,12 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
+- **Publish the 11T Pro's encryption.** Encrypted on the 11T Pro (vili) on
+  2026-12-25. Its owners need, together: Phonewave pushed
+  (`phonewave-keymint` with the QSEECOM backend, `fingerprint-phonewave`
+  whose secure storage answers TrustZone's clock), and a boot image with
+  the new tail (`keymint=qcom-qseecom`) on a kernel that has the SM8350 ICE
+  node and the ath11k wake on Wi-Fi fix (perpetua/v7.4, 646 or later).
 - **Publish the RedMagic's TrustZone disk key.** Encrypted on the RedMagic
   11 Pro on 2026-12-21 with the OneKeyMint backend (bb2d08e, d6dfb3c, not
   pushed). Push Phonewave so `phone-packages.yml` publishes

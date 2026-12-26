@@ -1,0 +1,16 @@
+# Discover's Featured section in Packages (image/featured): the list, and the
+# names, descriptions and icons of its apps, so they show before they are
+# installed. The apps come from the denial-featured repository.
+# Build: image/pack denial-featured
+pkgname=denial-featured
+pkgdesc="The apps Denial's store features"
+license=(MIT GPL-3.0-only)
+_src=$startdir/../../featured
+. "$startdir/../recipe.sh"
+arch=(any)
+
+package() {
+  install -Dm644 "$_src/featured" "$pkgdir/usr/share/denial-packages/featured"
+  install -Dm644 "$_src/catalog.xml" "$pkgdir/usr/share/swcatalog/xml/denial-featured.xml"
+  install -Dm644 -t "$pkgdir/usr/share/swcatalog/icons/denial-featured/128x128" "$_src"/icons/128x128/*.png
+}

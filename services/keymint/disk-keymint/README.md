@@ -49,6 +49,16 @@ treat this narrow disk-key subset as a full Android KeyMint service.
   `qcom-qti-keymint-setup.service` runs at boot after
   `goodix-secure-storage.service`, and `qcom-qti-keymint-disk.socket`
   activates `qcom-qti-keymint-disk-worker`.
+- **Qualcomm QTI over QSEECOM (`keymint=qcom-qseecom` in `phone.conf`)**: the
+  same `keymint-qcom-qti.c`, with `/dev/qseecom_app` in place of `/dev/tee0`
+  (`qti-transport.h`: `qti-transport-qcomtee.c` or `qti-transport-qseecom.c`),
+  for SM8350. Its `keymaster64` is Keymaster 4, which the backend tells by the
+  missing timestamp tokens: four commands have their older numbers, the
+  associated data travels with UPDATE or FINISH, and a new key comes back as
+  the bare blob. It asks `qseecom-secure-storage.service` for the time (listener
+  0x0b) to make a key, and a key made for a PIN not verified since it was
+  enrolled can never be used. Units: `qcom-qseecom-keymint-setup.service` and
+  `qcom-qseecom-keymint-disk.socket`.
 - **Qualcomm OneKeyMint (`keymint=qcom` in `phone.conf`)**:
   `keymint-qcom-onekm.c` talks to the already-loaded `keymaster64` TA on
   SM8850 over `/dev/tee0` (`libqcomtee`) in AOSP kmr-wire CBOR behind the
@@ -75,6 +85,7 @@ On-device verification:
 ```sh
 /usr/lib/phonewave-keymint/beanpod-keymint-selftest
 /usr/lib/phonewave-keymint/qcom-qti-keymint-selftest
+/usr/lib/phonewave-keymint/qcom-qseecom-keymint-selftest
 /usr/lib/phonewave-keymint/qcom-onekm-keymint-selftest
 ```
 

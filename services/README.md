@@ -18,7 +18,7 @@ tests, packaging and README.
 | [`trusty/trusty-storage`](trusty/trusty-storage) | Trusty's secure storage and trusted-app loading: its files, the UFS RPMB | any with Trusty (`oriole`) |
 | [`trusty/trusty-keymaster`](trusty/trusty-keymaster) | Trusty's Keymaster at boot: its versions and the shared HMAC key auth tokens are signed with | any with Trusty (`oriole`) |
 | [`wallpaper/wallpaper-depth`](wallpaper/wallpaper-depth) | Cuts the wallpaper's subject out so the lock screen clock sits behind it | any with Vulkan |
-| [`wallpaper/video-wallpaper`](wallpaper/video-wallpaper) | Plays a video as the home and lock screen wallpaper, decoded in hardware | any with a V4L2 decoder |
+| [`wallpaper/video-wallpaper`](wallpaper/video-wallpaper) | Plays a video as the wallpaper, decoded in hardware | any with a V4L2 decoder, x86_64 PCs with VA-API |
 | [`weather/weatherd`](weather/weatherd) | Session D-Bus weather provider (`org.denialwm.Weather1`) backed by Open-Meteo and GeoClue2 | any |
 | [`push/pushd`](push/pushd) | UnifiedPush v2 session D-Bus distributor (`org.unifiedpush.Distributor2`, `org.denialwm.Push1`) backed by Mozilla Autopush and ntfy | any |
 | [`screen/screen-record`](screen/screen-record) | Records the screen; Denial's shade starts and stops it | any with GBM and EGL |
@@ -31,6 +31,8 @@ tests, packaging and README.
 | [`sensors/steinerd`](sensors/steinerd) | Orientation, motion, compass, light and proximity from the Snapdragon Sensor Core, or from USF on the Pixel 6's AoC | `nx809j`, `pudding`, `oriole` |
 | [`sensors/hexagonrpcd`](sensors/hexagonrpcd) | Serves the ADSP's sensor drivers their configuration: linux-msm's hexagonrpcd with Phonewave's patches | `nx809j`, `pudding` |
 | [`dsp/fastrpc`](dsp/fastrpc) | Qualcomm's FastRPC userspace for the CDSP (cdsprpcd), with the stock dsp partition mounted read-only for its shells | any with a CDSP and a stock dsp partition (`erhai`) |
+| [`audio/sounds`](audio/sounds) | Denial's ringtones, notification sounds and alarms as code: a library for what rings, a program for deniald and Settings | any |
+| [`audio/tone-decoder`](audio/tone-decoder) | Library: decodes and loops a tone file for what rings | any |
 | [`audio/lpi-gate`](audio/lpi-gate) | Low-Power Island speech-gating daemon over `/dev/q6apm-lpi` with clean ALSA VA capture handoff | any with `/dev/q6apm-lpi` (`erhai`) |
 | [`modem/dmail`](modem/dmail) | Modem service replacing ModemManager: SIM, registration, data, SMS | `aston`, `roadstr` |
 
