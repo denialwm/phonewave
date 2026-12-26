@@ -552,15 +552,31 @@ static void fill_tables(struct aleph2 *skel, bool print)
 			skel->rodata->perf_tbl[c][b] = target_for(cl, opp_for(cl, b * 16));
 	}
 
-	/* the frame cluster: the most CPUs, of those the slower */
+	/*
+	 * The frame cluster: the main cluster (most CPUs, of those the slower).
+	 * On 3+ cluster SoCs where the little tier has the most CPUs (e.g.
+	 * 4+3+1 SM8450/SM8475/SM8250/SM8350 or 4+2+2 GS101/GS201), skip the
+	 * slowest tier so frame threads land on the mid/performance cluster
+	 * rather than the efficiency cores.
+	 */
 	{
+		unsigned long min_cap = global_max;
 		int best = -1;
 
-		for (c = 0; c < nr_clusters; c++)
+		if (nr_clusters > 2) {
+			for (c = 0; c < nr_clusters; c++)
+				if (cluster_max(&clusters[c]) < min_cap)
+					min_cap = cluster_max(&clusters[c]);
+		}
+		for (c = 0; c < nr_clusters; c++) {
+			if (nr_clusters > 2 && min_cap < global_max &&
+			    cluster_max(&clusters[c]) == min_cap)
+				continue;
 			if (best < 0 || clusters[c].nr_cpus > clusters[best].nr_cpus ||
 			    (clusters[c].nr_cpus == clusters[best].nr_cpus &&
 			     cluster_max(&clusters[c]) < cluster_max(&clusters[best])))
 				best = c;
+		}
 		skel->rodata->frame_cl = nr_clusters > 1 ? best : -1;
 	}
 	/* critical threads: the cluster with the highest top speed */
