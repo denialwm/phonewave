@@ -66,6 +66,13 @@ install -m644 "$VENDOR_FW/cdsp.mdt" "$VENDOR_FW"/cdsp.b* "$CDSP/"
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.mbn"
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.otaupdate"
 install -m644 "$VENDOR_FW/bdwlan-barbet.bin" "$ADSP/bdwlan.bin"
+# The modem's carrier configurations (MCFG) and their digests, which it reads
+# as /readonly/vendor/mbn/. tqftpserv looks for them in an mbn directory beside
+# a remoteproc's firmware (tqftpserv-modem-configuration.patch); the modem's
+# own folder is its bound partition, so they go beside the ADSP's files.
+(cd "$VENDOR_FW" && find mbn -type f) | while read -r f; do
+	install -Dm644 "$VENDOR_FW/$f" "$ADSP/$f"
+done
 # The RT5514P requests its DSP blobs by bare name.
 install -m644 "$VENDOR_FW"/rt5514p_dsp_fw*.bin "$FW/"
 # The WCN3990 patch and NVM.
