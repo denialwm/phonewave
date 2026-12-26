@@ -12,6 +12,7 @@ bluez
 bluez-utils
 btrfs-progs
 dosfstools
+efibootmgr
 pipewire
 pipewire-audio
 pipewire-pulse

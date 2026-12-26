@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# Install a live UEFI DenialOS system (booted from USB) onto an internal disk
+# or onto an existing partition alongside another OS (e.g. Windows).
+#
+# Usage:
+#   Interactive mode (guides disk/partition selection):
+#     sudo denial-install
+#
+#   List candidate disks and partitions:
+#     denial-install --list
+#
+#   Whole-disk install (wipes DISK, creates GPT ESP + Btrfs root):
+#     sudo denial-install --disk /dev/nvme0n1 --wipe [--esp-mb 512]
+#                         [--hostname DenialOS] [--dry-run] [--yes]
+#
+#   Dual-boot / existing-partition install (reuses existing ESP, formats ROOT):
+#     sudo denial-install --root-part /dev/nvme0n1p17 --esp-part /dev/nvme0n1p1
+#                         [--hostname DenialOS] [--dry-run] [--yes]
+#
+# Safety:
+#   - Refuses to target the disk currently backing the live / root filesystem.
+#   - In --root-part/--esp-part mode, never modifies other partitions and never
+#     formats or overwrites EFI/Microsoft or EFI/BOOT on the shared ESP.
+#   - Use --dry-run to preview the exact plan without writing to any disk.
+set -euo pipefail
+
+usage() {
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "denial-install: $*" >&2
+    exit 1
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"
+}
+
+run() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf '[dry-run] '
+        printf '%q ' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+# Resolve the parent whole-disk path (e.g. /dev/nvme0n1 or /dev/sda) for a
+# partition or disk device.
+parent_disk() {
+    local dev=$1 pk
+    dev=$(readlink -f "$dev")
+    pk=$(lsblk -ndo PKNAME "$dev" 2>/dev/null | head -n1 || true)
+    if [ -n "$pk" ]; then
+        echo "/dev/$pk"
+    else
+        echo "$dev"
+    fi
+}
+
+# Resolve the partition number (1-based) for a partition device.
+part_number() {
+    local dev=$1 num
+    dev=$(readlink -f "$dev")
+    num=$(cat "/sys/class/block/$(basename "$dev")/partition" 2>/dev/null || true)
+    [ -n "$num" ] || die "cannot determine partition number for $dev"
+    echo "$num"
+}
+
+# Construct the Nth partition path for a disk (/dev/nvme0n1 -> pN, /dev/sda -> N).
+disk_part() {
+    local disk=$1 num=$2
+    case "$disk" in
+        *[0-9]) echo "${disk}p${num}" ;;
+        *) echo "${disk}${num}" ;;
+    esac
+}
+
+live_root_dev() {
+    local src
+    src=$(findmnt -no SOURCE / | sed 's/\[.*\]$//')
+    [ -b "$src" ] || die "cannot resolve live root block device (got: $src)"
+    readlink -f "$src"
+}
+
+list_targets() {
+    local live_disk
+    live_disk=$(parent_disk "$(live_root_dev)" 2>/dev/null || true)
+    echo "Live boot disk (excluded from install targets): ${live_disk:-unknown}"
+    echo
+    lsblk -o NAME,PATH,SIZE,TYPE,FSTYPE,PARTLABEL,LABEL,MOUNTPOINT -e 7,11
+}
+
+mode=interactive
+target_disk=
+wipe=0
+root_part=
+esp_part=
+esp_mb=512
+new_hostname=
+dry_run=0
+assume_yes=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --list) list_targets; exit 0 ;;
+        --disk) target_disk=${2:?--disk requires a device path}; mode=whole; shift 2 ;;
+        --wipe) wipe=1; shift ;;
+        --root-part) root_part=${2:?--root-part requires a partition path}; mode=part; shift 2 ;;
+        --esp-part) esp_part=${2:?--esp-part requires a partition path}; shift 2 ;;
+        --esp-mb) esp_mb=${2:?--esp-mb requires a size in MiB}; shift 2 ;;
+        --hostname) new_hostname=${2:?--hostname requires a value}; shift 2 ;;
+        --dry-run) dry_run=1; shift ;;
+        -y|--yes) assume_yes=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+if [ "$dry_run" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+    die "must be run as root (try: sudo denial-install ...)"
+fi
+
+for cmd in lsblk findmnt blkid mkfs.btrfs mount umount tar; do
+    need_cmd "$cmd"
+done
+
+live_root=$(live_root_dev)
+live_disk=$(parent_disk "$live_root")
+
+arch=$(uname -m)
+case "$arch" in
+    x86_64)
+        efi_bin=systemd-bootx64.efi
+        efi_boot_name=BOOTX64.EFI
+        root_part_type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
+        ;;
+    aarch64)
+        efi_bin=systemd-bootaa64.efi
+        efi_boot_name=BOOTAA64.EFI
+        root_part_type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE
+        ;;
+    *)
+        die "unsupported architecture: $arch"
+        ;;
+esac
+
+if [ "$mode" = interactive ]; then
+    echo "=== DenialOS Installer ==="
+    echo
+    list_targets
+    echo
+    echo "Choose installation mode:"
+    echo "  1) Whole disk  (WIPES target disk, creates new ESP + Btrfs root)"
+    echo "  2) Dual-boot   (formats an existing root partition, reuses existing ESP)"
+    printf "Selection [1/2]: "
+    read -r choice
+    case "$choice" in
+        1)
+            mode=whole
+            wipe=1
+            printf "Target disk to WIPE (e.g. /dev/nvme0n1): "
+            read -r target_disk
+            ;;
+        2)
+            mode=part
+            printf "Existing EFI System Partition to reuse (e.g. /dev/nvme0n1p1): "
+            read -r esp_part
+            printf "Existing partition to FORMAT as Btrfs root (e.g. /dev/nvme0n1p17): "
+            read -r root_part
+            ;;
+        *)
+            die "cancelled"
+            ;;
+    esac
+    printf "Hostname [keep current: %s]: " "$(cat /etc/hostname 2>/dev/null || echo DenialOS)"
+    read -r new_hostname
+fi
+
+if [ "$mode" = whole ]; then
+    [ -n "$target_disk" ] || die "--disk is required for whole-disk install"
+    [ "$wipe" -eq 1 ] || die "whole-disk install requires --wipe to confirm erasing $target_disk"
+    [ -b "$target_disk" ] || die "not a block device: $target_disk"
+    target_disk=$(readlink -f "$target_disk")
+    [ "$(lsblk -ndo TYPE "$target_disk")" = "disk" ] || die "$target_disk is not a whole disk"
+    [ "$target_disk" != "$live_disk" ] || die "refusing to wipe the live boot disk ($live_disk)"
+    for cmd in sfdisk mkfs.fat; do
+        need_cmd "$cmd"
+    done
+    esp_part=$(disk_part "$target_disk" 1)
+    root_part=$(disk_part "$target_disk" 2)
+elif [ "$mode" = part ]; then
+    [ -n "$root_part" ] && [ -n "$esp_part" ] || die "dual-boot mode requires both --root-part and --esp-part"
+    [ -b "$root_part" ] || die "not a block device: $root_part"
+    [ -b "$esp_part" ] || die "not a block device: $esp_part"
+    root_part=$(readlink -f "$root_part")
+    esp_part=$(readlink -f "$esp_part")
+    [ "$root_part" != "$esp_part" ] || die "--root-part and --esp-part must be different partitions"
+    [ "$(parent_disk "$root_part")" != "$live_disk" ] || die "refusing to install onto the live boot disk ($live_disk)"
+    [ "$(parent_disk "$esp_part")" != "$live_disk" ] || die "refusing to use the live boot disk's ESP ($live_disk)"
+    target_disk=$(parent_disk "$esp_part")
+else
+    die "internal error: unknown mode $mode"
+fi
+
+# Locate systemd-boot binary on the live system.
+sdboot_src=
+for cand in \
+    "/usr/lib/systemd/boot/efi/$efi_bin" \
+    "/boot/EFI/BOOT/$efi_boot_name" \
+    "/boot/EFI/systemd/$efi_bin"; do
+    if [ -f "$cand" ]; then
+        sdboot_src=$cand
+        break
+    fi
+done
+[ -n "$sdboot_src" ] || die "could not find $efi_bin on the live system"
+
+# Locate live /boot (mount live ESP temporarily if /boot isn't mounted).
+live_boot=/boot
+live_boot_tmp=
+if [ ! -d "$live_boot/loader/entries" ]; then
+    live_esp_dev=$(lsblk -nrpo PATH,PARTTYPE "$live_disk" | awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
+    [ -n "$live_esp_dev" ] || die "could not locate live ESP on $live_disk"
+    live_boot_tmp=$(mktemp -d)
+    run mount -o ro "$live_esp_dev" "$live_boot_tmp"
+    live_boot=$live_boot_tmp
+fi
+
+echo
+echo "=== Install Plan ==="
+echo "  Mode:         $mode"
+if [ "$mode" = whole ]; then
+    echo "  Target disk:  $target_disk  (ALL DATA WILL BE ERASED)"
+    echo "  New ESP:      $esp_part (${esp_mb} MiB FAT32)"
+    echo "  New root:     $root_part (Btrfs, remaining space)"
+else
+    echo "  Shared ESP:   $esp_part (reused, existing OS files preserved)"
+    echo "  Target root:  $root_part (WILL BE FORMATTED as Btrfs)"
+fi
+echo "  Bootloader:   $sdboot_src"
+echo "  Source /boot: $live_boot"
+if [ -n "$new_hostname" ]; then
+    echo "  Hostname:     $new_hostname"
+fi
+echo
+
+if [ "$assume_yes" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
+    printf "Type YES to proceed: "
+    read -r confirm
+    [ "$confirm" = "YES" ] || die "aborted by user"
+fi
+
+work=$(mktemp -d)
+target_root_mnt=$work/root
+target_esp_mnt=$work/esp
+cleanup() {
+    set +e
+    mountpoint -q "$target_esp_mnt" 2>/dev/null && umount "$target_esp_mnt"
+    mountpoint -q "$target_root_mnt" 2>/dev/null && umount "$target_root_mnt"
+    if [ -n "$live_boot_tmp" ]; then
+        mountpoint -q "$live_boot_tmp" 2>/dev/null && umount "$live_boot_tmp"
+        rmdir "$live_boot_tmp" 2>/dev/null
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+mkdir -p "$target_root_mnt" "$target_esp_mnt"
+
+if [ "$mode" = whole ]; then
+    echo "==> Partitioning $target_disk (GPT: ${esp_mb}M ESP + Btrfs root)..."
+    # Unmount any mounted partitions on the target disk before wiping.
+    while read -r mp; do
+        [ -n "$mp" ] && run umount "$mp"
+    done < <(lsblk -nrpo MOUNTPOINT "$target_disk" | sort -r)
+
+    if [ "$dry_run" -eq 1 ]; then
+        echo "[dry-run] sfdisk --wipe always $target_disk (ESP=${esp_mb}MiB, root=rest)"
+    else
+        sfdisk --wipe always -q "$target_disk" <<EOF
+label: gpt
+unit: sectors
+
+start=2048, size=$((esp_mb * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="ESP"
+type=$root_part_type, name="denial-root"
+EOF
+        udevadm settle --timeout=10 2>/dev/null || sleep 2
+    fi
+
+    echo "==> Formatting ESP ($esp_part) as FAT32..."
+    run mkfs.fat -F 32 -n "DENIAL-ESP" "$esp_part"
+else
+    # Ensure target root partition is not currently mounted.
+    mp=$(findmnt -no TARGET "$root_part" 2>/dev/null || true)
+    [ -z "$mp" ] || run umount "$mp"
+fi
+
+echo "==> Formatting root ($root_part) as Btrfs..."
+run mkfs.btrfs -q -f -L "denial-root" "$root_part"
+
+echo "==> Mounting target filesystems..."
+run mount -t btrfs -o compress=zstd:3,ssd,discard=async "$root_part" "$target_root_mnt"
+run mount "$esp_part" "$target_esp_mnt"
+
+echo "==> Copying DenialOS root filesystem (this may take a few minutes)..."
+if [ "$dry_run" -eq 1 ]; then
+    echo "[dry-run] tar --one-file-system --xattrs --acls -cf - / | tar -xf - -C $target_root_mnt"
+else
+    tar --one-file-system --xattrs --xattrs-include='*' --acls \
+        --exclude='./dev/*' \
+        --exclude='./proc/*' \
+        --exclude='./sys/*' \
+        --exclude='./run/*' \
+        --exclude='./tmp/*' \
+        --exclude='./mnt/*' \
+        --exclude='./media/*' \
+        --exclude='./boot/*' \
+        --exclude='./lost+found' \
+        -C / -cf - . | \
+    tar --xattrs --xattrs-include='*' --acls -C "$target_root_mnt" -xf -
+    mkdir -p "$target_root_mnt"/{dev,proc,sys,run,tmp,boot,mnt}
+    chmod 1777 "$target_root_mnt/tmp"
+fi
+
+if [ "$dry_run" -eq 1 ]; then
+    root_uuid="<NEW_ROOT_UUID>"
+    root_partuuid="<NEW_ROOT_PARTUUID>"
+    esp_uuid="<ESP_UUID>"
+else
+    root_uuid=$(blkid -s UUID -o value "$root_part")
+    root_partuuid=$(blkid -s PARTUUID -o value "$root_part")
+    esp_uuid=$(blkid -s UUID -o value "$esp_part")
+    [ -n "$root_uuid" ] && [ -n "$root_partuuid" ] && [ -n "$esp_uuid" ] || \
+        die "failed to read UUIDs/PARTUUID from $root_part / $esp_part"
+fi
+
+echo "==> Writing /etc/fstab (root=$root_uuid, esp=$esp_uuid)..."
+if [ "$dry_run" -eq 1 ]; then
+    echo "[dry-run] write $target_root_mnt/etc/fstab"
+else
+    cat > "$target_root_mnt/etc/fstab" <<EOF
+UUID=$root_uuid  /      btrfs  rw,noatime,compress=zstd:3,ssd,discard=async  0  0
+UUID=$esp_uuid   /boot  vfat   rw,relatime,fmask=0077,dmask=0077  0  2
+EOF
+    # Fresh machine-id for the installed system.
+    : > "$target_root_mnt/etc/machine-id"
+    if [ -n "$new_hostname" ]; then
+        printf '%s\n' "$new_hostname" > "$target_root_mnt/etc/hostname"
+    fi
+fi
+
+echo "==> Installing kernel, DTB/initrd, and systemd-boot onto $esp_part..."
+if [ "$mode" = whole ]; then
+    loader_efi_dir="EFI/systemd"
+    loader_efi_path="\\EFI\\systemd\\$efi_bin"
+    run mkdir -p "$target_esp_mnt/EFI/BOOT" "$target_esp_mnt/EFI/systemd" "$target_esp_mnt/loader/entries"
+    run cp -f "$sdboot_src" "$target_esp_mnt/EFI/systemd/$efi_bin"
+    run cp -f "$sdboot_src" "$target_esp_mnt/EFI/BOOT/$efi_boot_name"
+else
+    # On a shared ESP (e.g. Windows dual-boot), keep systemd-boot in EFI/denialos
+    # so EFI/Microsoft and EFI/BOOT are untouched.
+    loader_efi_dir="EFI/denialos"
+    loader_efi_path="\\EFI\\denialos\\$efi_bin"
+    run mkdir -p "$target_esp_mnt/$loader_efi_dir" "$target_esp_mnt/loader/entries"
+    run cp -f "$sdboot_src" "$target_esp_mnt/$loader_efi_dir/$efi_bin"
+fi
+
+# Copy top-level boot payloads (vmlinuz*, Image, *.dtb, initramfs*, *-ucode.img).
+if [ "$dry_run" -eq 1 ]; then
+    echo "[dry-run] copy kernels/DTBs/initramfs from $live_boot to $target_esp_mnt"
+else
+    for f in "$live_boot"/*; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f")
+        case "$base" in
+            vmlinuz*|Image|*.dtb|initramfs*.img|*-ucode.img)
+                cp -f "$f" "$target_esp_mnt/$base"
+                ;;
+        esac
+    done
+    # Copy and rewrite loader entries to point at the new root PARTUUID.
+    first_entry=
+    for entry in "$live_boot"/loader/entries/*.conf; do
+        [ -f "$entry" ] || continue
+        base=$(basename "$entry")
+        [ -n "$first_entry" ] || first_entry=$base
+        sed -E "s/root=PARTUUID=[^ ]+/root=PARTUUID=$root_partuuid/g" "$entry" > "$target_esp_mnt/loader/entries/$base"
+    done
+    if [ ! -f "$target_esp_mnt/loader/loader.conf" ] || [ "$mode" = whole ]; then
+        cat > "$target_esp_mnt/loader/loader.conf" <<EOF
+default ${first_entry:-denialos.conf}
+timeout 3
+console-mode max
+EOF
+    fi
+fi
+
+# Register UEFI NVRAM boot entry if efibootmgr is available.
+if command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ]; then
+    esp_disk=$(parent_disk "$esp_part")
+    esp_num=$(part_number "$esp_part" 2>/dev/null || echo 1)
+    echo "==> Registering UEFI boot entry 'DenialOS' ($esp_disk part $esp_num -> $loader_efi_path)..."
+    if [ "$dry_run" -eq 1 ]; then
+        echo "[dry-run] efibootmgr --create --disk $esp_disk --part $esp_num --label DenialOS --loader $loader_efi_path"
+    else
+        efibootmgr --create --disk "$esp_disk" --part "$esp_num" \
+            --label "DenialOS" --loader "$loader_efi_path" >/dev/null || \
+            echo "WARNING: efibootmgr failed (efivars may be read-only); select DenialOS via UEFI boot menu." >&2
+    fi
+else
+    echo "NOTE: efibootmgr unavailable; UEFI will boot via $loader_efi_path or fallback."
+fi
+
+echo "==> Syncing and unmounting..."
+run sync
+
+echo
+echo "DenialOS installation complete!"
+echo "  Root: $root_part (PARTUUID=$root_partuuid)"
+echo "  ESP:  $esp_part"
+echo "Unplug the USB drive and reboot into DenialOS."

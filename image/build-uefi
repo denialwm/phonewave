@@ -161,6 +161,11 @@ if [ -n "$overlay_dir" ]; then
     cp -a --reflink=auto "$overlay_dir/." "$stage_root/"
 fi
 
+# Bundle the live-to-internal-disk installer in every UEFI image.
+if [ -f "$here/denial-install" ]; then
+    install -Dm755 "$here/denial-install" "$stage_root/usr/local/bin/denial-install"
+fi
+
 esp_uuid=$(cat /proc/sys/kernel/random/uuid)
 root_uuid=$(cat /proc/sys/kernel/random/uuid)
 root_partuuid=$(cat /proc/sys/kernel/random/uuid)
