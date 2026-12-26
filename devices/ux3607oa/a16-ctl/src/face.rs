@@ -830,23 +830,17 @@ fn face_verify(args: &[String]) -> i32 {
 
 fn face_status() -> i32 {
     let _ = Command::new("ls").args(["-la", CRED_DIR]).status();
-    let (rc1, o1, _) = run_capture("grep", &["-n", "a16-face-pam-helper", "/etc/pam.d/sudo"]);
-    println!("{}", if rc1 == 0 { o1 } else { "PAM sudo hook: disabled".to_string() });
-    let (rc2, o2, _) = run_capture("grep", &["-n", "a16-face-pam-helper", "/etc/pam.d/login"]);
-    println!("{}", if rc2 == 0 { o2 } else { "PAM login (lock screen) hook: disabled".to_string() });
+    let (rc, out, _) = run_capture("grep", &["-n", "a16-face-pam-helper", "/etc/pam.d/login"]);
+    println!("{}", if rc == 0 { out } else { "PAM login (lock screen) hook: disabled".to_string() });
+    let (rc_sudo, _, _) = run_capture("grep", &["-q", "a16-face-pam-helper", "/etc/pam.d/sudo"]);
+    if rc_sudo == 0 {
+        println!("WARNING: legacy PAM sudo hook present in /etc/pam.d/sudo (run: sudo a16-ctl face disable)");
+    }
     0
 }
 
 fn face_pam_enable() -> i32 {
-    let hook_sudo = format!("auth\t\tsufficient\tpam_exec.so quiet {}", PAM_HELPER);
     let hook_login = format!("auth       sufficient   pam_exec.so quiet {}", PAM_HELPER);
-    if let Ok(s) = fs::read_to_string("/etc/pam.d/sudo") {
-        if !s.contains("a16-face-pam-helper") {
-            let mut lines: Vec<&str> = s.lines().collect();
-            lines.insert(1.min(lines.len()), hook_sudo.as_str());
-            let _ = fs::write("/etc/pam.d/sudo", lines.join("\n") + "\n");
-        }
-    }
     if let Ok(s) = fs::read_to_string("/etc/pam.d/login") {
         if !s.contains("a16-face-pam-helper") {
             let mut out = Vec::new();
@@ -859,17 +853,17 @@ fn face_pam_enable() -> i32 {
             let _ = fs::write("/etc/pam.d/login", out.join("\n") + "\n");
         }
     }
-    println!("Enabled IR face unlock (sufficient) in /etc/pam.d/sudo and /etc/pam.d/login");
+    println!("Enabled IR face unlock (sufficient) in /etc/pam.d/login (sudo remains password-only)");
     0
 }
 
 fn face_pam_disable() -> i32 {
-    for p in ["/etc/pam.d/sudo", "/etc/pam.d/login"] {
+    for p in ["/etc/pam.d/login", "/etc/pam.d/sudo"] {
         if let Ok(s) = fs::read_to_string(p) {
             let filtered: Vec<&str> = s.lines().filter(|l| !l.contains("a16-face-")).collect();
             let _ = fs::write(p, filtered.join("\n") + "\n");
         }
     }
-    println!("Disabled IR face unlock in /etc/pam.d/sudo and /etc/pam.d/login");
+    println!("Disabled IR face unlock in /etc/pam.d/login");
     0
 }

@@ -119,7 +119,7 @@ fn cmd_help(cmd: &str) {
                enroll USER  Enroll USER (auto-fetches models if needed; sealed to TPM 2.0 PCR 7)\n\
                verify USER  Run a live verification test for USER\n\
                status       Show enrolled users and PAM hook state\n\
-               enable       Enable IR face unlock for lock screen & sudo\n\
+               enable       Enable IR face unlock for login / lock screen\n\
                disable      Disable IR face unlock in PAM"
         ),
         "tpm" => println!(
