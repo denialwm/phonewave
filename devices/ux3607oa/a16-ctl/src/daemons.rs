@@ -1,7 +1,8 @@
 use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -32,8 +33,22 @@ fn install_sig_handlers() {
 // ==================== Hotkeys Daemon ====================
 
 const EV_KEY: u16 = 1;
-const PROFILE_KEYS: [u16; 2] = [149, 203];
+const KEY_PROG1: u16 = 148;          // MyASUS key (F12)
+const KEY_PROG2: u16 = 149;          // ASUS programmable / Fn+C
+const KEY_F21: u16 = 191;            // Touchpad toggle (F6)
+const KEY_PROG4: u16 = 203;          // Fan / Power profile key (Fn+F)
+const KEY_CAMERA: u16 = 212;         // Camera key (F10)
+const KEY_KBDILLUMTOGGLE: u16 = 228; // Keyboard backlight cycle (F7)
+const KEY_KBDILLUMDOWN: u16 = 229;
+const KEY_KBDILLUMUP: u16 = 230;
+const KEY_DISPLAY_OFF: u16 = 245;    // Display off toggle (F8)
+const KEY_MICMUTE: u16 = 248;        // Microphone mute (F9)
+
+const PROFILE_KEYS: [u16; 2] = [KEY_PROG2, KEY_PROG4];
 const CYCLE: [&str; 5] = ["low-power", "quiet", "balanced", "performance", "max-power"];
+const KBD_LED_DIR: &str = "/sys/class/leds/asus::kbd_backlight";
+const MIC_LED_PATH: &str = "/sys/class/leds/platform::micmute/brightness";
+const BACKLIGHT_PATH: &str = "/sys/class/backlight/dp_aux_backlight/brightness";
 
 fn find_kbd_event() -> Option<PathBuf> {
     for d in glob_dir("/sys/class/input", "event") {
@@ -59,6 +74,166 @@ fn current_mode() -> String {
     "balanced".to_string()
 }
 
+fn run_user_wpctl(args: &[&str]) -> Option<String> {
+    if !Path::new("/run/user/1000").exists() {
+        return None;
+    }
+    let out = Command::new("/usr/bin/wpctl")
+        .args(args)
+        .uid(1000)
+        .gid(1000)
+        .env("XDG_RUNTIME_DIR", "/run/user/1000")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn sync_micmute_led() -> Option<bool> {
+    let out = run_user_wpctl(&["get-volume", "@DEFAULT_AUDIO_SOURCE@"])?;
+    let muted = out.contains("[MUTED]");
+    let _ = fs::write(MIC_LED_PATH, if muted { "1\n" } else { "0\n" });
+    Some(muted)
+}
+
+fn handle_micmute() {
+    let _ = run_user_wpctl(&["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);
+    if let Some(muted) = sync_micmute_led() {
+        println!("a16-hotkeys: mic {}", if muted { "muted" } else { "unmuted" });
+        notify_desktop(
+            if muted { "Microphone: Muted" } else { "Microphone: Unmuted" },
+            "Toggled via F9",
+        );
+    }
+}
+
+fn handle_kbd_backlight(delta: i32, cycle: bool) {
+    let max_b = read_text(Path::new(KBD_LED_DIR).join("max_brightness"))
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(3)
+        .max(1);
+    let cur_b = read_text(Path::new(KBD_LED_DIR).join("brightness"))
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    let nxt = if cycle {
+        (cur_b + 1) % (max_b + 1)
+    } else {
+        (cur_b + delta).clamp(0, max_b)
+    };
+    if fs::write(Path::new(KBD_LED_DIR).join("brightness"), format!("{}\n", nxt)).is_ok() {
+        let label = match nxt {
+            0 => "Off",
+            1 => "Low",
+            2 => "Medium",
+            _ => "High",
+        };
+        println!("a16-hotkeys: kbd backlight {} -> {}", cur_b, nxt);
+        notify_desktop(&format!("Keyboard Backlight: {}", label), &format!("Level {}/{}", nxt, max_b));
+    }
+}
+
+fn handle_touchpad_toggle() {
+    let mut devs = Vec::new();
+    for d in glob_dir("/sys/class/input", "input") {
+        if let Some(name) = read_text(d.join("name")) {
+            if name.contains("093A:3012") {
+                let inh = d.join("inhibited");
+                if inh.exists() {
+                    devs.push(inh);
+                }
+            }
+        }
+    }
+    if devs.is_empty() {
+        return;
+    }
+    let currently_inhibited = devs
+        .iter()
+        .any(|p| read_text(p).as_deref() == Some("1"));
+    let target = if currently_inhibited { "0\n" } else { "1\n" };
+    for p in &devs {
+        let _ = fs::write(p, target);
+    }
+    let disabled = !currently_inhibited;
+    println!("a16-hotkeys: touchpad {}", if disabled { "disabled" } else { "enabled" });
+    notify_desktop(
+        if disabled { "Touchpad: Disabled" } else { "Touchpad: Enabled" },
+        "Toggled via F6",
+    );
+}
+
+fn profile_label(mode: &str) -> &'static str {
+    match mode {
+        "low-power" => "Low Power",
+        "quiet" => "Quiet",
+        "balanced" => "Balanced",
+        "performance" => "Performance",
+        "max-power" => "Max Power",
+        _ => "Balanced",
+    }
+}
+
+fn handle_camera_toggle() {
+    let mut targets: Vec<(String, String, bool)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
+        for e in entries.flatten() {
+            let path = e.path();
+            let Some(dev_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(modalias_name) = read_text(path.join("name")) else {
+                continue;
+            };
+            if modalias_name == "ov02c10" || modalias_name == "hm1092" {
+                let bound = path.join("driver").exists();
+                targets.push((dev_name.to_string(), modalias_name, bound));
+            }
+        }
+    }
+    if targets.is_empty() {
+        notify_desktop("Camera", "No camera sensors found");
+        return;
+    }
+    let any_bound = targets.iter().any(|(_, _, b)| *b);
+    let action = if any_bound { "unbind" } else { "bind" };
+    for (dev, drv, bound) in &targets {
+        if (any_bound && *bound) || (!any_bound && !*bound) {
+            let sysfs = format!("/sys/bus/i2c/drivers/{}/{}", drv, action);
+            let _ = fs::write(&sysfs, format!("{}\n", dev));
+        }
+    }
+    println!(
+        "a16-hotkeys: camera {} ({} sensors)",
+        if any_bound { "disabled" } else { "enabled" },
+        targets.len()
+    );
+    notify_desktop(
+        if any_bound {
+            "Camera: Disabled (Privacy)"
+        } else {
+            "Camera: Enabled"
+        },
+        "Toggled via F10",
+    );
+}
+
+fn handle_display_off(saved_brightness: &mut Option<u32>) {
+    let cur = read_text(BACKLIGHT_PATH)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if cur > 0 {
+        *saved_brightness = Some(cur);
+        let _ = fs::write(BACKLIGHT_PATH, "0\n");
+        println!("a16-hotkeys: display backlight off (saved {})", cur);
+    } else {
+        let restore = saved_brightness.unwrap_or(614).max(50);
+        let _ = fs::write(BACKLIGHT_PATH, format!("{}\n", restore));
+        println!("a16-hotkeys: display backlight restored ({})", restore);
+    }
+}
+
 pub fn daemon_hotkeys() -> i32 {
     let mut ev_path = None;
     for _ in 0..30 {
@@ -74,26 +249,59 @@ pub fn daemon_hotkeys() -> i32 {
         eprintln!("a16-hotkeys: 0B05:4B42 keyboard input device not found");
         return 1;
     };
-    println!("a16-hotkeys: listening on {} (key 149/203 -> 5-state profile)", ev_path.display());
+    println!(
+        "a16-hotkeys: listening on {} (Fn-row: touchpad, kbd-bl, display-off, micmute, profile)",
+        ev_path.display()
+    );
+    let _ = sync_micmute_led();
 
     let Ok(mut f) = File::open(&ev_path) else {
         eprintln!("a16-hotkeys: failed to open {}", ev_path.display());
         return 1;
     };
 
+    let mut saved_brightness: Option<u32> = None;
     // struct input_event on 64-bit Linux: { i64 tv_sec, i64 tv_usec, u16 type, u16 code, i32 value } = 24 bytes
     let mut buf = [0u8; 24];
     while f.read_exact(&mut buf).is_ok() {
         let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
         let code = u16::from_ne_bytes([buf[18], buf[19]]);
         let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
-        if ev_type == EV_KEY && value == 1 && PROFILE_KEYS.contains(&code) {
+        if ev_type != EV_KEY || value != 1 {
+            continue;
+        }
+        if PROFILE_KEYS.contains(&code) {
             let cur = current_mode();
-            let idx = CYCLE.iter().position(|&m| m == cur).unwrap_or(1);
+            let idx = CYCLE.iter().position(|&m| m == cur).unwrap_or(2);
             let nxt = CYCLE[(idx + 1) % CYCLE.len()];
             if let Ok(label) = set_profile(nxt, true) {
                 println!("a16-hotkeys: switched profile {} -> {}", cur, nxt);
                 notify_desktop(&format!("Power Profile: {}", label), "Switched via hotkey");
+            }
+        } else {
+            match code {
+                KEY_F21 => handle_touchpad_toggle(),
+                KEY_KBDILLUMTOGGLE => handle_kbd_backlight(0, true),
+                KEY_KBDILLUMUP => handle_kbd_backlight(1, false),
+                KEY_KBDILLUMDOWN => handle_kbd_backlight(-1, false),
+                KEY_DISPLAY_OFF => handle_display_off(&mut saved_brightness),
+                KEY_MICMUTE => handle_micmute(),
+                KEY_CAMERA => handle_camera_toggle(),
+                KEY_PROG1 => {
+                    let cur = current_mode();
+                    let label = profile_label(&cur);
+                    let cap = read_text("/sys/class/power_supply/qcom-battmgr-bat/capacity")
+                        .unwrap_or_else(|| "?".to_string());
+                    let limit = read_text(
+                        "/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold",
+                    )
+                    .unwrap_or_else(|| "?".to_string());
+                    notify_desktop(
+                        &format!("Zenbook A16 — {}", label),
+                        &format!("Battery {}% (charge limit {}%)", cap, limit),
+                    );
+                }
+                _ => {}
             }
         }
     }
