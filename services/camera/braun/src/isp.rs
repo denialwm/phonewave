@@ -506,11 +506,6 @@ pub fn preview(
                             if let Some(shader) = &mut shader {
                                 shader.row(&rendering.shading, cell_y, cells_y);
                             }
-                            let top = cell_y * 2;
-                            let rows = [
-                                &data[top * stride..][..stride],
-                                &data[(top + 1) * stride..][..stride],
-                            ];
                             let zone_row = y * ZONES_Y / height * ZONES_X;
                             let mut row_zones = [[0f32; 3]; ZONES_X];
                             let mut row_zones_u32 = [[0u32; 3]; ZONES_X];
@@ -522,26 +517,45 @@ pub fn preview(
                             };
                             for x in x_start..x_end {
                                 let cell_x = first_x + x * step;
-                                let left = cell_x * 2;
-                                let raw: [u16; 4] = if is_mtk {
+                                // Average the step x step block of cells, as the
+                                // GPU path does; clipping uses its brightest values.
+                                let read = |cx: usize, cy: usize| -> [u16; 4] {
+                                    let left = cx * 2;
+                                    let top = cy * 2;
+                                    let rows = [
+                                        &data[top * stride..][..stride],
+                                        &data[(top + 1) * stride..][..stride],
+                                    ];
                                     let s = |(dx, dy): (usize, usize)| {
-                                        let off = (left + dx) * 2;
                                         let row = rows[dy];
-                                        (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
-                                            .min(1023)
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
-                                } else {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let px = left + dx;
-                                        let row = rows[dy];
-                                        let group = (px >> 2) * 5;
-                                        let sub = px & 3;
-                                        let low = (row[group + 4] >> (sub * 2)) & 3;
-                                        ((row[group + sub] as u16) << 2) | low as u16
+                                        if is_mtk {
+                                            let off = (left + dx) * 2;
+                                            (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
+                                                .min(1023)
+                                        } else {
+                                            let px = left + dx;
+                                            let group = (px >> 2) * 5;
+                                            let sub = px & 3;
+                                            let low = (row[group + 4] >> (sub * 2)) & 3;
+                                            ((row[group + sub] as u16) << 2) | low as u16
+                                        }
                                     };
                                     [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
                                 };
+                                let mut sum = [0u32; 4];
+                                let mut peak = [0u16; 4];
+                                for j in 0..step {
+                                    for i in 0..step {
+                                        let c = read(cell_x + i, cell_y + j);
+                                        for k in 0..4 {
+                                            sum[k] += c[k] as u32;
+                                            peak[k] = peak[k].max(c[k]);
+                                        }
+                                    }
+                                }
+                                let n = (step * step) as u32;
+                                let raw = sum.map(|v| ((v + n / 2) / n) as u16);
+                                let peakest = peak[0].max(peak[1]).max(peak[2]).max(peak[3]);
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                                 let mut rgb = if let Some(shader) = &shader {
                                     let [sr, sg, sb] = shader.at(cell_x);
@@ -550,7 +564,7 @@ pub fn preview(
                                         * scale
                                         * sg;
                                     let b = (raw[3] as f32 - black).max(0.0) * scale * sb;
-                                    if brightest < clip_u16 {
+                                    if peakest < clip_u16 {
                                         let zone = zone_of_x[x];
                                         row_zones[zone][0] += r;
                                         row_zones[zone][1] += g;
@@ -564,7 +578,7 @@ pub fn preview(
                                     ]
                                 } else {
                                     let g_sum = raw[1] + raw[2];
-                                    if brightest < clip_u16 {
+                                    if peakest < clip_u16 {
                                         let zone = zone_of_x[x];
                                         row_zones_u32[zone][0] +=
                                             raw[0].saturating_sub(black_u16) as u32;
@@ -582,13 +596,13 @@ pub fn preview(
                                 };
                                 luminance +=
                                     (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
-                                if brightest > knee_u16 {
+                                if peakest > knee_u16 {
                                     let clipping =
-                                        ((brightest as f32 - knee) * inv_clip_ramp).min(1.0);
+                                        ((peakest as f32 - knee) * inv_clip_ramp).min(1.0);
                                     let clipped = [
-                                        raw[0] >= knee_u16,
-                                        raw[1] >= knee_u16 || raw[2] >= knee_u16,
-                                        raw[3] >= knee_u16,
+                                        peak[0] >= knee_u16,
+                                        peak[1] >= knee_u16 || peak[2] >= knee_u16,
+                                        peak[3] >= knee_u16,
                                     ];
                                     rgb = clipped_light(rgb, clipped, clipping);
                                 }
