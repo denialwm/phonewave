@@ -17,6 +17,15 @@ with tempfile.TemporaryDirectory(prefix="goodix-worker-test-") as directory:
     ], check=True)
     subprocess.run([str(binary)], check=True)
 
+    g7_binary = Path(directory) / "test-g7-worker"
+    subprocess.run([
+        os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+        str(source / "test_g7_worker.c"), str(source / "goodix-g7-ops.c"),
+        "-o", str(g7_binary),
+    ], check=True)
+    subprocess.run([str(g7_binary)], check=True)
+
     dependencies = Path(os.environ.get("PHONEWAVE_DEPENDENCIES", str(Path.home() / ".cache/phonewave/src")))
     includes = [dependencies / "quic-teec/libqcomtee/include"]
     includes += [dependencies / "minkipc/listeners/libfsservice" / p for p in ("fs", "gpfs", "cmn")]

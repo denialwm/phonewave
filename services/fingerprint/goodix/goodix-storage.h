@@ -16,17 +16,20 @@
 #include "gpfs_msg.h"
 
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
-/* Factory calibration the trusted apps read from persist's goodix/, served
- * read-only from the calibration copy. One list for every Goodix family, as
- * secure storage serves them all: the NX809J's ultrasonic app, then the
- * optical "SZ" app of the Edge 40 Pro (rtwo), which also reads the base and
- * matrix files through legacy GPFS. A phone's copy holds only its own. */
+/* Factory calibration the trusted apps read from persist's goodix/ or
+ * fingerprint/, served read-only from the calibration copy. One list for
+ * every Goodix family, as secure storage serves them all: the NX809J's
+ * ultrasonic app, the optical "SZ" app of the Edge 40 Pro (rtwo), and the
+ * optical G7 / Delmar app of the Realme GT2 Pro (ferrari). A phone's copy
+ * holds only its own. */
 #define GOODIX_CALIBRATION_NAMES \
     "cali_data_0.so","cali_data_0.so.bak","cali_data_extra_0.so.bak", \
     "cali_data.so","cali_data.so.bak","BMatrix.so","HLBMatrix.so","ExtraBMatrix.so", \
     "caliParamsInfo.so","chartbase.so","midbase.so","midbase.so.bak", \
     "highflesh.so","highflesh.so.bak","extra_cali_data.so","extra_cali_data.so.bak", \
-    "gf_extra_feature.so","gf_cali_uid.so"
+    "gf_extra_feature.so","gf_cali_uid.so", \
+    "gf_cali_0.so","gf_cali_0.so.unlocked","gf_persist.so","gf_persist.so.unlocked", \
+    "gf_pt_data.so","autoCalibrationParams.so"
 #define GOODIX_STORE_LIMIT (4*1024*1024)
 #define GOODIX_STORE_FILES 64
 
@@ -46,27 +49,58 @@ struct goodix_storage {
     unsigned char writable[8];
 };
 
+static bool storage_flat_name_ok(const char *base)
+{
+    size_t len=strlen(base);
+    if (!len || len>=64 || base[0]=='.') return false;
+    for (size_t i=0;i<len;i++) {
+        char c=base[i];
+        if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-')) return false;
+    }
+    return true;
+}
 /* Which directory a TA path names: 0 calibration (read-only), 1 private
- * store, -1 denied. The basename is copied to name. */
+ * store, 2 copy-on-write runtime persist overlay (reads fall back to
+ * calibration; writes stay in private store), -1 denied. */
 static int storage_name(const char *path,char name[80])
 {
     static const char *calibration[]={GOODIX_CALIBRATION_NAMES};
-    static const char *persist[]={"/mnt/vendor/persist/goodix/","/persist/goodix/"};
+    static const char *persist[]={
+        "/mnt/vendor/persist/goodix/","/persist/goodix/",
+        "/mnt/vendor/persist/fingerprint/","/persist/fingerprint/"
+    };
+    static const char *g7_ro_prefixes[]={
+        "gf_cali_","gf_fleshbase_","gf_darkbase_","gf_otp_",
+        "gf_nocf_fleshbase_","gf_nocf_darkbase_","gf_fake_base_",
+        "gf_preprocess_","gf_lb_fleshbase_","gf_lb_darkbase_",
+        "gf_lb_nocf_fleshbase_","gf_lb_nocf_darkbase_","gf_lb_fake_base_",
+        "gf_dec_expo_fake_base_","gf_pt_data.so"
+    };
+    static const char *g7_cow_prefixes[]={
+        "gf_persist.so","autoCalibrationParams.so","gf_flocbase_"
+    };
     if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) {errno=EINVAL;return -1;}
     for (size_t j=0;j<sizeof(persist)/sizeof(*persist);j++) {
         size_t n=strlen(persist[j]);
         if (strncmp(path,persist[j],n)) continue;
+        const char *base=path+n;
+        if (j>=2 && storage_flat_name_ok(base)) {
+            for (size_t i=0;i<sizeof(g7_cow_prefixes)/sizeof(*g7_cow_prefixes);i++)
+                if (!strncmp(base,g7_cow_prefixes[i],strlen(g7_cow_prefixes[i]))) {
+                    snprintf(name,80,"%s",base);return 2;
+                }
+            for (size_t i=0;i<sizeof(g7_ro_prefixes)/sizeof(*g7_ro_prefixes);i++)
+                if (!strncmp(base,g7_ro_prefixes[i],strlen(g7_ro_prefixes[i]))) {
+                    snprintf(name,80,"%s",base);return 0;
+                }
+        }
         for (size_t i=0;i<sizeof(calibration)/sizeof(*calibration);i++)
-            if (!strcmp(path+n,calibration[i])) {snprintf(name,80,"%s",calibration[i]);return 0;}
+            if (!strcmp(base,calibration[i])) {snprintf(name,80,"%s",calibration[i]);return 0;}
     }
     size_t n=strlen(GOODIX_TEMPLATE_ROOT);
     if (strncmp(path,GOODIX_TEMPLATE_ROOT,n)) {errno=EACCES;return -1;}
-    const char *base=path+n;size_t len=strlen(base);
-    if (!len || len>=64 || base[0]=='.') {errno=EACCES;return -1;}
-    for (size_t i=0;i<len;i++) {
-        char c=base[i];
-        if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='_'||c=='-')) {errno=EACCES;return -1;}
-    }
+    const char *base=path+n;
+    if (!storage_flat_name_ok(base)) {errno=EACCES;return -1;}
     snprintf(name,80,"%s",base);return 1;
 }
 static void storage_log(uint32_t id,uint32_t cmd,const char *path)
@@ -95,8 +129,31 @@ static int storage_count(struct goodix_storage *s)
     while ((e=readdir(dir))) if (e->d_name[0]!='.') count++;
     closedir(dir);return count;
 }
+static int storage_copy_fd(int src,int dst)
+{
+    uint8_t buf[4096];off_t off=0;
+    for (;;) {
+        ssize_t n=pread(src,buf,sizeof(buf),off);
+        if (n<0 && errno==EINTR) continue;
+        if (n<0) {explicit_bzero(buf,sizeof(buf));return -1;}
+        if (!n) break;
+        if (off+n>GOODIX_STORE_LIMIT) {explicit_bzero(buf,sizeof(buf));errno=EFBIG;return -1;}
+        ssize_t w=0;
+        while (w<n) {
+            ssize_t z=pwrite(dst,buf+w,(size_t)(n-w),off+w);
+            if (z<0 && errno==EINTR) continue;
+            if (z<=0) {explicit_bzero(buf,sizeof(buf));if (!z) errno=EIO;return -1;}
+            w+=z;
+        }
+        off+=n;
+    }
+    explicit_bzero(buf,sizeof(buf));
+    return lseek(dst,0,SEEK_SET)<0 ? -1 : 0;
+}
 /* Opens a mapped name. Calibration never opens for writing; a new private
- * file is created only within the file-count bound. */
+ * file is created only within the file-count bound. Copy-on-write overlays
+ * (where==2) read from private store first and fall back to calibration, while
+ * keeping all writes strictly inside the private store. */
 static int storage_openat(struct goodix_storage *s,const char *path,int flags)
 {
     char name[80];int where=storage_name(path,name);
@@ -105,18 +162,38 @@ static int storage_openat(struct goodix_storage *s,const char *path,int flags)
     if (!where && writing) {errno=EROFS;return -1;}
     int dir=where?s->store:s->calibration;
     if (dir<0) {errno=ENOENT;return -1;}
+    int from_store=where!=0;
     int fd=openat(dir,name,(flags&~(O_TRUNC|O_CREAT|O_EXCL))|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd>=0 && (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) {close(fd);errno=EEXIST;return -1;}
-    if (fd<0 && errno==ENOENT && where && (flags&O_CREAT)) {
+    if (fd<0 && errno==ENOENT && where==2 && !writing && s->calibration>=0) {
+        fd=openat(s->calibration,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+        if (fd>=0) from_store=0;
+    }
+    if (fd<0 && errno==ENOENT && where && ((flags&O_CREAT) || where==2)) {
+        int seed=-1;
+        if (where==2 && !(flags&O_TRUNC) && s->calibration>=0) {
+            seed=openat(s->calibration,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+            if (seed<0 && !(flags&O_CREAT)) return -1;
+        } else if (!(flags&O_CREAT)) {
+            errno=ENOENT;return -1;
+        }
         int count=storage_count(s);
-        if (count<0) return -1;
-        if (count>=GOODIX_STORE_FILES) {errno=ENOSPC;return -1;}
+        if (count<0) {int e=errno;if (seed>=0) close(seed);errno=e;return -1;}
+        if (count>=GOODIX_STORE_FILES) {if (seed>=0) close(seed);errno=ENOSPC;return -1;}
         fd=openat(dir,name,(flags&(O_ACCMODE|O_APPEND))|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+        if (fd>=0 && seed>=0) {
+            struct stat sst;
+            int cerr=storage_check(seed,&sst) || storage_copy_fd(seed,fd);
+            int e=errno;close(seed);
+            if (cerr) {close(fd);unlinkat(dir,name,0);errno=e;return -1;}
+        } else if (seed>=0) {
+            int e=errno;close(seed);errno=e;
+        }
     }
     if (fd<0) return -1;
     struct stat st;
     if (storage_check(fd,&st)) {int e=errno;close(fd);errno=e;return -1;}
-    if (where && st.st_nlink!=1) {close(fd);errno=EACCES;return -1;}
+    if (from_store && st.st_nlink!=1) {close(fd);errno=EACCES;return -1;}
     if ((flags&O_TRUNC) && ftruncate(fd,0)) {int e=errno;close(fd);errno=e;return -1;}
     return fd;
 }
@@ -136,7 +213,10 @@ static int storage_unlink(struct goodix_storage *s,const char *path)
     char name[80];int where=storage_name(path,name);
     if (where<0) return -1;
     if (!where) {errno=EROFS;return -1;}
-    if (unlinkat(s->store,name,0)) return -1;
+    if (unlinkat(s->store,name,0)) {
+        if (where==2 && errno==ENOENT) return 0;
+        return -1;
+    }
     return fsync(s->store);
 }
 static int storage_rename(struct goodix_storage *s,const char *from,const char *to)
@@ -248,7 +328,7 @@ static int storage_fs(struct goodix_listener *l)
 static int storage_backup(struct goodix_storage *s,int source,const char *path)
 {
     char name[80];
-    if (storage_name(path,name)!=1) {errno=EROFS;return -1;}
+    if (storage_name(path,name)<1) {errno=EROFS;return -1;}
     if (strstr(name,".bak.bak")) {errno=EINVAL;return -1;}
     char backup[TZ_CM_MAX_NAME_LEN];
     int length=snprintf(backup,sizeof(backup),"%s.bak",path);

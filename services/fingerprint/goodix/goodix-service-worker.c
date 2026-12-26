@@ -1,20 +1,24 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* UFF1/UFW1 child interface; the TA packets are the ops layer's: the NX809J's
- * (goodix-worker-ops.c) or the optical SZ app's (goodix-sz-ops.c).
+ * (goodix-worker-ops.c), the optical SZ app's (goodix-sz-ops.c), or the
+ * optical G7 / Delmar app's (goodix-g7-ops.c).
  * stdout carries records only. No images, HATs or key bytes are logged. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #define GOODIX_PROBE_LIBRARY
 #include "goodix-probe.c"
 #include "goodix-storage.h"
+#include "shared-gpfs.h"
 #include "goodix-worker-ops.h"
 #include <signal.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <limits.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 
 /* The assembled trusted app this worker's packets are for: the NX809J's,
  * or the Edge 40 Pro's optical SZ app (goodix-sz-worker). */
@@ -28,6 +32,17 @@
 #define GOODIX_WARM_SOCKET GOODIX_WARM_DIRECTORY "/verify.sock"
 #define GOODIX_WARM_MS 5000
 #define GOODIX_PRIMARY_SIZE 4096u
+#ifdef GOODIX_ENVELOPE_32
+/* qcomtee_shm_needs_cma() uses CMA (< 4 GiB, 32-bit physical address) strictly
+ * when size > (PAGE_SIZE << MAX_PAGE_ORDER) (4 MiB on 4K-page arm64). Both the
+ * primary command buffer and the 4 MiB carveout buffer require 32-bit physical
+ * addresses for Goodix G7's QSEECom_send_modified_cmd (is64=0) envelope. */
+#define GOODIX_PRIMARY_ALLOC_SIZE (4u * 1024u * 1024u + 4096u)
+#define GOODIX_CARVEOUT_SIZE (4u * 1024u * 1024u)
+#define GOODIX_CARVEOUT_ALLOC_SIZE (4u * 1024u * 1024u + 4096u)
+#else
+#define GOODIX_PRIMARY_ALLOC_SIZE GOODIX_PRIMARY_SIZE
+#endif
 
 static volatile sig_atomic_t worker_stopping;
 static int worker_control_fd=STDIN_FILENO;
@@ -36,13 +51,45 @@ static void resident_notify(const char *message);
 static void worker_heartbeat(void) {if (resident_active) resident_notify("WATCHDOG=1");}
 static void stop_worker(int signal_number) { (void)signal_number; worker_stopping=1; }
 
-/* From the options (worker_options). */
+/* From the options (worker_options), or Project= in the kernel tail's sensor.conf. */
 static const char *worker_project;
+static char worker_project_buf[64];
 static int worker_hat_fd=-1;
 static bool worker_own_gpfs;
 
+static void load_default_project(void)
+{
+    if (worker_project) return;
+    struct utsname u;
+    if (uname(&u)) return;
+    char path[256];
+    snprintf(path,sizeof(path),"/usr/lib/modules/%s/fingerprint/sensor.conf",u.release);
+    FILE *f=fopen(path,"re");
+    if (!f) return;
+    char line[256];
+    while (fgets(line,sizeof(line),f)) {
+        char *p=line;
+        while (*p==' ' || *p=='\t') p++;
+        if (strncmp(p,"Project=",8)) continue;
+        p+=8;
+        while (*p==' ' || *p=='\t') p++;
+        size_t n=strcspn(p,"\r\n#");
+        while (n && (p[n-1]==' ' || p[n-1]=='\t')) n--;
+        if (n && n<sizeof(worker_project_buf)) {
+            memcpy(worker_project_buf,p,n);
+            worker_project_buf[n]='\0';
+            worker_project=worker_project_buf;
+        }
+        break;
+    }
+    fclose(f);
+}
+
 struct worker_device {
     struct qcomtee_object *root,*env,*loader,*app,*primary;
+#ifdef GOODIX_ENVELOPE_32
+    struct qcomtee_object *carveout;
+#endif
     struct goodix_storage storage;
     struct goodix_worker operation;
     int control,hat_fd;
@@ -59,6 +106,56 @@ static int64_t milliseconds(void)
     return (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
 }
 
+/* Read a positive unsigned long metric across all CPUs from sysfs and return
+ * true when the SoC exposes heterogeneous tiers (max > min). */
+static bool read_cpu_scores(const char *relpath, long ncpu,
+                            unsigned long *scores, unsigned long *min_out,
+                            unsigned long *max_out)
+{
+    unsigned long min_v=ULONG_MAX, max_v=0;
+    int valid=0;
+    for (long i=0;i<ncpu;i++) {
+        scores[i]=0;
+        char path[128];
+        snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%ld/%s",i,relpath);
+        FILE *f=fopen(path,"re");
+        if (!f) continue;
+        unsigned long v=0;
+        if (fscanf(f,"%lu",&v)==1 && v>0) {
+            scores[i]=v;
+            if (v<min_v) min_v=v;
+            if (v>max_v) max_v=v;
+            valid++;
+        }
+        fclose(f);
+    }
+    if (valid<2 || max_v<=min_v) return false;
+    *min_out=min_v;
+    *max_out=max_v;
+    return true;
+}
+
+/* QTEE SMCs execute synchronously on the calling CPU. On asymmetric big.LITTLE
+ * SoCs, running TA init and storage callbacks on an idle little core adds
+ * several seconds of latency. Dynamically prefer higher-tier CPUs from sysfs
+ * (cpu_capacity, falling back to cpufreq/cpuinfo_max_freq when capacities are
+ * uniform) without hardcoding core indices; no-op on uniform systems. */
+static void prefer_performance_cpus(void)
+{
+    long ncpu=sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu<=1 || ncpu>CPU_SETSIZE) return;
+    unsigned long scores[CPU_SETSIZE];
+    unsigned long min_score=0, max_score=0;
+    if (!read_cpu_scores("cpu_capacity",ncpu,scores,&min_score,&max_score) &&
+        !read_cpu_scores("cpufreq/cpuinfo_max_freq",ncpu,scores,&min_score,&max_score))
+        return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (long i=0;i<ncpu;i++)
+        if (scores[i]>min_score) CPU_SET((int)i,&set);
+    if (CPU_COUNT(&set)>0) (void)sched_setaffinity(0,sizeof(set),&set);
+}
+
 static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
 {
     struct worker_device *d=opaque;
@@ -66,16 +163,37 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     worker_heartbeat();
     if (!goodix_wire_valid(packet,size) || size>GOODIX_PRIMARY_SIZE) return -EPROTO;
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
-    uint32_t offsets[4]={0},is64=1;
     void *mapping=qcomtee_memory_object_addr(d->primary);
     memset(mapping,0,GOODIX_PRIMARY_SIZE);memcpy(mapping,packet,size);
+    struct tm date;
+#ifdef GOODIX_ENVELOPE_32
+    /* G7 / Delmar (CaEntry::sendCommand + tz_app_cmd_handler):
+     * QSEECom_send_modified_cmd (is64=0) patches two 32-bit physical addresses:
+     *   offsets[0] = 0x00 -> request[0] (+0x00): primary command buffer
+     *   offsets[1] = 0x20 -> request[8] (+0x20): 4 MiB carveout buffer
+     * with packet size at +0x04, sequence at +0x08, local time-of-day ms at
+     * +0x10, and carveout size (0x400000) at +0x24. */
+    uint32_t offsets[4]={0x00u,0x20u,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=++d->sequence;request[9]=GOODIX_CARVEOUT_SIZE;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) {
+        explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;
+    }
+    uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
+        (uint64_t)(ts.tv_nsec/1000000);
+    memcpy(request+4,&ms,8);
+    struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
+        out(request_out,64),out(response,64),obj(d->primary),obj(d->carveout),obj(NULL),obj(NULL)};
+#else
+    uint32_t offsets[4]={0},is64=1;
     request[2]=size;request[3]=++d->sequence;
-    time_t now=time(NULL);struct tm date;
+    time_t now=time(NULL);
     if (!localtime_r(&now,&date)) {explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;}
     uint64_t ms=(uint64_t)(now+date.tm_gmtoff/3600*3600)*1000;
     memcpy(request+4,&ms,8);
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
         out(request_out,64),out(response,64),obj(d->primary),obj(NULL),obj(NULL),obj(NULL)};
+#endif
     int ret=invoke(d->app,"Goodix worker command",0,p,10);
     if (!ret && p[5].ubuf.size!=64) ret=-EPROTO;
     if (!ret) {
@@ -172,7 +290,7 @@ static int worker_cleanup(struct worker_device *d)
     int status=0;
     if (d->app) {
         if (d->powered && d->operation.initialized && goodix_worker_sleep(&d->operation)) status=1;
-        if (invoke(d->app,"unload owned goodixfp64",2,NULL,0)) status=1;
+        if (invoke(d->app,"unload owned " GOODIX_TA_NAME,2,NULL,0)) status=1;
         qcomtee_object_refs_dec(d->app);d->app=NULL;
     }
     if (d->control>=0) {
@@ -183,6 +301,12 @@ static int worker_cleanup(struct worker_device *d)
     }
     /* Unload the app before unregistering the file services it owns. */
     storage_stop(&d->storage);
+#ifdef GOODIX_ENVELOPE_32
+    if (d->carveout) {
+        explicit_bzero(qcomtee_memory_object_addr(d->carveout),GOODIX_CARVEOUT_SIZE);
+        qcomtee_memory_object_release(d->carveout);d->carveout=NULL;
+    }
+#endif
     if (d->primary) {
         explicit_bzero(qcomtee_memory_object_addr(d->primary),GOODIX_PRIMARY_SIZE);
         qcomtee_memory_object_release(d->primary);d->primary=NULL;
@@ -213,9 +337,9 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     d->loader=open_args[1].object;
     /* A warm worker that just timed out may still be unloading the app. */
     for (int tries=0;;tries++) {
-        char name[]="goodixfp64";uint32_t arch=0;
+        char name[]=GOODIX_TA_NAME;uint32_t arch=0;
         struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-        int present=invoke(d->loader,"lookup goodixfp64",2,find,3);
+        int present=invoke(d->loader,"lookup " GOODIX_TA_NAME,2,find,3);
         if (present==23) break;
         if (present) return -EIO;
         qcomtee_object_refs_dec(find[2].object);
@@ -227,13 +351,23 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (d->control<0 || fstat(d->control,&node) || !S_ISCHR(node.st_mode) || node.st_uid ||
         (node.st_mode&077) || ioctl(d->control,TEE_FP_IOC_GET_STATE,&state) || state.version!=1 || state.powered)
         return -EACCES;
+    bool own_gpfs=worker_own_gpfs || !shared_gpfs_active();
     if (storage_start(&d->storage,d->root,d->env,"/var/lib/phonewave-fingerprint/calibration",
-                      "/var/lib/phonewave-fingerprint/templates",worker_own_gpfs)) return -EIO;
+                      "/var/lib/phonewave-fingerprint/templates",own_gpfs)) return -EIO;
     storage_ready=milliseconds();
-    if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_SIZE,d->root,&d->primary)) return -ENOMEM;
+    if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_ALLOC_SIZE,d->root,&d->primary)) return -ENOMEM;
     memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
+#ifdef GOODIX_ENVELOPE_32
+    if (qcomtee_memory_object_alloc(GOODIX_CARVEOUT_ALLOC_SIZE,d->root,&d->carveout)) return -ENOMEM;
+    memset(qcomtee_memory_object_addr(d->carveout),0,GOODIX_CARVEOUT_SIZE);
+#endif
     d->app=load(d->root,d->loader,firmware);
-    if (!d->app || authentication_setup(d->root,d->loader,d->app)) return -EIO;
+    if (!d->app) return -EIO;
+#ifdef GOODIX_ENVELOPE_32
+    if (authentication_setup_with_carveout(d->root,d->loader,d->app,d->carveout)) return -EIO;
+#else
+    if (authentication_setup_with_carveout(d->root,d->loader,d->app,NULL)) return -EIO;
+#endif
     app_ready=milliseconds();
     if (start>=0 && storage_ready>=start && app_ready>=storage_ready)
         fprintf(stderr,"Goodix preload timing ms storage=%lld app_and_key=%lld total=%lld\n",
@@ -350,6 +484,7 @@ static int worker_run(const char *firmware,const char *operation,uint32_t identi
         .project=worker_project};
     if ((enroll || !strcmp(operation,"check-enroll")) && worker_hat_fd<0 && authorization_available())
         d.operation.authorize=worker_authorize;
+    prefer_performance_cpus();
     int status=worker_preload(&d,firmware);
     /* Verification brings the sensor up and selects the templates while
      * armed, screen on or off; the sensor then sleeps until a touch, and
@@ -416,6 +551,7 @@ static int worker_options(int *argc,char ***argv)
 int main(int argc,char **argv)
 {
     if (worker_options(&argc,&argv)) return 2;
+    load_default_project();
     bool deleting=argc==4 && !strcmp(argv[1],"delete"),serving=argc==3 && !strcmp(argv[1],"serve");
     if (geteuid()!=0 || (argc!=3 && !deleting)) return 2;
     const char *operation=argv[1];
@@ -428,7 +564,9 @@ int main(int argc,char **argv)
     struct stat st;
     if (firmware<0) return 2;
     int invalid=fstat(firmware,&st) || !S_ISREG(st.st_mode) || st.st_uid ||
-        (st.st_mode&022) || st.st_size!=GOODIX_FIRMWARE_SIZE;
+        (st.st_mode&022) ||
+        (GOODIX_FIRMWARE_SIZE ? st.st_size!=GOODIX_FIRMWARE_SIZE
+                              : (st.st_size<64 || st.st_size>32*1024*1024));
     close(firmware);if (invalid) return 2;
     uint32_t identifier=0;
     if (deleting) {

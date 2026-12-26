@@ -5,8 +5,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/qcom_qseecom.h>
 #include <linux/tee_fp.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +26,20 @@
 /* The trusted app's packet header: the NX809J's 32 bytes by default. */
 #ifndef GOODIX_HEADER_SIZE
 #define GOODIX_HEADER_SIZE 32
+#endif
+/* The signed trusted app name registered with QSEECom: goodixfp64 by default. */
+#ifndef GOODIX_TA_NAME
+#define GOODIX_TA_NAME "goodixfp64"
+#endif
+/* Total size of FingerprintCore::setAuthTokenKey (1000/10) packet: stock G7
+ * CaEntry::startTap sends 0x1b0 bytes (48-byte header + 256-byte Keymaster
+ * reply + 128-byte tail); earlier apps send header + 256 bytes. */
+#ifndef GOODIX_AUTH_PACKET_SIZE
+#ifdef GOODIX_ENVELOPE_32
+#define GOODIX_AUTH_PACKET_SIZE 0x1b0u
+#else
+#define GOODIX_AUTH_PACKET_SIZE (GOODIX_HEADER_SIZE + 256u)
+#endif
 #endif
 
 static struct qcomtee_param in(void *p, size_t n)
@@ -80,9 +96,9 @@ static struct qcomtee_object *load(struct qcomtee_object *root,
         offset+=(size_t)n;
     }
     if (memcmp(bytes,"\177ELF\002\001",6)) goto done;
-    char name[]="goodixfp64";
+    char name[]=GOODIX_TA_NAME;
     struct qcomtee_param p[]={in(name,sizeof(name)-1),obj(memory),newobj()};
-    if (!invoke(loader,"load goodixfp64",0,p,3)) app=p[2].object;
+    if (!invoke(loader,"load " GOODIX_TA_NAME,0,p,3)) app=p[2].object;
  done:
     if (memory) qcomtee_memory_object_release(memory);
     close(fd);
@@ -99,24 +115,54 @@ static void version_string(const char *label,const unsigned char *p,size_t n)
     putchar('\n');
 }
 #endif
-static int command(struct qcomtee_object *root,struct qcomtee_object *app,
-                   uint32_t *packet,size_t size)
+static int command_with_carveout(struct qcomtee_object *root,struct qcomtee_object *app,
+                                 struct qcomtee_object *shared_carveout,
+                                 uint32_t *packet,size_t size)
 {
     struct qcomtee_object *memory=NULL;
+#ifdef GOODIX_ENVELOPE_32
+    struct qcomtee_object *carveout=shared_carveout;
+    bool owned_carveout=false;
+#else
+    (void)shared_carveout;
+#endif
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
+    int ret=-1;
+    if (size<(size_t)GOODIX_HEADER_SIZE || size>4096 || size%4) return -1;
+#ifdef GOODIX_ENVELOPE_32
+    size_t alloc_size = 4u * 1024u * 1024u + 4096u;
+#else
+    size_t alloc_size = 4096u;
+#endif
+    if (qcomtee_memory_object_alloc(alloc_size,root,&memory)) return -1;
+    void *mapping=qcomtee_memory_object_addr(memory);
+    memset(mapping,0,4096);memcpy(mapping,packet,size);
+#ifdef GOODIX_ENVELOPE_32
+    if (!carveout) {
+        if (qcomtee_memory_object_alloc(alloc_size,root,&carveout)) goto done;
+        memset(qcomtee_memory_object_addr(carveout),0,4u * 1024u * 1024u);
+        owned_carveout=true;
+    }
+    /* G7 / Delmar TA (QSEECom_send_modified_cmd, 32-bit addresses at +0x00 and +0x20). */
+    uint32_t offsets[4]={0x00u,0x20u,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=1;request[9]=4u * 1024u * 1024u;
+    struct timespec ts;struct tm date;
+    if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) goto done;
+    uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
+        (uint64_t)(ts.tv_nsec/1000000);
+    memcpy(request+4,&ms,sizeof(ms));
+    struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
+        out(request_out,64),out(response,64),obj(memory),obj(carveout),obj(NULL),obj(NULL)};
+#else
     /* IQSEEComCompatApp's architecture argument must select ELF64.
      * A zero here returns service error 1 on this signed application. */
     uint32_t offsets[4]={0,0,0,0},is64=1;
-    int ret=-1;
-    if (size<32 || size>4096 || size%4) return -1;
-    if (qcomtee_memory_object_alloc(4096,root,&memory)) return -1;
-    void *mapping=qcomtee_memory_object_addr(memory);
-    memset(mapping,0,4096);memcpy(mapping,packet,size);
     request[2]=(uint32_t)size;request[3]=1;
     uint64_t ms=(uint64_t)time(NULL)*1000;
     memcpy(request+4,&ms,sizeof(ms));
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
         out(request_out,64),out(response,64),obj(memory),obj(NULL),obj(NULL),obj(NULL)};
+#endif
     printf("Goodix target=%u command=%u bytes=%zu\n",packet[1],packet[2],size);
     if (invoke(app,"Goodix command",0,p,10)) goto done;
     if (p[5].ubuf.size<32) { fputs("Short response envelope\n",stderr); goto done; }
@@ -126,8 +172,21 @@ static int command(struct qcomtee_object *root,struct qcomtee_object *app,
  done:
     explicit_bzero(mapping,4096);
     qcomtee_memory_object_release(memory);
+#ifdef GOODIX_ENVELOPE_32
+    if (owned_carveout && carveout) {
+        explicit_bzero(qcomtee_memory_object_addr(carveout),4u * 1024u * 1024u);
+        qcomtee_memory_object_release(carveout);
+    }
+#endif
     return ret;
 }
+#ifndef GOODIX_PROBE_LIBRARY
+static int command(struct qcomtee_object *root,struct qcomtee_object *app,
+                   uint32_t *packet,size_t size)
+{
+    return command_with_carveout(root,app,NULL,packet,size);
+}
+#endif
 #ifndef GOODIX_PROBE_LIBRARY
 static int version(struct qcomtee_object *root,struct qcomtee_object *app)
 {
@@ -224,42 +283,122 @@ static int keymaster(struct qcomtee_object *loader, int agree)
 }
 
 #endif
-static int authentication_setup(struct qcomtee_object *root,
-                                struct qcomtee_object *loader,
-                                struct qcomtee_object *goodix)
+struct qseecom_keymaster {
+    int fd;
+    uint32_t app_id;
+};
+
+static int qseecom_keymaster_open(struct qseecom_keymaster *q)
+{
+    q->fd = open("/dev/qseecom_app", O_RDWR | O_CLOEXEC);
+    if (q->fd < 0) return -errno;
+    struct qcom_qseecom_lookup lk = {0};
+    static const char name[] = "keymaster64";
+    memcpy(lk.name, name, sizeof(name));
+    if (ioctl(q->fd, QCOM_QSEECOM_IOC_LOOKUP, &lk) < 0 || !lk.app_id) {
+        int err = errno ? -errno : -ENOENT;
+        close(q->fd);
+        q->fd = -1;
+        return err;
+    }
+    q->app_id = lk.app_id;
+    return 0;
+}
+
+static int qseecom_keymaster_exchange(void *context, const void *request,
+                                      size_t request_size, void *response,
+                                      size_t *response_size)
+{
+    struct qseecom_keymaster *q = context;
+    if (request_size > KEYMASTER_REQUEST_CAPACITY ||
+        *response_size > KEYMASTER_REPLY_CAPACITY)
+        return -EMSGSIZE;
+    struct qcom_qseecom_send send = {
+        .app_id = q->app_id,
+        .req_len = (uint32_t)request_size,
+        .rsp_len = (uint32_t)*response_size,
+        .req_ptr = (uintptr_t)request,
+        .rsp_ptr = (uintptr_t)response,
+    };
+    if (ioctl(q->fd, QCOM_QSEECOM_IOC_SEND, &send) < 0) return -errno;
+    return 0;
+}
+
+static int authentication_setup_with_carveout(struct qcomtee_object *root,
+                                              struct qcomtee_object *loader,
+                                              struct qcomtee_object *goodix,
+                                              struct qcomtee_object *carveout)
 {
     /* Goodix must already be loaded: the wrapper resolves the recipient TA.
      * Hold that app through delivery, using the real probe identity. */
-    struct qcomtee_object *km = borrow_keymaster(loader);
-    if (!km) return 1;
     uint8_t reply[KEYMASTER_WRAPPED_KEY_SIZE] = {0};
-    /* The key follows the app's packet header: 32 bytes, or 28 in the
-     * optical SZ app. */
-    uint32_t packet[(GOODIX_HEADER_SIZE + 256) / 4] = {0, 1000, 10};
-    struct keymaster_agreement_result agreement;
-    int status = keymaster_shared_secret_agree_single_tee(keymaster_exchange, km, &agreement);
-    keymaster_result(status, &agreement);
-    /* Not OneKeyMint at all: Qualcomm's numbered dialect (keymaster-qti.h). */
-    if (status == -EPROTO && !agreement.exchange_status && !strcmp(agreement.stage, "check readiness")) {
-        status = keymaster_qti_shared_secret(keymaster_exchange, km);
-        printf("Keymaster Qualcomm dialect agreement: result=%d\n", status);
+    /* The key follows the app's packet header: 32 bytes, 28 in the optical SZ
+     * app, or 48 in the optical G7 app (0x1b0 total packet size). */
+    uint32_t packet[GOODIX_AUTH_PACKET_SIZE / 4] = {0, 1000, 10};
+    struct qcomtee_object *km = borrow_keymaster(loader);
+    struct qseecom_keymaster qkm = {.fd = -1};
+    keymaster_exchange_fn exchange = NULL;
+    void *km_ctx = NULL;
+    int status = -1;
+
+    if (km) {
+        exchange = keymaster_exchange;
+        km_ctx = km;
+        struct keymaster_agreement_result agreement;
+        status = keymaster_shared_secret_agree_single_tee(exchange, km_ctx, &agreement);
+        keymaster_result(status, &agreement);
+        /* Not OneKeyMint at all: Qualcomm's numbered dialect (keymaster-qti.h). */
+        if (status == -EPROTO && !agreement.exchange_status &&
+            !strcmp(agreement.stage, "check readiness")) {
+            status = keymaster_qti_shared_secret(exchange, km_ctx);
+            printf("Keymaster Qualcomm dialect agreement: result=%d\n", status);
+        }
+        if (status) goto done;
+        struct keymaster_wrapped_key_result wrapped;
+        status = keymaster_fingerprint_wrapped_key(exchange, km_ctx, reply, &wrapped);
+        printf("Fingerprint wrapped key: result=%d exchange=%d status=%d offset=%u length=%u\n",
+               status, wrapped.exchange_status, wrapped.status, wrapped.offset, wrapped.length);
+        if (status) goto done;
+    } else if (!qseecom_keymaster_open(&qkm)) {
+        /* Legacy QSEECOM keymaster64 (SM8350/SM8450) over /dev/qseecom_app. */
+        exchange = qseecom_keymaster_exchange;
+        km_ctx = &qkm;
+        struct keymaster_wrapped_key_result wrapped;
+        status = keymaster_fingerprint_wrapped_key(exchange, km_ctx, reply, &wrapped);
+        if (status) {
+            int agree = keymaster_qti_shared_secret(exchange, km_ctx);
+            printf("QSEECOM Keymaster Qualcomm dialect agreement: result=%d\n", agree);
+            if (!agree)
+                status = keymaster_fingerprint_wrapped_key(exchange, km_ctx, reply, &wrapped);
+        }
+        printf("Fingerprint wrapped key (QSEECOM): result=%d exchange=%d status=%d offset=%u length=%u\n",
+               status, wrapped.exchange_status, wrapped.status, wrapped.offset, wrapped.length);
+        if (status) goto done;
+    } else {
+        fprintf(stderr, "Keymaster unavailable over both QTEE MinkIPC and /dev/qseecom_app\n");
+        goto done;
     }
-    if (status) goto done;
-    struct keymaster_wrapped_key_result wrapped;
-    status = keymaster_fingerprint_wrapped_key(keymaster_exchange, km, reply, &wrapped);
-    printf("Fingerprint wrapped key: result=%d exchange=%d status=%d offset=%u length=%u\n",
-           status, wrapped.exchange_status, wrapped.status, wrapped.offset, wrapped.length);
-    if (status) goto done;
+
     memcpy((uint8_t *)packet + GOODIX_HEADER_SIZE, reply, sizeof(reply));
     explicit_bzero(reply, sizeof(reply));
-    status = command(root, goodix, packet, sizeof(packet));
+    status = command_with_carveout(root, goodix, carveout, packet, sizeof(packet));
     if (!status) puts("Goodix authentication-key setup accepted");
  done:
     explicit_bzero(reply, sizeof(reply));
     explicit_bzero(packet, sizeof(packet));
-    qcomtee_object_refs_dec(km);
+    if (km) qcomtee_object_refs_dec(km);
+    if (qkm.fd >= 0) close(qkm.fd);
     return status ? 1 : 0;
 }
+
+#ifndef GOODIX_PROBE_LIBRARY
+static int authentication_setup(struct qcomtee_object *root,
+                                struct qcomtee_object *loader,
+                                struct qcomtee_object *goodix)
+{
+    return authentication_setup_with_carveout(root, loader, goodix, NULL);
+}
+#endif
 
 #ifndef GOODIX_PROBE_LIBRARY
 int main(int argc,char **argv)
@@ -292,14 +431,14 @@ int main(int argc,char **argv)
     if (invoke(env,"open IQSEEComCompatAppLoader",0,open_args,2)) goto done;
     loader=open_args[1].object;
     if (km_status || km_agree) { ret=keymaster(loader,km_agree); goto done; }
-    char name[]="goodixfp64"; uint32_t arch=0;
+    char name[]=GOODIX_TA_NAME; uint32_t arch=0;
     struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-    int status=invoke(loader,"lookup goodixfp64",2,find,3);
+    int status=invoke(loader,"lookup " GOODIX_TA_NAME,2,find,3);
     if (!status) {
-        printf("goodixfp64 already loaded, ELF class=%u\n",arch);
+        printf("%s already loaded, ELF class=%u\n",GOODIX_TA_NAME,arch);
         qcomtee_object_refs_dec(find[2].object);
         if (!transport) { fputs("Existing fingerprint session; refusing to change it\n",stderr); goto done; }
-    } else if (status==23) puts("goodixfp64 not loaded");
+    } else if (status==23) printf("%s not loaded\n",GOODIX_TA_NAME);
     else goto done;
     if (transport) { ret=0; goto done; }
     if (detect) {

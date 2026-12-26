@@ -1,0 +1,36 @@
+# Resident Goodix G7 (Delmar) optical fingerprint session on Qualcomm QTEE:
+# keeps goodixfp loaded, algorithm/calibration initialized, and template DB
+# loaded while the sensor sleeps between requests so lockscreen unlock and
+# enrollment start immediately.
+[Unit]
+Description=Goodix G7 QTEE fingerprint session
+Requires=qseecom-secure-storage.service
+After=qseecom-secure-storage.service phonewave-fingerprint-calibration.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/dev/qseecom_app
+ConditionPathExists=/usr/lib/modules/%v/firmware/goodix/goodixfp.elf
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/goodix-g7-worker serve /usr/lib/modules/%v/firmware/goodix/goodixfp.elf
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target
