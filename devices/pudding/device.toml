@@ -1,0 +1,31 @@
+# Xiaomi 17 (pudding, 25113PN0EG).
+codename = "pudding"
+model = "Xiaomi 17"
+chassis = "handset"
+soc = "kaanapali"
+dtb = "qcom/kaanapali-xiaomi-pudding.dtb"
+
+[display]
+panel = "xiaomi,pudding-p3-42-02-0a"
+resolution = [1220, 2656]
+refresh_hz = [60, 120]
+
+[touch]
+controller = "syna,s3910"
+
+[haptics]
+actuator = "PMIH0108 HAP530 LRA"
+input_name = "qcom-spmi-haptics"
+
+# The PMIC RTC counter is the secure world's; rtc-pm8xxx keeps a UTC offset
+# in 4 bytes of PMK8850 SDAM2 at 0x7c instead.
+[rtc]
+driver = "rtc-pm8xxx"
+offset_cell = "pmk8850_sdam_2 0x7c"
+
+# The bootloader is unlocked and accepts fastboot flash for boot and init_boot;
+# running writes them from Linux as well.
+[boot]
+partitions = ["boot", "init_boot"]
+running = true
+bootloader = true

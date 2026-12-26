@@ -46,10 +46,34 @@ mark, and boots that stop in the RAM rescue never mark it. Before a run of
 test reboots, check the retries left with `slot-success status`.
 `fastboot set_active b` brings slot B back, with the user's go-ahead.
 
-## Packaging
+## Packaging (shared image)
 
-Build linux-perpetua through linux-perpetua-build
-(`tools/devices-build pudding N`), then:
+`boot/build-boot.sh N [--name NAME]` builds kernel release `N` through
+linux-perpetua-build unless it already exists, compiles the AudioReach
+topology (`audio/Xiaomi-17.m4`), packs the modules, GPU microcode, WCN7860
+Wi-Fi firmware, Brahma Bluetooth firmware (`brhbtfw20.tlv`, `brhbtnv20.b3e`)
+and `boot/tail/` into an erofs tail (`image/boot-tail`), and writes
+`boot-NAME.img` into the vault's `boot/` directory on the stock `boot_a.img`
+template. The boot userspace is the shared `init_boot.img` (`image/init-boot`).
+
+The ADSP, CDSP, IPA, modem, GPU zap shader, Iris video firmware (`vpu40_2v.mbn`)
+and CS35L43 speaker protection firmware are not copied into the tail:
+`boot/tail/stock-firmware.conf` mounts the phone's own `modem`,
+`modemfirmware`, `super/vendor` and `super/odm` partitions read-only at boot
+(falling back to `_a` in `super` when booted from slot B) and checks the
+tested `OS3.0.335.0.XPCEUXM` hashes in `boot/tail/stock-firmware.sha256`.
+
+Moving this phone from the initial bring-up Arch root on `sda36` (GPT label
+`linux`) to the shared image (`image/`) requires renaming `sda36` to `denial`
+so the shared early userspace boots it and leaves Android's `userdata` alone
+(as on `nx809j`), flashing `boot-NAME.img` to `boot_b` and the shared
+`init_boot.img` to `init_boot_b`, then flashing the shared image onto `denial`
+from the rescue fastboot.
+
+## Legacy bring-up packaging (`package.py`)
+
+Before the shared image, `boot/package.py` packed a standalone rescue ramdisk
+for `rdinit=/pudding-rescue/load` and the custom ALARM root on `sda36`:
 
 ```sh
 boot/package.py RELEASE_DIR \
@@ -200,17 +224,19 @@ for each. The amplifiers stay at stock's 0 dB; PipeWire (`pipewire`,
 in software, as `51-pudding-audio.conf` asks, through the UCM profile
 `kaanapali/Xiaomi-17` in services/audio/ucm.
 
-The ADSP's AudioReach topology is `audio/Xiaomi-17.m4`, built with the
-macros of infiniti-mainline's audioreach-topology:
+The ADSP's AudioReach topology is `audio/Xiaomi-17.m4`, built with Phonewave's
+shared AudioReach macros (`services/audio/topology`):
 
 ```
-L=~/.cache/phonewave/src/infiniti-audioreach-topology
 O=~/.cache/phonewave/pudding/audio
-m4 -I $L -D SPEAKER_SD_LINE=SD_LINE_IDX_I2S_SD1 audio/Xiaomi-17.m4 > $O/Xiaomi-17.conf
+m4 -I ../../services/audio/topology audio/Xiaomi-17.m4 > $O/Xiaomi-17.conf
 alsatplg -c $O/Xiaomi-17.conf -o $O/Xiaomi-17-tplg.bin
 ```
 
-It goes to `/usr/lib/firmware/qcom/kaanapali/Xiaomi-17-tplg.bin`.
+`boot/build-boot.sh` compiles and packs it into the boot tail at
+`firmware/qcom/kaanapali/Xiaomi-17-tplg.bin` (with speaker playback,
+WCD9395 microphone capture and USB-C DisplayPort audio graphs). On the legacy
+root it went to `/usr/lib/firmware/qcom/kaanapali/Xiaomi-17-tplg.bin`.
 
 ## Modem
 
