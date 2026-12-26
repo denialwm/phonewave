@@ -88,8 +88,25 @@ brightness.
 
 ## USB4
 
-Glymur USB4 / Thunderbolt host router (`15600000.usb4`, `qcom-usb4-host`) with
-Type-C DP and Thunderbolt altmodes (`CONFIG_USB4=m`, `CONFIG_USB4_QCOM=y`).
+Glymur USB4 host routers — legacy Port 0 (`15600000.usb4` + `pcie0`) and
+USB4v2 80Gbps Port 1 (`15800000.usb4` + `pcie1`) — via `qcom-usb4-host` with
+Type-C DP, USB3, and PCIe/Thunderbolt tunnelling (`CONFIG_USB4=m`,
+`CONFIG_USB4_QCOM=y`).
+
+## Firmware Extraction (Cleanroom)
+
+No proprietary firmware blobs are bundled in published images. From a live USB
+(before overwriting Windows) or on an installed system, run:
+
+```sh
+sudo a16-ctl firmware extract           # auto-detects Windows NTFS read-only
+sudo a16-ctl firmware status            # verify installed firmware
+```
+
+This copies the ADSP/CDSP/SOCCP/GPU/Video/Camera/ICC files from the user's own
+Windows `DriverStore` (or extracted ASUS driver directory) and extracts both
+`usb4-router-legacy.bin` and `usb4-router-v2.bin` from `QcUsb4Filter8480.sys`
+into `/lib/firmware/qcom/glymur/ASUSTeK/UX3607OA/` (or `--dest DIR`).
 
 ## Power & Suspend
 

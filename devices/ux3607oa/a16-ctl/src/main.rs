@@ -1,6 +1,7 @@
 mod daemons;
 mod diag;
 mod face;
+mod firmware;
 mod power;
 mod sys;
 mod uefi;
@@ -40,6 +41,7 @@ Commands:
   tpm           Qualcomm QSEECOM fTPM 2.0 (status|seal|unseal)
   bios          UEFI/BIOS status, Setup vars, backup, capsule flash & enter setup
   logo          Custom UEFI boot logo (status|set|verify|reset)
+  firmware      Extract UX3607OA firmware (incl. USB4 v1/v2) from Windows (status|extract)
 
 Run "a16-ctl <command> -h" for detailed usage.
 "#
@@ -144,6 +146,15 @@ fn cmd_help(cmd: &str) {
                                       and enable BVVS (--max-width 640 --max-height 480)\n\
                verify [file]          Validate 24-bit BI_RGB BMP envelope (<= 640x480)\n\
                reset                  Remove Logo.bmp & BVVS; restore stock ASUS boot animation"
+        ),
+        "firmware" | "fw" => println!(
+            "Usage: a16-ctl firmware <status|extract [SOURCE]> [--dest DIR]\n\
+             Cleanroom firmware extractor for Windows DriverStore or ASUS BSP packages:\n\
+               status                 Check installed firmware in /lib/firmware/qcom/glymur/ASUSTeK/UX3607OA\n\
+               extract [SOURCE]       Auto-detect Windows NTFS partition (read-only) or scan SOURCE,\n\
+                                      extracting ADSP/CDSP/SOCCP/GPU/Video/ICC and USB4 Port 0/1\n\
+                                      router MCU images (usb4-router-legacy.bin, usb4-router-v2.bin)\n\
+               --dest DIR             Override output directory (useful from a live USB before install)"
         ),
         _ => usage(),
     }
@@ -403,6 +414,9 @@ fn main() {
         }
         "logo" | "boot-logo" => {
             if is_help(rest.first()) { cmd_help("logo"); 0 } else { uefi::cmd_logo(rest) }
+        }
+        "firmware" | "fw" => {
+            if is_help(rest.first()) { cmd_help("firmware"); 0 } else { firmware::cmd_firmware(rest) }
         }
         "udev-power" => {
             handle_udev_power();
