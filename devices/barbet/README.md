@@ -158,9 +158,15 @@ ROM. `build-boot.sh` takes them from the vault, which is populated from the
 phone's `vendor_a`.
 
 The boot-time setup, before the root file system, finds no patch and leaves
-the controller on its ROM; bluetoothd's power-on sets it up again with the
-patch and the factory address. That setup does not wait for the modem: the
-controller keeps running while the modem boots the WLAN firmware.
+the controller on its ROM, with the NVM's placeholder address
+(00:00:00:00:5A:AD). The tail's `bluetooth.service.d/barbet.conf` rebinds the
+controller before bluetoothd starts, so it is set up again with the patch and
+the factory address the bootloader passes (`/chosen/cdt/cdb2/bt_addr`, which
+the kernel's FDT handoff puts in `local-bd-address`), and bluetoothd only ever
+sees that one. Without it, bluetoothd kept the address it read first, and the
+adapter, and the pairings filed under it in `/var/lib/bluetooth`, changed from
+boot to boot. That setup does not wait for the modem: the controller keeps
+running while the modem boots the WLAN firmware.
 
 The controller follows the QCA in-band-sleep handshake but does not wake from
 deep sleep, so the device tree sets `qcom,no-deep-sleep`
