@@ -21,7 +21,7 @@ use futures_lite::{StreamExt, future};
 
 use crate::bus::{Call, Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, AtConfig};
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, ONE_SLOT, one_sim};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::phonebook::{self, File, Phonebook, Records};
 use crate::sms::pdu;
@@ -944,7 +944,7 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
                 log(format!("failed: {e}"));
                 let props = ModemProps {
                     state: "failed".into(),
-                    ..ModemProps::starting(d.settings.sim_slot)
+                    ..ModemProps::starting(ONE_SLOT)
                 };
                 d.bus.publish_modem(&props);
                 d.bus.update_data(|p| {
@@ -979,7 +979,7 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
 }
 
 async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
-    let mut props = ModemProps::starting(d.settings.sim_slot);
+    let mut props = ModemProps::starting(ONE_SLOT);
     d.bus.publish_modem(&props);
     d.bus.update_data(|p| {
         p.enabled = d.settings.data_enabled;
@@ -1684,7 +1684,7 @@ impl AtLife {
                 let ts = now();
                 let done = {
                     let mut store = d.store.lock().unwrap();
-                    store.receive(tpdu, &m, ts).and_then(|done| {
+                    store.receive(tpdu, &m, ONE_SLOT, ts).and_then(|done| {
                         let stale = store.flush_stale_parts(ts)?;
                         Ok(done.into_iter().chain(stale).collect::<Vec<_>>())
                     })
@@ -1701,11 +1701,12 @@ impl AtLife {
             }
             Ok(pdu::Tpdu::StatusReport(r)) => {
                 if let Some(outcome) = r.outcome() {
-                    let settled =
-                        d.store
-                            .lock()
-                            .unwrap()
-                            .report(&r.recipient, r.reference, outcome);
+                    let settled = d.store.lock().unwrap().report(
+                        &r.recipient,
+                        r.reference,
+                        outcome,
+                        ONE_SLOT,
+                    );
                     if let Ok(Some((id, state))) = settled {
                         d.bus.message_changed(id, &state);
                     }
@@ -1727,10 +1728,8 @@ impl AtLife {
         let report = d.settings.delivery_reports;
         let msg = d.store.lock().unwrap().outgoing(id);
         let parts = match msg {
-            Ok(Some((peer, text))) => {
-                pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
-                    .map_err(|e| e.to_string())
-            }
+            Ok(Some(m)) => pdu::encode_submit(&m.peer, &m.text, (now() & 0xff) as u8, report)
+                .map_err(|e| e.to_string()),
             Ok(None) => return,
             Err(e) => Err(e.to_string()),
         };
@@ -1808,8 +1807,12 @@ impl AtLife {
         }
 
         self.calls = kept;
-        d.bus
-            .publish_calls(self.calls.iter().map(to_bus_call).collect());
+        d.bus.publish_calls(
+            self.calls
+                .iter()
+                .map(|t| (to_bus_call(t), ONE_SLOT))
+                .collect(),
+        );
 
         for t in &ended {
             d.bus.call_ended(&to_bus_call(t));
@@ -1824,7 +1827,7 @@ impl AtLife {
                 .store
                 .lock()
                 .unwrap()
-                .log_call(&t.number, t.incoming, outcome, times)
+                .log_call(&t.number, t.incoming, outcome, ONE_SLOT, times)
             {
                 d.bus.call_logged(log_id);
             }
@@ -1833,7 +1836,7 @@ impl AtLife {
 
     async fn on_command(&mut self, d: &mut Daemon<'_>, cmd: Command) -> Option<End> {
         match cmd {
-            Command::UnlockPin(pin, reply) => {
+            Command::UnlockPin(_, pin, reply) => {
                 let res = self
                     .at
                     .cmd_timeout(&format!(r#"AT+CPIN="{pin}""#), Duration::from_secs(10))
@@ -1937,12 +1940,13 @@ impl AtLife {
                 return Some(End::Restart);
             }
             Command::SetSimSlot(slot, reply) => {
-                d.settings.sim_slot = slot;
-                let _ = config::save(&d.state_dir, config::SIM_SLOT, slot);
-                self.props.sim_slot = slot;
-                d.bus.publish_modem(&self.props);
-                let _ = reply.try_send(Ok(()));
+                let _ = reply.try_send(one_sim(slot, true));
             }
+            Command::SetSimEnabled(slot, on, reply) => {
+                let _ = reply.try_send(one_sim(slot, on));
+            }
+            Command::SetCallSlot(slot, reply) => d.set_call_slot(slot, reply),
+            Command::SetMessageSlot(slot, reply) => d.set_message_slot(slot, reply),
             Command::SetDeliveryReports(on, reply) => {
                 d.settings.delivery_reports = on;
                 let _ = config::save(&d.state_dir, config::DELIVERY_REPORTS, u8::from(on));
@@ -1952,7 +1956,7 @@ impl AtLife {
             Command::Send(id) => {
                 self.send_sms(d, id).await;
             }
-            Command::Dial(number, reply) => match self.at.cmd(&format!("ATD{number};")).await {
+            Command::Dial(_, number, reply) => match self.at.cmd(&format!("ATD{number};")).await {
                 Ok(_) => {
                     self.refresh_calls(d).await;
                     let id = self.calls.last().map_or(1, |c| c.id);

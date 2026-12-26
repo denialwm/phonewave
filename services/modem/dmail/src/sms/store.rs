@@ -20,7 +20,7 @@ const MIN_DIGITS: usize = 7;
 
 /// The schema, one step per version. `PRAGMA user_version` counts the steps a
 /// store has taken. New steps go at the end; shipped ones never change.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     // 1: messages and received PDUs. Stores from before versions were counted
     // have these tables already.
     "CREATE TABLE IF NOT EXISTS messages (
@@ -123,6 +123,11 @@ const MIGRATIONS: [&str; 6] = [
          sequence INTEGER NOT NULL,
          data BLOB NOT NULL
      );",
+    // 7: the slot of the SIM each message, PDU and call went over; 0 where
+    // that was not kept.
+    "ALTER TABLE messages ADD COLUMN slot INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE received ADD COLUMN slot INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE calls ADD COLUMN slot INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub struct Store {
@@ -141,6 +146,15 @@ pub type Entry = (u64, bool, String, i64, String);
 pub type Found = (String, u64, bool, String, i64, String);
 /// One row of `ListBlockedMessages`: id, sender, text, time.
 pub type Blocked = (u64, String, String, i64);
+/// An outgoing message to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outgoing {
+    pub peer: String,
+    pub text: String,
+    /// The slot of the SIM it goes out on.
+    pub slot: u8,
+}
+
 /// An MMS notice whose message is still to fetch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmsNotice {
@@ -161,6 +175,9 @@ pub type PartRow = (u64, u32, String, String, u64);
 /// or `out`), outcome, and the Unix times it started, connected (0 if it
 /// never did) and ended.
 pub type LoggedCall = (u64, String, String, String, i64, i64, i64);
+/// The id of a message or a logged call, and the slot of the SIM it went
+/// over; 0 where that was not kept.
+pub type SlotRow = (u64, u8);
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -185,15 +202,15 @@ impl Store {
     }
 
     /// What came while locked that has no sealed file.
-    pub fn held(&self) -> &[Event] {
+    pub fn held(&self) -> &[(u8, Event)] {
         self.inbox.as_ref().map_or(&[], Inbox::held)
     }
 
     /// Keeps the event for the unlock when the store is locked.
-    fn sealed(&mut self, event: impl FnOnce() -> Event) -> bool {
+    fn sealed(&mut self, slot: u8, event: impl FnOnce() -> Event) -> bool {
         match &mut self.inbox {
             Some(inbox) => {
-                inbox.keep(event());
+                inbox.keep(slot, event());
                 true
             }
             None => false,
@@ -214,18 +231,19 @@ impl Store {
         Ok(Self { db, inbox: None })
     }
 
-    /// Stores a received PDU. Returns the new message's id and conversation
-    /// peer once it is complete; nothing for a part still waiting for the
+    /// Stores a PDU received on the SIM in `slot`. Returns the new message's
+    /// id and conversation peer once it is complete; nothing for a part still waiting for the
     /// others, for a PDU stored before (the network resends what was not
     /// acked), or for a message from a blocked sender.
     pub fn receive(
         &mut self,
         pdu: &[u8],
         m: &Deliver,
+        slot: u8,
         now: i64,
     ) -> rusqlite::Result<Option<(u64, String)>> {
         let arrived = now;
-        if self.sealed(|| Event::Pdu {
+        if self.sealed(slot, || Event::Pdu {
             tpdu: pdu.to_vec(),
             arrived,
         }) {
@@ -235,8 +253,8 @@ impl Store {
         let tx = self.db.transaction()?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO received
-                 (pdu, arrived, peer, reference, total, sequence, text, time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (pdu, arrived, peer, reference, total, sequence, text, time, slot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 pdu,
                 now,
@@ -245,7 +263,8 @@ impl Store {
                 m.part.map(|p| p.total),
                 m.part.map(|p| p.sequence),
                 m.text,
-                time
+                time,
+                slot
             ],
         )?;
         if added == 0 {
@@ -253,7 +272,7 @@ impl Store {
         }
         let done = match m.part {
             None => {
-                let (id, peer) = insert_incoming(&tx, &m.sender, &m.text, time)?;
+                let (id, peer) = insert_incoming(&tx, &m.sender, &m.text, slot, time)?;
                 tx.execute(
                     "UPDATE received SET message = ?1 WHERE pdu = ?2",
                     params![id as i64, pdu],
@@ -263,12 +282,13 @@ impl Store {
             Some(p) => {
                 let have: u32 = tx.query_row(
                     "SELECT COUNT(DISTINCT sequence) FROM received
-                     WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND message IS NULL",
-                    params![m.sender, p.reference, p.total],
+                     WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND slot = ?4
+                         AND message IS NULL",
+                    params![m.sender, p.reference, p.total, slot],
                     |r| r.get(0),
                 )?;
                 if have >= u32::from(p.total) {
-                    join_parts(&tx, &m.sender, p.reference, p.total)?
+                    join_parts(&tx, &m.sender, p.reference, p.total, slot)?
                 } else {
                     None
                 }
@@ -292,7 +312,7 @@ impl Store {
         if part.sequence == 0 || part.sequence > part.total {
             return Ok(None);
         }
-        if self.sealed(|| Event::Pdu {
+        if self.sealed(0, || Event::Pdu {
             tpdu: pdu.to_vec(),
             arrived: now,
         }) {
@@ -364,7 +384,7 @@ impl Store {
         now: i64,
         expires: i64,
     ) -> rusqlite::Result<bool> {
-        if self.sealed(|| Event::Notice {
+        if self.sealed(0, || Event::Notice {
             transaction_id: transaction_id.into(),
             location: location.into(),
             sender: sender.into(),
@@ -436,11 +456,12 @@ impl Store {
         transaction_id: &str,
         sender: &str,
         text: &str,
+        slot: u8,
         time: i64,
         parts: &[MmsPart],
     ) -> rusqlite::Result<(u64, Option<String>)> {
         let tx = self.db.transaction()?;
-        let (id, peer) = insert_incoming(&tx, sender, text, time)?;
+        let (id, peer) = insert_incoming(&tx, sender, text, slot, time)?;
         for (sequence, (content_type, name, path, size)) in parts.iter().enumerate() {
             tx.execute(
                 "INSERT INTO message_parts (message, sequence, content_type, name, path, size)
@@ -539,31 +560,39 @@ impl Store {
     /// messages' ids and peers, blocked senders' left out.
     pub fn flush_stale_parts(&mut self, now: i64) -> rusqlite::Result<Vec<(u64, String)>> {
         let tx = self.db.transaction()?;
-        let groups: Vec<(String, u16, u8)> = tx
+        let groups: Vec<(String, u16, u8, u8)> = tx
             .prepare(
-                "SELECT peer, reference, total FROM received
+                "SELECT peer, reference, total, slot FROM received
                  WHERE message IS NULL AND total IS NOT NULL
-                 GROUP BY peer, reference, total HAVING MIN(arrived) < ?1",
+                 GROUP BY peer, reference, total, slot HAVING MIN(arrived) < ?1",
             )?
-            .query_map([now - PART_WAIT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([now - PART_WAIT], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         let mut shown = Vec::new();
-        for (peer, reference, total) in groups {
-            shown.extend(join_parts(&tx, &peer, reference, total)?);
+        for (peer, reference, total, slot) in groups {
+            shown.extend(join_parts(&tx, &peer, reference, total, slot)?);
         }
         tx.commit()?;
         Ok(shown)
     }
 
-    /// Adds an outgoing message in state `sending`. Its conversation leaves
-    /// the archive.
-    pub fn add_outgoing(&mut self, peer: &str, text: &str, now: i64) -> rusqlite::Result<u64> {
+    /// Adds an outgoing message in state `sending`, for the SIM in `slot`.
+    /// Its conversation leaves the archive.
+    pub fn add_outgoing(
+        &mut self,
+        peer: &str,
+        text: &str,
+        slot: u8,
+        now: i64,
+    ) -> rusqlite::Result<u64> {
         let tx = self.db.transaction()?;
         let peer = conversation_peer(&tx, peer)?;
         tx.execute(
-            "INSERT INTO messages (peer, outgoing, text, time, state, read)
-             VALUES (?1, 1, ?2, ?3, 'sending', 1)",
-            params![peer, text, now],
+            "INSERT INTO messages (peer, outgoing, text, time, state, read, slot)
+             VALUES (?1, 1, ?2, ?3, 'sending', 1, ?4)",
+            params![peer, text, now, slot],
         )?;
         let id = tx.last_insert_rowid() as u64;
         tx.execute("DELETE FROM archived WHERE peer = ?1", [peer])?;
@@ -571,15 +600,57 @@ impl Store {
         Ok(id)
     }
 
-    /// The peer and text of an outgoing message.
-    pub fn outgoing(&self, id: u64) -> rusqlite::Result<Option<(String, String)>> {
+    /// An outgoing message.
+    pub fn outgoing(&self, id: u64) -> rusqlite::Result<Option<Outgoing>> {
         self.db
             .query_row(
-                "SELECT peer, text FROM messages WHERE id = ?1 AND outgoing = 1",
+                "SELECT peer, text, slot FROM messages WHERE id = ?1 AND outgoing = 1",
                 [id as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(Outgoing {
+                        peer: r.get(0)?,
+                        text: r.get(1)?,
+                        slot: r.get(2)?,
+                    })
+                },
             )
             .optional()
+    }
+
+    /// The slot the newest message with `peer` went over; 0 for a new
+    /// conversation, or where it was not kept.
+    pub fn last_slot(&self, peer: &str) -> rusqlite::Result<u8> {
+        let peer = conversation_peer(&self.db, peer)?;
+        let slot = self
+            .db
+            .query_row(
+                "SELECT slot FROM messages WHERE peer = ?1 AND blocked = 0
+                 ORDER BY time DESC, id DESC LIMIT 1",
+                [peer],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(slot.unwrap_or(0))
+    }
+
+    /// The slots the messages `messages` returns went over.
+    pub fn message_slots(
+        &self,
+        peer: &str,
+        before: i64,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<SlotRow>> {
+        let peer = conversation_peer(&self.db, peer)?;
+        self.db
+            .prepare(
+                "SELECT id, slot FROM messages
+                 WHERE peer = ?1 AND blocked = 0 AND time < ?2
+                 ORDER BY time DESC, id DESC LIMIT ?3",
+            )?
+            .query_map(params![peer, before, limit], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))
+            })?
+            .collect()
     }
 
     pub fn set_state(&self, id: u64, state: &str) -> rusqlite::Result<()> {
@@ -614,8 +685,9 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a status report's outcome for the newest part sent to
-    /// `recipient` with `reference` and still waiting. Once every part of its
+    /// Takes a status report's outcome, which came to the SIM in `slot`, for
+    /// the newest part sent from it to `recipient` with `reference` and still
+    /// waiting: each SIM counts its references by itself. Once every part of its
     /// message has one, a `sent` message becomes `delivered` if all parts
     /// were, else takes the first other outcome. Returns the message's id and
     /// new state then.
@@ -624,8 +696,9 @@ impl Store {
         recipient: &str,
         reference: u8,
         outcome: &str,
+        slot: u8,
     ) -> rusqlite::Result<Option<(u64, String)>> {
-        if self.sealed(|| Event::Report {
+        if self.sealed(slot, || Event::Report {
             recipient: recipient.into(),
             reference,
             outcome: outcome.into(),
@@ -637,9 +710,13 @@ impl Store {
             .prepare(
                 "SELECT r.rowid, r.message, m.peer FROM reports r
                  JOIN messages m ON m.id = r.message
-                 WHERE r.reference = ?1 AND r.outcome IS NULL ORDER BY r.rowid DESC",
+                 WHERE r.reference = ?1 AND r.outcome IS NULL
+                     AND (m.slot = ?2 OR m.slot = 0 OR ?2 = 0)
+                 ORDER BY r.rowid DESC",
             )?
-            .query_map([reference], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![reference, slot], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         let Some((part, id, _)) = waiting
             .into_iter()
@@ -865,7 +942,7 @@ impl Store {
             .collect()
     }
 
-    /// Adds a call that ended to the log; returns its id, none while the
+    /// Adds a call on the SIM in `slot` that ended to the log; returns its id, none while the
     /// store is locked. Outcomes: answered, missed, declined (turned down
     /// here), unanswered (out).
     pub fn log_call(
@@ -873,9 +950,10 @@ impl Store {
         number: &str,
         incoming: bool,
         outcome: &str,
+        slot: u8,
         times: (i64, i64, i64),
     ) -> rusqlite::Result<Option<u64>> {
-        if self.sealed(|| Event::Call {
+        if self.sealed(slot, || Event::Call {
             number: number.into(),
             incoming,
             outcome: outcome.into(),
@@ -885,9 +963,9 @@ impl Store {
         }
         let (started, connected, ended) = times;
         self.db.execute(
-            "INSERT INTO calls (number, incoming, outcome, started, connected, ended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![number, incoming, outcome, started, connected, ended],
+            "INSERT INTO calls (number, incoming, outcome, started, connected, ended, slot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![number, incoming, outcome, started, connected, ended, slot],
         )?;
         Ok(Some(self.db.last_insert_rowid() as u64))
     }
@@ -912,6 +990,17 @@ impl Store {
                     r.get(5)?,
                     r.get(6)?,
                 ))
+            })?
+            .collect()
+    }
+
+    /// The slots the calls `call_log` returns went over.
+    pub fn call_log_slots(&self, before: u64, limit: u32) -> rusqlite::Result<Vec<SlotRow>> {
+        let before = if before == 0 { i64::MAX } else { before as i64 };
+        self.db
+            .prepare("SELECT id, slot FROM calls WHERE id < ?1 ORDER BY id DESC LIMIT ?2")?
+            .query_map(params![before, limit], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))
             })?
             .collect()
     }
@@ -980,6 +1069,7 @@ fn insert_incoming(
     tx: &rusqlite::Transaction,
     sender: &str,
     text: &str,
+    slot: u8,
     time: i64,
 ) -> rusqlite::Result<(u64, Option<String>)> {
     let blocked = is_blocked(tx, sender)?;
@@ -989,9 +1079,9 @@ fn insert_incoming(
         conversation_peer(tx, sender)?
     };
     tx.execute(
-        "INSERT INTO messages (peer, outgoing, text, time, state, read, blocked)
-         VALUES (?1, 0, ?2, ?3, 'received', ?4, ?4)",
-        params![peer, text, time, blocked],
+        "INSERT INTO messages (peer, outgoing, text, time, state, read, blocked, slot)
+         VALUES (?1, 0, ?2, ?3, 'received', ?4, ?4, ?5)",
+        params![peer, text, time, blocked, slot],
     )?;
     let id = tx.last_insert_rowid() as u64;
     if blocked {
@@ -1001,31 +1091,34 @@ fn insert_incoming(
     Ok((id, Some(peer)))
 }
 
-/// Joins the waiting parts of one multipart message, in order. Returns the
+/// Joins the waiting parts of one multipart message to one SIM, in order. Returns the
 /// message's id and conversation peer, unless the sender is blocked.
 fn join_parts(
     tx: &rusqlite::Transaction,
     sender: &str,
     reference: u16,
     total: u8,
+    slot: u8,
 ) -> rusqlite::Result<Option<(u64, String)>> {
     let parts: Vec<(String, i64)> = tx
         .prepare(
             "SELECT text, time FROM received
-             WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND message IS NULL
+             WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND slot = ?4
+                 AND message IS NULL
              GROUP BY sequence ORDER BY sequence",
         )?
-        .query_map(params![sender, reference, total], |r| {
+        .query_map(params![sender, reference, total, slot], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let text: String = parts.iter().map(|(t, _)| t.as_str()).collect();
     let time = parts.iter().map(|&(_, t)| t).min().unwrap_or_default();
-    let (id, peer) = insert_incoming(tx, sender, &text, time)?;
+    let (id, peer) = insert_incoming(tx, sender, &text, slot, time)?;
     tx.execute(
         "UPDATE received SET message = ?1
-         WHERE peer = ?2 AND reference = ?3 AND total = ?4 AND message IS NULL",
-        params![id as i64, sender, reference, total],
+         WHERE peer = ?2 AND reference = ?3 AND total = ?4 AND slot = ?5
+             AND message IS NULL",
+        params![id as i64, sender, reference, total, slot],
     )?;
     Ok(peer.map(|peer| (id, peer)))
 }
@@ -1051,17 +1144,20 @@ mod tests {
     #[test]
     fn stores_once_and_joins_parts() {
         let mut s = Store::in_memory().unwrap();
-        let (id, peer) = s.receive(b"a", &deliver("hi", None), 200).unwrap().unwrap();
+        let (id, peer) = s
+            .receive(b"a", &deliver("hi", None), 1, 200)
+            .unwrap()
+            .unwrap();
         assert_eq!(peer, "+3900");
-        assert_eq!(s.receive(b"a", &deliver("hi", None), 201).unwrap(), None);
+        assert_eq!(s.receive(b"a", &deliver("hi", None), 1, 201).unwrap(), None);
 
         assert_eq!(
-            s.receive(b"p2", &deliver(" world", Some((2, 2))), 300)
+            s.receive(b"p2", &deliver(" world", Some((2, 2))), 1, 300)
                 .unwrap(),
             None
         );
         let (joined, _) = s
-            .receive(b"p1", &deliver("hello", Some((1, 2))), 301)
+            .receive(b"p1", &deliver("hello", Some((1, 2))), 1, 301)
             .unwrap()
             .unwrap();
         let all = s.messages("+3900", i64::MAX, 10).unwrap();
@@ -1077,7 +1173,8 @@ mod tests {
     fn shows_incomplete_parts_after_a_day() {
         let mut s = Store::in_memory().unwrap();
         assert_eq!(
-            s.receive(b"p1", &deliver("half", Some((1, 2))), 0).unwrap(),
+            s.receive(b"p1", &deliver("half", Some((1, 2))), 1, 0)
+                .unwrap(),
             None
         );
         assert!(s.flush_stale_parts(60).unwrap().is_empty());
@@ -1088,14 +1185,14 @@ mod tests {
     #[test]
     fn one_conversation_per_number() {
         let mut s = Store::in_memory().unwrap();
-        s.add_outgoing("393331234567", "to self", 1).unwrap();
+        s.add_outgoing("393331234567", "to self", 1, 1).unwrap();
         let mut m = deliver("back", None);
         m.sender = "+393331234567".into();
-        let (_, peer) = s.receive(b"x", &m, 2).unwrap().unwrap();
+        let (_, peer) = s.receive(b"x", &m, 1, 2).unwrap().unwrap();
         assert_eq!(peer, "393331234567");
-        s.add_outgoing("3331234567", "typed", 3).unwrap();
-        s.add_outgoing("Iliad", "name", 4).unwrap();
-        s.add_outgoing("+447700900123", "abroad", 5).unwrap();
+        s.add_outgoing("3331234567", "typed", 1, 3).unwrap();
+        s.add_outgoing("Iliad", "name", 1, 4).unwrap();
+        s.add_outgoing("+447700900123", "abroad", 1, 5).unwrap();
         assert_eq!(s.conversations(false).unwrap().len(), 3);
         assert_eq!(s.messages("+393331234567", i64::MAX, 9).unwrap().len(), 3);
         assert!(!same_number("12345", "912345"));
@@ -1235,7 +1332,14 @@ mod tests {
             3,
         );
         let (id, peer) = s
-            .mms_fetched("T1", "+15550001111", "hi", 90, std::slice::from_ref(&part))
+            .mms_fetched(
+                "T1",
+                "+15550001111",
+                "hi",
+                1,
+                90,
+                std::slice::from_ref(&part),
+            )
             .unwrap();
         assert_eq!(peer.as_deref(), Some("+15550001111"));
         assert_eq!(s.parts(id).unwrap(), [part]);
@@ -1268,7 +1372,7 @@ mod tests {
             text: "ciao di nuovo".into(),
             part: None,
         };
-        assert_eq!(s.receive(&[0], &m, 20).unwrap(), None);
+        assert_eq!(s.receive(&[0], &m, 1, 20).unwrap(), None);
         // Opening it again takes no step twice.
         let s = Store::init(s.db).unwrap();
         assert_eq!(version(&s), MIGRATIONS.len());
@@ -1302,13 +1406,13 @@ mod tests {
     #[test]
     fn blocked_senders_go_to_their_own_folder() {
         let mut s = Store::in_memory().unwrap();
-        s.add_outgoing("3331234567", "before", 1).unwrap();
+        s.add_outgoing("3331234567", "before", 1, 1).unwrap();
         s.block("3331234567").unwrap();
         s.block("+393331234567").unwrap();
         assert_eq!(s.blocked().unwrap(), ["3331234567"]);
         let mut m = deliver("spam", None);
         m.sender = "+393331234567".into();
-        assert_eq!(s.receive(b"b1", &m, 2).unwrap(), None);
+        assert_eq!(s.receive(b"b1", &m, 1, 2).unwrap(), None);
         // Left out of the conversation, its unread count and search.
         let conversations = s.conversations(false).unwrap();
         assert_eq!(
@@ -1336,14 +1440,14 @@ mod tests {
         );
         assert_eq!(s.messages("3331234567", i64::MAX, 9).unwrap().len(), 2);
         m.text = "hello".into();
-        let (_, peer) = s.receive(b"b2", &m, 3).unwrap().unwrap();
+        let (_, peer) = s.receive(b"b2", &m, 1, 3).unwrap().unwrap();
         assert_eq!(peer, "3331234567");
     }
 
     #[test]
     fn new_messages_leave_the_archive() {
         let mut s = Store::in_memory().unwrap();
-        s.receive(b"a1", &deliver("one", None), 1).unwrap();
+        s.receive(b"a1", &deliver("one", None), 1, 1).unwrap();
         assert_eq!(
             s.set_archived("+3900", true).unwrap().as_deref(),
             Some("+3900")
@@ -1351,21 +1455,22 @@ mod tests {
         assert_eq!(s.set_archived("+3911", true).unwrap(), None);
         assert!(s.conversations(false).unwrap().is_empty());
         assert_eq!(s.conversations(true).unwrap()[0].0, "+3900");
-        s.receive(b"a2", &deliver("two", None), 2).unwrap();
+        s.receive(b"a2", &deliver("two", None), 1, 2).unwrap();
         assert_eq!(s.conversations(false).unwrap().len(), 1);
         assert!(s.conversations(true).unwrap().is_empty());
         s.set_archived("+3900", true).unwrap();
-        s.add_outgoing("+3900", "reply", 3).unwrap();
+        s.add_outgoing("+3900", "reply", 1, 3).unwrap();
         assert!(s.conversations(true).unwrap().is_empty());
     }
 
     #[test]
     fn deletes_and_searches_conversations() {
         let mut s = Store::in_memory().unwrap();
-        s.add_outgoing("393331234567", "Città di Roma", 1).unwrap();
-        s.add_outgoing("393331234567", "il codice è 1234", 2)
+        s.add_outgoing("393331234567", "Città di Roma", 1, 1)
             .unwrap();
-        s.add_outgoing("+447700900123", "citta \"quoted\" OR", 3)
+        s.add_outgoing("393331234567", "il codice è 1234", 1, 2)
+            .unwrap();
+        s.add_outgoing("+447700900123", "citta \"quoted\" OR", 1, 3)
             .unwrap();
         let found = s.search("citta", 9).unwrap();
         assert_eq!(found.len(), 2);
@@ -1389,16 +1494,16 @@ mod tests {
     #[test]
     fn delivery_reports_settle_the_state() {
         let mut s = Store::in_memory().unwrap();
-        let two = s.add_outgoing("393331234567", "long", 1).unwrap();
+        let two = s.add_outgoing("393331234567", "long", 1, 1).unwrap();
         s.await_report(two, 5).unwrap();
         s.await_report(two, 6).unwrap();
         s.set_state(two, "sent").unwrap();
-        assert_eq!(s.report("+393331234567", 5, "delivered").unwrap(), None);
+        assert_eq!(s.report("+393331234567", 5, "delivered", 1).unwrap(), None);
         // The same reference to someone else, or a report seen before.
-        assert_eq!(s.report("+447700900123", 6, "delivered").unwrap(), None);
-        assert_eq!(s.report("+393331234567", 5, "delivered").unwrap(), None);
+        assert_eq!(s.report("+447700900123", 6, "delivered", 1).unwrap(), None);
+        assert_eq!(s.report("+393331234567", 5, "delivered", 1).unwrap(), None);
         assert_eq!(
-            s.report("+393331234567", 6, "delivered").unwrap(),
+            s.report("+393331234567", 6, "delivered", 1).unwrap(),
             Some((two, "delivered".into()))
         );
         assert_eq!(
@@ -1407,22 +1512,22 @@ mod tests {
         );
 
         // References wrap: the newest waiting part takes the report.
-        let old = s.add_outgoing("393331234567", "old", 2).unwrap();
+        let old = s.add_outgoing("393331234567", "old", 1, 2).unwrap();
         s.await_report(old, 7).unwrap();
         s.set_state(old, "sent").unwrap();
-        let new = s.add_outgoing("393331234567", "new", 3).unwrap();
+        let new = s.add_outgoing("393331234567", "new", 1, 3).unwrap();
         s.await_report(new, 7).unwrap();
         s.set_state(new, "sent").unwrap();
         assert_eq!(
-            s.report("393331234567", 7, "expired").unwrap(),
+            s.report("393331234567", 7, "expired", 1).unwrap(),
             Some((new, "expired".into()))
         );
 
         // A message that failed keeps its state.
-        let failed = s.add_outgoing("393331234567", "half", 4).unwrap();
+        let failed = s.add_outgoing("393331234567", "half", 1, 4).unwrap();
         s.await_report(failed, 8).unwrap();
         s.set_state(failed, "failed").unwrap();
-        assert_eq!(s.report("393331234567", 8, "delivered").unwrap(), None);
+        assert_eq!(s.report("393331234567", 8, "delivered", 1).unwrap(), None);
         assert!(s.delete(failed).unwrap());
         let left: i64 =
             s.db.query_row("SELECT COUNT(*) FROM reports", [], |r| r.get(0))
@@ -1433,7 +1538,7 @@ mod tests {
     #[test]
     fn outgoing_states() {
         let mut s = Store::in_memory().unwrap();
-        let id = s.add_outgoing("+3901", "yo", 5).unwrap();
+        let id = s.add_outgoing("+3901", "yo", 1, 5).unwrap();
         assert_eq!(s.fail_unsent().unwrap(), [id]);
         assert_eq!(s.messages("+3901", i64::MAX, 1).unwrap()[0].4, "failed");
         assert!(s.delete(id).unwrap());
@@ -1443,11 +1548,11 @@ mod tests {
     fn logs_calls_newest_first() {
         let mut s = Store::in_memory().unwrap();
         let out = s
-            .log_call("+3901", false, "answered", (10, 14, 70))
+            .log_call("+3901", false, "answered", 1, (10, 14, 70))
             .unwrap()
             .unwrap();
         let missed = s
-            .log_call("", true, "missed", (100, 0, 130))
+            .log_call("", true, "missed", 2, (100, 0, 130))
             .unwrap()
             .unwrap();
         let log = s.call_log(0, 10).unwrap();
@@ -1462,5 +1567,55 @@ mod tests {
         assert!(s.delete_logged_call(out).unwrap());
         assert!(!s.delete_logged_call(out).unwrap());
         assert_eq!(s.call_log(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_sim_of_each_message() {
+        let mut s = Store::in_memory().unwrap();
+        assert_eq!(s.last_slot("+3900").unwrap(), 0);
+        s.receive(b"a", &deliver("one", None), 1, 1).unwrap();
+        s.receive(b"b", &deliver("two", None), 2, 2).unwrap();
+        // Told apart by their time in the network, here the same.
+        assert_eq!(s.last_slot("+3900").unwrap(), 2);
+        let id = s.add_outgoing("+3900", "reply", 1, 200).unwrap();
+        assert_eq!(s.outgoing(id).unwrap().unwrap().slot, 1);
+        assert_eq!(s.last_slot("+3900").unwrap(), 1);
+        let slots: Vec<u8> = s
+            .message_slots("+3900", i64::MAX, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(_, slot)| slot)
+            .collect();
+        assert_eq!(slots, [1, 2, 1]);
+    }
+
+    #[test]
+    fn parts_to_two_sims_are_two_messages() {
+        let mut s = Store::in_memory().unwrap();
+        let first = deliver("hello", Some((1, 2)));
+        let second = deliver(" world", Some((2, 2)));
+        assert_eq!(s.receive(b"1a", &first, 1, 1).unwrap(), None);
+        assert_eq!(s.receive(b"2b", &second, 2, 2).unwrap(), None);
+        assert!(s.receive(b"1b", &second, 1, 3).unwrap().is_some());
+        assert!(s.receive(b"2a", &first, 2, 4).unwrap().is_some());
+        let slots = s.message_slots("+3900", i64::MAX, 10).unwrap();
+        assert_eq!(slots.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn a_report_is_for_the_sim_it_came_to() {
+        let mut s = Store::in_memory().unwrap();
+        let ids = [1, 2].map(|slot| {
+            let id = s.add_outgoing("+3901", "hi", slot, 1).unwrap();
+            s.await_report(id, 9).unwrap();
+            s.set_state(id, "sent").unwrap();
+            id
+        });
+        for (slot, id) in [(1, ids[0]), (2, ids[1])] {
+            assert_eq!(
+                s.report("+3901", 9, "delivered", slot).unwrap(),
+                Some((id, "delivered".into()))
+            );
+        }
     }
 }

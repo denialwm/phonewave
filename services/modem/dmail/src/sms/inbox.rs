@@ -29,8 +29,9 @@ const FOLDER: &str = "inbox";
 const SEALED: &str = "sealed";
 /// A file the key does not open keeps its contents under this extension.
 const UNOPENED: &str = "unopened";
-/// The first octet of every event: the format's version.
-const VERSION: u8 = 1;
+/// The first octet of every event: the format's version. The second is the
+/// slot of the SIM it came to, which version 1 lacks.
+const VERSION: u8 = 2;
 
 /// What would have gone into the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +64,8 @@ pub enum Event {
 }
 
 impl Event {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = vec![VERSION];
+    fn encode(&self, slot: u8) -> Vec<u8> {
+        let mut out = vec![VERSION, slot];
         match self {
             Event::Pdu { tpdu, arrived } => {
                 out.push(1);
@@ -121,11 +122,14 @@ impl Event {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    /// The event, and the slot of the SIM it came to; 0 where unknown.
+    fn decode(bytes: &[u8]) -> Option<(u8, Self)> {
         let mut r = Reader(bytes);
-        if r.octet()? != VERSION {
-            return None;
-        }
+        let slot = match r.octet()? {
+            1 => 0,
+            VERSION => r.octet()?,
+            _ => return None,
+        };
         let event = match r.octet()? {
             1 => {
                 let arrived = r.i64()?;
@@ -180,7 +184,7 @@ impl Event {
             }
             _ => return None,
         };
-        r.0.is_empty().then_some(event)
+        r.0.is_empty().then_some((slot, event))
     }
 }
 
@@ -223,7 +227,7 @@ pub struct Inbox {
     key: Option<PublicKey>,
     /// What came with no key to seal it to, as before the first unlock under
     /// a dmail that makes one: lost if dmail stops before the unlock.
-    held: Vec<Event>,
+    held: Vec<(u8, Event)>,
     count: u32,
 }
 
@@ -245,21 +249,21 @@ impl Inbox {
         }
     }
 
-    /// Seals the event to a file of its own, or holds it in memory when
-    /// there is no key or the file cannot be written.
-    pub fn keep(&mut self, event: Event) {
+    /// Seals an event of the SIM in `slot` to a file of its own, or holds it
+    /// in memory when there is no key or the file cannot be written.
+    pub fn keep(&mut self, slot: u8, event: Event) {
         if let Some(key) = self.key.clone() {
-            match self.seal(&key, &event) {
+            match self.seal(&key, &event.encode(slot)) {
                 Ok(()) => return,
                 Err(e) => log(format!("sealing what came in: {e}; kept in memory")),
             }
         }
-        self.held.push(event);
+        self.held.push((slot, event));
     }
 
-    fn seal(&mut self, key: &PublicKey, event: &Event) -> io::Result<()> {
+    fn seal(&mut self, key: &PublicKey, event: &[u8]) -> io::Result<()> {
         let sealed = key
-            .seal(&mut OsRng, &event.encode())
+            .seal(&mut OsRng, event)
             .map_err(|_| io::Error::other("the key did not seal"))?;
         fs::create_dir_all(&self.folder)?;
         // Sorted by name in the order they came: the time, then a count for
@@ -279,7 +283,7 @@ impl Inbox {
     }
 
     /// What came with no file to keep it.
-    pub fn held(&self) -> &[Event] {
+    pub fn held(&self) -> &[(u8, Event)] {
         &self.held
     }
 }
@@ -321,9 +325,9 @@ pub fn secret(store_dir: &Path, state_dir: &Path) -> io::Result<SecretKey> {
 }
 
 /// The sealed files beside the store in `state_dir`, in the order they
-/// came, each with its event. A file the key does not open, sealed to a key
+/// came, each with its event and the slot of the SIM it came to. A file the key does not open, sealed to a key
 /// the store no longer has, is set aside as `.unopened`.
-pub fn sealed(state_dir: &Path, secret: &SecretKey) -> Vec<(PathBuf, Event)> {
+pub fn sealed(state_dir: &Path, secret: &SecretKey) -> Vec<(PathBuf, u8, Event)> {
     let Ok(entries) = fs::read_dir(state_dir.join(FOLDER)) else {
         return Vec::new();
     };
@@ -339,7 +343,7 @@ pub fn sealed(state_dir: &Path, secret: &SecretKey) -> Vec<(PathBuf, Event)> {
             Event::decode(&plain)
         });
         match opened {
-            Some(event) => events.push((path, event)),
+            Some((slot, event)) => events.push((path, slot, event)),
             None => {
                 log(format!(
                     "{}: the inbox key does not open it",
@@ -397,8 +401,13 @@ mod tests {
     #[test]
     fn events_come_back_as_they_went() {
         for event in events() {
-            let bytes = event.encode();
-            assert_eq!(Event::decode(&bytes), Some(event.clone()));
+            let bytes = event.encode(2);
+            assert_eq!(Event::decode(&bytes), Some((2, event.clone())));
+            // As a dmail that kept no slot sealed it.
+            let mut older = bytes.clone();
+            older.remove(1);
+            older[0] = 1;
+            assert_eq!(Event::decode(&older), Some((0, event.clone())));
             assert_eq!(Event::decode(&bytes[..bytes.len() - 1]), None);
             let mut longer = bytes.clone();
             longer.push(0);
@@ -427,7 +436,7 @@ mod tests {
 
         let mut inbox = Inbox::new(state.path());
         for event in events() {
-            inbox.keep(event);
+            inbox.keep(1, event);
         }
         assert!(inbox.held().is_empty());
         let files = fs::read_dir(state.path().join(FOLDER)).unwrap().count();
@@ -437,11 +446,12 @@ mod tests {
             assert!(!bytes.windows(5).any(|w| w == b"+3900"));
         }
 
-        let opened: Vec<Event> = sealed(state.path(), &secret)
+        let opened: Vec<(u8, Event)> = sealed(state.path(), &secret)
             .into_iter()
-            .map(|(_, event)| event)
+            .map(|(_, slot, event)| (slot, event))
             .collect();
-        assert_eq!(opened, events());
+        let kept: Vec<_> = events().into_iter().map(|event| (1, event)).collect();
+        assert_eq!(opened, kept);
 
         let other = SecretKey::generate(&mut OsRng);
         assert!(sealed(state.path(), &other).is_empty());
@@ -464,9 +474,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let mut inbox = Inbox::new(state.path());
         for event in events() {
-            inbox.keep(event);
+            inbox.keep(1, event);
         }
-        assert_eq!(inbox.held(), events().as_slice());
+        let kept: Vec<_> = events().into_iter().map(|event| (1, event)).collect();
+        assert_eq!(inbox.held(), kept.as_slice());
         assert!(!state.path().join(FOLDER).exists());
     }
 }

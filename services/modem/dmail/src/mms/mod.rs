@@ -80,14 +80,16 @@ mod tests {
         }
         let part = ("image/jpeg".to_owned(), "a.jpg".to_owned(), file, 1);
         let (first, _) = store
-            .mms_fetched("T1", "+15550001111", "", 1, &[part.clone(), part])
+            .mms_fetched("T1", "+15550001111", "", 1, 1, &[part.clone(), part])
             .unwrap();
         let rows = store.conversation_parts("+15550001111").unwrap();
         assert_eq!(
             rows.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
             [(first, 0), (first, 1)]
         );
-        let (id, _) = store.mms_fetched("T2", "+15550001111", "", 2, &[]).unwrap();
+        let (id, _) = store
+            .mms_fetched("T2", "+15550001111", "", 1, 2, &[])
+            .unwrap();
         store.delete(id).unwrap();
         sweep(&store, &base);
         assert!(kept.exists() && fetching.exists() && !gone.exists());

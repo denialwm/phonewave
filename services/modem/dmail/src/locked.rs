@@ -40,7 +40,7 @@ pub enum News {
 /// its folder, makes the inbox key the first time and takes in what came
 /// while the phone was locked, `held` then the sealed files; then forgets
 /// the MMS files of messages gone and fails messages cut off while sending.
-pub fn open(state_dir: &Path, held: &[Event]) -> Result<(Store, Vec<News>), String> {
+pub fn open(state_dir: &Path, held: &[(u8, Event)]) -> Result<(Store, Vec<News>), String> {
     let dir = state_dir.join(config::STORE);
     DirBuilder::new()
         .recursive(true)
@@ -63,11 +63,11 @@ pub fn open(state_dir: &Path, held: &[Event]) -> Result<(Store, Vec<News>), Stri
     let mut store = store;
     let secret = inbox::secret(&dir, state_dir).map_err(|e| format!("inbox key: {e}"))?;
     let mut news = Vec::new();
-    for event in held {
-        merge(&mut store, event, &mut news).map_err(|e| format!("message store: {e}"))?;
+    for (slot, event) in held {
+        merge(&mut store, *slot, event, &mut news).map_err(|e| format!("message store: {e}"))?;
     }
-    for (path, event) in inbox::sealed(state_dir, &secret) {
-        merge(&mut store, &event, &mut news).map_err(|e| format!("message store: {e}"))?;
+    for (path, slot, event) in inbox::sealed(state_dir, &secret) {
+        merge(&mut store, slot, &event, &mut news).map_err(|e| format!("message store: {e}"))?;
         if let Err(e) = fs::remove_file(&path) {
             log(format!("{}: {e}", path.display()));
         }
@@ -109,20 +109,21 @@ fn move_old(state_dir: &Path, dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Takes one event that came while the phone was locked into the store, as
-/// it would have gone then.
-fn merge(store: &mut Store, event: &Event, news: &mut Vec<News>) -> rusqlite::Result<()> {
+/// Takes one event that came to the SIM in `slot` while the phone was locked
+/// into the store, as it would have gone then.
+fn merge(store: &mut Store, slot: u8, event: &Event, news: &mut Vec<News>) -> rusqlite::Result<()> {
     match event {
         Event::Pdu { tpdu, arrived } => match pdu::decode(tpdu) {
             Ok(Tpdu::Deliver(m)) => {
-                if let Some((id, peer)) = store.receive(tpdu, &m, *arrived)? {
+                if let Some((id, peer)) = store.receive(tpdu, &m, slot, *arrived)? {
                     news.push(News::Received(id, peer));
                 }
             }
             Ok(Tpdu::PortData(p)) => port_data(store, tpdu, &p, *arrived),
             Ok(Tpdu::StatusReport(r)) => {
                 if let Some(outcome) = r.outcome()
-                    && let Some((id, state)) = store.report(&r.recipient, r.reference, outcome)?
+                    && let Some((id, state)) =
+                        store.report(&r.recipient, r.reference, outcome, slot)?
                 {
                     news.push(News::Changed(id, state));
                 }
@@ -144,7 +145,7 @@ fn merge(store: &mut Store, event: &Event, news: &mut Vec<News>) -> rusqlite::Re
             reference,
             outcome,
         } => {
-            if let Some((id, state)) = store.report(recipient, *reference, outcome)? {
+            if let Some((id, state)) = store.report(recipient, *reference, outcome, slot)? {
                 news.push(News::Changed(id, state));
             }
         }
@@ -154,7 +155,7 @@ fn merge(store: &mut Store, event: &Event, news: &mut Vec<News>) -> rusqlite::Re
             outcome,
             times,
         } => {
-            if let Some(id) = store.log_call(number, *incoming, outcome, *times)? {
+            if let Some(id) = store.log_call(number, *incoming, outcome, slot, *times)? {
                 news.push(News::CallLogged(id));
             }
         }
@@ -240,7 +241,7 @@ mod tests {
             old_mms.join("t1/0").to_string_lossy().into_owned(),
             7,
         );
-        old.mms_fetched("T1", "+3900", "", 10, &[part]).unwrap();
+        old.mms_fetched("T1", "+3900", "", 1, 10, &[part]).unwrap();
         drop(old);
         fs::write(state.join("speakerphone"), b"1").unwrap();
 
@@ -260,17 +261,20 @@ mod tests {
         // A locked start: what comes in is sealed, the store stays empty.
         let mut locked = Store::locked(Inbox::new(state)).unwrap();
         let tpdu = deliver();
-        assert_eq!(locked.receive(&tpdu, &decoded(&tpdu), 500).unwrap(), None);
+        assert_eq!(
+            locked.receive(&tpdu, &decoded(&tpdu), 2, 500).unwrap(),
+            None
+        );
         assert_eq!(
             locked
-                .log_call("+3901", true, "missed", (600, 0, 620))
+                .log_call("+3901", true, "missed", 2, (600, 0, 620))
                 .unwrap(),
             None
         );
         assert!(locked.conversations(false).unwrap().is_empty());
         assert!(locked.held().is_empty());
         // The network resent it before the ack: kept twice, stored once.
-        locked.receive(&tpdu, &decoded(&tpdu), 501).unwrap();
+        locked.receive(&tpdu, &decoded(&tpdu), 2, 501).unwrap();
 
         let (store, news) = open(state, locked.held()).unwrap();
         let [News::Received(message, peer), News::CallLogged(call)] = news.as_slice() else {
@@ -285,6 +289,11 @@ mod tests {
             (*message, false, "hellohello")
         );
         assert_eq!(store.call_log(0, 10).unwrap()[0].0, *call);
+        assert_eq!(store.call_log_slots(0, 10).unwrap(), [(*call, 2)]);
+        assert_eq!(
+            store.message_slots(peer, i64::MAX, 10).unwrap(),
+            [(*message, 2)]
+        );
         assert_eq!(
             fs::read_dir(state.join("inbox")).unwrap().count(),
             0,
@@ -297,7 +306,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let state = state.path();
         let mut locked = Store::locked(Inbox::new(state)).unwrap();
-        locked.log_call("", true, "missed", (1, 0, 2)).unwrap();
+        locked.log_call("", true, "missed", 1, (1, 0, 2)).unwrap();
         assert_eq!(locked.held().len(), 1);
         let (_, news) = open(state, locked.held()).unwrap();
         assert!(matches!(news.as_slice(), [News::CallLogged(_)]));

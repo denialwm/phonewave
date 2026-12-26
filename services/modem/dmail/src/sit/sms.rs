@@ -217,8 +217,8 @@ impl Sender {
     async fn send(&mut self, id: u64, report: bool) -> bool {
         let message = self.store.lock().unwrap().outgoing(id);
         let parts = match message {
-            Ok(Some((peer, text))) => {
-                pdu::encode_submit(&peer, &text, (crate::bus::now() & 0xff) as u8, report)
+            Ok(Some(m)) => {
+                pdu::encode_submit(&m.peer, &m.text, (crate::bus::now() & 0xff) as u8, report)
                     .map_err(|e| e.to_string())
             }
             Ok(None) => return false,

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::phonebook::{self, File, Records};
 use crate::qmi::{Client, Error, Message};
+use crate::subscription::Subscription;
 
 const READ_TRANSPARENT: u16 = 0x20;
 const READ_RECORD: u16 = 0x21;
@@ -17,8 +18,9 @@ pub const CARD_STATUS_IND: u16 = 0x32;
 const EVENT_CARD_STATUS: u32 = 1 << 0;
 const CHANGE_PROVISIONING_SESSION: u16 = 0x38;
 /// The GSM/UMTS provisioning sessions: the primary one is subscription 1,
-/// the one NAS and WMS clients use unless bound to another. WDS clients
-/// must name it on a modem with two SIMs (`data::bind_subscription`).
+/// the one NAS and WMS clients use unless bound to another (see
+/// `subscription`). WDS clients must name it on a modem with two SIMs
+/// (`data::bind_subscription`).
 pub const SESSION_PRIMARY_GW: u8 = 0;
 pub const SESSION_SECONDARY_GW: u8 = 2;
 const PIN1: u8 = 1;
@@ -163,13 +165,13 @@ pub fn parse_status_indication(msg: &Message) -> Result<Status, Error> {
     parse_card_status(msg.tlv(0x10).ok_or(Error::Malformed("no card status"))?)
 }
 
-/// Activates the primary provisioning session on `slot` (1-based) with
-/// `aid`. An already active session counts as success.
-pub async fn activate(uim: &Client, slot: u8, aid: &[u8]) -> Result<(), Error> {
+/// Activates a provisioning session on `slot` (1-based) with `aid`. An
+/// already active session counts as success.
+pub async fn activate(uim: &Client, session: u8, slot: u8, aid: &[u8]) -> Result<(), Error> {
     let mut info = vec![slot, aid.len() as u8];
     info.extend_from_slice(aid);
     let msg = Message::request(CHANGE_PROVISIONING_SESSION)
-        .with(0x01, [SESSION_PRIMARY_GW, 1])
+        .with(0x01, [session, 1])
         .with(0x10, info);
     match uim.call(msg, TIMEOUT).await {
         Err(Error::Qmi(NO_EFFECT)) => Ok(()),
@@ -193,7 +195,7 @@ pub fn parse_spn(file: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The provider name the SIM holds, if it holds one.
+/// The provider name the SIM on the primary session holds, if it holds one.
 pub async fn service_provider_name(uim: &Client) -> Result<Option<String>, Error> {
     let mut file = EF_SPN.to_le_bytes().to_vec();
     file.push(ADF_USIM_PATH.len() as u8);
@@ -213,19 +215,23 @@ pub async fn service_provider_name(uim: &Client) -> Result<Option<String>, Error
     })
 }
 
-/// The open SIM's files, on the primary session.
-pub struct SimFiles(pub Rc<Client>);
+/// An open SIM's files, on the session it runs on.
+pub struct SimFiles(pub Rc<Client>, pub Subscription);
 
 impl SimFiles {
     /// A request about `file`: the session, then the file by its path from
     /// the MF.
-    fn about(request: u16, file: File) -> Message {
+    fn about(&self, request: u16, file: File) -> Message {
+        Self::request(request, self.1.session(), file)
+    }
+
+    fn request(request: u16, session: u8, file: File) -> Message {
         let mut name = file.id.to_le_bytes().to_vec();
         name.push(2 + 2 * file.path.len() as u8);
         name.extend(0x3f00u16.to_le_bytes());
         name.extend(file.path.iter().flat_map(|dir| dir.to_le_bytes()));
         Message::request(request)
-            .with(0x01, [SESSION_PRIMARY_GW, 0])
+            .with(0x01, [session, 0])
             .with(0x02, name)
     }
 
@@ -256,7 +262,7 @@ impl phonebook::Card for SimFiles {
     async fn records(&self, file: File) -> Result<Option<Records>, String> {
         let reply = self
             .0
-            .request(Self::about(GET_FILE_ATTRIBUTES, file), TIMEOUT)
+            .request(self.about(GET_FILE_ATTRIBUTES, file), TIMEOUT)
             .await
             .map_err(|e| format!("{file}: {e}"))?;
         // 6A82 and 9404: file not found, on a UICC and on a 2G card.
@@ -270,7 +276,9 @@ impl phonebook::Card for SimFiles {
     }
 
     async fn read(&self, file: File, record: u8, size: u8) -> Result<Vec<u8>, String> {
-        let msg = Self::about(READ_RECORD, file).with(0x03, [record, 0, size, 0]);
+        let msg = self
+            .about(READ_RECORD, file)
+            .with(0x03, [record, 0, size, 0]);
         let failed = |e| format!("reading {file} record {record}: {e}");
         let reply = self.call(msg).await.map_err(failed)?;
         match reply.tlv(0x11) {
@@ -288,7 +296,7 @@ impl phonebook::Card for SimFiles {
         let mut value = vec![record, 0];
         value.extend((data.len() as u16).to_le_bytes());
         value.extend(data);
-        let msg = Self::about(WRITE_RECORD, file).with(0x03, value);
+        let msg = self.about(WRITE_RECORD, file).with(0x03, value);
         self.call(msg)
             .await
             .map(drop)
@@ -300,12 +308,13 @@ impl phonebook::Card for SimFiles {
 /// modem reports on failure too.
 pub async fn verify_pin1(
     uim: &Client,
+    session: u8,
     pin: &[u8],
 ) -> Result<(Result<(), Error>, Option<(u8, u8)>), Error> {
     let mut info = vec![PIN1, pin.len() as u8];
     info.extend_from_slice(pin);
     let msg = Message::request(VERIFY_PIN)
-        .with(0x01, [SESSION_PRIMARY_GW, 0])
+        .with(0x01, [session, 0])
         .with(0x02, info);
     let reply = uim.request(msg, TIMEOUT).await?;
     let retries = match reply.tlv(0x10) {
@@ -377,8 +386,8 @@ mod tests {
             path: &[0x7f10, 0x5f3a],
             id: 0x4f3a,
         };
-        let msg = SimFiles::about(READ_RECORD, file);
-        assert_eq!(msg.tlv(0x01), Some(&[0, 0][..]));
+        let msg = SimFiles::request(READ_RECORD, SESSION_SECONDARY_GW, file);
+        assert_eq!(msg.tlv(0x01), Some(&[2, 0][..]));
         let name = [0x3a, 0x4f, 6, 0x00, 0x3f, 0x10, 0x7f, 0x3a, 0x5f];
         assert_eq!(msg.tlv(0x02), Some(&name[..]));
     }

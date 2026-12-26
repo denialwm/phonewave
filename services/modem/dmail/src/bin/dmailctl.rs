@@ -18,6 +18,7 @@ use dmail::qrtr::{self, Event, Lookup};
 use dmail::sim::{self, Pin};
 use dmail::sms::pdu;
 use dmail::sms::wms::{self, Incoming};
+use dmail::subscription::{self, Subscription};
 use dmail::{location as loc, modem, network};
 use futures_lite::{StreamExt, future};
 
@@ -195,10 +196,28 @@ async fn status() -> Result {
     }
 
     let nas = client(service::NAS).await?;
-    let s = network::serving(&nas).await?;
-    let technology = network::shown_technology(&nas, &s).await?;
+    let dual = subscription::dual_standby(&nas).await;
+    match &dual {
+        Ok(true) => println!("standby: both subscriptions"),
+        Ok(false) => println!("standby: the first subscription"),
+        Err(e) => println!("standby: one subscription only ({e})"),
+    }
+    network_status(&nas).await?;
+    if dual.unwrap_or(false) {
+        println!("second subscription:");
+        let nas = client(service::NAS).await?;
+        Subscription::Second.bind(&nas, service::NAS).await?;
+        network_status(&nas).await?;
+    }
+    Ok(())
+}
+
+/// The network of the subscription `nas` speaks for.
+async fn network_status(nas: &qmi::Client) -> Result {
+    let s = network::serving(nas).await?;
+    let technology = network::shown_technology(nas, &s).await?;
     println!("network: {}", network_line(&s, technology));
-    let (usage, voice) = network::voice_preference(&nas).await?;
+    let (usage, voice) = network::voice_preference(nas).await?;
     println!(
         "usage {usage:?} (1 voice, 2 data centric), voice domain {voice:?} (2 cs, 3 ps preferred)"
     );
@@ -214,7 +233,7 @@ async fn status() -> Result {
     if let Some(roaming) = s.roaming {
         println!("roaming: {}", if roaming { "yes" } else { "no" });
     }
-    match network::signal(&nas).await? {
+    match network::signal(nas).await? {
         Some(percent) => println!("signal: {percent}%"),
         None => println!("signal: none"),
     }
@@ -348,7 +367,7 @@ async fn unlock() -> Result {
 
     let uim = client(service::UIM).await?;
     let (slot, usim) = first_usim(&uim).await?;
-    sim::activate(&uim, slot, &usim.aid).await?;
+    sim::activate(&uim, sim::SESSION_PRIMARY_GW, slot, &usim.aid).await?;
     // The PIN state settles a moment after the session opens.
     let mut usim = usim;
     for _ in 0..10 {
@@ -375,7 +394,7 @@ async fn unlock() -> Result {
         pin.fill(0);
         return Err("a PIN is 4 to 8 digits; nothing sent".into());
     }
-    let verified = sim::verify_pin1(&uim, &pin).await;
+    let verified = sim::verify_pin1(&uim, sim::SESSION_PRIMARY_GW, &pin).await;
     pin.fill(0);
     let (outcome, retries) = verified?;
     match outcome {
@@ -563,7 +582,7 @@ async fn send(number: &str, text: &str) -> Result {
         pdu::encode_submit(number, text, nanos as u8, false).map_err(|e| format!("{e:?}"))?;
     let wms = client(service::WMS).await?;
     for (part, n) in parts.iter().zip(1..) {
-        match wms::raw_send(&wms, part).await? {
+        match wms::raw_send(&wms, part, false).await? {
             (Ok(reference), _) => println!("part {n}/{}: sent, reference {reference}", parts.len()),
             (Err(e), cause) => {
                 return Err(format!("part {n}/{}: {e}, cause {cause:?}", parts.len()).into());

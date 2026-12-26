@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use zbus::proxy;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 /// dmail's call: id, number (empty when withheld), direction (`in` or
 /// `out`), state, and the Unix time it connected (0 until then).
@@ -23,6 +23,11 @@ pub trait Voice1 {
     #[zbus(property)]
     fn calls(&self) -> zbus::Result<Vec<CallRow>>;
 
+    /// The slot of the SIM each call is on, by the call's id. Announced
+    /// before Calls.
+    #[zbus(property)]
+    fn call_slots(&self) -> zbus::Result<HashMap<u8, u8>>;
+
     fn answer(&self, id: u8) -> zbus::Result<()>;
 
     /// Ends a call, or turns down an incoming one.
@@ -37,6 +42,18 @@ pub trait Voice1 {
 pub trait Contacts1 {
     /// The contacts on the SIM, and how many it has room for.
     fn list(&self) -> zbus::Result<(Vec<SimContact>, u32)>;
+}
+
+#[proxy(
+    interface = "org.dmail.Sims1",
+    default_service = "org.dmail",
+    default_path = "/org/dmail"
+)]
+pub trait Sims1 {
+    /// The SIMs in the phone, each with at least its State: `disabled` for
+    /// one that is not used.
+    #[zbus(property)]
+    fn sims(&self) -> zbus::Result<Vec<HashMap<String, OwnedValue>>>;
 }
 
 #[proxy(

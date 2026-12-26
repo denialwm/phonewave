@@ -49,7 +49,9 @@ Decided on 2026-10-21.
 - New-SMS notifications come from a background service of the Phone app,
   as on Android. dmail never notifies.
 - Delivery reports are off by default; a setting turns them on.
-- Dual SIM: one SIM at a time, slot 1 by default, chosen once in a setting.
+- Dual SIM: both SIMs are used for calls and SMS, on Qualcomm modems. One is
+  the main SIM, slot 1 by default, with mobile data and VoLTE; a setting
+  chooses it. Phone can pick the SIM for each call and message.
 - Archive and the block list live in dmail's store, so every client sees
   them. A blocked sender's messages are kept in a hidden folder, not dropped.
 - Rust, with its own QMI codec over QRTR sockets. No libqmi, no libqrtr.

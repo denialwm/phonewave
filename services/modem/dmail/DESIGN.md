@@ -288,26 +288,73 @@ accents ignored. Newest first; the blocked folder is left out.
 
 ## Dual SIM
 
-Aston has two SIM slots and two IMEIs: the modem can run two subscriptions.
-dmail uses one SIM, the one in `Modem1.SimSlot`: slot 1 by default, chosen
-once with `SetSimSlot`.
+A phone with two SIM slots and two IMEIs runs both SIMs on Qualcomm modems:
+each is registered, rings and takes SMS (dual SIM, dual standby). One is the
+main SIM, `Modem1.SimSlot`, slot 1 by default: it has the modem's primary
+subscription, mobile data and VoLTE, and everything in `Modem1` and `Data1`
+is about it. The other one has the secondary subscription, for calls and SMS.
+`Sims1` lists both.
 
-dmail's NAS, WMS and WDS clients use subscription 1, which runs on the
-primary provisioning session. So a switch needs no client bindings: dmail
-stops the data session, ends the primary session if it runs on the other
-slot, ends the secondary one if it runs on the chosen SIM, and opens the
-primary session there. NAS registers with that SIM, SMS and data follow, and
-the APN is picked again. A slot without a SIM leaves State `no-sim` and the
-other SIM unused. It applies at once, and at every start: the modem keeps no
-choice across boots on aston, its EFS writes stay in rmtfs memory.
+Which SIMs run (`arrange` in `src/daemon.rs`): the chosen main one, or the
+other when its slot has none, and beside it the other one unless the user
+turned it off (`Sims1.SetEnabled`). The only SIM cannot be turned off. dmail
+decides again when a SIM is put in or taken out and when the user chooses; a
+call is never cut for it, dmail waits for its end.
 
-The other way, binding each client to subscription 2, also needs the data
-subscription moved (DDS); one primary session covers SMS and data with
-nothing else to keep in step.
+A QMI client is one socket and speaks for one subscription, the first until
+it is bound (`src/subscription.rs`):
 
-Checked on aston, 2026-10-21, with one SIM, in slot 1: slot 2 ended the
-primary session and showed `no-sim`; slot 1 opened it again, the PIN state
-and its retries unchanged.
+| Service | Bind | Value of TLV 0x01 |
+|---|---|---|
+| NAS | `0x45` | `u8`: 0, 1 |
+| WMS | `0x4C` | `u8`: 0, 1 |
+| Voice | `0x44` | `u8`: 0, 1 |
+| DMS | `0x54` | `u32`: 1, 2 |
+
+So each SIM has a `Line` with NAS, WMS and Voice clients of its own. The
+modem registers a second SIM only in dual standby: NAS `0x4B` with TLV 0x14,
+a mask of the subscriptions, 3 for both (`0x5C` reads it, TLV 0x15). With the
+standby preference in TLV 0x10 beside it both tested modems refuse it. The
+second SIM starts in this order: its clients are bound, then the main SIM's,
+to 0, so that nothing of theirs is about both; dual standby; its voice
+preference and indications; and only then its provisioning session (UIM
+session 2), as registration starts from what is set by then. With one SIM
+dual standby is off, as a second radio searching costs power. A modem without
+dual standby, one that refuses a step, or one without a second IMEI runs the
+main SIM alone.
+
+The two SIMs' calls can have the same id on the modem. On the bus the second
+SIM's have the high bit set, and so do the ids of the contacts on it.
+
+What goes out where:
+
+- `Dial` takes the SIM for calls, `CallSlot`; `Send` the one the
+  conversation's last message went over, else the SIM for new conversations,
+  `MessageSlot`. Both follow the main SIM until chosen, and while the chosen
+  SIM cannot be used.
+- `DialFrom` and `SendFrom` name a SIM, and fail rather than take another.
+- Each message and logged call keeps its slot. What dmail stored before has
+  0, unknown.
+
+Limits:
+
+- VoLTE runs on the main SIM only. The second one is kept data-centric with
+  voice over 2G or 3G preferred, so its calls need a network that still has
+  one of those. A second IMS stack needs its own IMSA client, its own bearer
+  on subscription 2, and the bearer requests told apart.
+- Call audio: the kernel opens one voice session, the main SIM's
+  (`VOICEMMODE1`). A call on the second SIM is expected to connect without
+  sound until it opens that SIM's own and callaudio picks it by
+  `Voice1.CallSlots`.
+- Two calls at once, one on each SIM, are left to the modem, which in dual
+  standby has one radio: while one SIM is in a call the other one cannot be
+  reached.
+- MediaTek (AT) and the Pixel 6 (SIT) run the SIM in slot 1. Choosing another
+  one answers `NotSupported`.
+
+Checked on a 12R and an Edge 70, 2026-12-26, without a SIM: the binds above,
+and on the Edge 70 dual standby turned on, read back and turned off again.
+With two SIMs nothing is tested yet.
 
 ## SIM contacts
 
@@ -320,6 +367,9 @@ DF_TELECOM first, then the USIM's own. A card without it has one EF_ADN right
 under DF_TELECOM. A record of EF_ADN is a contact; its id on the bus is the
 part of the phone book in the high bits and the record in the low 8.
 
+With two SIMs `List` has the contacts of both and their room together. A new
+contact goes on the main SIM.
+
 A SIM opening starts a task that reads every record, hundreds of requests over
 seconds, and keeps them until the SIM closes. Calls and data go on meanwhile,
 and a caller's name is there when the phone rings. The files are reached as
@@ -327,7 +377,7 @@ the modem lets them be:
 
 | Modem | How |
 |---|---|
-| QMI | UIM Get File Attributes, Read Record, Write Record on the primary session |
+| QMI | UIM Get File Attributes, Read Record, Write Record on the SIM's session |
 | AT | `AT+CRSM`, one command at a time with the rest of dmail |
 | SIT | APDUs on a logical channel, closed when nothing is asked |
 
@@ -744,8 +794,8 @@ port to be created again.
 | 14, 20 (LTE, LTE CA) | `4g` |
 | 21 (NR) | `5g` |
 
-SIM slot 2 is the eSIM, which needs an LPA: `SetSimSlot(2)` answers "not
-supported".
+SIM slot 2 is the eSIM, which needs an LPA: `SetSimSlot(2)` answers
+`NotSupported`.
 
 ## D-Bus API
 
@@ -760,15 +810,21 @@ Changes go out as PropertiesChanged.
 | | `Operator` | `s` |
 | | `Roaming` | `b` |
 | | `PinRetries` | `u` |
-| | `SimSlot` | `y`: 1 or 2, the SIM for SMS and data |
+| | `SimSlot` | `y`: 1 or 2, the main SIM, which data goes over |
 | | `Number` | `s`: the SIM's own number as it holds it, empty if none |
 | | `Attached` | `b`: registered with packet service attached |
 | | `Ims` | `s`: off, registering, registered. Off without `[ims]`, and between attempts |
 | | `LastReject` | `(sx)`: the last refused registration in words, and when; empty and 0 for none. Kept across `Restart` |
-| | `UnlockPin(s pin)` | |
-| | `SetSimSlot(y slot)` | saved, applied at once |
+| | `UnlockPin(s pin)` | the main SIM's |
+| | `SetSimSlot(y slot)` | saved, applied at once; turns that SIM on. Refused during a call and for a slot without a SIM |
 | | `RestartRadio()` | radio off and on, about 2 s; refused during a call |
 | | `Restart()` | start over from `modem-setup`; refused during a call |
+| `org.dmail.Sims1` | `Sims` | `aa{sv}`: the SIMs by slot, rows below |
+| | `CallSlot` | `y`: the slot `Dial` calls on now |
+| | `MessageSlot` | `y`: the slot new conversations go out on now |
+| | `SetCallSlot(y slot)`, `SetMessageSlot(y slot)` | saved; 0 follows the main SIM |
+| | `SetEnabled(y slot, b enabled)` | saved: whether the SIM is used. Turning the main one off makes the other one the main SIM. Refused during a call, and for the only SIM |
+| | `UnlockPin(y slot, s pin)` | |
 | `org.dmail.Data1` | `Enabled` | `b` |
 | | `State` | `s`: off, connecting, connected, failed |
 | | `Interface` | `s` |
@@ -787,7 +843,10 @@ Changes go out as PropertiesChanged.
 | | `ListConversations()` | `a(ssxbu)`: peer, last text, time, last outgoing, unread; archived left out |
 | | `ListArchivedConversations()` | `a(ssxbu)`: the same, archived only |
 | | `ListMessages(s peer, x before, u limit)` | `a(tbsxs)`: id, outgoing, text, time, state |
+| | `ListMessageSlots(s peer, x before, u limit)` | `a(ty)`: id and SIM slot of the messages `ListMessages` has for the same arguments; 0 unknown |
 | | `Send(s peer, s text)` | `t`: id |
+| | `SendFrom(y slot, s peer, s text)` | `t`: `Send` on this SIM. `NotReady` when it cannot be used |
+| | `SendSlot(s peer)` | `y`: the slot `Send` would take |
 | | `MarkRead(s peer)` | then `ConversationRead` |
 | | `Delete(t id)` | its MMS files go too |
 | | `ListParts(t id)` | `a(sst)`: an MMS's attachments, in order: content type, file name, size; empty for SMS |
@@ -806,13 +865,16 @@ Changes go out as PropertiesChanged.
 | | signal `ConversationArchived(s peer, b archived)` | |
 | | signal `BlockedChanged()` | |
 | `org.dmail.Voice1` | `Calls` | `a(ysssx)`: id, number (empty when withheld), direction (`in`, `out`), state, connected time (0 until then) |
+| | `CallSlots` | `a{yy}`: the SIM slot of each call by its id. Announced just before `Calls` |
 | | `Dial(s number)` | `y`: the call id; digits, `+`, `*` and `#` |
+| | `DialFrom(y slot, s number)` | `y`: `Dial` on this SIM. `NotReady` when it cannot be used |
 | | `Answer(y id)` | |
 | | `Hangup(y id)` | ends a call or turns down an incoming one |
 | | `SendDtmf(y id, s digits)` | returns once the digits have sounded |
 | | `Hold(y id)`, `Resume(y id)` | an active call goes on hold, a held one comes back; `Calls` shows when the network has done it. Refused while a call waits (on QMI the same request would answer it) |
 | | signal `CallEnded(y id, s number, s direction, x connected)` | `connected` 0: never answered |
 | | `ListCallLog(t before, u limit)` | `a(tsssxxx)`, rows below; ids below `before` (0 for the newest), newest first |
+| | `ListCallLogSlots(t before, u limit)` | `a(ty)`: id and SIM slot of the calls `ListCallLog` has for the same arguments; 0 unknown |
 | | `DeleteLoggedCall(t id)` | `CallLogDeleted` follows |
 | | signal `CallLogged(t id)` | a call that ended went into the log |
 | | signal `CallLogDeleted(t id)` | |
@@ -832,6 +894,11 @@ Changes go out as PropertiesChanged.
 | | `WifiLocation` | `b`: GeoClue may send the access points around the phone to Positon for a position (Wi-Fi location, below). Off by default |
 | | `SetWifiLocation(b enabled)` | saved; restarts GeoClue if it runs |
 
+A SIM is `Slot` (`y`), `Main` (`b`), and as in `Modem1` `State`, `Technology`,
+`Signal`, `Operator`, `Roaming`, `PinRetries`, `Number`, `Ims` and
+`LastReject`. `State` is `disabled` for a SIM in the phone that is not used.
+The main slot is listed even when it is empty.
+
 A call log row is `(t id, s number, s direction, s outcome, x started, x
 connected, x ended)`: the number is empty when withheld, direction `in` or
 `out`, outcome `answered`, `missed`, `declined` or `unanswered`, the times in
@@ -847,9 +914,9 @@ peers, as `ListConversations` names them. `before` 0 means the newest.
 Access: root and the `dmail` group. Device config puts the phone's user in it.
 
 Settings belong to dmail, one number per file in `/var/lib/dmail/`:
-`data-enabled` (default 1), `delivery-reports` (0), `sim-slot` (1) and
-`wifi-location` (0). Apps
-change them with the setters; access to the bus is the permission.
+`data-enabled` (default 1), `delivery-reports` (0), `sim-slot` (1),
+`sim-off` (the slot not used, 0 for none), `call-slot` and `message-slot` (0
+follows the main SIM) and `wifi-location` (0). Apps change them with the setters; access to the bus is the permission.
 
 ## Device config
 
@@ -920,7 +987,10 @@ removed on 2026-10-25.
   fills it from `AccessTechnologies`. The data tile calls `Data1.SetEnabled`,
   the SIM PIN panel calls `Modem1.UnlockPin`.
 - Phone (denial-apps `apps/phone`) shows and sends the messages of
-  `org.dmail.Messages1`.
+  `org.dmail.Messages1`. With two SIMs used it names the SIM of each message
+  and call, and lets the user pick one per message and per call.
+- Settings turns SIMs on and off, unlocks them, and chooses the ones for
+  data, calls and new conversations. Denial's shell shows the main SIM only.
 - New-SMS notifications come from Phone, as on Android, where the default
   SMS app posts them. Phone ships a small background service: a second
   binary in its crate, zbus only, no GPUI, started by a systemd user unit at
@@ -943,10 +1013,11 @@ removed on 2026-10-25.
    the user can, from Settings (`Modem1.RestartRadio`).
    Checked live on 2026-10-21: SMS routes are "transfer only", so dmail acks.
    NSA reporting still to check on roadstr.
-2. Dual SIM with two SIMs in: taking a SIM the modem runs as subscription 2
-   for the primary session is untested; only one SIM is at hand. Choosing a
-   slot per message, as Android's picker does, would need clients bound to
-   subscription 2 and a data subscription switch; not started.
+2. Dual SIM with two SIMs in is untested: registration and calls on the
+   second subscription, a SIM moving between the two sessions when the main
+   one changes, and whether the modem keeps the second SIM's data-centric
+   preference. VoLTE and call audio on the second SIM are not started (Dual
+   SIM, limits).
 3. SIT: the PIN message, the 2G/3G/NR signal blocks and 5G (type 9 and NR
    mode 1 are the tested values) are still to find. Without a SIM the CP
    leaves PS registration state unanswered. Whether the SIM status

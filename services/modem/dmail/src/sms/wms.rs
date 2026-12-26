@@ -1,7 +1,6 @@
 //! The modem's SMS service (WMS): new-message events, acks, raw send, raw
 //! read, routes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::qmi::{Client, Error, Message};
@@ -81,7 +80,7 @@ pub async fn ack(wms: &Client, transaction: u32, on_ims: bool) -> Result<(), Err
 /// outcome, the message reference on success, and the RP and TP causes the
 /// modem reports on failure.
 ///
-/// On IMS first while IMS is registered (IMS_REGISTERED), else not on IMS,
+/// On IMS first with `ims_first`, for a SIM registered on IMS, else not on IMS,
 /// as proven on Iliad. When the modem refuses the first with no RP or TP
 /// cause and a QMI error that says the message did not go out (see
 /// `retry_other_way`), it goes again the other way. Any other failure (a
@@ -93,8 +92,8 @@ pub async fn ack(wms: &Client, transaction: u32, on_ims: bool) -> Result<(), Err
 pub async fn raw_send(
     wms: &Client,
     pdu: &[u8],
+    ims_first: bool,
 ) -> Result<(Result<u16, Error>, Option<(u16, u8)>), Error> {
-    let ims_first = IMS_REGISTERED.load(Ordering::Relaxed);
     let first = raw_send_on(wms, pdu, ims_first).await?;
     if retry_other_way(&first, ims_first) {
         return Ok(raw_send_on(wms, pdu, !ims_first).await?.into_pair());
@@ -123,7 +122,11 @@ impl SendReply {
             Some(&[r0, r1]) => Ok(u16::from_le_bytes([r0, r1])),
             _ => Err(Error::Malformed("no message reference")),
         });
-        Self { outcome, cause, cause_tlv }
+        Self {
+            outcome,
+            cause,
+            cause_tlv,
+        }
     }
 
     fn into_pair(self) -> (Result<u16, Error>, Option<(u16, u8)>) {
@@ -152,14 +155,7 @@ fn retry_other_way(reply: &SendReply, on_ims: bool) -> bool {
     }
 }
 
-/// Whether the modem's IMS is registered: the daemon keeps it.
-pub static IMS_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-async fn raw_send_on(
-    wms: &Client,
-    pdu: &[u8],
-    on_ims: bool,
-) -> Result<SendReply, Error> {
+async fn raw_send_on(wms: &Client, pdu: &[u8], on_ims: bool) -> Result<SendReply, Error> {
     let mut data = vec![FORMAT_GW_PP];
     data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
     data.extend_from_slice(pdu);
@@ -324,8 +320,14 @@ mod retry_tests {
         // DELIVERY_FAILURE on IMS is not known to be unsent.
         assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[]), true));
         // The network answered, readably or not: it saw the message.
-        assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[(0x12, &[41, 0, 0])]), false));
-        assert!(!retry_other_way(&reply(Some(DELIVERY_FAILURE), &[(0x12, &[41])]), false));
+        assert!(!retry_other_way(
+            &reply(Some(DELIVERY_FAILURE), &[(0x12, &[41, 0, 0])]),
+            false
+        ));
+        assert!(!retry_other_way(
+            &reply(Some(DELIVERY_FAILURE), &[(0x12, &[41])]),
+            false
+        ));
         // Other modem errors and a success without a reference may follow a send.
         assert!(!retry_other_way(&reply(Some(0x0003), &[]), false));
         assert!(!retry_other_way(&reply(None, &[]), false));

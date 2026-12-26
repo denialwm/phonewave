@@ -12,6 +12,7 @@ const CHINESE: &[(&str, &str)] = &[
     ("Decline", "拒接"),
     ("Answer", "接听"),
     ("Hang up", "挂断"),
+    ("SIM", "SIM 卡"),
 ];
 
 #[derive(Clone, Copy)]

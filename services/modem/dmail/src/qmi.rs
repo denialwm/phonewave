@@ -86,6 +86,14 @@ pub struct Message {
 }
 
 impl Message {
+    /// The TLVs in hex, for logs about messages only partly understood.
+    pub fn dump(&self) -> String {
+        let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let tlvs = self.tlvs.iter();
+        let tlvs: Vec<_> = tlvs.map(|(t, v)| format!("{t:#04x}={}", hex(v))).collect();
+        tlvs.join(" ")
+    }
+
     pub fn request(id: u16) -> Self {
         Self {
             kind: Kind::Request,

@@ -647,6 +647,9 @@ impl<'a> Ims<'a> {
             DCM_ACTIVATE => {
                 let token = msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec();
                 let apn = activation_apn(&msg).unwrap_or_default();
+                // Which TLV names the subscription is not known yet: only
+                // the main SIM asks (DESIGN.md, Dual SIM).
+                log(format!("the modem asks for a bearer: {}", msg.dump()));
                 // A failure after a success reply resets the phone: refuse in
                 // the reply itself.
                 let started = if apn.eq_ignore_ascii_case(BEARER_APN) {

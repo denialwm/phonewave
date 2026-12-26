@@ -3,6 +3,7 @@
 //! are read from the store directly.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -12,13 +13,14 @@ use async_executor::LocalExecutor;
 use futures_lite::StreamExt;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
+use zbus::zvariant::Value;
 use zbus::{Connection, interface};
 
 use crate::config::{self, SIM_SLOTS, Settings};
 use crate::geoclue;
 use crate::phonebook::{Listing, Request};
 use crate::sms::pdu;
-use crate::sms::store::{Blocked, Conversation, Entry, Found, LoggedCall, Store};
+use crate::sms::store::{Blocked, Conversation, Entry, Found, LoggedCall, SlotRow, Store};
 
 pub const NAME: &str = "org.dmail";
 pub const PATH: &str = "/org/dmail";
@@ -42,7 +44,8 @@ pub enum Error {
 pub type Reply = Sender<Result<(), Error>>;
 
 pub enum Command {
-    UnlockPin(String, Reply),
+    /// For the SIM in the slot.
+    UnlockPin(u8, String, Reply),
     SetData(bool, Reply),
     /// End the data session and start a new one.
     Reconnect(Reply),
@@ -54,11 +57,18 @@ pub enum Command {
     RestartRadio(Reply),
     /// Start the modem over, from its setup.
     Restart(Reply),
+    /// The main SIM is the one in this slot.
     SetSimSlot(u8, Reply),
+    /// The SIM in the slot is used (true) or not.
+    SetSimEnabled(u8, bool, Reply),
+    /// Calls, or new conversations, go out on the SIM in the slot.
+    SetCallSlot(u8, Reply),
+    SetMessageSlot(u8, Reply),
     SetDeliveryReports(bool, Reply),
     /// Send the stored outgoing message with this id.
     Send(u64),
-    Dial(String, Sender<Result<u8, Error>>),
+    /// On the SIM in the slot.
+    Dial(u8, String, Sender<Result<u8, Error>>),
     Answer(u8, Reply),
     Hangup(u8, Reply),
     SendDtmf(u8, String, Reply),
@@ -67,7 +77,7 @@ pub enum Command {
     /// This bus name wants location, until it stops or leaves the bus.
     LocationStart(String, Reply),
     LocationStop(String, Reply),
-    /// For the open SIM's phone book.
+    /// For the open SIMs' phone books.
     Contacts(Request),
     /// A bus name left the bus.
     NameLost(String),
@@ -91,6 +101,11 @@ async fn ask<T>(
         .map_err(|_| Error::NotReady("the modem or the SIM went away".into()))?
 }
 
+/// The state of a SIM the phone holds but does not use.
+pub const DISABLED: &str = "disabled";
+
+/// One SIM and its place on the network. The main SIM's is Modem1; Sims1
+/// lists every SIM's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModemProps {
     pub state: String,
@@ -131,6 +146,191 @@ impl ModemProps {
             preferred_mode: String::new(),
             last_reject: (String::new(), 0),
         }
+    }
+
+    /// A SIM in `slot` that is not used.
+    pub fn disabled(slot: u8) -> Self {
+        Self {
+            state: DISABLED.into(),
+            ..Self::starting(slot)
+        }
+    }
+
+    /// Whether calls and SMS can go out on it, network permitting.
+    fn usable(&self) -> bool {
+        matches!(self.state.as_str(), "searching" | "registered")
+    }
+}
+
+/// The SIMs, and which one calls and messages go out on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimsProps {
+    main: ModemProps,
+    other: Option<ModemProps>,
+    /// As chosen: 0 for the main SIM.
+    call_slot: u8,
+    message_slot: u8,
+}
+
+impl SimsProps {
+    /// By slot.
+    fn list(&self) -> Vec<&ModemProps> {
+        let mut sims: Vec<_> = std::iter::once(&self.main).chain(&self.other).collect();
+        sims.sort_by_key(|sim| sim.sim_slot);
+        sims
+    }
+
+    fn sim(&self, slot: u8) -> Result<&ModemProps, Error> {
+        self.list()
+            .into_iter()
+            .find(|sim| sim.sim_slot == slot)
+            .ok_or_else(|| Error::InvalidArgs(format!("there is no SIM in slot {slot}")))
+    }
+
+    /// The chosen slot while its SIM can be used, else the main SIM's.
+    fn or_main(&self, chosen: u8) -> u8 {
+        match &self.other {
+            Some(other) if other.sim_slot == chosen && other.usable() => chosen,
+            _ => self.main.sim_slot,
+        }
+    }
+
+    /// The SIM a call or message goes out on when the caller named `slot`.
+    /// Never another one: an error when that SIM cannot be used. The main
+    /// SIM's own trouble is the modem's to tell.
+    fn named(&self, slot: u8) -> Result<u8, Error> {
+        let sim = self.sim(slot)?;
+        if slot == self.main.sim_slot || sim.usable() {
+            Ok(slot)
+        } else {
+            Err(Error::NotReady(format!(
+                "the SIM in slot {slot} is {}",
+                sim.state
+            )))
+        }
+    }
+
+    /// The SIM a message to a conversation goes out on: the one its last
+    /// message went over (`last`, 0 for none), else the chosen one.
+    fn for_conversation(&self, last: u8) -> u8 {
+        if last == self.main.sim_slot || self.or_main(last) == last {
+            last
+        } else {
+            self.or_main(self.message_slot)
+        }
+    }
+}
+
+/// The SIMs as the core last published them, for the interfaces to choose
+/// one without asking the core, which may be busy with the network.
+type SharedSims = Arc<Mutex<SimsProps>>;
+
+fn sim_entry(sim: &ModemProps, main: bool) -> HashMap<&'static str, Value<'static>> {
+    HashMap::from([
+        ("Slot", sim.sim_slot.into()),
+        ("Main", main.into()),
+        ("State", sim.state.clone().into()),
+        ("Technology", sim.technology.clone().into()),
+        ("Signal", sim.signal.into()),
+        ("Operator", sim.operator.clone().into()),
+        ("Roaming", sim.roaming.into()),
+        ("PinRetries", sim.pin_retries.into()),
+        ("Number", sim.number.clone().into()),
+        ("Ims", sim.ims.clone().into()),
+        ("LastReject", sim.last_reject.clone().into()),
+    ])
+}
+
+fn check_slot(slot: u8) -> Result<(), Error> {
+    if SIM_SLOTS.contains(&slot) {
+        return Ok(());
+    }
+    Err(Error::InvalidArgs(format!(
+        "slots are {} to {}",
+        SIM_SLOTS.start(),
+        SIM_SLOTS.end()
+    )))
+}
+
+fn check_pin(pin: &str) -> Result<(), Error> {
+    if (4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+    Err(Error::InvalidArgs("a PIN is 4 to 8 digits".into()))
+}
+
+/// Every SIM in the phone. A modem that keeps two SIMs on the network uses
+/// both: the main one (Modem1.SimSlot) for mobile data, and either for calls
+/// and SMS. On one that runs a single SIM this lists the main one, and the
+/// other as `disabled`.
+pub struct Sims {
+    props: SimsProps,
+    shared: SharedSims,
+    commands: Sender<Command>,
+}
+
+#[interface(name = "org.dmail.Sims1")]
+impl Sims {
+    /// By slot, each with what Modem1 has for the main SIM: Slot (y), Main
+    /// (b), State (s, as Modem1.State, or `disabled` for a SIM in the phone
+    /// that is not used), Technology (s), Signal (y), Operator (s), Roaming
+    /// (b), PinRetries (u), Number (s), Ims (s), LastReject ((sx)). The main
+    /// slot is listed even when empty.
+    #[zbus(property)]
+    fn sims(&self) -> Vec<HashMap<&'static str, Value<'static>>> {
+        let main = self.props.main.sim_slot;
+        let sims = self.props.list().into_iter();
+        sims.map(|sim| sim_entry(sim, sim.sim_slot == main))
+            .collect()
+    }
+
+    /// The slot Voice1.Dial calls on: the chosen SIM while it can be used,
+    /// else the main one.
+    #[zbus(property)]
+    fn call_slot(&self) -> u8 {
+        self.props.or_main(self.props.call_slot)
+    }
+
+    /// The slot new conversations go out on, as CallSlot.
+    #[zbus(property)]
+    fn message_slot(&self) -> u8 {
+        self.props.or_main(self.props.message_slot)
+    }
+
+    /// Saved. 0 follows the main SIM, as before any choice.
+    async fn set_call_slot(&self, slot: u8) -> Result<(), Error> {
+        if slot != 0 {
+            check_slot(slot)?;
+        }
+        ask(&self.commands, |reply| Command::SetCallSlot(slot, reply)).await
+    }
+
+    /// Saved. 0 follows the main SIM. A conversation keeps to the SIM its
+    /// last message went over.
+    async fn set_message_slot(&self, slot: u8) -> Result<(), Error> {
+        if slot != 0 {
+            check_slot(slot)?;
+        }
+        ask(&self.commands, |reply| Command::SetMessageSlot(slot, reply)).await
+    }
+
+    /// Whether the SIM in this slot is used. Saved. Turning the main SIM off
+    /// makes the other one the main SIM; the only SIM stays on. Refused
+    /// during a call. NotSupported on a modem that runs one SIM at a time.
+    async fn set_enabled(&self, slot: u8, enabled: bool) -> Result<(), Error> {
+        self.shared.lock().unwrap().sim(slot)?;
+        ask(&self.commands, |reply| {
+            Command::SetSimEnabled(slot, enabled, reply)
+        })
+        .await
+    }
+
+    /// One attempt for the SIM in this slot, as Modem1.UnlockPin for the
+    /// main one.
+    async fn unlock_pin(&self, slot: u8, pin: String) -> Result<(), Error> {
+        check_pin(&pin)?;
+        self.shared.lock().unwrap().sim(slot)?;
+        ask(&self.commands, |reply| Command::UnlockPin(slot, pin, reply)).await
     }
 }
 
@@ -174,7 +374,9 @@ impl Modem {
         self.props.pin_retries
     }
 
-    /// The slot whose SIM carries SMS and data, 1-based.
+    /// The slot of the main SIM, which carries mobile data, 1-based. The
+    /// chosen one while it holds a SIM, else the other. All of Modem1 is
+    /// about this SIM; Sims1 has the other one too.
     #[zbus(property)]
     fn sim_slot(&self) -> u8 {
         self.props.sim_slot
@@ -222,21 +424,15 @@ impl Modem {
 
     /// One attempt. The PIN is never stored.
     async fn unlock_pin(&self, pin: String) -> Result<(), Error> {
-        if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::InvalidArgs("a PIN is 4 to 8 digits".into()));
-        }
-        ask(&self.commands, |reply| Command::UnlockPin(pin, reply)).await
+        check_pin(&pin)?;
+        let slot = self.props.sim_slot;
+        ask(&self.commands, |reply| Command::UnlockPin(slot, pin, reply)).await
     }
 
-    /// Saved; SMS and data move to that slot's SIM at once.
+    /// Saved; mobile data moves to that slot's SIM at once. NotReady when
+    /// the slot holds none, or during a call.
     async fn set_sim_slot(&self, slot: u8) -> Result<(), Error> {
-        if !SIM_SLOTS.contains(&slot) {
-            return Err(Error::InvalidArgs(format!(
-                "slots are {} to {}",
-                SIM_SLOTS.start(),
-                SIM_SLOTS.end()
-            )));
-        }
+        check_slot(slot)?;
         ask(&self.commands, |reply| Command::SetSimSlot(slot, reply)).await
     }
 
@@ -390,6 +586,7 @@ impl Data {
 
 pub struct Messages {
     store: Arc<Mutex<Store>>,
+    sims: SharedSims,
     commands: Sender<Command>,
     delivery_reports: bool,
 }
@@ -401,6 +598,43 @@ fn store_error(e: rusqlite::Error) -> Error {
 /// `before` as the store takes it: 0 means the newest.
 fn before_or_newest(before: i64) -> i64 {
     if before <= 0 { i64::MAX } else { before }
+}
+
+impl Messages {
+    /// The SIM a message to `peer` goes out on.
+    fn slot_for(&self, peer: &str) -> Result<u8, Error> {
+        let last = self
+            .store
+            .lock()
+            .unwrap()
+            .last_slot(peer)
+            .map_err(store_error)?;
+        Ok(self.sims.lock().unwrap().for_conversation(last))
+    }
+
+    async fn send_on(&self, slot: u8, peer: String, text: String) -> Result<u64, Error> {
+        if text.is_empty() {
+            return Err(Error::InvalidArgs("empty message".into()));
+        }
+        pdu::encode_submit(&peer, &text, 0, false)
+            .map_err(|e| Error::InvalidArgs(format!("{e:?}")))?;
+        let id = {
+            let mut store = self.store.lock().unwrap();
+            if store.is_locked() {
+                return Err(Error::NotReady(
+                    "the phone is locked: messages send after the PIN".into(),
+                ));
+            }
+            store
+                .add_outgoing(&peer, &text, slot, now())
+                .map_err(store_error)?
+        };
+        self.commands
+            .send(Command::Send(id))
+            .await
+            .map_err(|_| Error::Failed("dmail is stopping".into()))?;
+        Ok(id)
+    }
 }
 
 #[interface(name = "org.dmail.Messages1")]
@@ -448,31 +682,41 @@ impl Messages {
             .map_err(store_error)
     }
 
+    /// The slot of the SIM each message ListMessages gives for the same
+    /// arguments went over: id, slot; 0 where that was not kept.
+    fn list_message_slots(
+        &self,
+        peer: String,
+        before: i64,
+        limit: u32,
+    ) -> Result<Vec<SlotRow>, Error> {
+        self.store
+            .lock()
+            .unwrap()
+            .message_slots(&peer, before_or_newest(before), limit)
+            .map_err(store_error)
+    }
+
     /// Stores the message as `sending` and returns its id; MessageChanged
     /// follows with `sent` or `failed`, and with delivery reports on, later
-    /// `delivered`, `undelivered` or `expired`.
+    /// `delivered`, `undelivered` or `expired`. It goes out on the SIM
+    /// SendSlot names.
     async fn send(&self, peer: String, text: String) -> Result<u64, Error> {
-        if text.is_empty() {
-            return Err(Error::InvalidArgs("empty message".into()));
-        }
-        pdu::encode_submit(&peer, &text, 0, false)
-            .map_err(|e| Error::InvalidArgs(format!("{e:?}")))?;
-        let id = {
-            let mut store = self.store.lock().unwrap();
-            if store.is_locked() {
-                return Err(Error::NotReady(
-                    "the phone is locked: messages send after the PIN".into(),
-                ));
-            }
-            store
-                .add_outgoing(&peer, &text, now())
-                .map_err(store_error)?
-        };
-        self.commands
-            .send(Command::Send(id))
-            .await
-            .map_err(|_| Error::Failed("dmail is stopping".into()))?;
-        Ok(id)
+        let slot = self.slot_for(&peer)?;
+        self.send_on(slot, peer, text).await
+    }
+
+    /// Send on the SIM in `slot`, and no other: NotReady when it cannot be
+    /// used.
+    async fn send_from(&self, slot: u8, peer: String, text: String) -> Result<u64, Error> {
+        let slot = self.sims.lock().unwrap().named(slot)?;
+        self.send_on(slot, peer, text).await
+    }
+
+    /// The slot Send uses for `peer`: the SIM the conversation's last
+    /// message went over while it can be used, else Sims1.MessageSlot.
+    fn send_slot(&self, peer: String) -> Result<u8, Error> {
+        self.slot_for(&peer)
     }
 
     /// ConversationRead follows, so the notification can go.
@@ -680,8 +924,21 @@ pub type Call = (u8, String, String, String, i64);
 
 pub struct Voice {
     calls: Vec<Call>,
+    /// The slot of the SIM each call is on.
+    slots: HashMap<u8, u8>,
+    sims: SharedSims,
     commands: Sender<Command>,
     store: Arc<Mutex<Store>>,
+}
+
+impl Voice {
+    async fn dial_on(&self, slot: u8, number: String) -> Result<u8, Error> {
+        let dialable = |b: u8| b.is_ascii_digit() || b"+*#".contains(&b);
+        if number.is_empty() || !number.bytes().all(dialable) {
+            return Err(Error::InvalidArgs("a number is digits, +, * and #".into()));
+        }
+        ask(&self.commands, |reply| Command::Dial(slot, number, reply)).await
+    }
 }
 
 #[interface(name = "org.dmail.Voice1")]
@@ -693,13 +950,27 @@ impl Voice {
         self.calls.clone()
     }
 
-    /// Returns the new call's id.
+    /// The slot of the SIM each call is on, by the call's id. Announced just
+    /// before Calls.
+    #[zbus(property)]
+    fn call_slots(&self) -> HashMap<u8, u8> {
+        self.slots.clone()
+    }
+
+    /// Calls on the SIM Sims1.CallSlot names. Returns the new call's id.
     async fn dial(&self, number: String) -> Result<u8, Error> {
-        let dialable = |b: u8| b.is_ascii_digit() || b"+*#".contains(&b);
-        if number.is_empty() || !number.bytes().all(dialable) {
-            return Err(Error::InvalidArgs("a number is digits, +, * and #".into()));
-        }
-        ask(&self.commands, |reply| Command::Dial(number, reply)).await
+        let slot = {
+            let sims = self.sims.lock().unwrap();
+            sims.or_main(sims.call_slot)
+        };
+        self.dial_on(slot, number).await
+    }
+
+    /// Dial on the SIM in `slot`, and no other: NotReady when it cannot be
+    /// used.
+    async fn dial_from(&self, slot: u8, number: String) -> Result<u8, Error> {
+        let slot = self.sims.lock().unwrap().named(slot)?;
+        self.dial_on(slot, number).await
     }
 
     async fn answer(&self, id: u8) -> Result<(), Error> {
@@ -743,6 +1014,16 @@ impl Voice {
             .map_err(store_error)
     }
 
+    /// The slot of the SIM each call ListCallLog gives for the same
+    /// arguments was on: id, slot; 0 where that was not kept.
+    fn list_call_log_slots(&self, before: u64, limit: u32) -> Result<Vec<SlotRow>, Error> {
+        self.store
+            .lock()
+            .unwrap()
+            .call_log_slots(before, limit)
+            .map_err(store_error)
+    }
+
     /// Takes a call off the log; CallLogDeleted follows.
     async fn delete_logged_call(
         &self,
@@ -781,8 +1062,9 @@ impl Voice {
     ) -> zbus::Result<()>;
 }
 
-/// The contacts on the open SIM: names with one number each. They live on
-/// the SIM only; dmail keeps no copy on the phone.
+/// The contacts on the open SIMs, the main SIM's first: names with one
+/// number each. They live on the SIMs only; dmail keeps no copy on the
+/// phone.
 pub struct Contacts {
     commands: Sender<Command>,
 }
@@ -798,8 +1080,8 @@ impl Contacts {
 
 #[interface(name = "org.dmail.Contacts1")]
 impl Contacts {
-    /// Id, name and number of each contact, and how many the SIM has room
-    /// for: 0 on one without a phone book. Right after the SIM opens it
+    /// Id, name and number of each contact, and how many the SIMs have room
+    /// for: 0 on ones without a phone book. Right after the SIM opens it
     /// waits for the reading, seconds. NotReady without an open SIM.
     #[zbus(out_args("contacts", "capacity"))]
     async fn list(&self) -> Result<Listing, Error> {
@@ -809,7 +1091,7 @@ impl Contacts {
         .await
     }
 
-    /// Returns the new contact's id; Changed follows. TooLong when the name
+    /// Goes on the main SIM. Returns the new contact's id; Changed follows. TooLong when the name
     /// or the number does not fit, Full when no contact does.
     async fn add(&self, name: String, number: String) -> Result<u32, Error> {
         self.save(None, name, number).await
@@ -1074,8 +1356,9 @@ pub fn now() -> i64 {
 /// What the core hands the publisher, in the order it happened.
 enum Out {
     Modem(ModemProps),
+    Sims(SimsProps),
     Data(DataProps),
-    Calls(Vec<Call>),
+    Calls(Vec<Call>, HashMap<u8, u8>),
     DeliveryReports(bool),
     MessageReceived(u64, String),
     MessageChanged(u64, String),
@@ -1095,7 +1378,7 @@ enum Out {
 pub struct Bus {
     conn: Connection,
     out: Sender<Out>,
-    modem: Rc<RefCell<ModemProps>>,
+    sims: SharedSims,
     data: Rc<RefCell<DataProps>>,
     location: Rc<RefCell<LocationProps>>,
     /// A GNSS receiver of its own publishes Location1, not the modem.
@@ -1125,11 +1408,26 @@ impl Bus {
             ..DataProps::default()
         };
         let location = LocationProps::with_state("off");
+        let sims = SimsProps {
+            main: modem.clone(),
+            other: None,
+            call_slot: settings.call_slot,
+            message_slot: settings.message_slot,
+        };
+        let shared = Arc::new(Mutex::new(sims.clone()));
         let conn = zbus::connection::Builder::system()?
             .serve_at(
                 PATH,
                 Modem {
-                    props: modem.clone(),
+                    props: modem,
+                    commands: commands.clone(),
+                },
+            )?
+            .serve_at(
+                PATH,
+                Sims {
+                    props: sims,
+                    shared: shared.clone(),
                     commands: commands.clone(),
                 },
             )?
@@ -1144,6 +1442,7 @@ impl Bus {
                 PATH,
                 Messages {
                     store: store.clone(),
+                    sims: shared.clone(),
                     commands: commands.clone(),
                     delivery_reports: settings.delivery_reports,
                 },
@@ -1152,6 +1451,8 @@ impl Bus {
                 PATH,
                 Voice {
                     calls: Vec::new(),
+                    slots: HashMap::new(),
+                    sims: shared.clone(),
                     commands: commands.clone(),
                     store,
                 },
@@ -1179,7 +1480,7 @@ impl Bus {
         Ok(Self {
             conn,
             out,
-            modem: Rc::new(RefCell::new(modem)),
+            sims: shared,
             data: Rc::new(RefCell::new(data)),
             location: Rc::new(RefCell::new(location)),
             chip_location: Rc::default(),
@@ -1191,17 +1492,43 @@ impl Bus {
         let _ = self.out.try_send(out);
     }
 
-    /// Sets the Modem1 properties, announcing the ones that changed.
+    /// Sets the main SIM's properties, on Modem1 and Sims1, announcing the
+    /// ones that changed.
     pub fn publish_modem(&self, p: &ModemProps) {
-        if *self.modem.borrow() != *p {
-            self.modem.replace(p.clone());
+        if self.update_sims(|sims| sims.main = p.clone()) {
             self.send(Out::Modem(p.clone()));
         }
     }
 
+    /// Sets the other SIM's properties on Sims1; None when there is none.
+    pub fn publish_other_sim(&self, p: Option<&ModemProps>) {
+        self.update_sims(|sims| sims.other = p.cloned());
+    }
+
+    /// Sets the chosen SIMs for calls and new conversations; 0 for the main
+    /// one.
+    pub fn publish_slots(&self, call: u8, message: u8) {
+        self.update_sims(|sims| {
+            sims.call_slot = call;
+            sims.message_slot = message;
+        });
+    }
+
+    /// Whether anything changed.
+    fn update_sims(&self, change: impl FnOnce(&mut SimsProps)) -> bool {
+        let mut sims = self.sims.lock().unwrap();
+        let old = sims.clone();
+        change(&mut sims);
+        let changed = *sims != old;
+        if changed {
+            self.send(Out::Sims(sims.clone()));
+        }
+        changed
+    }
+
     /// Modem1.LastReject as last published.
     pub fn last_reject(&self) -> (String, i64) {
-        self.modem.borrow().last_reject.clone()
+        self.sims.lock().unwrap().main.last_reject.clone()
     }
 
     /// Changes the Data1 properties, announcing the ones that changed.
@@ -1232,9 +1559,11 @@ impl Bus {
         self.send(Out::MessageChanged(id, state.into()));
     }
 
-    /// Sets Voice1.Calls, announcing a change.
-    pub fn publish_calls(&self, calls: Vec<Call>) {
-        self.send(Out::Calls(calls));
+    /// Sets Voice1.Calls, each with its SIM's slot, announcing a change.
+    pub fn publish_calls(&self, calls: Vec<(Call, u8)>) {
+        let slots = calls.iter().map(|(call, slot)| (call.0, *slot)).collect();
+        let calls = calls.into_iter().map(|(call, _)| call).collect();
+        self.send(Out::Calls(calls, slots));
     }
 
     pub fn call_ended(&self, c: &Call) {
@@ -1400,9 +1729,29 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
                 d.last_failure_changed(e).await?;
             }
         }
-        Out::Calls(calls) => {
+        Out::Sims(p) => {
+            let iface = server.interface::<_, Sims>(PATH).await?;
+            let mut s = iface.get_mut().await;
+            let old = std::mem::replace(&mut s.props, p);
+            let was = (old.or_main(old.call_slot), old.or_main(old.message_slot));
+            let e = iface.signal_emitter();
+            if (&old.main, &old.other) != (&s.props.main, &s.props.other) {
+                s.sims_changed(e).await?;
+            }
+            if was.0 != s.call_slot() {
+                s.call_slot_changed(e).await?;
+            }
+            if was.1 != s.message_slot() {
+                s.message_slot_changed(e).await?;
+            }
+        }
+        Out::Calls(calls, slots) => {
             let iface = server.interface::<_, Voice>(PATH).await?;
             let mut v = iface.get_mut().await;
+            if v.slots != slots {
+                v.slots = slots;
+                v.call_slots_changed(iface.signal_emitter()).await?;
+            }
             if v.calls != calls {
                 v.calls = calls;
                 v.calls_changed(iface.signal_emitter()).await?;
@@ -1462,4 +1811,62 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sims(other: Option<&str>) -> SimsProps {
+        let sim = |slot, state: &str| ModemProps {
+            state: state.into(),
+            ..ModemProps::starting(slot)
+        };
+        SimsProps {
+            main: sim(2, "registered"),
+            other: other.map(|state| sim(1, state)),
+            call_slot: 0,
+            message_slot: 1,
+        }
+    }
+
+    #[test]
+    fn a_choice_falls_back_to_the_main_sim_only_while_it_cannot_be_used() {
+        let both = sims(Some("registered"));
+        assert_eq!(both.or_main(both.call_slot), 2);
+        assert_eq!(both.or_main(both.message_slot), 1);
+        for state in ["locked", DISABLED, "off"] {
+            assert_eq!(sims(Some(state)).or_main(1), 2);
+        }
+        assert_eq!(sims(None).or_main(1), 2);
+    }
+
+    #[test]
+    fn a_named_sim_is_never_another() {
+        assert_eq!(sims(Some("searching")).named(1).unwrap(), 1);
+        assert_eq!(sims(Some("locked")).named(2).unwrap(), 2);
+        assert!(matches!(
+            sims(Some("locked")).named(1),
+            Err(Error::NotReady(_))
+        ));
+        assert!(matches!(sims(None).named(1), Err(Error::InvalidArgs(_))));
+    }
+
+    #[test]
+    fn a_conversation_keeps_its_sim() {
+        let both = sims(Some("registered"));
+        assert_eq!(both.for_conversation(2), 2);
+        assert_eq!(both.for_conversation(1), 1);
+        assert_eq!(both.for_conversation(0), 1);
+        // Its SIM is out, or off: the chosen one, which falls back too.
+        assert_eq!(sims(None).for_conversation(1), 2);
+        assert_eq!(sims(Some(DISABLED)).for_conversation(1), 2);
+    }
+
+    #[test]
+    fn lists_sims_by_slot() {
+        let both = sims(Some(DISABLED));
+        let slots: Vec<u8> = both.list().iter().map(|sim| sim.sim_slot).collect();
+        assert_eq!(slots, [1, 2]);
+    }
 }

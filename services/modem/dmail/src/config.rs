@@ -272,6 +272,9 @@ pub const DATA_ENABLED: &str = "data-enabled";
 pub const RADIO_ENABLED: &str = "radio-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
 pub const SIM_SLOT: &str = "sim-slot";
+pub const SIM_OFF: &str = "sim-off";
+pub const CALL_SLOT: &str = "call-slot";
+pub const MESSAGE_SLOT: &str = "message-slot";
 pub const WIFI_LOCATION: &str = "wifi-location";
 pub const PREFERRED_MODE: &str = "preferred-mode";
 /// The SIM slots a phone can have, 1-based.
@@ -287,8 +290,13 @@ pub struct Settings {
     pub radio_enabled: bool,
     /// Off by default: every report is an SMS from the network.
     pub delivery_reports: bool,
-    /// The slot whose SIM carries SMS and data.
+    /// The slot of the main SIM, which carries mobile data.
     pub sim_slot: u8,
+    /// The slot whose SIM is not used; 0 for none.
+    pub sim_off: u8,
+    /// The slots calls and new conversations go out on; 0 for the main SIM.
+    pub call_slot: u8,
+    pub message_slot: u8,
     /// Off by default: on, GeoClue sends the access points around the phone
     /// to an online service.
     pub wifi_location: bool,
@@ -303,13 +311,15 @@ impl Settings {
                 .ok()
                 .and_then(|s| s.trim().parse::<u8>().ok())
         };
+        let slot = |name: &str| read(name).filter(|s| SIM_SLOTS.contains(s));
         Self {
             data_enabled: read(DATA_ENABLED) != Some(0),
             radio_enabled: read(RADIO_ENABLED) != Some(0),
             delivery_reports: read(DELIVERY_REPORTS) == Some(1),
-            sim_slot: read(SIM_SLOT)
-                .filter(|s| SIM_SLOTS.contains(s))
-                .unwrap_or(1),
+            sim_slot: slot(SIM_SLOT).unwrap_or(1),
+            sim_off: slot(SIM_OFF).unwrap_or(0),
+            call_slot: slot(CALL_SLOT).unwrap_or(0),
+            message_slot: slot(MESSAGE_SLOT).unwrap_or(0),
             wifi_location: read(WIFI_LOCATION) == Some(1),
             preferred_mode: read(PREFERRED_MODE).filter(|&m| m <= 2).unwrap_or(0),
         }
@@ -418,6 +428,9 @@ ims_apn = "VZWIMS"
             radio_enabled: true,
             delivery_reports: false,
             sim_slot: 1,
+            sim_off: 0,
+            call_slot: 0,
+            message_slot: 0,
             wifi_location: false,
             preferred_mode: 0,
         };
@@ -426,6 +439,9 @@ ims_apn = "VZWIMS"
         save(&dir, RADIO_ENABLED, 0).unwrap();
         save(&dir, DELIVERY_REPORTS, 1).unwrap();
         save(&dir, SIM_SLOT, 2).unwrap();
+        save(&dir, SIM_OFF, 1).unwrap();
+        save(&dir, CALL_SLOT, 2).unwrap();
+        save(&dir, MESSAGE_SLOT, 1).unwrap();
         save(&dir, WIFI_LOCATION, 1).unwrap();
         let saved = Settings::load(&dir);
         assert_eq!(
@@ -437,6 +453,10 @@ ims_apn = "VZWIMS"
                 saved.wifi_location
             ),
             (false, false, true, 2, true)
+        );
+        assert_eq!(
+            (saved.sim_off, saved.call_slot, saved.message_slot),
+            (1, 2, 1)
         );
         save(&dir, SIM_SLOT, 9).unwrap();
         assert_eq!(Settings::load(&dir).sim_slot, 1);

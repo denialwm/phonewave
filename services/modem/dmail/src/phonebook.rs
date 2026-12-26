@@ -614,6 +614,103 @@ pub struct Phonebook {
     _task: Task<()>,
 }
 
+/// Set on the bus ids of the second SIM's contacts, whose records count from
+/// the start again. No phone book has this many parts.
+const SECOND: u32 = 1 << 31;
+
+/// Takes a request to the SIM it is about, `main` or `second`, where open: a
+/// new contact goes on the main one, and the list has both.
+pub fn route(
+    ex: &LocalExecutor<'static>,
+    main: Option<&Phonebook>,
+    second: Option<&Phonebook>,
+    request: Request,
+) {
+    let (main, second) = match (main, second) {
+        (Some(main), Some(second)) => (main, second),
+        (Some(main), None) => return main.ask(request),
+        (None, second) => {
+            let held = match &request {
+                Request::List(_) => true,
+                Request::Save(id, ..) => id.is_none_or(|id| id & SECOND != 0),
+                Request::Delete(id, _) => id & SECOND != 0,
+            };
+            return match second.filter(|_| held) {
+                Some(second) => ask_second(ex, second, request),
+                None => request.refuse_closed(),
+            };
+        }
+    };
+    match request {
+        Request::List(reply) => {
+            let (from_main, main_list) = async_channel::bounded(1);
+            let (from_second, second_list) = async_channel::bounded(1);
+            main.ask(Request::List(from_main));
+            second.ask(Request::List(from_second));
+            ex.spawn(async move {
+                // Dropped unanswered when a SIM closes meanwhile.
+                let closed = |_| Err(Error::NotReady("the SIM went away".into()));
+                let main = main_list.recv().await.unwrap_or_else(closed);
+                let second = second_list.recv().await.unwrap_or_else(closed);
+                let _ = reply.try_send(join(main, second.map(of_second)));
+            })
+            .detach();
+        }
+        Request::Save(Some(id), ..) | Request::Delete(id, _) if id & SECOND != 0 => {
+            ask_second(ex, second, request);
+        }
+        request => main.ask(request),
+    }
+}
+
+/// Asks the second SIM's phone book, whose own ids lack `SECOND`.
+fn ask_second(ex: &LocalExecutor<'static>, second: &Phonebook, request: Request) {
+    match request {
+        Request::List(reply) => {
+            let (from, list) = async_channel::bounded(1);
+            second.ask(Request::List(from));
+            ex.spawn(async move {
+                if let Ok(list) = list.recv().await {
+                    let _ = reply.try_send(list.map(of_second));
+                }
+            })
+            .detach();
+        }
+        Request::Save(id, name, number, reply) => {
+            let (from, saved) = async_channel::bounded(1);
+            let id = id.map(|id| id & !SECOND);
+            second.ask(Request::Save(id, name, number, from));
+            ex.spawn(async move {
+                if let Ok(saved) = saved.recv().await {
+                    let _ = reply.try_send(saved.map(|id| id | SECOND));
+                }
+            })
+            .detach();
+        }
+        Request::Delete(id, reply) => second.ask(Request::Delete(id & !SECOND, reply)),
+    }
+}
+
+/// The second SIM's list as it goes on the bus.
+fn of_second((mut contacts, room): Listing) -> Listing {
+    for contact in &mut contacts {
+        contact.0 |= SECOND;
+    }
+    (contacts, room)
+}
+
+/// Both SIMs' lists; one that cannot be read leaves the other.
+fn join(main: Result<Listing, Error>, second: Result<Listing, Error>) -> Result<Listing, Error> {
+    match (main, second) {
+        (Ok((mut contacts, room)), Ok((more, more_room))) => {
+            contacts.extend(more);
+            Ok((contacts, room + more_room))
+        }
+        (Ok(list), Err(_)) | (Err(_), Ok(list)) => Ok(list),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
 impl Phonebook {
     pub fn open(ex: &LocalExecutor<'static>, bus: Bus, card: impl Card + 'static) -> Self {
         let (requests, queue) = async_channel::unbounded();

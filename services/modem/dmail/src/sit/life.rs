@@ -25,7 +25,9 @@ use super::port::{Error as SitError, Port};
 use super::sms::{self, Sender};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, SitConfig};
-use crate::daemon::{Daemon, End, Tracked, fail_send, log, receive, run_setup, update_calls};
+use crate::daemon::{
+    Daemon, End, ONE_SLOT, Tracked, fail_send, log, one_sim, receive, run_setup, update_calls,
+};
 use crate::mms::fetch;
 use crate::netlink::RouteWatch;
 use crate::network::Reject;
@@ -158,7 +160,7 @@ impl Daemon<'_> {
     pub(crate) async fn life_sit(&mut self, cfg: SitConfig) -> std::result::Result<End, String> {
         let mut props = ModemProps {
             last_reject: self.bus.last_reject(),
-            ..ModemProps::starting(self.settings.sim_slot)
+            ..ModemProps::starting(ONE_SLOT)
         };
         self.publish_modem(&props);
         // Not on this modem: see DESIGN.md, SIT.
@@ -1030,6 +1032,7 @@ impl Life {
                     &notice.transaction_id,
                     sender,
                     &f.text,
+                    ONE_SLOT,
                     time,
                     &f.parts,
                 );
@@ -1174,7 +1177,7 @@ impl Life {
     /// Publishes the calls, logs the ended ones, and switches the CP's half
     /// of call audio as calls need it.
     async fn publish_calls(&mut self, d: &Daemon<'_>) -> Result<()> {
-        update_calls(d, &mut self.tracked, self.calls.take());
+        update_calls(d, &mut self.tracked, ONE_SLOT, self.calls.take());
         let need = self.calls.need_audio();
         if need && !self.audio_on {
             self.audio_on = true;
@@ -1268,7 +1271,7 @@ impl Life {
         };
         let taken = match sms::tpdu(m.pdu) {
             Some(tpdu) => {
-                receive(d, tpdu, true).await;
+                receive(&d.bus, &d.store, ONE_SLOT, tpdu, true);
                 // It may have been an MMS notice.
                 self.mms_at = Some(Instant::now());
                 true
@@ -1348,7 +1351,7 @@ impl Life {
         let not_yet = |what: &str| Error::NotSupported(format!("{what}: not on this modem yet"));
         match command {
             // TODO: the verify-PIN message is not known yet (DESIGN.md, SIT).
-            Command::UnlockPin(_, reply) => {
+            Command::UnlockPin(_, _, reply) => {
                 let _ = reply.try_send(Err(not_yet("SIM PIN")));
             }
             Command::SetData(enabled, reply) => {
@@ -1443,17 +1446,15 @@ impl Life {
             Command::Restart(reply) => {
                 let _ = reply.try_send(Err(Error::Failed("not here".into())));
             }
+            // Slot 2 is the eSIM, which needs an LPA.
             Command::SetSimSlot(slot, reply) => {
-                // Slot 2 is the eSIM, which needs an LPA.
-                if slot != 1 {
-                    let _ = reply.try_send(Err(not_yet("the eSIM")));
-                    return Ok(());
-                }
-                d.set_sim_slot(slot);
-                props.sim_slot = slot;
-                let _ = reply.try_send(Ok(()));
-                d.publish_modem(props);
+                let _ = reply.try_send(one_sim(slot, true));
             }
+            Command::SetSimEnabled(slot, on, reply) => {
+                let _ = reply.try_send(one_sim(slot, on));
+            }
+            Command::SetCallSlot(slot, reply) => d.set_call_slot(slot, reply),
+            Command::SetMessageSlot(slot, reply) => d.set_message_slot(slot, reply),
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
             }
@@ -1466,7 +1467,7 @@ impl Life {
                     fail_send(&d.bus, &d.store, id).await;
                 }
             }
-            Command::Dial(number, reply) => self.dial(number, reply).await?,
+            Command::Dial(_, number, reply) => self.dial(number, reply).await?,
             Command::Answer(id, reply) => {
                 let done = match calls::cp_id(id).filter(|_| self.calls.has(id)) {
                     Some(_) => self.call_request(id::AIMS_ANSWER, &calls::answer()).await?,
