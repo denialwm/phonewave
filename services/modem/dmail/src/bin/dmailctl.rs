@@ -12,7 +12,9 @@ use async_signal::{Signal, Signals};
 
 use dmail::config::{self, DataConfig, Device};
 use dmail::data::{self, Endpoint, Status};
+use dmail::location;
 use dmail::netlink::{self, Netlink};
+use zbus;
 use dmail::qmi::{self, service};
 use dmail::qrtr::{self, Event, Lookup};
 use dmail::sim::{self, Pin};
@@ -44,6 +46,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["services"] => future::block_on(services()),
+        ["sleep-mute"] => future::block_on(sleep_mute()),
+        ["sleep-unmute"] => future::block_on(sleep_unmute()),
         ["status"] => future::block_on(status()),
         ["number"] => future::block_on(number()),
         ["unlock"] => future::block_on(unlock()),
@@ -74,6 +78,34 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Asks the running daemon to silence or restore the NAS telemetry on its
+/// own QMI client id; a separate ctl client would leave that id voting.
+async fn set_sleep_mute(mute: bool) -> Result<()> {
+    let conn = zbus::connection::Builder::system()?.build().await?;
+    let done = conn
+        .call_method(
+            Some("org.dmail"),
+            dmail::bus::PATH,
+            Some("org.dmail.Modem1"),
+            "SetSleepMute",
+            &(mute,),
+        )
+        .await;
+    if let Err(e) = done {
+        eprintln!("dmailctl: daemon refused sleep-mute: {e}");
+    }
+    println!("dmailctl: daemon sleep-mute {mute} acknowledged");
+    Ok(())
+}
+
+async fn sleep_mute() -> Result<()> {
+    set_sleep_mute(true).await
+}
+
+async fn sleep_unmute() -> Result<()> {
+    set_sleep_mute(false).await
 }
 
 async fn client(id: u32) -> Result<qmi::Client> {

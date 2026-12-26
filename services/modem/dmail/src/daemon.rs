@@ -228,6 +228,9 @@ impl Daemon<'_> {
                     };
                     self.publish_modem(&props);
                 }
+                Command::SetSleepMute(_, reply) => {
+                    let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
+                }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
                     log("starting the modem over, as asked");
@@ -1660,6 +1663,19 @@ impl Life {
                 } else {
                     d.publish_modem(props);
                 }
+            }
+            Command::SetSleepMute(mute, reply) => {
+                let res = match mute {
+                    true => network::mute(&self.m.nas).await,
+                    false => network::report_changes(&self.m.nas).await,
+                };
+                if let Err(e) = &res {
+                    log(format!("sleep mute: {e}"));
+                }
+                if mute && res.is_ok() {
+                    self.stop_gnss().await;
+                }
+                let _ = reply.try_send(res.map_err(|e| Error::Failed(format!("sleep mute: {e}"))));
             }
             Command::SetData(enabled, reply) => {
                 d.settings.data_enabled = enabled;

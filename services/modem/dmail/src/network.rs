@@ -308,6 +308,18 @@ pub async fn report_changes(nas: &Client) -> Result<(), Error> {
     nas.call(msg, TIMEOUT).await.map(drop)
 }
 
+/// Silences the NAS indications and the signal thresholds for sleep: the same
+/// messages as `report_changes` with every mask zeroed. `report_changes` is
+/// the restore path.
+pub async fn mute(nas: &Client) -> Result<(), Error> {
+    let msg = Message::request(REGISTER_INDICATIONS)
+        .with(0x10, [0])
+        .with(0x13, [0])
+        .with(0x19, [0])
+        .with(0x21, [0, 0]);
+    nas.call(msg, TIMEOUT).await.map(drop)
+}
+
 /// The SIM's home network, MCC and MNC.
 pub async fn home_network(nas: &Client) -> Result<Option<(u16, u16)>, Error> {
     let reply = nas
