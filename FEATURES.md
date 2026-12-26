@@ -761,3 +761,38 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## ferrari: Realme GT2 Pro (SM8450)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-26, v7.4, user | Android 12 launch (no `init_boot`); kernel + Phonewave ramdisk + EROFS boot-tail in `boot_a` via `android-gki` |
+| Display | works | 2026-12-26, v7.4, user | Samsung S6E3HC3 1440x3216 DSC command-mode LTPO AMOLED, 60/90/120 Hz, AOD via `/sys/bus/mipi-dsi/devices/ae94000.dsi.0/ambient`, left-corner front camera cutout clearance |
+| Brightness | works | 2026-12-26, v7.4, user | Smooth dimming 0..2047 + sunlight HBM 2048..4095 |
+| Wake from screen off | works | 2026-12-26, v7.4, user | Power key and touch wake |
+| GPU | works | 2026-12-26, v7.4, probe | Adreno 730 (freedreno/turnip) with OPLUS signed `a730_zap.elf` |
+| Touch | works | 2026-12-26, v7.4, user | Synaptics S3908 (`synaptics_tcm_i2c`) |
+| Keys | works | 2026-12-26, v7.4, user | Power and volume keys |
+| Haptics | works | 2026-12-26, v7.4, user | SLA0815 LRA via `qcom-hv-haptics` and `hapticd` |
+| Storage | works | 2026-12-26, v7.4, probe | Samsung KLUEG8UHDC-B0E1 256 GB UFS 3.1 (all 6 LUNs online) |
+| USB device | works | 2026-12-26, v7.4, user | USB gadget CDC ECM + `ttyGS0` serial console; USB 2.0 only (no DisplayPort Alt Mode) |
+| USB host | works | 2026-12-26, v7.4, user | USB-C OTG verified with 2.4 GHz HID mouse/receiver (`qcom_battmgr` SM8450 PMIC VBUS boost + `xhci-hcd`, clean unplug teardown) |
+| Charging | works | 2026-12-26, v7.4, probe | `qcom-battmgr` charging and battery telemetry |
+| Battery | works | 2026-12-26, v7.4, probe | `qcom-battmgr` |
+| Wi-Fi | works | 2026-12-26, v7.4, user | WCN6856 (`ath11k`) with stock `amss20.bin` + ODM `bdwlang.elf` BDF; AP hotspot verified on `wlp1s0` |
+| Bluetooth | works | 2026-12-26, v7.4, user | WCN6856 UART20 (`btqca`) |
+| NFC | works | 2026-12-26, v7.4, user | NXP SN100T (`i2c9@28`, `nxp-nci_i2c` with `clkreq` GPIO 35); `neard`/`nfctool` `DEV_UP`, RF polling, and contactless transit card activation (`Tags: [ tag0 ]`) verified |
+| Speakers | works | 2026-12-26, v7.4, user | Dual TFA9874 via AudioReach `Realme-GT2-Pro.m4` and UCM2 |
+| Microphones | works | 2026-12-26, v7.4, user | WCD9385 analog mics |
+| Mobile data | works | 2026-12-26, v7.4, user | 5G NR / LTE via `dmail` (SM8450 IPA v5.1 rx=2, tx=23) |
+| SMS | works | 2026-12-26, v7.4, user | `dmail` IMS / CS fallback |
+| Calls | works | 2026-12-26, v7.4, user | `dmail` + `callaudio` + AudioReach voice topology |
+| Cameras | works | 2026-12-26, v7.4, probe | All 4 sensors via SM8450 CAMSS + `braun` (IMX766 1x + AK7375 VCM, S5KJN1 0.6x, IMX615 front, GC02M1 microscope) |
+| Video decode | works | 2026-12-26, v7.4, probe | Iris VPU20 (`vpu20_4v.mbn`) |
+| Fingerprint | works | 2026-12-26, v7.4, user | Goodix G7 (Delmar) optical UDFPS via QTEE `goodix-g7-worker` + `/dev/fp_illumination` + post-auth self-learning |
+| Lock PIN | works | 2026-12-26, v7.4, user | Hardware Gatekeeper over `/dev/qseecom_app` (`gatekeeper=qseecom`, `qseecom-secure-storage` with `QSEECOM_NO_GPFS=1`) |
+| Encryption | works | 2026-12-26, v7.4, probe | UFS inline crypto (`qcom-ice` v3.2.1) + TrustZone KeyMint v200 (`keymint=qcom-qseecom`, `qcom-qseecom-keymint-selftest` 13/13 checks passed) |
+| Sensors | works | 2026-12-26, v7.4, probe | SLPI via `hexagonrpcd@sdsp` |
+| Sleep | works | 2026-12-26, v7.4, probe | `s2idle` with `70-phone-sleep.conf` |
+| Denial | works | 2026-12-26, v7.4, user | Denial v0.7.12 Wayland compositor + Flutter shell |
+| Android apps | works | 2026-12-26, v7.4, user | Droidloom |
