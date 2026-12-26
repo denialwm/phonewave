@@ -493,7 +493,12 @@ re-entering a user namespace automatically when run unprivileged:
       denialos-x86_64.img
 
 The resulting image can be written directly to a disk or USB drive (`dd`) or
-booted in a UEFI VM. For UEFI devices with a custom `linux-perpetua` kernel
+booted in a UEFI VM. Every UEFI image built by `image/build-uefi` (generic or
+device) bundles `/usr/local/bin/denial-install` (`image/denial-install`), which
+installs the running live USB system onto an internal disk (`sudo denial-install`
+interactively, `--disk /dev/nvme0n1 --wipe` for a whole-disk install, or
+`--root-part PART --esp-part PART` to dual-boot alongside an existing OS while
+preserving its ESP). For UEFI devices with a custom `linux-perpetua` kernel
 and DTB (such as `ux3607oa`), use `image/build --rootfs-only` with device-mode
 `image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img`
 (see `devices/<codename>/README.md`).
