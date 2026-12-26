@@ -31,7 +31,8 @@ pub enum Request {
 /// What braun says.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
-    /// The camera is open. Frames come in `slots` slots of `slot_bytes` each
+    /// Sent at open and again if rotation swaps width and height.
+    /// Frames come in `slots` slots of `slot_bytes` each
     /// in the memory beside this message; the camera's frame is `width` x
     /// `height` upright, and it can focus if it has a `lens`.
     Opened {

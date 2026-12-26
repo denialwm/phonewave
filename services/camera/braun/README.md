@@ -75,6 +75,15 @@ blue = [...]
 
 ## Preview
 
+A device can put `steinerd` in the tail's `braun/orientation` to turn the
+preview and JPEG as the device turns. The camera list gives the dimensions
+in the normal posture. While streaming, braun claims orientation, watches
+the cached sensor property and sends `Opened` with the same shared memory
+when the dimensions swap. The client still owes releases for held slots.
+The shutter keeps the orientation at capture. Without orientation readings,
+the mount correction alone applies. This follows the physical device, even
+when the desktop has locked screen rotation.
+
 Every frame becomes an upright BGRA preview up to 1024 cells across, one
 2x2 cell per pixel, then lens shading, white balance, the colour matrix
 with the look, and the tone. The same pass gathers the statistics:
