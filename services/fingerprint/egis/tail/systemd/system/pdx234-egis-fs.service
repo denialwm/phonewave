@@ -1,0 +1,21 @@
+[Unit]
+Description=Xperia fingerprint QTEE isolated file listener
+Requires=goodix-secure-storage.service
+After=goodix-secure-storage.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=notify
+ExecStartPre=/usr/lib/modules/%v/libexec/pdx234-gk-check mounted
+ExecStart=/usr/lib/modules/%v/libexec/egis-fs
+TimeoutStartSec=5s
+TimeoutStopSec=2s
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/phonewave-fingerprint/egis-941003
+UMask=0077
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw

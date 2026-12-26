@@ -1,0 +1,24 @@
+[Unit]
+Description=Xperia Gatekeeper request
+Requires=goodix-secure-storage.service
+After=goodix-secure-storage.service
+
+[Service]
+Type=exec
+User=root
+ExecStartPre=/usr/lib/modules/%v/libexec/pdx234-gk-check mounted
+ExecStart=/usr/lib/modules/%v/libexec/pdx234-gatekeeper-worker
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=35
+RuntimeMaxSec=35
+LimitCORE=0
+LimitMEMLOCK=32M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=pdx234-gatekeeper
+StateDirectoryMode=0700
+UMask=0077
+RestrictAddressFamilies=AF_UNIX

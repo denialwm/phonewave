@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+[[ $# == 1 && $EUID == 0 && $(tr -d '\0' </proc/device-tree/fingerprint/compatible) == egistec,et603 ]]
+if [[ $1 == before ]]; then
+    [[ ! -e /run/gatekeeper/worker.sock && ! -L /run/gatekeeper/worker.sock ]]
+    [[ $(getent group gatekeeper |cut -d: -f3) =~ ^[1-9][0-9]*$ ]]
+    exit 0
+fi
+dev=/dev/disk/by-partlabel/persist
+[[ -b $dev && -c /dev/bsg/0:0:0:49476 && -c /dev/tee0 ]]
+part=$(basename "$(readlink -f "$dev")")
+[[ $part =~ ^sd[a-z]3$ && $(cat "/sys/class/block/$part/size") == 65536 ]]
+case "$1" in
+    mounted)
+        trap 'echo "Xperia mount precheck failed line $LINENO" >&2' ERR
+        path=/run/persist
+        [[ $(findmnt -rn -o MAJ:MIN -M "$path") == "$(cat "/sys/class/block/$part/dev")" ]]
+        [[ $(findmnt -rn -o FSTYPE -M "$path") == ext4 && -d "$path/data" && ! -L "$path/data" ]]
+        # This worker's own ProtectSystem=strict makes its view read-only.
+        # The active storage unit must have announced canonical operation.
+        journalctl -b -u goodix-secure-storage.service -o cat --no-pager -g '^Secure storage ready:' -n 1 |
+            grep -Fxq 'Secure storage ready: canonical protected-file commit and authenticated RPMB; key programming denied'
+        echo "Xperia mount precheck passed" >&2
+        ;;
+    identity) exit 0;;
+    *) exit 2;;
+esac

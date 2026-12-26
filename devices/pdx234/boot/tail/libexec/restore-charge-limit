@@ -1,0 +1,34 @@
+#!/bin/bash
+# Restore only an existing UPower opt-in. Leave custom thresholds alone.
+set -eu
+flag=/var/lib/upower/charging-threshold-status
+hwdb=/usr/lib/udev/hwdb.d/61-phonewave-battery.hwdb
+bat=/sys/class/power_supply/qcom-battmgr-bat
+grep -azFxq 'sony,pdx234' /proc/device-tree/compatible || exit 0
+[[ -f $flag && ! -L $flag && -O $flag && -f $hwdb ]] || exit 0
+[[ $(stat -c %s "$flag") == 1 && $(cat "$flag") == 1 ]] || exit 0
+grep -Fxq ' CHARGE_LIMIT=75,80' "$hwdb" || exit 0
+# Coldplug is asynchronous. UPower still owns subsequent policy changes.
+start=$bat/charge_control_start_threshold
+end=$bat/charge_control_end_threshold
+for _ in {1..40}; do
+    if [[ -w $start && -w $end ]] && current=$(cat "$end" 2>/dev/null); then
+        case $current in
+            100) printf '80\n' > "$end" ;;
+            80)  exit 0 ;;
+            *)   exit 0 ;;
+        esac
+        [[ $(cat "$end") == 80 ]]
+        printf '75\n' > "$start"
+        # Sony can report zero even after a successful start write. With
+        # no explicit start, qcom_battmgr_threshold_follow() resumes below
+        # end - CHARGE_CTRL_DELTA_SOC (80 - 5). Verify the end in both cases.
+        actual=$(cat "$start")
+        limit=$(cat "$end")
+        echo "Charge thresholds read back as $actual/$limit"
+        [[ $limit == 80 && ( $actual == 75 || $actual == 0 ) ]]
+        exit 0
+    fi
+    sleep .1
+done
+echo "Battery thresholds unavailable, deferring to UPower" >&2

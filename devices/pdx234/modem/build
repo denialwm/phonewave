@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Stage the Xperia radio in a private copy of the device tail.
+set -euo pipefail
+umask 022
+here=$(cd "$(dirname "$0")" && pwd)
+services=$here/../../../services/modem
+images=$(realpath "${1:?stock image directory}")
+device=$(realpath "${2:?device staging directory}")
+config=${3:?kernel configuration}
+firmware=${4:?stock radio firmware directory}
+for option in ANDROID_BINDER_IPC ANDROID_BINDERFS NAMESPACES PID_NS PROC_FS TMPFS \
+              QCOM_IPCC QCOM_RMTFS_MEM QCOM_Q6V5_PAS RPMSG_QCOM_GLINK_SMEM \
+              QRTR QRTR_SMD QCOM_IPA RMNET; do
+    grep -Eq "^CONFIG_${option}=[ym]$" "$config" ||
+        { echo "pdx234 modem requires CONFIG_$option" >&2; exit 1; }
+done
+for part in system system_ext vendor; do
+    [[ -s "$images/${part}_a.img" ]] || { echo "Missing ${part}_a.img" >&2; exit 1; }
+done
+(cd "$firmware" && sha256sum --quiet -c "$here/tail/dmail/firmware.sha256")
+[[ -f $device/phone.conf && ! -e $device/dmail && ! -e $device/qcom-qms-compat ]]
+if grep -q '^modem=' "$device/phone.conf"; then
+    echo "A modem is already configured" >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+work=$(realpath "$work")
+# Always extract into a clean tree. Do not pick up a previous private build.
+mkdir "$work/qms"
+cp -R "$services/qcom-qms-compat/"{Makefile,src,systemd,tests,tools} "$work/qms/"
+make -C "$work/qms" tail IMAGES="$images" OVERLAY="$work/overlay"
+rt=$work/overlay/qcom-qms-compat/root/qms
+cp -R "$here/tail/." "$work/overlay/"
+out=$work/overlay/dmail
+(
+    cd "$work"
+    debugfs -R 'dump /bin/tad tad' "$images/vendor_a.img"
+    debugfs -R 'dump /lib64/libmiscta.so libmiscta.so' "$images/vendor_a.img"
+    sha256sum --quiet -c "$here/runtime.sha256"
+    # Open TA read-only. The service additionally restricts device access.
+    python3 -B - "$out/tad-ro" <<'PY'
+from pathlib import Path
+import sys
+tad = bytearray(Path("tad").read_bytes())
+if tad[0x65e0:0x65e4] != bytes.fromhex("41008252"):
+    raise SystemExit("unexpected factory reader")
+tad[0x65e0] = 1
+Path(sys.argv[1]).write_bytes(tad)
+PY
+    echo "401b8c218a6c13bba335d94cbfde8755ff57d47cabd848cd513f778b53cda0a3  $out/tad-ro" | sha256sum --quiet -c -
+    chmod 700 "$out/tad-ro"
+    install -m600 libmiscta.so "$out/"
+    umask 077
+    debugfs -R 'cat /system/etc/apns-conf.xml' "$images/system_a.img" |
+        python3 -B "$here/internet.py" > "$out/internet.toml"
+)
+cross=${CROSS_COMPILE-aarch64-linux-gnu-}
+"${cross}gcc" -Wall -Wextra -Werror -O2 -nostdlib -fPIE -pie \
+    -Wl,--hash-style=both,-z,now,-z,relro,--allow-shlib-undefined,--dynamic-linker=/system/bin/linker64 \
+    -o "$out/sony-qmi" "$here/sony.c" -L"$out" -L"$rt" -lmiscta -lc
+chmod 700 "$out/sony-qmi"
+mkdir "$work/check"
+cp "$rt/"* "$out/"{sony-qmi,tad-ro,libmiscta.so} "$work/check/"
+python3 -B "$work/qms/tools/elfcheck.py" "$work/check"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${cross}gcc"
+export CC_aarch64_unknown_linux_gnu="${cross}gcc" AR_aarch64_unknown_linux_gnu="${cross}ar"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+cargo build --locked --release --target aarch64-unknown-linux-gnu \
+    --manifest-path "$services/dmail/Cargo.toml" --bin dmail
+install -m755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/dmail" "$out/"
+cp -a "$work/overlay/." "$device/"
+printf 'modem=dmail\n' >> "$device/phone.conf"

@@ -129,6 +129,8 @@ static const FpIdEntry id_table[] = {
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "fpc,fpc1542" },
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
+    .platform_driver = "tee-fp", .platform_compatible = "egistec,et603" },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "goodix,gf3626" },
   { .udev_types = 0 }
 };

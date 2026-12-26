@@ -504,6 +504,55 @@ last.
 | Native apps | ? | | |
 | Android apps | ? | | |
 
+## pdx234: Sony Xperia 1 V (SM8550)
+
+[Board notes](devices/pdx234/) for XQ-DQ72 on Sony 67.2.A.3.178.
+“dev” covers earlier development images and B2 is the charging build.
+“Integrated” refers to the 2026-12-19 test on an existing Denial 0.7.5
+installation with a local initramfs, the rebuilt packages and the optional
+fingerprint, Dolby and NFC components. See the board notes for the boot setup.
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-19, integrated, probe | Slot B marked successful after the charge restore fix. No failed units at the last check. |
+| Display | works | by 2026-12-19, dev, probe | Bonded DSI with DSC, ANA6707 at 1644×3840, 60 and 120 Hz. Occasional coloured block at the SONY logo clears on takeover. |
+| Brightness | works | by 2026-12-19, dev, user | Slider and wake. Automatic brightness untested. |
+| Wake from screen off | works | by 2026-12-19, dev, user | Power key, touch after wake. |
+| GPU | works | by 2026-12-19, dev, probe | Adreno 740, desktop rendering. Build in Sony's zap shader. |
+| Touch | works | by 2026-12-19, dev, user | LXS SW82907. |
+| Keys | partial | by 2026-12-19, dev, user | Power and two-stage shutter events. Full press launches Camera. Half-press focus lock unverified. |
+| Haptics | partial | by 2026-12-19, dev, probe | CS40L25A short pulse. Notification feedback unverified. |
+| Storage | partial | by 2026-12-19, dev, probe | UFS. microSDXC and external disk I/O untested. |
+| USB device | works | by 2026-12-19, dev, probe | USB networking and reboot to fastboot. |
+| USB host | works | by 2026-12-19, dev, user | Hub and α6700 UVC preview at 720p30, 1080p30/60, 4K15/30 in the [separate viewer](https://github.com/denialwm/denial-apps/pull/15). r8152 enumerates, traffic untested. |
+| Video out (USB-C) | works | by 2026-12-19, dev, user | 4K60 DisplayPort in both orientations. Audio and repeated hotplug untested. |
+| Charging | works | 2026-12-19, B2, probe/user | USB PPS input peaked at 25.03 W during a 29–40% run. User confirmed automatic stop at 80%. The integrated build restored the saved 80% limit after reboot. Qi untested. |
+| Battery | works | 2026-12-19, B2, probe/user | Capacity and plugged-in indication with charging inhibited. |
+| Wi-Fi | works | by 2026-12-19, dev, probe | WCN7850 association and HTTPS after resume. |
+| Bluetooth | works | by 2026-12-19, dev, user | Discovery and Android pairing survive reboot. Audio profiles untested. |
+| Speakers | partial | by 2026-12-19, dev, user | Both channels played independently and together. The integrated build passed both protection checks and muted playback. Audible playback with the new profiles remains unverified. |
+| Microphones | partial | by 2026-12-19, dev, probe | Test tone on three paths and 48 kHz stereo recording. The integrated build switched to the video input and restored the original route in three trials. Live capture with these profiles remains unverified. |
+| Headphone jack | partial | by 2026-12-19, dev, probe | Insertion, removal and route switching. Listening, headset mic and buttons unverified. |
+| Mobile data | partial | 2026-12-20, dev, probe | [Optional QMS and dmail](devices/pdx234/modem/README.md). SIM1 home IPv4 HTTPS after 390 s with temporary per-domain DNS. Automatic routing, SIM2 and long idle untested. Base profile omits dmail. |
+| SMS | untested |  | No send or receive test with QMS. |
+| Calls | untested |  | No voice test with QMS. |
+| Call audio | broken |  | No usable call path. |
+| VoLTE | broken | by 2026-12-19, dev, probe | Initial IMS registration did not persist. |
+| GNSS | broken | by 2026-12-19, dev, probe | Early satellite reports only. No verified position with QMS. |
+| NFC | partial | by 2026-12-19, dev, user | NFC-F detection and removal, including after resume, with the optional external NCI module. No tag applications tested. |
+| Camera | partial | by 2026-12-19, dev, user | IMX888 and IMX563 focus and 16-frame photos, IMX650 optical zoom 3.54–5.21×, IMX663 upright preview and stills. The integrated build decoded main and ultrawide JPEGs and enumerated the front and telephoto sensors. The separate Xperia Video app handles video mic switching. |
+| Video decode | works | 2026-12-19, integrated, probe | Iris decoded synthetic H.264, HEVC, VP9 and AV1 at 1080p and 4K. Long playback and HDR untested. |
+| Video recording | partial | 2026-12-19, integrated, probe | H.264 encoding passed at 1080p and 4K. One of 15 additional synthetic Xperia Video clips had 59 of 60 frames. Live recording remains unverified. |
+| Rotation | broken | by 2026-12-19, dev, user | System rotation can freeze mid-animation even without a USB camera. Keep it off. |
+| Light and proximity | works | by 2026-12-19, dev, probe | ADSP events on cover and uncover. |
+| Compass and gyroscope | works | by 2026-12-19, dev, probe | Orientation and gyro reports. Absolute heading accuracy unverified. |
+| Fingerprint | partial | 2026-12-19, integrated, user | The owner confirmed successful ET617 fingerprint unlock on the integrated build. Enrolment, rejection of an unregistered finger and persistence across reboot passed on earlier builds. A typed first unlock is required. Screen-off unlock remains unavailable. |
+| Suspend | works | by 2026-12-19, dev, user | s2idle timer and unplugged power-key wake. Overnight drain untested. |
+| Cooling | untested |  | No sustained thermal test. |
+| Denial | works | 2026-12-19, B2, probe/user | 0.7.5 desktop. The rotation issue above remains. |
+| Native apps | partial | by 2026-12-19, dev, user | Camera and Settings exercised. |
+| Android apps | untested |  | Droidloom service startup alone does not establish app support. |
+
 ## ivan: OnePlus Nord CE 2 5G (MT6877)
 
 | Feature | Status | Tested | Notes |

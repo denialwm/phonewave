@@ -1,0 +1,10 @@
+[Unit]
+Description=Select the Xperia 1 V desktop output
+After=local-fs.target systemd-udev-trigger.service systemd-journald.service
+Before=denial.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/modules/%v/libexec/select-output
+TimeoutStartSec=48

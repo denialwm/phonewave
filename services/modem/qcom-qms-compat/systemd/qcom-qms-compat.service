@@ -1,0 +1,22 @@
+[Unit]
+Description=Local Sony QMS runtime for Qualcomm MPSS
+After=systemd-udev-trigger.service
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/qcom-qms-compat/supervisor /usr/lib/qcom-qms-compat/root
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=3
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_MKNOD CAP_KILL
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_QIPCRTR AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

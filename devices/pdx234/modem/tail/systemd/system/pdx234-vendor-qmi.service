@@ -1,0 +1,21 @@
+[Unit]
+Description=Xperia local modem factory settings (read-only)
+Before=dmail.service
+After=systemd-udev-trigger.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B /usr/lib/modules/%v/dmail/start.py
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/disk/by-partlabel/TA r
+PrivateMounts=yes
+TemporaryFileSystem=/dev/socket:mode=0700,nodev,nosuid,noexec
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_QIPCRTR AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LimitCORE=0

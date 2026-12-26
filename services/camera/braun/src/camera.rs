@@ -254,9 +254,10 @@ pub struct Camera {
     /// Clockwise turn that puts the image upright on the phone held
     /// upright.
     pub rotation: u32,
-    /// The preview is mirrored, as a mirror would show it; photos are kept
-    /// as the scene is.
+    /// Reflection after rotation for preview and inverse touch mapping.
     pub mirror: bool,
+    /// Optical reflection correction only. Do not bake selfie framing into JPEG.
+    pub photo_mirror: bool,
     pub lens: Option<Lens>,
     pub colour: Colour,
     /// The calibration has its colour.
@@ -370,8 +371,46 @@ pub fn discover() -> Discovery {
             Ok(None) => camera.notes.push("no calibration: untuned".into()),
             Err(error) => camera.notes.push(format!("{error}: untuned")),
         }
+        // Apply once, after both V4L2 and any calibration override.
+        // The three zoom presets share this physical camera.
+        let folded = xperia()
+            && camera.id == "imx650"
+            && camera.phy == "msm_csiphy0"
+            && camera.facing == Facing::Back
+            && camera.role == Some(Role::Telephoto)
+            && (camera.width, camera.height) == (4048, 3024);
+        (camera.rotation, camera.mirror, camera.photo_mirror) =
+            output_pose(camera.rotation, camera.facing, folded);
     }
     Discovery { cameras, skipped }
+}
+
+// PDX234 IMX650 is inverted vertically in upright coordinates.
+// Rotate another half turn and reverse only output X. This is a Y
+// reflection, expressible in the existing GPU, CPU and AF transforms.
+fn output_pose(turn: u32, facing: Facing, folded: bool) -> (u32, bool, bool) {
+    if folded {
+        ((turn + 180) % 360, true, true)
+    } else {
+        (turn, facing == Facing::Front, false)
+    }
+}
+
+#[test]
+fn folded_output_keeps_text_direction() {
+    let (turn, preview, jpeg) = output_pose(270, Facing::Back, true);
+    assert_eq!(output_pose(90, Facing::Back, false), (90, false, false));
+    assert_eq!(output_pose(270, Facing::Front, false), (270, true, false));
+    for (w, h) in [(4048, 3024), (1012, 756), (11, 7)] {
+        for x in 0..w {
+            for y in 0..h {
+                let (u, v) = place(x, y, w, h, 270, false);
+                for reflect in [preview, jpeg] {
+                    assert_eq!(place(x, y, w, h, turn, reflect), (u, w - 1 - v));
+                }
+            }
+        }
+    }
 }
 
 fn error(what: &'static str) -> impl Fn(std::io::Error) -> String {
@@ -517,6 +556,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         max_gain,
         rotation: clockwise(rotation as u32),
         mirror: facing == Facing::Front,
+        photo_mirror: false,
         lens,
         colour: Colour::untuned(),
         tuned: false,
@@ -600,6 +640,15 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
     } else {
         (width, height)
     }
+}
+
+// Sensor model names alone cannot identify the folded optics and actuator.
+pub(crate) fn xperia() -> bool {
+    static BOARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BOARD.get_or_init(|| {
+        std::fs::read("/sys/firmware/devicetree/base/compatible")
+            .is_ok_and(|data| data.split(|&b| b == 0).any(|v| v == b"sony,pdx234"))
+    })
 }
 
 #[cfg(test)]

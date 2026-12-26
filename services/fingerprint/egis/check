@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Host fixtures only. Never contacts a TEE or touches a phone.
+set -euo pipefail
+cd "$(dirname "$0")"
+w=$(mktemp -d)
+trap 'rm -rf "$w"' EXIT
+deps=${PHONEWAVE_DEPENDENCIES:?}
+q=$deps/quic-teec/libqcomtee
+g=$PWD/../goodix
+fs=$deps/minkipc/listeners/libfsservice
+t=$deps/minkipc/listeners/libtimeservice
+mkdir -p "$w/linux"
+cp "$PHONEWAVE_KERNEL/include/uapi/linux/tee_fp.h" "$w/linux/"
+cc -I"$w" -Wall -Werror test-irq.c irq-wait.c -Wl,--wrap=ioctl,--wrap=read,--wrap=poll -o "$w/irq"
+"$w/irq"
+c++ -std=c++20 -Wall -Werror hal/test-list.cpp -o "$w/list"
+"$w/list"
+python3 -B gatekeeper/test.py
+cc -std=gnu11 -Wall -Werror -I"$q/include" gatekeeper/test-version.c -o "$w/version"
+"$w/version"
+for kind in gp fs; do
+    mkdir "$w/$kind"
+    python3 -B "unlock/$kind/generate.py" "$g" "$w/$kind"
+    clang -Wall -Wextra -Werror -Wno-unused-function -I"$q/include" -I"$fs/gpfs" -I"$fs/cmn" -I"$fs/fs" \
+        -I"$w/$kind" -Iunlock/gp -I"$g" -fsanitize=address,undefined -fno-sanitize-recover=all \
+        "unlock/$kind/test.c" -o "$w/$kind/test"
+    "$w/$kind/test" "$w/$kind"
+done
+sed -e '/^#include "CListenerCBO.h"/,/^static Object cbo = Object_NULL;/d' \
+    -e '/^int init(void)$/,/^int smci_dispatch(void \*buf, size_t buf_len)$/ { /^int smci_dispatch/!d; }' "$t/atime.c" > "$w/handlers.c"
+cc -Wall -Wextra -Werror -I"$t" time/test.c "$w/handlers.c" -o "$w/time"
+"$w/time"

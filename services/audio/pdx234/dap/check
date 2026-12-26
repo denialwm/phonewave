@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Exercise the host PCM with synthetic stereo samples and an ALSA null sink.
+set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export ALSA_CONFIG_PATH="$work/alsa.conf" HOME=$work
+mkdir -p "$work/.config"
+cc -O2 -Wall -Werror -DDIR="\"$work\"" -fPIC -DPIC -shared "$src/pcm.c" -lasound -o "$work/pcm.so"
+cat >"$ALSA_CONFIG_PATH" <<CONF
+pcm_type.pdx234.lib "$work/pcm.so"
+pcm.test {
+ type pdx234
+ slave.pcm {
+  type file
+  slave.pcm { type null }
+  file "$work/output"
+  format "raw"
+ }
+}
+CONF
+python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256))*2048)' > "$work/input"
+play() {
+    aplay -q -D test -t raw -r48000 -f S16_LE -c2 <"$work/input"
+}
+play
+cmp -n 500000 -i 0:1024 "$work/input" "$work/output"
+if [[ $# == 1 ]]; then
+    export PATH=/usr/bin:/bin
+    qemu=$(realpath "${QEMU_AARCH64:-$(command -v qemu-aarch64)}")
+    rt=$(realpath "$1")
+    printf '#!/bin/bash\nunset LD_LIBRARY_PATH\nexec %q -E LD_LIBRARY_PATH=%q %q %q\n' \
+        "$qemu" "$rt" "$rt/linker64" "$rt/bridge" > "$work/linker64"
+    chmod 755 "$work/linker64"
+    (head -c1024 /dev/zero; cat "$work/input") | "$work/linker64" >"$work/reference"
+    play
+    cmp -n 500000 -i 1024:1024 "$work/reference" "$work/output"
+    if cmp -s -n 500000 -i 0:1024 "$work/input" "$work/output"; then exit 1; fi
+    "$src/dolby" off
+    play
+    cmp -n 500000 -i 0:1024 "$work/input" "$work/output"
+fi

@@ -1,0 +1,19 @@
+# Xperia 1 V, XQ-DQ72, 67.2.A.3.178. Stock hardware inventory.
+codename = "pdx234"
+model = "Sony Xperia 1 V"
+chassis = "handset"
+soc = "sm8550"
+dtb = "qcom/sm8550-sony-xperia-yodo-pdx234.dtb"
+
+[display]
+# Bonded DSI, four lanes on each link.
+panel = "sony,pdx234-ana6707"
+resolution = [1644, 3840]
+refresh_hz = [60, 120]
+
+[touch]
+controller = "lxs,sw82907"
+
+[haptics]
+actuator = "Cirrus Logic CS40L25A"
+input_name = "cs40l25-haptics"

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+cd "/usr/lib/modules/$(uname -r)"
+# Like phonewave modem-setup, allow the PAS driver to bind asynchronously.
+# This Xperia also needs its RMTFS window. Never start without both.
+modem_ready() {
+    local proc name
+    [[ -c /dev/qcom_rmtfs_mem1 ]] || return 1
+    for proc in /sys/class/remoteproc/remoteproc*; do
+        [[ -r $proc/name && -r $proc/state ]] || continue
+        read -r name < "$proc/name" || continue
+        [[ $name == modem ]] && return 0
+    done
+    return 1
+}
+for attempt in {1..150}; do
+    modem_ready && break
+    sleep 0.2
+done
+if ! modem_ready; then
+    echo 'pdx234: modem remoteproc or RMTFS window unavailable after 30 s' >&2
+    exit 1
+fi
+echo "pdx234: modem transport ready at check $attempt"
+(cd firmware/qcom/sm8550/Sony/yodo; sha256sum --status -c ../../../../../dmail/firmware.sha256)
+# An unconfigured data connection must wait for a home registration check.
+if [[ ! -e /var/lib/dmail/data-enabled ]]; then
+    (set -C; printf '0\n' >/var/lib/dmail/data-enabled)
+fi

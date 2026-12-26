@@ -1,0 +1,53 @@
+#!/usr/bin/python3 -I
+"""Keep the Denial internal speaker sink within the stock media range."""
+
+import json
+import os
+import re
+import subprocess as sp
+import sys
+
+
+def corrections(records):
+    for dev in records:
+        name = dev.get("name", "")
+        if not re.fullmatch(
+            r"alsa_output\.platform-sound[A-Za-z0-9_.-]*Speaker[A-Za-z0-9_.-]*", name
+        ):
+            continue
+        port = dev.get("active_port")
+        if isinstance(port, dict):
+            port = port.get("name")
+        if port != "[Out] Speaker":
+            continue
+        volumes = [
+            dev["volume"][side]["value"] for side in ("front-left", "front-right")
+        ]
+        maximum = max(volumes)
+        if maximum > 65536:
+            yield [name] + [str(v * 65536 // maximum) for v in volumes]
+
+
+def check():
+    states = json.loads(
+        sp.check_output(["pactl", "-f", "json", "list", "sinks"], timeout=3)
+    )
+    for args in corrections(states):
+        sp.run(["pactl", "set-sink-volume", *args], check=True, timeout=3)
+
+
+def main():
+    os.environ["LC_ALL"] = "C"
+    with sp.Popen(["pactl", "subscribe"], stdout=sp.PIPE, text=True) as sub:
+        try:
+            check()
+            for line in sub.stdout:
+                if re.search(r"'(new|change)' on sink #", line):
+                    check()
+        finally:
+            sub.terminate()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

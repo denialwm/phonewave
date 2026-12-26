@@ -1472,15 +1472,21 @@ impl Life {
     async fn start_session(&mut self, d: &Daemon<'_>) -> Result<data::Settings, String> {
         let cfg = &d.device.data;
         self.open_port(d).await?;
-        let apn = match &self.apn {
-            Some(apn) => apn.clone(),
-            None => {
+        // Recheck a group-specific APN on every new session. Never reuse
+        // its authentication parameters across SIM or network changes.
+        let carrier = self.carrier_profile(d.settings.sim_slot).await;
+        let apn = match (&carrier, &self.apn) {
+            (Some(c), _) => c.apn.clone(),
+            (None, Some(apn)) if std::env::var_os("DMAIL_INTERNET_PROFILE").is_none() => {
+                apn.clone()
+            }
+            _ => {
                 let apn = self.pick_apn().await;
                 log(format!("APN {apn:?}"));
-                self.apn.insert(apn).clone()
+                apn
             }
         };
-
+        self.apn = Some(apn.clone());
         let net = |e: std::io::Error| format!("{LINK}: {e}");
         // The link is dmail's alone: whatever is left of it is stale.
         self.drop_link();
@@ -1502,7 +1508,7 @@ impl Life {
         data::prefer_ipv4(&self.m.wds)
             .await
             .map_err(qmi_error("IP family"))?;
-        let started = data::start(&self.m.wds, &apn)
+        let started = data::start_with_carrier(&self.m.wds, &apn, carrier.as_ref())
             .await
             .map_err(qmi_error("starting"))?;
         self.session = Some(match started {
@@ -1586,6 +1592,26 @@ impl Life {
             }
             Err(e) => log(format!("cellular DNS: {e}")),
         }
+    }
+
+    async fn carrier_profile(&self, slot: u8) -> Option<data::Carrier> {
+        let c = data::Carrier::load()?;
+        // An empty systemd bind mount target is not a user override.
+        if slot != 1
+            || match std::fs::metadata(config::APN_FILE) {
+                Ok(m) => !m.is_file() || m.len() != 0,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        {
+            return None;
+        }
+        let home = network::home_network(&self.m.nas).await.ok()??;
+        let serving = network::serving(&self.m.nas).await.ok()?;
+        if !serving.registered() || serving.roaming != Some(false) {
+            return None;
+        }
+        let group = sim::group_prefix(&self.m.uim).await.ok()?;
+        c.matches(home, group).then_some(c)
     }
 
     /// The device's override, else the provider database for the SIM's home

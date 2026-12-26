@@ -258,9 +258,27 @@ const TONE_POINTS: [(f32, f32); 14] = [
     (1.6, 0.88),
     (TONE_RANGE, 1.0),
 ];
+
+// Raise shadows on the Xperia while retaining the standard white point.
+const XPERIA_POINTS: [(f32, f32); 14] = [
+    (0.003, 0.00225),
+    (0.01, 0.0083),
+    (0.02, 0.0155),
+    (0.04, 0.028),
+    (0.07, 0.045),
+    (0.1, 0.057),
+    (0.15, 0.10),
+    (0.22, 0.16),
+    (0.35, 0.25),
+    (0.55, 0.38),
+    (0.8, 0.58),
+    (1.1, 0.75),
+    (1.6, 0.88),
+    (TONE_RANGE, 1.0),
+];
 /// Scene light shown as white.
 pub const TONE_RANGE: f32 = 4.0;
-/// 2^-13 in IEEE-754 f32 bits: below this, `srgb(tone_curve(v)) * 255 < 0.02`.
+/// Below 2^-13 the display code rounds to zero.
 const TONE_BIT_BASE: u32 = 0x3900_0000;
 const TONE_BIT_SHIFT: u32 = 16;
 const TONE_LUT_LEN: usize = ((0x4080_0000u32 - TONE_BIT_BASE) >> TONE_BIT_SHIFT) as usize + 1;
@@ -273,12 +291,20 @@ impl Default for Tone {
 
 impl Tone {
     pub fn new() -> Self {
+        Self::from_curve(if crate::camera::xperia() {
+            XPERIA_POINTS
+        } else {
+            TONE_POINTS
+        })
+    }
+
+    fn from_curve(points: [(f32, f32); 14]) -> Self {
         let mut lut = Vec::with_capacity(TONE_LUT_LEN);
         lut.push(0);
         for index in 1..TONE_LUT_LEN {
             let bits = TONE_BIT_BASE + ((index as u32) << TONE_BIT_SHIFT);
             let light = f32::from_bits(bits).min(TONE_RANGE);
-            lut.push((srgb(tone_curve(light)) * 255.0 + 0.5) as u8);
+            lut.push((srgb(curve(light, points)) * 255.0 + 0.5) as u8);
         }
         Self { lut }
     }
@@ -305,12 +331,17 @@ impl Tone {
 }
 
 /// `TONE_POINTS` as a monotone cubic (Fritsch-Carlson) in log-log.
+#[cfg(test)]
 fn tone_curve(light: f32) -> f32 {
-    let (first_light, first_shown) = TONE_POINTS[0];
+    curve(light, TONE_POINTS)
+}
+
+fn curve(light: f32, points: [(f32, f32); 14]) -> f32 {
+    let (first_light, first_shown) = points[0];
     if light <= first_light {
         return light * first_shown / first_light;
     }
-    let points = TONE_POINTS.map(|(light, shown)| (light.ln(), shown.ln()));
+    let points = points.map(|(light, shown)| (light.ln(), shown.ln()));
     let slopes: Vec<f32> = points
         .windows(2)
         .map(|pair| (pair[1].1 - pair[0].1) / (pair[1].0 - pair[0].0))
@@ -425,6 +456,11 @@ pub fn preview(
     let hist_scale = scale * 255.0;
     let clip = camera.clip;
     let knee = clip - CLIP_RAMP;
+    let imx563 = crate::camera::xperia()
+        && matches!(
+            camera.id.as_str(),
+            "imx563" | "imx888" | "imx650" | "imx663"
+        );
     let inv_clip_ramp = 1.0 / CLIP_RAMP;
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
@@ -582,7 +618,9 @@ pub fn preview(
                                 };
                                 luminance +=
                                     (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
-                                if brightest > knee_u16 {
+                                if imx563 && brightest > knee_u16 {
+                                    rgb = preview_highlights(rgb, raw, clip);
+                                } else if brightest > knee_u16 {
                                     let clipping =
                                         ((brightest as f32 - knee) * inv_clip_ramp).min(1.0);
                                     let clipped = [
@@ -768,6 +806,79 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32; 
         .clamp(0.0, 1.0);
     let white = clipping * grey * grey * (3.0 - 2.0 * grey);
     rgb.map(|value| value + (TONE_RANGE - value) * white)
+}
+
+// IMX563 preview only. Once a channel approaches saturation estimate its
+// missing light from the remaining channels, preserving their differences.
+// Never turn a single clipped green photosite into a white Bayer cell.
+fn preview_highlights(rgb: [f32; 3], raw: [u16; 4], clip: f32) -> [f32; 3] {
+    let headroom = |code: u16| {
+        let t = ((clip - code as f32) / 24.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let valid = [
+        headroom(raw[0]),
+        headroom(raw[1].min(raw[2])),
+        headroom(raw[3]),
+    ];
+    let weight = valid[0] + valid[1] + valid[2];
+    let estimate = (rgb[0] * valid[0] + rgb[1] * valid[1] + rgb[2] * valid[2]) / weight.max(1e-6);
+    let all = 1.0 - valid[0].max(valid[1]).max(valid[2]);
+    let hi = rgb[0].max(rgb[1]).max(rgb[2]);
+    let lo = rgb[0].min(rgb[1]).min(rgb[2]);
+    let neutral = ((lo / hi.max(1e-6) - 0.25) / 0.30).clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        let recovered = rgb[i] + (estimate - rgb[i]).max(0.0) * (1.0 - valid[i]) * neutral;
+        recovered + (TONE_RANGE - recovered) * all
+    })
+}
+
+#[cfg(test)]
+mod pdx234_tests {
+    use super::*;
+
+    #[test]
+    fn paper_retains_detail_when_green_clips_first() {
+        let tone = Tone::new();
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for i in 0..=32 {
+            let x = 1.0 + i as f32 / 32.0;
+            let rgb = [x, 1.0, x];
+            let raw = [64 + (440.0 * x) as u16, 1023, 1023, 64 + (420.0 * x) as u16];
+            old.push(tone.display(clipped_light(rgb, [false, true, false], 1.0))[1]);
+            new.push(tone.display(preview_highlights(rgb, raw, 1000.0))[1]);
+        }
+        assert!(old.iter().all(|v| *v == 255));
+        assert!(new.windows(2).all(|p| p[1] >= p[0]));
+        assert!(new[32] < 255 && new[32] - new[0] > 15);
+        new.dedup();
+        println!(
+            "Green-channel output codes on simulated white ramp: old=1 new={}",
+            new.len()
+        );
+        assert!(new.len() >= 16);
+    }
+
+    #[test]
+    fn ordinary_colours_and_fully_clipped_lights() {
+        for level in 0..=976 {
+            let rgb = [0.6, 0.8, 0.4];
+            assert_eq!(preview_highlights(rgb, [level; 4], 1000.0), rgb);
+        }
+        assert_eq!(
+            preview_highlights([1.0; 3], [1000; 4], 1000.0),
+            [TONE_RANGE; 3]
+        );
+        assert_eq!(
+            preview_highlights([0.12, 0.15, 1.6], [110, 220, 221, 1023], 1000.0),
+            [0.12, 0.15, 1.6]
+        );
+        assert_eq!(
+            preview_highlights([0.8; 3], [600, 1023, 950, 620], 1000.0),
+            [0.8; 3]
+        );
+    }
 }
 
 /// The exposure the meter asks for after `stats` were taken at `current`.
@@ -986,4 +1097,18 @@ mod tests {
         assert!((lift(1.0, 6.0) - 1.0).abs() < 1e-6);
         assert_eq!(lift(0.3, 1.0), 0.3);
     }
+}
+
+#[test]
+fn pdx234_shadow_separation() {
+    let tone = Tone::from_curve(XPERIA_POINTS);
+    assert!(tone.lut().windows(2).all(|pair| pair[0] <= pair[1]));
+    let samples = [0., 0.003, 0.01, 0.02, 0.04, 0.07, 0.10, 0.18, 1.0];
+    let codes = samples.map(|v| tone.display([v; 3])[0]);
+    assert_eq!(codes[0], 0);
+    assert!((6..=8).contains(&codes[1]));
+    assert!((21..=23).contains(&codes[2]));
+    assert!((32..=34).contains(&codes[3]));
+    assert!((46..=48).contains(&codes[4]));
+    assert!(codes.windows(2).all(|w| w[0] < w[1]));
 }
