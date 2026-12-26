@@ -761,3 +761,45 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## alioth: Xiaomi Redmi K40 / POCO F3 (SM8250)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-26, 7.4.0+ #3, probe | `boot_b` (header v2 + EROFS tail); `boot_a` keeps TWRP. Fixes landed in `perpetua/v7.4` (`8a94daba66d5`, `16b618973945`) |
+| Display | works | 2026-12-26, 7.4.0+ #3, user | Samsung AMS667XX01 AMOLED, DSC command mode |
+| Brightness | works | 2026-12-26, 7.4.0+ #3, probe | 32 ms coalesced LPM DCS updates (`486/2047`) |
+| Wake from screen off | works | 2026-12-26, 7.4.0+ #3, user | Retained standby enabled (`enable_us=136`) |
+| GPU | works | 2026-12-26, 7.4.0+ #3, probe | Adreno 650 (freedreno / Turnip Vulkan dmabuf preview verified) |
+| Touch | works | 2026-12-26, 7.4.0+ #3, user | FocalTech FT8756 SPI touchscreen |
+| Keys | works | 2026-12-26, 7.4.0+ #3, user | Power and volume keys |
+| Haptics | partial | 2026-12-26, 7.4.0+ #3, probe | Upstream `aw8697` LRA driver (`boost 8500000 uV`, `sysst 0x30`); 60 ms test pulse clean, occasional `AW8697_SYSINT_UVLI` warnings logged at 37% / 3.79 V |
+| Storage | works | 2026-12-26, 7.4.0+ #3, probe | UFS |
+| USB device | works | 2026-12-26, 7.4.0+ #3, probe | SSH over USB (`usb0`) |
+| USB host | untested | | |
+| Video out (USB-C) | ? | | |
+| Charging | partial | 2026-12-26, 7.4.0+ #3, probe | PM8150B capped at 1.5 A on 7.4 (`1b28f0647`); 5 V / 0.5 A SDP tested (`>= 9 V` PD/QC and thermal load pending) |
+| Battery | works | 2026-12-26, 7.4.0+ #3, probe | PM8150B fuel gauge (`qcom-battery`) |
+| Wi-Fi | works | 2026-12-26, 7.4.0+ #3, probe | `ath11k_pci` (`wlp1s0`) |
+| Bluetooth | works | 2026-12-26, 7.4.0+ #3, probe | `hci0` QCA firmware loaded and powered; audio/pairing untested |
+| Speakers | works | 2026-12-26, 7.4.0+ #3, user | Dual CS35L41 Rev B2 (`RCV` `0x40`, `LCV` `0x41`) via `cs35l41-protection` (`persist` mounted `ro`); playback tested on `7.4.0+ #3` |
+| Microphones | works | 2026-12-26, 7.4.0+ #3, probe | PipeWire `pw-record` captured 2.82 s non-zero audio (`peak=61`, `rms=5.9`) |
+| Headphone jack | none | | No 3.5 mm jack; USB-C analog sink registered |
+| Mobile data | untested | | SDX55M attaches over PCIe2/MHI (`dmail` + `wwan0{efssync,qmi}0`, `mhi_hwip0`, QRTR DMS/IMEI valid); test unit has `no-sim` |
+| SMS | untested | | |
+| Calls | untested | | |
+| Call audio | not started | | No `Voice Call` UCM verb or `q6voice` mailbox yet |
+| VoLTE | not started | | |
+| GNSS | untested | | |
+| NFC | ? | | |
+| Camera | partial | 2026-12-26, 7.4.0+ #3, probe | `braunctl shot` captured JPEG from all four sensors: `imx582` (3000x4000, tuned), `s5k5e9` (1944x2592, focus, untuned), `imx355` (2464x3280, tuned), `s5k3t2` (1940x2592, tuned) |
+| Video decode | untested | | `qcom-iris` decoder/encoder nodes present (`/dev/video0`, `/dev/video1`) with `videocc_sm8250` as module; end-to-end playback untested |
+| Rotation | works | 2026-12-26, 7.4.0+ #3, probe | `hexagonrpcd@sdsp` + `steinerctl` live `accel`/`orientation` verified (`alioth-hexagonrpcd-unstick` handles cold-boot stall) |
+| Light and proximity | partial | 2026-12-26, 7.4.0+ #3, probe | `ambient_light` (`tcs3701`) live reading verified (`35.2` lux); `proximity` reports `none` |
+| Compass and gyroscope | works | 2026-12-26, 7.4.0+ #3, probe | `gyro` (`lsm6dso`) and `compass` (`ak0991x`, `68.6°`) live readings verified |
+| Fingerprint | not started | | Side fingerprint sensor not wired |
+| Suspend | broken | 2026-12-26, 7.4.0+ #3, probe | `s2idle` succeeds with `alioth-modem`/`0002:01:00.0` stopped (`success=1`), but aborts with `-16` (`-EBUSY`) from `mhi_pm_suspend()` while modem is running |
+| Cooling | partial | 2026-12-26, 7.4.0+ #3, probe | `alioth-charge-guard` throttles USB ICL at `40/43/45C` |
+| Denial | works | 2026-12-26, 7.4.0+ #3, probe | Denial `0.7.7-1`, native `fcitx5` |
+| Native apps | works | 2026-12-26, 7.4.0+ #3, probe | |
+| Android apps | partial | 2026-12-26, 7.4.0+ #3, probe | Droidloom `0.1.0-69` daemon running; app launch untested |
