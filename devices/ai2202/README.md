@@ -71,6 +71,14 @@ partition table, `vendor_boot_a`, `dtbo_a`, `abl*`, `recovery*`,
 
 ## Notes
 
+- **VoLTE / IMS (`[ims]` in `dmail/device.toml`):** uses the stock Android 14
+  build identity (`asus` / `ASUS_AI2202` / `UKQ1.230924.001` / `14` / `34`).
+  ASUS ships 122 carrier MBNs with `IMS_enable=1` and a `ROW_v3` fallback
+  with `IMS_enable=0`; on carriers without an ASUS MBN (such as Telcel MX
+  `334-20` or Altán/BAIT `334-140`), the modem falls back to `ROW_v3` and
+  does not start `IMSA (0x21)` unless an IMS-enabled MBN (e.g.
+  `testSIMViWiFi_v1`) is activated via QMI PDC.
+
 - **Sensors (`sensors=sdsp`):** run on SLPI (`/dev/fastrpc-sdsp`) through
   `hexagonrpcd-stock-sensors@sdsp`, `hexagonrpcd@sdsp` and `steinerd`, using
   `boot/tail/hexagonrpcd/socinfo` (standard `+y` top edge, no `steinerd/top`

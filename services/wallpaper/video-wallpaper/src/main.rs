@@ -4,16 +4,23 @@
 //! only while it shows the wallpaper, so a covered or dark wallpaper decodes
 //! nothing.
 
+mod config;
 mod decoder;
 mod mp4;
+mod nv12;
+mod refusal;
+mod still;
+mod transform;
 mod v4l2;
 #[cfg(target_arch = "x86_64")]
 mod vaapi;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::ffi::OsStr;
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -21,12 +28,16 @@ use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
-    wl_output::{self, WlOutput},
+    wl_output::{self, Transform as WlTransform, WlOutput},
     wl_region::WlRegion,
     wl_registry::{self, WlRegistry},
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::color_representation::v1::client::{
+    wp_color_representation_manager_v1::{self, WpColorRepresentationManagerV1},
+    wp_color_representation_surface_v1::{Coefficients, Range, WpColorRepresentationSurfaceV1},
+};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
@@ -40,7 +51,11 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
 
+use config::Config;
 use decoder::Decoder;
+use mp4::{Color, Matrix};
+use refusal::Refusal;
+use transform::Transform;
 
 const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -49,9 +64,15 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// A wait for the compositor this long means it stopped showing us.
 const UNSEEN_AFTER: Duration = Duration::from_secs(1);
 
+/// The exit code for a video that will not play however often it is tried.
+/// The unit does not start again after it.
+const UNPLAYABLE: i32 = 65;
+
 struct App {
     /// NV12 modifiers the compositor takes.
     nv12_modifiers: Vec<u64>,
+    /// The YCbCr matrices and ranges the compositor can be told of.
+    matrices: Vec<(Coefficients, Range)>,
     /// The graphics card the compositor draws with, when it says.
     device: Option<libc::dev_t>,
     /// The formats dma-buf feedback refers to by index: format, modifier.
@@ -69,6 +90,21 @@ struct App {
 }
 
 impl App {
+    fn new() -> Self {
+        Self {
+            nv12_modifiers: Vec::new(),
+            matrices: Vec::new(),
+            device: None,
+            format_table: Vec::new(),
+            outputs: HashMap::new(),
+            size: None,
+            configured: false,
+            frame_wanted: true,
+            released: Vec::new(),
+            closed: false,
+        }
+    }
+
     fn add_output(
         &mut self,
         registry: &WlRegistry,
@@ -293,87 +329,139 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
     }
 }
 
+impl Dispatch<WpColorRepresentationManagerV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WpColorRepresentationManagerV1,
+        event: wp_color_representation_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_color_representation_manager_v1::Event::SupportedCoefficientsAndRanges {
+            coefficients: WEnum::Value(coefficients),
+            range: WEnum::Value(range),
+        } = event
+        {
+            app.matrices.push((coefficients, range));
+        }
+    }
+}
+
 delegate_noop!(App: ignore WlCompositor);
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlRegion);
 delegate_noop!(App: ZwlrLayerShellV1);
 delegate_noop!(App: WpViewporter);
 delegate_noop!(App: WpViewport);
+delegate_noop!(App: WpColorRepresentationSurfaceV1);
 
-struct Config {
-    video: PathBuf,
-    /// The connector of the screen to play on, such as DP-4; the
-    /// compositor's choice when not given.
-    output: Option<String>,
-}
-
-impl Config {
-    /// `video-wallpaper FILE [OUTPUT]`, else the lines of
-    /// `$XDG_CONFIG_HOME/denial/video-wallpaper.conf`.
-    fn read() -> Result<Self, Box<dyn Error>> {
-        let mut arguments = std::env::args_os().skip(1);
-        if let Some(video) = arguments.next() {
-            return Ok(Self {
-                video: PathBuf::from(video),
-                output: arguments
-                    .next()
-                    .map(|output| output.to_string_lossy().into()),
-            });
-        }
-        let path = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .ok_or("no HOME")?
-            .join("denial/video-wallpaper.conf");
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::parse(&text)
-            .ok_or_else(|| format!("{}: no `video = PATH` line", path.display()).into())
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let value = |wanted: &str| {
-            text.lines()
-                .filter_map(|line| line.split_once('='))
-                .find(|(key, _)| key.trim() == wanted)
-                .map(|(_, value)| value.trim().trim_matches('"').to_owned())
-        };
-        Some(Self {
-            video: PathBuf::from(value("video")?),
-            output: value("output"),
-        })
-    }
+/// What a decoder is opened for.
+#[derive(Clone, Copy)]
+enum Need {
+    /// Frames on screen, on their way there, and decoded ahead.
+    Playback,
+    /// The first frame, and no memory for more than it takes.
+    OneFrame,
 }
 
 /// The V4L2 decoder phones have, else the graphics card's VA-API.
 fn open_decoder(
     track: &mp4::Track,
     device: Option<libc::dev_t>,
-) -> Result<Box<dyn Decoder>, Box<dyn Error>> {
-    if let Some(decoder) = v4l2::V4l2Decoder::open(track)? {
+    need: Need,
+) -> io::Result<Box<dyn Decoder>> {
+    let spare_frames = match need {
+        Need::Playback => 4,
+        Need::OneFrame => 1,
+    };
+    if let Some(decoder) = v4l2::V4l2Decoder::open(track, spare_frames)? {
         return Ok(Box::new(decoder));
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(device) = device {
-        return Ok(Box::new(vaapi::VaapiDecoder::open(track, device)?));
+    {
+        let frames_out = match need {
+            Need::Playback => 6,
+            Need::OneFrame => 1,
+        };
+        if let Some(decoder) = vaapi::VaapiDecoder::open(track, device, frames_out)? {
+            return Ok(Box::new(decoder));
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = device;
-    Err("no hardware decoder takes this video".into())
+    Err(Refusal::NoDecoder(track.codec.name()).into())
+}
+
+/// The graphics card the session's compositor draws with; None without a
+/// compositor.
+#[cfg(target_arch = "x86_64")]
+fn compositor_device() -> Option<libc::dev_t> {
+    let connection = Connection::connect_to_env().ok()?;
+    let (globals, mut queue) = registry_queue_init::<App>(&connection).ok()?;
+    let qh = queue.handle();
+    let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&qh, 4..=4, ()).ok()?;
+    let _feedback = dmabuf.get_default_feedback(&qh, ());
+    let mut app = App::new();
+    queue.roundtrip(&mut app).ok()?;
+    app.device
 }
 
 /// The wallpaper's surface on one screen.
 struct Wallpaper {
     surface: WlSurface,
     viewport: WpViewport,
+    /// Names the video's colors where they are not what is assumed.
+    representation: Option<WpColorRepresentationSurfaceV1>,
     layer: ZwlrLayerSurfaceV1,
 }
 
 impl Drop for Wallpaper {
     fn drop(&mut self) {
+        if let Some(representation) = &self.representation {
+            representation.destroy();
+        }
         self.viewport.destroy();
         self.layer.destroy();
         self.surface.destroy();
+    }
+}
+
+/// How the video's frames are shown.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// The picture's rectangle in an upright buffer.
+    visible: [u32; 4],
+    /// What the compositor is told of the colors.
+    named: Option<(Coefficients, Range)>,
+}
+
+/// What to tell the compositor of a video's colors: nothing where it
+/// assumes the same of a `buffer`-sized frame.
+fn representation(color: Color, buffer: (u32, u32)) -> Option<(Coefficients, Range)> {
+    let named = color.resolve(buffer);
+    (named != Color::assumed(buffer)).then_some((
+        match named.0 {
+            Matrix::Bt601 => Coefficients::Bt601,
+            Matrix::Bt709 => Coefficients::Bt709,
+            Matrix::Bt2020 => Coefficients::Bt2020,
+        },
+        if named.1 { Range::Full } else { Range::Limited },
+    ))
+}
+
+/// The protocol's name for a turn: the client's turn is undone by turning
+/// clockwise, then mirroring.
+fn buffer_transform(transform: Transform) -> WlTransform {
+    match (transform.mirrored, transform.turns) {
+        (false, 0) => WlTransform::Normal,
+        (false, 1) => WlTransform::_90,
+        (false, 2) => WlTransform::_180,
+        (false, _) => WlTransform::_270,
+        (true, 0) => WlTransform::Flipped,
+        (true, 1) => WlTransform::Flipped90,
+        (true, 2) => WlTransform::Flipped180,
+        (true, _) => WlTransform::Flipped270,
     }
 }
 
@@ -424,24 +512,145 @@ impl Timer {
     }
 }
 
+const USAGE: &str = "usage: video-wallpaper [FILE [OUTPUT]]
+       video-wallpaper stop
+       video-wallpaper check FILE
+       video-wallpaper still FILE OUT.png [LONGEST]";
+
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("video-wallpaper: {error}");
-        std::process::exit(1);
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let arguments: Vec<&OsStr> = arguments.iter().map(|argument| &**argument).collect();
+    let code = match arguments[..] {
+        [command, file] if command == "check" => answer(|| {
+            let track = mp4::Track::open(Path::new(file))?;
+            still::check(&track)?;
+            Ok(track)
+        }),
+        [command, file, out, ref rest @ ..] if command == "still" && rest.len() <= 1 => {
+            let longest = rest
+                .first()
+                .map(|longest| longest.to_str().and_then(|text| text.parse().ok()));
+            if longest == Some(None) || longest == Some(Some(0)) {
+                usage()
+            } else {
+                answer(|| {
+                    let track = mp4::Track::open(Path::new(file))?;
+                    still::still(&track, Path::new(out), longest.flatten())?;
+                    Ok(track)
+                })
+            }
+        }
+        [command] if command == "stop" => stop(),
+        [command, ..] if command == "check" || command == "still" || command == "stop" => usage(),
+        [option, ..] if option.to_string_lossy().starts_with('-') => usage(),
+        [] => match Config::read() {
+            Ok(Some(config)) => play(&config),
+            // The person went back to a still wallpaper.
+            Ok(None) => 0,
+            Err(error) => {
+                eprintln!("video-wallpaper: {error}");
+                UNPLAYABLE
+            }
+        },
+        [video] | [video, _] => play(&Config {
+            video: PathBuf::from(video),
+            output: arguments
+                .get(1)
+                .map(|output| output.to_string_lossy().into()),
+        }),
+        _ => usage(),
+    };
+    std::process::exit(code);
+}
+
+/// Goes back to the still wallpaper for good: the video is forgotten first,
+/// then the unit stops.
+fn stop() -> i32 {
+    let stopped = config::forget().and_then(|()| {
+        std::process::Command::new("systemctl")
+            .args(["--user", "stop", "video-wallpaper.service"])
+            .status()
+    });
+    match stopped {
+        Ok(status) if status.success() => 0,
+        Ok(_) => 1,
+        Err(error) => {
+            eprintln!("video-wallpaper: {error}");
+            1
+        }
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let config = Config::read()?;
-    let path = &config.video;
-    let track = mp4::Track::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn usage() -> i32 {
+    eprintln!("{USAGE}");
+    2
+}
+
+/// Runs a command that answers another program: a line of JSON about the
+/// video, or one sentence about what is wrong with it and nothing else.
+fn answer(command: impl FnOnce() -> Result<mp4::Track, Refusal>) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    vaapi::quiet();
+    let watchdog = still::Watchdog::start();
+    let answered = command();
+    drop(watchdog);
+    match answered {
+        Ok(track) => {
+            println!("{}", still::describe(&track));
+            0
+        }
+        Err(refusal) => {
+            eprintln!("{}", refusal.sentence(refusal::chinese()));
+            1
+        }
+    }
+}
+
+/// Plays until stopped. Returns the exit code when it ends by itself.
+fn play(config: &Config) -> i32 {
+    let track = match mp4::Track::open(&config.video) {
+        Ok(track) => track,
+        Err(refusal) => {
+            eprintln!("video-wallpaper: {}: {refusal}", config.video.display());
+            // A video that was deleted is no failure: the still wallpaper
+            // stays until another is chosen.
+            return if refusal == Refusal::Missing {
+                0
+            } else {
+                UNPLAYABLE
+            };
+        }
+    };
+    let Err(error) = run(config, &track) else {
+        return 0;
+    };
+    eprintln!("video-wallpaper: {error}");
+    // The file or the decoder's limits will be the same the next time; a
+    // decoder that is missing may only be late.
+    let lasting = error.downcast_ref::<io::Error>().is_some_and(|error| {
+        error.kind() == io::ErrorKind::InvalidData
+            || error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<Refusal>())
+                .is_some_and(|refusal| !matches!(refusal, Refusal::NoDecoder(_)))
+    });
+    if lasting { UNPLAYABLE } else { 1 }
+}
+
+fn run(config: &Config, track: &mp4::Track) -> Result<(), Box<dyn Error>> {
     eprintln!(
-        "video-wallpaper: {} ({:?} {}x{}, {} frames, {:.2} fps)",
-        path.display(),
+        "video-wallpaper: {} ({:?} {}x{}, turned {} degrees{}, {} frames, {:.2} fps)",
+        config.video.display(),
         track.codec,
         track.width,
         track.height,
-        track.len(),
+        90 * u32::from(track.transform.turns),
+        if track.transform.mirrored {
+            " and mirrored"
+        } else {
+            ""
+        },
+        track.frames(),
         1.0 / track.frame_interval.as_secs_f64()
     );
 
@@ -453,17 +662,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
     let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&qh, 3..=4, ())?;
 
-    let mut app = App {
-        nv12_modifiers: Vec::new(),
-        device: None,
-        format_table: Vec::new(),
-        outputs: HashMap::new(),
-        size: None,
-        configured: false,
-        frame_wanted: true,
-        released: Vec::new(),
-        closed: false,
-    };
+    // Not every compositor can be told of a video's colors.
+    let colors: Option<WpColorRepresentationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+
+    let mut app = App::new();
     for global in globals.contents().clone_list() {
         if global.interface == WlOutput::interface().name {
             app.add_output(globals.registry(), global.name, global.version, &qh);
@@ -479,10 +681,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         .into_iter()
         .find(|modifier| app.nv12_modifiers.contains(modifier));
 
-    let mut decoder = open_decoder(&track, app.device)?;
+    let mut decoder = open_decoder(track, app.device, Need::Playback)?;
     let mut wallpaper: Option<Wallpaper> = None;
     let mut waiting = false;
-    let mut visible: Option<[u32; 4]> = None;
+    // Once the first frame tells.
+    let mut layout: Option<Layout> = None;
     let mut buffers: HashMap<u32, WlBuffer> = HashMap::new();
     // Buffers the compositor holds.
     let mut shown: HashSet<u32> = HashSet::new();
@@ -534,6 +737,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 // Input belongs to the shell above.
                 let no_input = compositor.create_region(&qh, ());
                 surface.set_input_region(Some(&no_input));
+                surface.set_buffer_transform(buffer_transform(track.transform));
                 no_input.destroy();
                 let layer = layer_shell.get_layer_surface(
                     &surface,
@@ -549,6 +753,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 wallpaper = Some(Wallpaper {
                     surface,
                     viewport,
+                    representation: None,
                     layer,
                 });
                 waiting = false;
@@ -561,24 +766,40 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        decoder.advance(&track)?;
-        while let Some(index) = decoder.next_frame()? {
+        decoder.advance(track)?;
+        while let Some(index) = decoder.next_frame(track)? {
             ready.push_back(index);
         }
-        if visible.is_none()
+        if layout.is_none()
             && let Some(&index) = ready.front()
         {
+            eprintln!("video-wallpaper: {}", decoder.describe());
             let picture = decoder.picture(index);
             let modifier = picture.modifier.or(linear);
             if !modifier.is_some_and(|modifier| app.nv12_modifiers.contains(&modifier)) {
                 return Err("the compositor does not take the decoder's NV12 buffers".into());
             }
-            visible = Some(picture.visible);
+            let [x, y, w, h] = picture.visible;
+            let buffer = (x + w, y + h);
+            let named = representation(picture.color.or(track.color), buffer)
+                .filter(|named| app.matrices.contains(named));
+            layout = Some(Layout {
+                visible: track.transform.rectangle(picture.visible, buffer),
+                named,
+            });
         }
 
-        if let (Some(wallpaper), Some(size), Some(visible)) = (&wallpaper, app.size, visible)
+        if let (Some(wallpaper), Some(size), Some(Layout { visible, named })) =
+            (&mut wallpaper, app.size, layout)
             && !app.configured
         {
+            if let (Some(colors), Some((coefficients, range)), None) =
+                (&colors, named, &wallpaper.representation)
+            {
+                let representation = colors.get_surface(&wallpaper.surface, &qh, ());
+                representation.set_coefficients_and_range(coefficients, range);
+                wallpaper.representation = Some(representation);
+            }
             let [x, y, w, h] = cover(visible, size);
             wallpaper.viewport.set_source(x, y, w, h);
             wallpaper
@@ -711,16 +932,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, cover};
-
-    #[test]
-    fn config_names_the_video_and_maybe_the_screen() {
-        let config = Config::parse("video = \"/a b.mp4\"\noutput = DP-4\n").unwrap();
-        assert_eq!(config.video.to_str(), Some("/a b.mp4"));
-        assert_eq!(config.output.as_deref(), Some("DP-4"));
-        assert!(Config::parse("video=/a.mp4").unwrap().output.is_none());
-        assert!(Config::parse("output = DP-4").is_none());
-    }
+    use super::{Coefficients, Range};
+    use super::{cover, representation};
+    use crate::mp4::{Color, Matrix};
 
     #[test]
     fn cover_crops_the_long_side() {
@@ -729,5 +943,32 @@ mod tests {
         assert!((h - 1280.0).abs() < 1e-9);
         assert!((w - 576.0).abs() < 1e-9);
         assert!((x - 72.0).abs() < 1e-9 && y == 0.0);
+    }
+
+    #[test]
+    fn colors_are_named_only_where_they_differ() {
+        let color = |matrix, full_range| Color {
+            matrix: Some(matrix),
+            full_range: Some(full_range),
+        };
+        let hd = (1920, 1080);
+        assert_eq!(representation(Color::default(), hd), None);
+        assert_eq!(representation(color(Matrix::Bt709, false), hd), None);
+        assert_eq!(
+            representation(color(Matrix::Bt601, false), (640, 480)),
+            None
+        );
+        assert_eq!(
+            representation(color(Matrix::Bt601, false), hd),
+            Some((Coefficients::Bt601, Range::Limited))
+        );
+        let full = Color {
+            matrix: None,
+            full_range: Some(true),
+        };
+        assert_eq!(
+            representation(full, hd),
+            Some((Coefficients::Bt709, Range::Full))
+        );
     }
 }

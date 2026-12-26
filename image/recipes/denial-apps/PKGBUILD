@@ -2,7 +2,7 @@
 # among them: Denial builds it into its own package.
 # Build: image/pack denial-apps
 pkgbase=denial-apps
-_apps=(calls camera clock files gallery messages packages sensors)
+_apps=(camera clock files gallery packages phone sensors)
 pkgname=("${_apps[@]/#/denial-app-}")
 license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
 _src=$startdir/../../../../denial-apps
@@ -19,8 +19,8 @@ build() {
   # pkg-config lookup takes this computer's libalpm, not the phone's.
   export HOST_PKG_CONFIG_SYSROOT_DIR=/
   export HOST_PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/share/pkgconfig
-  cargo build --release --locked --target $TARGET -p calls -p camera -p clock -p clock-service \
-    -p files -p gallery -p messages -p packages -p packages-service -p sensors
+  cargo build --release --locked --target $TARGET -p camera -p clock -p clock-service \
+    -p files -p gallery -p packages -p packages-service -p phone -p sensors
 }
 
 _package_app() {  # APP DESKTOP-NAME
@@ -37,11 +37,6 @@ _package_app() {  # APP DESKTOP-NAME
     "$_src/LICENSES/GPL-3.0-only.txt" \
     "$_src/LICENSES/CC-BY-SA-4.0.txt" \
     "$_src/LICENSES/Apache-2.0.txt"
-}
-
-package_denial-app-calls() {
-  pkgdesc='Phone calls and contacts for Denial'
-  _package_app calls Calls
 }
 
 package_denial-app-camera() {
@@ -76,17 +71,6 @@ package_denial-app-gallery() {
   _package_app gallery Gallery
 }
 
-package_denial-app-messages() {
-  pkgdesc='Messages for Denial'
-  _package_app messages Messages
-  local bin=$_src/target/$TARGET/release
-  install -Dm755 "$bin/messages-notifier" "$pkgdir/usr/lib/denial-apps/messages-notifier"
-  install -Dm644 "$_src/apps/messages/packaging/messages-notifier.service" "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
-  sed -i 's|^ExecStart=.*|ExecStart=/usr/lib/denial-apps/messages-notifier|' "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
-  install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
-  ln -s ../messages-notifier.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/messages-notifier.service"
-}
-
 package_denial-app-packages() {
   pkgdesc="Packages, Denial's store, and its pacman service"
   depends=("${depends[@]}" pacman dbus polkit)
@@ -101,6 +85,26 @@ package_denial-app-packages() {
   install -Dm644 "$svc/denial-packages-notifier.service" "$pkgdir/usr/lib/systemd/user/denial-packages-notifier.service"
   install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
   ln -s ../denial-packages-notifier.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/denial-packages-notifier.service"
+}
+
+package_denial-app-phone() {
+  pkgdesc='Calls, messages and contacts for Denial'
+  # The two apps it was.
+  provides=(denial-app-calls denial-app-messages)
+  conflicts=(denial-app-calls denial-app-messages)
+  replaces=(denial-app-calls denial-app-messages)
+  _package_app phone Calls
+  # Started by the names of those two, it opens as they did.
+  ln -s phone "$pkgdir/usr/lib/denial-apps/calls"
+  ln -s phone "$pkgdir/usr/lib/denial-apps/messages"
+  local bin=$_src/target/$TARGET/release packaging=$_src/apps/phone/packaging
+  install -Dm755 "$bin/messages-notifier" "$pkgdir/usr/lib/denial-apps/messages-notifier"
+  # Its notifications keep their own icon.
+  install -Dm644 "$packaging/org.denialwm.Messages.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/org.denialwm.Messages.png"
+  install -Dm644 "$packaging/messages-notifier.service" "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
+  sed -i 's|^ExecStart=.*|ExecStart=/usr/lib/denial-apps/messages-notifier|' "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
+  install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
+  ln -s ../messages-notifier.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/messages-notifier.service"
 }
 
 package_denial-app-sensors() {

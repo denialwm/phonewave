@@ -403,6 +403,14 @@ its setup instead of the lock screen. No "configured" flag.
   how in its tail, `denial/ambient-display.json`, which phonewave-system
   copies to `/etc/denial` at boot; the panel driver's `ambient` switch is the
   video group's. Without the file Denial has no always-on display.
+- Front camera: a phone with its camera in the screen says where in its tail,
+  `denial/front-camera.json`, copied to `/etc/denial` at boot as well: the
+  panel's size and the middle of the camera, in pixels from the top left of the
+  upright phone, and `"under_display": true` where the camera is behind the
+  pixels. Denial's island sits around it. Take the numbers from the phone (the
+  island's Position in Settings, counted from the line of the clock, 25 px
+  times the scale) or from Android's `config_mainBuiltInDisplayCutout`. A
+  camera in the frame needs no file.
 - Denial may turn Wi-Fi power save off while a screen is lit
   (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after

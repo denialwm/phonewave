@@ -106,13 +106,17 @@ and radio data.
   and `fpc/fpccet.elf` over QTEE (`Contact=sensor`), paired with `keymaster64`
   hardware Gatekeeper over `/dev/qseecom_app` (`qseecom-secure-storage.service`
   and `qseecom-gatekeeper.socket`).
+- Encryption: the home's key is sealed in TrustZone (`keymint=qcom-qseecom`,
+  `boot/tail/keymint.conf`) and file contents go through the UFS inline
+  crypto engine, which needs a kernel that describes it (646 or later).
 - Cameras: SM8350 Titan 580 CAMSS/CCI/CAMCC with PM8008 (`pm8008i@8`, no IRQ)
   driving all four sensors through `braun` (`boot/tail/braun/`): 1x main
   `s5khm2` (4000x3000 9-in-1 binned, 3-trio C-PHY on `csiphy2` + `dw9800v`
   focus), 0.6x ultrawide `imx355` (3280x2464 on `csiphy1`), 2x telemacro
   `s5k5e9` (2592x1944 2-lane D-PHY on `csiphy0` + `dw9800v` focus), and front
   `ov16a1q` (2304x1728 binned on `csiphy3`).
-- Suspend: `s2idle` default (`mem_sleep_default=s2idle`) with UFS `spm_lvl=5`,
+- Suspend: allowed by `boot/tail/systemd/sleep.conf.d/`, `s2idle` default
+  (`mem_sleep_default=s2idle`) with UFS `spm_lvl=5`,
   SLPI `smp2p-sleepstate`, QCE disabled for interconnect `sync_state`, and
   CS35L41 IRQ pull-ups (`gpio44`/`gpio79`); DDR (`0xd4`), ADSP, SLPI island,
   CDSP, and modem all sleep cleanly across RTC-woken `s2idle` cycles (`cxsd`

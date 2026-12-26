@@ -309,6 +309,42 @@ Checked on aston, 2026-10-21, with one SIM, in slot 1: slot 2 ended the
 primary session and showed `no-sim`; slot 1 opened it again, the PIN state
 and its retries unchanged.
 
+## SIM contacts
+
+`Contacts1` reads and changes the phone book on the open SIM: names with one
+number each (`src/phonebook.rs`). They live on the SIM only. dmail keeps no
+copy on the phone, and the contacts apps show them beside the vCard folder.
+
+EF_PBR in DF_PHONEBOOK lists the files (TS 31.102 4.4.2): the one under
+DF_TELECOM first, then the USIM's own. A card without it has one EF_ADN right
+under DF_TELECOM. A record of EF_ADN is a contact; its id on the bus is the
+part of the phone book in the high bits and the record in the low 8.
+
+A SIM opening starts a task that reads every record, hundreds of requests over
+seconds, and keeps them until the SIM closes. Calls and data go on meanwhile,
+and a caller's name is there when the phone rings. The files are reached as
+the modem lets them be:
+
+| Modem | How |
+|---|---|
+| QMI | UIM Get File Attributes, Read Record, Write Record on the primary session |
+| AT | `AT+CRSM`, one command at a time with the rest of dmail |
+| SIT | APDUs on a logical channel, closed when nothing is asked |
+
+Before it writes, dmail reads the record again. If it is not what was read
+before, nothing is written, the caller gets `Failed`, and the phone book is
+read anew. Deleting a contact also empties its email, second name and other
+numbers where the SIM has them, or they would go to the next contact in that
+record. dmail does not show those fields, and an edit leaves them alone.
+
+A name must fit the SIM's record, often 14 to 30 bytes; a number has at most
+20 digits. What does not fit is refused, never cut.
+
+With one SIM in use (Dual SIM, above), only its contacts are reachable.
+
+Checked on nx809j over QMI, 2026-12-23: a contact added, changed and deleted,
+read back from the card after each restart of dmail. AT and SIT are unproven.
+
 ## Voice
 
 dmail follows the modem's All Call Status indications and publishes the calls
@@ -763,6 +799,11 @@ Changes go out as PropertiesChanged.
 | | `DeleteLoggedCall(t id)` | `CallLogDeleted` follows |
 | | signal `CallLogged(t id)` | a call that ended went into the log |
 | | signal `CallLogDeleted(t id)` | |
+| `org.dmail.Contacts1` | `List()` | `a(uss)`, `u`: id, name and number of each contact on the open SIM, and how many it has room for, 0 without a phone book. Waits for the reading right after the SIM opens. `NotReady` without an open SIM |
+| | `Add(s name, s number)` | `u`: id. `TooLong` when either does not fit, `Full` when no contact does |
+| | `Update(u id, s name, s number)` | `TooLong` as for `Add` |
+| | `Delete(u id)` | |
+| | signal `Changed()` | a contact changed, or another SIM, or none, is open |
 | `org.dmail.Location1` | `State` | `s`: off (nobody asks), searching, fixed, unavailable (no GNSS engine, the modem failed, or the receiver's firmware is missing) |
 | | `Position` | `(ddddddx)`: latitude, longitude (degrees), accuracy (m, radius of 68%), altitude above the WGS 84 ellipsoid (m), speed (m/s), heading (degrees from true north), fix time (Unix ms). NaN for what the fix lacks; all NaN and 0 before the first fix of a session |
 | | `Accuracies` | `(ddd)`: vertical (m), speed (m/s) and heading (degrees) accuracy of `Position`, one standard deviation; NaN for what the fix lacks. Announced just before `Position` changes |
@@ -861,18 +902,20 @@ removed on 2026-10-25.
   `MobileNetworkSnapshot` gains the network type; the ModemManager backend
   fills it from `AccessTechnologies`. The data tile calls `Data1.SetEnabled`,
   the SIM PIN panel calls `Modem1.UnlockPin`.
-- The Messages app replaces the samples in `src/data.rs` with
+- Phone (denial-apps `apps/phone`) shows and sends the messages of
   `org.dmail.Messages1`.
-- New-SMS notifications come from Messages, as on Android, where the default
-  SMS app posts them. Messages ships a small background service: a second
+- New-SMS notifications come from Phone, as on Android, where the default
+  SMS app posts them. Phone ships a small background service: a second
   binary in its crate, zbus only, no GPUI, started by a systemd user unit at
   login. It sleeps on D-Bus, wakes on `MessageReceived`, and posts the
   notification through `org.freedesktop.Notifications`. Tapping it opens
-  Messages. dmail itself never notifies.
-- Calls (denial-apps `apps/calls`) places and follows calls with
-  `org.dmail.Voice1` and shows its call log. Like Messages, a background
+  Phone. dmail itself never notifies.
+- Phone places and follows calls with
+  `org.dmail.Voice1` and shows its call log. Another background
   service, calls-manager (`services/modem/calls-manager`), rings on an
   incoming call and posts it as a notification.
+- The contacts apps show the SIM's contacts from `org.dmail.Contacts1` with
+  the ones in the vCard folder. Phone also adds, changes and deletes them.
 
 ## Open
 

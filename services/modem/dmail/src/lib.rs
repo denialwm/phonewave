@@ -17,6 +17,7 @@ pub mod modem;
 pub mod netlink;
 pub mod network;
 pub mod nmea;
+pub mod phonebook;
 pub mod qmi;
 pub mod qrtr;
 pub mod resolved;

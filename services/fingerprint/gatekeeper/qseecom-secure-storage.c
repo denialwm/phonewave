@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* QSEECOM secure-storage listener service (RPMB 0x2000 and GPFS 0x7000) over
- * /dev/qseecom_app. Reuses goodix/secure-storage.c for protected-file handling
- * and RPMB frame validation (key programming is always refused). */
+/* QSEECOM secure-storage listener service (RPMB 0x2000, GPFS 0x7000 and the
+ * clock 0x0b keymaster64 dates new keys with) over /dev/qseecom_app. Reuses
+ * goodix/secure-storage.c for protected-file handling, RPMB frame validation
+ * (key programming is always refused) and the time. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -32,7 +33,10 @@
 #define QSEECOM_APP_DEVICE	"/dev/qseecom_app"
 #define QSEECOM_RPMB_LISTENER	0x2000u
 #define QSEECOM_GPFS_LISTENER	0x7000u
+#define QSEECOM_TIME_LISTENER	0x0bu
 #define QSEECOM_RPMB_BUF_SIZE	0x5000u
+#define QSEECOM_TIME_BUF_SIZE	(20u * 1024u)
+#define LISTENERS		3u
 #define FPC_QSEE_LISTENER_DEVICE	"/dev/fpc_qsee_listener"
 #define FPC_QSEE_LISTENER_MAX		(504u * 1024u)
 
@@ -146,6 +150,8 @@ static void *listener_run(void *arg)
 			ret = s->authenticated ?
 				secure_rpmb_authenticated(buf, l->size, rpmb_io, s) :
 				secure_rpmb(buf, l->size, rpmb_io, s);
+		} else if (l->id == QSEECOM_TIME_LISTENER) {
+			ret = secure_time(buf, l->size);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}
@@ -218,7 +224,7 @@ static void *fpc_listener_run(void *arg)
 		int ret;
 		if (hdr.id == 0x0a)
 			ret = secure_fs(s->store.data, payload, hdr.size);
-		else if (hdr.id == 0x7000)
+		else if (hdr.id == QSEECOM_GPFS_LISTENER)
 			ret = secure_gpfs(&s->store, payload, hdr.size);
 		else
 			ret = -EINVAL;
@@ -314,14 +320,14 @@ int main(int argc, char **argv)
 		.rpmb = -1,
 		.lock = -1,
 	};
-	struct listener listeners[2] = {
+	struct listener listeners[LISTENERS] = {
 		{ .service = &s, .id = QSEECOM_RPMB_LISTENER, .size = QSEECOM_RPMB_BUF_SIZE, .fd = -1 },
 		{ .service = &s, .id = QSEECOM_GPFS_LISTENER, .size = GPFILE_SERVICE_BUF_LEN, .fd = -1 },
+		{ .service = &s, .id = QSEECOM_TIME_LISTENER, .size = QSEECOM_TIME_BUF_SIZE, .fd = -1 },
 	};
 	struct fpc_listener fpc = { .service = &s, .fd = -1 };
 	pthread_t fpc_thread;
 	bool fpc_started = false;
-	unsigned int listener_count = 2;
 	int ret = 1;
 
 	s.lock = open("/var/lib/qseecom-secure-storage/listener.lock",
@@ -359,15 +365,15 @@ int main(int argc, char **argv)
 		usleep(100000);
 	}
 	if (fpc.fd >= 0) {
-		/* The FPC QSEECOM driver registers 0xa and 0x7000 itself and
-		 * delivers them through this node; only RPMB is ours to register. */
-		listener_count = 1;
 		if (pthread_create(&fpc_thread, NULL, fpc_listener_run, &fpc))
 			goto done;
 		fpc_started = true;
 	}
 
-	for (unsigned i = 0; i < listener_count; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
+		/* FPC owns 0xa and GPFS. Keep RPMB and TIME on qseecom_app. */
+		if (fpc_started && listeners[i].id == QSEECOM_GPFS_LISTENER)
+			continue;
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -376,7 +382,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < listener_count; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
+		if (listeners[i].fd < 0)
+			continue;
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -397,20 +405,18 @@ int main(int argc, char **argv)
 
 done:
 	stopping = 1;
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		if (listeners[i].started) {
 			pthread_kill(listeners[i].thread, SIGTERM);
 			pthread_join(listeners[i].thread, NULL);
 		}
 	}
-	if (fpc_started) {
+	if (fpc_started)
 		pthread_join(fpc_thread, NULL);
-		fpc_started = false;
-	}
 	if (fpc.fd >= 0)
 		close(fpc.fd);
 	secure_fs_reset();
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < LISTENERS; i++) {
 		if (listeners[i].fd >= 0)
 			close(listeners[i].fd);
 	}

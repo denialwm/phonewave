@@ -1,6 +1,6 @@
-# QSEECOM protected-file (GPFS 0x7000) and RPMB (0x2000) listener callbacks
-# over /dev/qseecom_app for Qualcomm devices whose preloaded keymaster64 uses
-# legacy QSEECOM listeners. Keeps protected files where stock keeps them under
+# QSEECOM protected-file (GPFS 0x7000), RPMB (0x2000) and time (0x0b)
+# listener callbacks over /dev/qseecom_app for Qualcomm devices whose preloaded keymaster64
+# uses legacy QSEECOM listeners. Keeps protected files where stock keeps them under
 # persist's data/ and commits authenticated RPMB writes (key programming is
 # always refused).
 [Unit]

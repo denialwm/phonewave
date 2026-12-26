@@ -30,6 +30,10 @@ static void test_command_allowlist(void)
 		QTI_KM_CMD_UPDATE_AAD,
 		QTI_KM_CMD_GENERATE_TIMESTAMP,
 		QTI_KM_CMD_SET_VERSION,
+		QTI_KM4_CMD_GENERATE_KEY,
+		QTI_KM4_CMD_BEGIN,
+		QTI_KM4_CMD_UPDATE,
+		QTI_KM4_CMD_FINISH,
 	};
 	for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
 		assert(km_qti_command_allowed(allowed[i]));
@@ -66,7 +70,7 @@ static void test_generate_key_signed_encoding(void)
 	const uint64_t sid = 0xf123456789abcdefULL;
 	const uint64_t now_ms = 1770000000000ULL;
 
-	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), sid, now_ms, &len) == 0);
+	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), false, sid, now_ms, &len) == 0);
 	assert(len > 0 && len < sizeof(buf));
 
 	QCBORDecodeContext ctx;
@@ -131,7 +135,63 @@ static void test_generate_key_signed_encoding(void)
 	assert(saw_attest && saw_before && saw_after);
 
 	/* Reject zero SID. */
-	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), 0, now_ms, &len) == -EINVAL);
+	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), false, 0, now_ms, &len) == -EINVAL);
+}
+
+/* The keys of a flat request map, as a bit per key below 64. */
+static uint64_t map_keys(const uint8_t *buf, size_t len, unsigned *negative)
+{
+	QCBORDecodeContext ctx;
+	QCBORItem it;
+	uint64_t keys = 0;
+
+	*negative = 0;
+	QCBORDecode_Init(&ctx, (UsefulBufC){ buf, len }, QCBOR_DECODE_MODE_NORMAL);
+	assert(QCBORDecode_GetNext(&ctx, &it) == QCBOR_SUCCESS &&
+	       it.uDataType == QCBOR_TYPE_MAP);
+	while (QCBORDecode_GetNext(&ctx, &it) == QCBOR_SUCCESS) {
+		if (it.uNestingLevel != 1 || it.uLabelType != QCBOR_TYPE_INT64)
+			continue;
+		if (it.label.int64 < 0)
+			++*negative;
+		else if (it.label.int64 < 64)
+			keys |= 1ull << it.label.int64;
+	}
+	assert(QCBORDecode_Finish(&ctx) == QCBOR_SUCCESS);
+	return keys;
+}
+
+static void test_keymaster4_messages(void)
+{
+	const uint64_t attestation = 7ull << 51;	/* keys 51 to 53 */
+	const uint8_t aad[4] = { 1, 2, 3, 4 }, msg[16] = { 5 };
+	uint8_t hat[KEYMINT_HAT_SIZE] = { 0 }, buf[1024];
+	unsigned negative;
+	size_t len = 0;
+
+	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), false, 1, 1, &len) == 0);
+	assert((map_keys(buf, len, &negative) & attestation) == attestation);
+	assert(km_qti_encode_generate_disk_key(buf, sizeof(buf), true, 1, 1, &len) == 0);
+	assert(!(map_keys(buf, len, &negative) & attestation));
+
+	/* The answer is the blob itself, whatever its bytes. */
+	struct keymint_key_blob blob;
+	assert(km_qti_decode_generate_key(msg, sizeof(msg), true, &blob) == 0);
+	assert(blob.size == sizeof(msg) && !memcmp(blob.data, msg, sizeof(msg)));
+	assert(km_qti_decode_generate_key(msg, sizeof(msg), false, &blob) == -EPROTO);
+	assert(blob.size == 0);
+
+	/* Associated data and token are both tags with bit 31 set. */
+	assert(km_qti_encode_update(buf, sizeof(buf), 9, aad, sizeof(aad),
+				    msg, sizeof(msg), hat, &len) == 0);
+	map_keys(buf, len, &negative);
+	assert(negative == 2);
+	assert(km_qti_encode_finish(buf, sizeof(buf), 9, aad, sizeof(aad),
+				    msg, sizeof(msg), NULL, &len) == 0);
+	map_keys(buf, len, &negative);
+	assert(negative == 1);
+	assert(km_qti_encode_finish(buf, sizeof(buf), 9, NULL, sizeof(aad),
+				    msg, sizeof(msg), NULL, &len) == -EINVAL);
 }
 
 static void test_hmac_and_timestamp_roundtrip(void)
@@ -226,8 +286,8 @@ static void test_begin_update_finish_upgrade_roundtrip(void)
 	const uint8_t aad[] = "aad-bytes";
 	const uint8_t msg[] = "secret-plaintext";
 	assert(km_qti_encode_update_aad(buf, sizeof(buf), handle, aad, sizeof(aad), hat, &len) == 0);
-	assert(km_qti_encode_update(buf, sizeof(buf), handle, msg, sizeof(msg), hat, &len) == 0);
-	assert(km_qti_encode_finish(buf, sizeof(buf), handle, msg, sizeof(msg), hat, &len) == 0);
+	assert(km_qti_encode_update(buf, sizeof(buf), handle, NULL, 0, msg, sizeof(msg), hat, &len) == 0);
+	assert(km_qti_encode_finish(buf, sizeof(buf), handle, NULL, 0, msg, sizeof(msg), hat, &len) == 0);
 	assert(km_qti_encode_abort(buf, sizeof(buf), handle, &len) == 0);
 	assert(km_qti_encode_upgrade_key(buf, sizeof(buf), &kb, &len) == 0);
 	assert(km_qti_encode_delete_key(buf, sizeof(buf), &kb, &len) == 0);
@@ -263,6 +323,7 @@ int main(void)
 {
 	test_command_allowlist();
 	test_generate_key_signed_encoding();
+	test_keymaster4_messages();
 	test_hmac_and_timestamp_roundtrip();
 	test_begin_update_finish_upgrade_roundtrip();
 	printf("test_km_qti: all tests passed\n");

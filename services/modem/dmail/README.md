@@ -10,7 +10,7 @@ Status: on aston since 2026-10-21, as `dmail.service`: `Modem1`, `Data1` and
 `Messages1` on the system bus, with reconnect and the data toggle, delivery
 reports, archive, blocking, search and the SIM slot setting; `Voice1`; and
 `Location1`, the modem's GNSS engine, since 2026-11-18. Denial's
-shell and the Messages app (denial-apps) read it. `dmailctl` talks QMI
+shell and Phone (denial-apps) read it. `dmailctl` talks QMI
 directly, for bring-up.
 
 ## Install
@@ -38,7 +38,7 @@ Decided on 2026-10-21.
   gives the modem rmtfs memory.
 - Its own D-Bus API, `org.dmail.Modem1`. Not a copy of ModemManager's.
 - It replaces ModemManager. The unit conflicts with `ModemManager.service`.
-- denial-apps (Dialer, Messages) talk to dmail only. Denial's shell keeps its
+- denial-apps (Phone) talks to dmail only. Denial's shell keeps its
   ModemManager code and uses whichever of the two is running.
 - IMS and VoLTE are built in. No OpenIMSd, no postmarketOS code.
 - Droidloom does no telephony.
@@ -46,7 +46,7 @@ Decided on 2026-10-21.
   it, reconnect included, and the rmnet link: NetworkManager ignores rmnet
   links without ModemManager (tested on aston).
 - Cellular DNS goes through systemd-resolved, set per link by dmail.
-- New-SMS notifications come from a background service of the Messages app,
+- New-SMS notifications come from a background service of the Phone app,
   as on Android. dmail never notifies.
 - Delivery reports are off by default; a setting turns them on.
 - Dual SIM: one SIM at a time, slot 1 by default, chosen once in a setting.
@@ -62,7 +62,7 @@ configures it.
 | Job | QMI service |
 |---|---|
 | Identity, power | DMS |
-| SIM, PIN | UIM |
+| SIM, PIN, the SIM's contacts | UIM |
 | Registration, signal, operator | NAS |
 | Data sessions: internet and IMS, over rmnet on IPA | WDS |
 | SMS | WMS |
