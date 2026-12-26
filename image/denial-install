@@ -229,6 +229,82 @@ if [ ! -d "$live_boot/loader/entries" ]; then
     live_boot=$live_boot_tmp
 fi
 
+# Collect boot payloads from live /boot (either EFI/denialos/ or top-level).
+payload_dir=$live_boot
+if [ -d "$live_boot/EFI/denialos" ]; then
+    for cand in "$live_boot/EFI/denialos"/*; do
+        [ -f "$cand" ] && { payload_dir="$live_boot/EFI/denialos"; break; }
+    done
+fi
+boot_payloads=()
+needed_bytes=$((2 * 1024 * 1024))
+needed_bytes=$((needed_bytes + $(stat -c '%s' "$sdboot_src")))
+for f in "$payload_dir"/*; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    case "$base" in
+        vmlinuz*|Image|*.dtb|initramfs*.img|*-ucode.img)
+            boot_payloads+=("$f")
+            needed_bytes=$((needed_bytes + $(stat -c '%s' "$f")))
+            ;;
+    esac
+done
+[ "${#boot_payloads[@]}" -gt 0 ] || die "no kernel/boot payloads found in $payload_dir"
+
+work=$(mktemp -d)
+target_root_mnt=$work/root
+target_esp_mnt=$work/esp
+esp_check_mnt=$work/esp-check
+cleanup() {
+    set +e
+    mountpoint -q "$esp_check_mnt" 2>/dev/null && umount "$esp_check_mnt"
+    mountpoint -q "$target_esp_mnt" 2>/dev/null && umount "$target_esp_mnt"
+    mountpoint -q "$target_root_mnt" 2>/dev/null && umount "$target_root_mnt"
+    if [ -n "$live_boot_tmp" ]; then
+        mountpoint -q "$live_boot_tmp" 2>/dev/null && umount "$live_boot_tmp"
+        rmdir "$live_boot_tmp" 2>/dev/null
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# Validate ESP type and free space BEFORE formatting or partitioning anything.
+if [ "$mode" = part ]; then
+    esp_fstype=$(blkid -s TYPE -o value "$esp_part" 2>/dev/null || true)
+    [ "$esp_fstype" = vfat ] || \
+        die "--esp-part $esp_part is not a FAT filesystem (detected: ${esp_fstype:-none})"
+    esp_ptype=$(lsblk -nrpo PARTTYPE "$esp_part" 2>/dev/null | head -n1 | tr '[:upper:]' '[:lower:]')
+    if [ -n "$esp_ptype" ] && [ "$esp_ptype" != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ] && [ "$esp_ptype" != "0xef" ]; then
+        die "--esp-part $esp_part is not an EFI System Partition (PARTTYPE=$esp_ptype)"
+    fi
+    mkdir -p "$esp_check_mnt"
+    existing_mp=$(findmnt -no TARGET "$esp_part" 2>/dev/null || true)
+    if [ -n "$existing_mp" ]; then
+        check_dir=$existing_mp
+    else
+        mount -o ro "$esp_part" "$esp_check_mnt" || \
+            die "could not mount --esp-part $esp_part read-only to check free space"
+        check_dir=$esp_check_mnt
+    fi
+    avail_bytes=$(df -B1 --output=avail "$check_dir" | tail -n1 | tr -d ' ')
+    reclaim_bytes=0
+    if [ -d "$check_dir/EFI/denialos" ]; then
+        reclaim_bytes=$(du -sb "$check_dir/EFI/denialos" 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -z "$existing_mp" ]; then
+        umount "$esp_check_mnt"
+    fi
+    effective_avail=$((avail_bytes + reclaim_bytes))
+    if [ "$effective_avail" -lt "$needed_bytes" ]; then
+        die "EFI partition $esp_part has only $((effective_avail / 1048576)) MiB available, need $(( (needed_bytes + 1048575) / 1048576 )) MiB for DenialOS boot files"
+    fi
+else
+    esp_bytes=$((esp_mb * 1024 * 1024))
+    min_esp_bytes=$((needed_bytes + 32 * 1024 * 1024))
+    [ "$esp_bytes" -ge "$min_esp_bytes" ] || \
+        die "--esp-mb $esp_mb is too small for DenialOS boot files (need at least $(( (min_esp_bytes + 1048575) / 1048576 )) MiB)"
+fi
+
 echo
 echo "=== Install Plan ==="
 echo "  Mode:         $mode"
@@ -237,11 +313,11 @@ if [ "$mode" = whole ]; then
     echo "  New ESP:      $esp_part (${esp_mb} MiB FAT32)"
     echo "  New root:     $root_part (Btrfs, remaining space)"
 else
-    echo "  Shared ESP:   $esp_part (reused, existing OS files preserved)"
+    echo "  Shared ESP:   $esp_part (reused; DenialOS files placed in /EFI/denialos/)"
     echo "  Target root:  $root_part (WILL BE FORMATTED as Btrfs)"
 fi
 echo "  Bootloader:   $sdboot_src"
-echo "  Source /boot: $live_boot"
+echo "  Source /boot: $live_boot ($(( (needed_bytes + 1048575) / 1048576 )) MiB boot payloads)"
 if [ -n "$new_hostname" ]; then
     echo "  Hostname:     $new_hostname"
 fi
@@ -252,21 +328,6 @@ if [ "$assume_yes" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
     read -r confirm
     [ "$confirm" = "YES" ] || die "aborted by user"
 fi
-
-work=$(mktemp -d)
-target_root_mnt=$work/root
-target_esp_mnt=$work/esp
-cleanup() {
-    set +e
-    mountpoint -q "$target_esp_mnt" 2>/dev/null && umount "$target_esp_mnt"
-    mountpoint -q "$target_root_mnt" 2>/dev/null && umount "$target_root_mnt"
-    if [ -n "$live_boot_tmp" ]; then
-        mountpoint -q "$live_boot_tmp" 2>/dev/null && umount "$live_boot_tmp"
-        rmdir "$live_boot_tmp" 2>/dev/null
-    fi
-    rm -rf "$work"
-}
-trap cleanup EXIT
 
 mkdir -p "$target_root_mnt" "$target_esp_mnt"
 
@@ -353,41 +414,40 @@ EOF
 fi
 
 echo "==> Installing kernel, DTB/initrd, and systemd-boot onto $esp_part..."
+loader_efi_dir="EFI/denialos"
 if [ "$mode" = whole ]; then
-    loader_efi_dir="EFI/systemd"
     loader_efi_path="\\EFI\\systemd\\$efi_bin"
-    run mkdir -p "$target_esp_mnt/EFI/BOOT" "$target_esp_mnt/EFI/systemd" "$target_esp_mnt/loader/entries"
+    run mkdir -p "$target_esp_mnt/EFI/BOOT" "$target_esp_mnt/EFI/systemd" "$target_esp_mnt/$loader_efi_dir" "$target_esp_mnt/loader/entries"
     run cp -f "$sdboot_src" "$target_esp_mnt/EFI/systemd/$efi_bin"
     run cp -f "$sdboot_src" "$target_esp_mnt/EFI/BOOT/$efi_boot_name"
 else
-    # On a shared ESP (e.g. Windows dual-boot), keep systemd-boot in EFI/denialos
-    # so EFI/Microsoft and EFI/BOOT are untouched.
-    loader_efi_dir="EFI/denialos"
+    # On a shared ESP (e.g. dual-boot alongside Windows or another Linux),
+    # keep systemd-boot and all DenialOS kernels/initramfs/DTBs inside
+    # EFI/denialos/ so EFI/Microsoft, EFI/BOOT, and top-level kernels of
+    # other operating systems are never overwritten.
     loader_efi_path="\\EFI\\denialos\\$efi_bin"
     run mkdir -p "$target_esp_mnt/$loader_efi_dir" "$target_esp_mnt/loader/entries"
     run cp -f "$sdboot_src" "$target_esp_mnt/$loader_efi_dir/$efi_bin"
 fi
 
-# Copy top-level boot payloads (vmlinuz*, Image, *.dtb, initramfs*, *-ucode.img).
+# Copy boot payloads into /EFI/denialos/ so nothing collides at ESP root.
 if [ "$dry_run" -eq 1 ]; then
-    echo "[dry-run] copy kernels/DTBs/initramfs from $live_boot to $target_esp_mnt"
+    echo "[dry-run] copy ${#boot_payloads[@]} boot payload(s) to $target_esp_mnt/$loader_efi_dir/"
 else
-    for f in "$live_boot"/*; do
-        [ -f "$f" ] || continue
-        base=$(basename "$f")
-        case "$base" in
-            vmlinuz*|Image|*.dtb|initramfs*.img|*-ucode.img)
-                cp -f "$f" "$target_esp_mnt/$base"
-                ;;
-        esac
+    for f in "${boot_payloads[@]}"; do
+        cp -f "$f" "$target_esp_mnt/$loader_efi_dir/$(basename "$f")"
     done
-    # Copy and rewrite loader entries to point at the new root PARTUUID.
+    # Copy and rewrite loader entries to point at /EFI/denialos/<file> and
+    # the new root PARTUUID.
     first_entry=
     for entry in "$live_boot"/loader/entries/*.conf; do
         [ -f "$entry" ] || continue
         base=$(basename "$entry")
         [ -n "$first_entry" ] || first_entry=$base
-        sed -E "s/root=PARTUUID=[^ ]+/root=PARTUUID=$root_partuuid/g" "$entry" > "$target_esp_mnt/loader/entries/$base"
+        sed -E \
+            -e "s#^([[:space:]]*(linux|initrd|devicetree)[[:space:]]+)/(.*/)?([^/[:space:]]+)[[:space:]]*\$#\\1/$loader_efi_dir/\\4#" \
+            -e "s#root=PARTUUID=[^ ]+#root=PARTUUID=$root_partuuid#g" \
+            "$entry" > "$target_esp_mnt/loader/entries/$base"
     done
     if [ ! -f "$target_esp_mnt/loader/loader.conf" ] || [ "$mode" = whole ]; then
         cat > "$target_esp_mnt/loader/loader.conf" <<EOF
