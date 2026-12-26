@@ -13,6 +13,7 @@ partition, unpack and copy files by hand. Being tried on the Motorola Edge 70
 | `ramdisk.lz4` | a phone with no `init_boot` partition | the same early userspace (`image/init-boot --ramdisk`), packed into `boot.img` after the kernel |
 | `userdata.img` | one selection | the root filesystem: Arch Linux ARM, Denial, the services |
 | `<codename>.img` | one UEFI device (`image/build-uefi`) | GPT disk image with FAT32 ESP (`systemd-boot`, `vmlinuz`, DTB) and Btrfs root with `make install-device` and kernel modules |
+| `denialos-<arch>.img` | any UEFI PC (`image/build --generic` + `image/build-uefi --generic`) | GPT disk image for `x86_64` or `aarch64` with FAT32 ESP (`systemd-boot`, distro kernel + universal initramfs) and Btrfs root (`DenialOS`) |
 
 Only the active slot's `boot` and `init_boot`, and `userdata` or `denial`. Never the
 partition table, never an `_a` partition, never a slot command.
@@ -467,6 +468,35 @@ On the phone itself the same is `droidloomctl backup FILE` and
 To try what a new user gets, `image/build --droidloom --published` takes
 every package from the published repositories and none that `image/pack`
 built here; `--dev-access --setup` beside it keeps SSH for the lab.
+
+## Generic UEFI images
+
+`image/build --generic --arch x86_64|aarch64` builds a standalone DenialOS
+rootfs for standard UEFI machines without phone-only packages (`phonewave-system`
+is omitted; `packages/generic` lists the desktop/hardware set instead: distro
+kernel + `mkinitcpio` universal initramfs, `linux-firmware`, Mesa + Vulkan,
+PipeWire, NetworkManager, Bluetooth, `seatd`, `denial`, and `systemd-boot`).
+`--generic` implies `--rootfs-only` and `--published`, writes to
+`$PHONEWAVE_CACHE/image/out-generic-<arch>/root`, sets `/etc/hostname` to
+`DenialOS`, and writes `/etc/os-release` with `ID=denialos` and `ID_LIKE=arch`.
+Native `x86_64` builds run without QEMU; `aarch64` builds on an `x86_64` host
+use `qemu-aarch64-static` as usual.
+
+`image/build-uefi --generic` packs that rootfs into a bootable GPT raw disk
+image (FAT32 ESP with `systemd-boot` `BOOTX64.EFI` or `BOOTAA64.EFI`, kernel,
+and fallback initramfs + auto-sized Btrfs root with `x-systemd.growfs`),
+re-entering a user namespace automatically when run unprivileged:
+
+    image/build --generic --arch x86_64
+    image/build-uefi --generic --arch x86_64 \
+      /mnt/development/phonewave-cache/image/out-generic-x86_64/root \
+      denialos-x86_64.img
+
+The resulting image can be written directly to a disk or USB drive (`dd`) or
+booted in a UEFI VM. For UEFI devices with a custom `linux-perpetua` kernel
+and DTB (such as `ux3607oa`), use `image/build --rootfs-only` with device-mode
+`image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img`
+(see `devices/<codename>/README.md`).
 
 ## Publishing
 
