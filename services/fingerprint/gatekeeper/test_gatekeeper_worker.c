@@ -12,7 +12,8 @@ static int validate_request(const uint8_t header[HEADER_SIZE])
 }
 
 /* No TEE here: the framing and the kept enrollment never reach a backend. */
-int gatekeeper_backend_open(struct gatekeeper_backend **backend) { *backend = NULL; return -ENODEV; }
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
+{ (void)layout; *backend = NULL; return -ENODEV; }
 void gatekeeper_backend_close(struct gatekeeper_backend *backend) { (void)backend; }
 int gatekeeper_backend_enroll(struct gatekeeper_backend *b, uint32_t uid,
     const struct gatekeeper_credential *c, const uint8_t *p, size_t ps, const uint8_t *d, size_t ds,

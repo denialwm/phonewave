@@ -1,0 +1,10 @@
+{
+  "sensor": "fpc1020",
+  "output": "DSI-1",
+  "panel_width": 1080,
+  "panel_height": 2400,
+  "x": 460,
+  "y": 1100,
+  "width": 160,
+  "height": 160
+}

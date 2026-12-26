@@ -95,8 +95,9 @@ static void disconnect_keymaster(struct transport *t)
 
 struct gatekeeper_backend { struct transport t; };
 
-int gatekeeper_backend_open(struct gatekeeper_backend **backend)
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
 {
+    (void)layout;
     *backend = calloc(1, sizeof(**backend));
     if (!*backend) return -ENOMEM;
     int ret = connect_keymaster(&(*backend)->t);

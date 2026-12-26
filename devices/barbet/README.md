@@ -71,6 +71,7 @@ calibration.
 | `bdwlan-barbet.bin` | `vendor_a/firmware/`, through the vault | ath10k's `board.bin` and the generated `board-2.bin`, under `ath10k/WCN3990/hw1.0/barbet/` |
 | `rt5514p_dsp_fw{1..4}.bin` | `vendor_a/firmware/`, through the vault | the tail root, because the codec requests them by bare name |
 | `crbtfw32.tlv`, `crnv32.bin`, `crnv32u.bin` | `vendor_a/firmware/`, through the vault | `firmware/qca/` |
+| `fpctzappfingerprint.mbn` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/`, where `fpc-qsee` and the helper load it |
 | `a650_sqe.fw`, `a650_gmu.bin`, `a620_zap.mdt`, `a620_zap.b00`–`a620_zap.b02` | `vendor_a/firmware/`, through the vault | `firmware/qcom/`, the GPU's microcode and the board's zap shader |
 | `ipa_fws.mdt`, `ipa_fws.b00`–`ipa_fws.b04`, `ipa_fws.elf` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/`, which the IPA driver loads itself |
 | `firmware-5.bin` | linux-firmware's `ath10k/WCN3990/hw1.0/`, through the vault | `ath10k/WCN3990/hw1.0/` |
@@ -183,6 +184,73 @@ on through suspend. The tail's `phone.conf` names all three in
 `runtime-pm-auto=`. It needs the kernel's Type-C port (linux-perpetua #201),
 which tells the controller the cable is gone, and the glue's resume fix
 (#203), without which USB does not come back after a suspend.
+
+## Fingerprint
+
+The rear reader is an FPC1020-family sensor whose SPI bus TrustZone owns.
+Linux never touches the bus: the kernel driver (linux-perpetua's
+`fpc-qsee`) resets the module (GPIO 16), waits for its interrupt
+(GPIO 112), loads the phone's own `fpctzappfingerprint.mbn` through
+QSEECOM, and relays command frames between one worker and the trusted
+application. The worker behind fprintd (`fingerprint-phonewave`'s
+`fpc-qsee-worker`) serves the application's file-service callbacks on the
+kernel's second node and drives the biometric API. It answers both host
+services the application uses: the plain file service (listener `0xa`) and
+the GlobalPlatform secure-file service (`0x7000`, 504 KiB) through which
+the template database is stored and loaded.
+
+The worker finds the finger itself (`Contact=sensor`): it arms the sensor
+and waits for its interrupt. Armed, the sensor also pulses the line with
+nothing on it, so the kernel counts only an edge that is still high when it
+looks, and the worker confirms each with a trial capture, which answers 1
+when no finger is there. The application's qualify command answers 0 even
+to a real finger, so it is not used. A verification whose first image does
+not match takes a second one 100 ms later, while the finger stays: the
+first is often of a finger still landing.
+
+The boot image tail carries what the stock system used for the sensor:
+the signed `fpctzappfingerprint` split image, `fingerprint/sensor.conf`
+naming `fpc-qsee` for the helper, and Denial's `denial/fingerprint.json`.
+The fprintd drop-in allows the worker's device nodes.
+
+The application files templates under an active fingerprint set that lives
+only in its memory (biometric command 9 selects it; 8 is the delete), and
+list, identify and delete see only that set. A reloaded application starts
+on 0xffffffff, so the worker selects set 0 after every database load, as
+the stock HAL does for Android user 0. The GPFS listener also depends on
+the kernel placing its buffer at the start of its 1 MiB pool; elsewhere
+every store and load fails inside the application with -6.
+
+The application commits a template only with an authentication token from
+the phone's Gatekeeper, which runs inside the keymaster64 application the
+bootloader loads. It is reached through `/dev/qseecom_app`, as on vili,
+and `phone.conf` turns on:
+
+- `secure-storage=qseecom-rpmb` turns on
+  `qseecom-secure-storage-rpmb.service`, which runs
+  `qseecom-secure-storage --rpmb-only`: keymaster64 keeps its store in RPMB
+  (listener `0x2000`), and the GPFS listener stays with the fingerprint
+  driver. Nothing writes persist, so the tail mounts it read-only
+  (`run-persist.mount.d`). Key programming is refused, so the RPMB key stock
+  Android on slot A set is never touched.
+- `gatekeeper=qseecom-offsets` turns on `qseecom-gatekeeper-offsets.socket`,
+  the PIN provider at `/run/gatekeeper/worker.sock`. This keymaster64 takes
+  the older offset/length Gatekeeper commands (0x1001/0x1002) rather than
+  vili's CBOR ones, so its unit starts the worker with `--layout offsets`.
+
+Adding a finger follows every other phone with a hardware provider:
+Denial's settings ask for the PIN, and deniald's one-enrollment broker on
+`/run/fingerprint-enroll/enroll.sock` checks it with the PIN provider and
+answers the worker's `NXEA1` request with the token for the application's
+challenge. Before handing the token over, the worker installs
+keymaster64's token key into the application (session command 5). This
+keymaster64 hands the key out only after the version handshake its HAL
+runs first (0x200, then 0x207). Without a token the worker does not enroll.
+
+To test: boot with the tail and the `fingerprint-phonewave` package, then
+`fprintd-list <user>` (discovery), enroll a finger from Denial's settings
+(`dmesg | grep fpc` shows the application start),
+reboot, and unlock with it.
 
 ## Notes
 
