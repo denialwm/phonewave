@@ -120,7 +120,12 @@ impl Rendering {
     pub fn neutral(colour: &Colour) -> Self {
         let ct = SHOWN_CT;
         Self {
-            wb: [2.0, 1.0, 1.6],
+            wb: if colour.locus.is_empty() {
+                [2.0, 1.0, 1.6]
+            } else {
+                let (rg, bg) = locus_at(colour, ct);
+                [1.0 / rg, 1.0, 1.0 / bg]
+            },
             ccm: look(ccm_at(colour, ct)),
             light: ct,
             ct,
@@ -985,5 +990,29 @@ mod tests {
         assert!((lift(0.01, 6.0) / 0.06 - 1.0).abs() < 0.06);
         assert!((lift(1.0, 6.0) - 1.0).abs() < 1e-6);
         assert_eq!(lift(0.3, 1.0), 0.3);
+    }
+
+    #[test]
+    fn initial_white_balance_matches_the_initial_matrix() {
+        use super::{Colour, Rendering, locus_at};
+        use crate::camera::LocusPoint;
+
+        let mut colour = Colour::untuned();
+        assert_eq!(Rendering::neutral(&colour).wb, [2.0, 1.0, 1.6]);
+        colour.locus = vec![
+            LocusPoint {
+                ct: 5000.0,
+                rg: 0.6,
+                bg: 0.58,
+            },
+            LocusPoint {
+                ct: 6500.0,
+                rg: 0.54,
+                bg: 0.69,
+            },
+        ];
+        let rendering = Rendering::neutral(&colour);
+        let (r, b) = locus_at(&colour, rendering.ct);
+        assert_eq!(rendering.wb, [1.0 / r, 1.0, 1.0 / b]);
     }
 }
