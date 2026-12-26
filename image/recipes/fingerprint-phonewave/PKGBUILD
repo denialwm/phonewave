@@ -135,6 +135,13 @@ build() {
     -DGOODIX_HEADER_SIZE=28 -DGOODIX_FIRMWARE_SIZE=11280424 \
     "$_src"/goodix/{goodix-service-worker,goodix-sz-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-sz-worker"
+  # Goodix's optical G7 / Delmar app (Realme GT2 Pro, goodixfp): 48-byte
+  # header, 32-bit modified-cmd QSEECom envelope, and its assembled firmware.
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
+    -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
+    -DGOODIX_TA_NAME='"goodixfp"' -DGOODIX_HEADER_SIZE=48 -DGOODIX_ENVELOPE_32 -DGOODIX_FIRMWARE_SIZE=0 \
+    "$_src"/goodix/{goodix-service-worker,goodix-g7-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
+    "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-g7-worker"
   # Gatekeeper workers link dynamically against the phone's C library so
   # op=4 (reset) can dlopen libpam.so.0 on demand.
   local gk_cc=(aarch64-linux-gnu-gcc --sysroot="$sysroot" -B"$sysroot/usr/lib"
@@ -232,8 +239,9 @@ build() {
   for t in test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
+  "${cc[@]}" "$_src/goodix/test_g7_worker.c" "$_src/goodix/goodix-g7-ops.c" -o "$tests/test_g7_worker"
   "${cc[@]}" "$_src/goodix/test_secure_storage.c" "$_src/goodix/secure-storage.c" -o "$tests/test_secure_storage"
-  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
+  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_g7_worker test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
   rm -rf "$tests/secure-storage-fixture"
@@ -259,15 +267,15 @@ package_fingerprint-phonewave() {
   local lib=$pkgdir/usr/lib/phonewave-fingerprint
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
-  install -Dm755 uff/uff-worker uff/goodix-worker uff/goodix-sz-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
+  install -Dm755 uff/uff-worker uff/goodix-worker uff/goodix-sz-worker uff/goodix-g7-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
     uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/qseecom-gatekeeper-worker uff/qseecom-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # The units below run on the phones whose boot tail asks for them:
   # tail-units says when (image/rootfs, phonewave-tail).
   install -Dm644 "$_src/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/fingerprint-phonewave"
-  # Goodix's PIN provider and secure storage.
-  install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
+  # Goodix's PIN provider, secure storage, and G7 resident session.
+  install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,goodix-gatekeeper.socket,goodix-gatekeeper@.service,goodix-g7-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   # The G6's resident session.
   install -Dm644 "$_src/g6/system/g6-resident.service" -t "$pkgdir/usr/lib/systemd/system"

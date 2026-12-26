@@ -224,8 +224,15 @@ static int register_listener(struct listener *l)
 
 int main(int argc, char **argv)
 {
-	(void)argv;
-	if (argc != 1 || geteuid() || prctl(PR_SET_DUMPABLE, 0))
+	bool no_gpfs = false;
+	const char *env_no_gpfs = getenv("QSEECOM_NO_GPFS");
+	if (env_no_gpfs && !strcmp(env_no_gpfs, "1"))
+		no_gpfs = true;
+	if (argc == 2 && !strcmp(argv[1], "--no-gpfs"))
+		no_gpfs = true;
+	else if (argc != 1)
+		return 2;
+	if (geteuid() || prctl(PR_SET_DUMPABLE, 0))
 		return 2;
 
 	umask(077);
@@ -275,6 +282,8 @@ int main(int argc, char **argv)
 		goto done;
 
 	for (unsigned i = 0; i < LISTENERS; i++) {
+		if (no_gpfs && listeners[i].id == QSEECOM_GPFS_LISTENER)
+			continue;
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -284,6 +293,8 @@ int main(int argc, char **argv)
 	}
 
 	for (unsigned i = 0; i < LISTENERS; i++) {
+		if (no_gpfs && listeners[i].id == QSEECOM_GPFS_LISTENER)
+			continue;
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -292,7 +303,8 @@ int main(int argc, char **argv)
 	if (notify_ready())
 		goto done;
 
-	fprintf(stderr, "QSEECom secure storage ready: %s\n",
+	fprintf(stderr, "QSEECom secure storage ready%s: %s\n",
+		no_gpfs ? " (no GPFS)" : "",
 		s.authenticated ?
 		"canonical protected-file commit and authenticated RPMB; key programming denied" :
 		"private Linux file overlay; stock persist and RPMB read-only");
