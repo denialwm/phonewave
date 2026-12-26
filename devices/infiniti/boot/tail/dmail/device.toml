@@ -1,0 +1,21 @@
+# OnePlus 15 (infiniti): the Kaanapali IPA data path, as on the RedMagic 11
+# Pro and the 12R (AP to modem 2, modem to AP 24).
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 24 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+# VoLTE and the modem IMS handshake need the phone as its stock Android
+# names it: ro.product.manufacturer, ro.product.model, ro.build.id (without
+# the release-keys tag), ro.build.version.release and ro.build.version.sdk.
+# Add an [ims] table for the target stock build, or override the file in
+# /etc/dmail/device.toml:
+#   [ims]
+#   manufacturer = "OnePlus"
+#   model = "..."
+#   build = "..."
+#   release = "..."
+#   sdk = "..."
