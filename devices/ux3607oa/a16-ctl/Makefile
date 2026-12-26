@@ -19,6 +19,11 @@ $(BIN)/a16-face-pam-helper: src/a16-face-pam-helper.c | $(BIN)/a16-ctl
 install: all
 	install -Dm755 $(BIN)/a16-ctl $(DESTDIR)$(PREFIX)/bin/a16-ctl
 	install -Dm4755 $(BIN)/a16-face-pam-helper $(DESTDIR)$(PREFIX)/lib/a16/a16-face-pam-helper
+	install -Dm644 systemd/a16-hotkeys.service $(DESTDIR)$(PREFIX)/lib/systemd/system/a16-hotkeys.service
+	install -Dm644 systemd/a16-ltm.service $(DESTDIR)$(PREFIX)/lib/systemd/system/a16-ltm.service
+	install -Dm644 udev/99-a16-charge-limit.rules $(DESTDIR)$(PREFIX)/lib/udev/rules.d/99-a16-charge-limit.rules
+	install -Dm644 udev/99-a16-power-profile.rules $(DESTDIR)$(PREFIX)/lib/udev/rules.d/99-a16-power-profile.rules
+	install -Dm644 tail-units $(DESTDIR)$(PREFIX)/lib/phonewave/tail-units/a16-ctl
 
 clean:
 	rm -f $(BIN)/a16-face-pam-helper
