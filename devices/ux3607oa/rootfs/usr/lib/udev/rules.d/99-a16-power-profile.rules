@@ -1,4 +1,4 @@
 # Auto-restore saved AC/DC profile on boot and switch on AC/USB-PD plug/unplug
 # Note: exclude qcom-battmgr-usb which emits ~300 Hz telemetry change uevents on PD
-ACTION=="add", SUBSYSTEM=="platform-profile", KERNEL=="platform-profile-0", RUN+="/usr/local/bin/a16-ctl udev-power"
-ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="ucsi-source-psy-*|qcom-battmgr-ac|qcom-battmgr-wls", RUN+="/usr/local/bin/a16-ctl udev-power"
+ACTION=="add", SUBSYSTEM=="platform-profile", KERNEL=="platform-profile-0", RUN+="/usr/bin/a16-ctl udev-power"
+ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="ucsi-source-psy-*|qcom-battmgr-ac|qcom-battmgr-wls", RUN+="/usr/bin/a16-ctl udev-power"

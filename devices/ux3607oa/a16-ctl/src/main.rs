@@ -67,7 +67,7 @@ fn cmd_help(cmd: &str) {
         ),
         "charge" => println!(
             "Usage: a16-ctl charge [60-100|full]\n\
-             Show or set battery charge limit (%) (default: 80).\n\
+             Show or set battery charge limit (%) (off / uncapped until set).\n\
                full         Temporarily sets limit to 100% for 24h, then reverts automatically."
         ),
         "fn" | "fn-lock" => println!(
@@ -112,10 +112,11 @@ fn cmd_help(cmd: &str) {
              Control ASUS Smart Gesture touchpad edge sliders (asus-edge-sliders.service)."
         ),
         "face" => println!(
-            "Usage: a16-ctl face <test|enroll USER|verify USER|status|enable|disable>\n\
+            "Usage: a16-ctl face <fetch-models|test|enroll USER|verify USER|status|enable|disable>\n\
              Manage Active-IR neural face unlock (hm1092 + ir:flash + TPM 2.0 PCR 7):\n\
+               fetch-models Download & SHA-256 verify YuNet + SFace ONNX models to /var/lib/a16-face/models\n\
                test         Capture an IR frame and check face detection & active-IR delta\n\
-               enroll USER  Enroll USER (template sealed to TPM 2.0 PCR 7)\n\
+               enroll USER  Enroll USER (auto-fetches models if needed; sealed to TPM 2.0 PCR 7)\n\
                verify USER  Run a live verification test for USER\n\
                status       Show enrolled users and PAM hook state\n\
                enable       Enable IR face unlock for lock screen & sudo\n\

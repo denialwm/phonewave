@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tract_onnx::prelude::*;
 
 use crate::sys::{glob_dir, read_text, run_capture};
@@ -14,8 +15,15 @@ use crate::sys::{glob_dir, read_text, run_capture};
 const MEDIA_DEV: &str = "/dev/media0";
 const IR_FLASH: &str = "/sys/class/leds/ir:flash/brightness";
 const CRED_DIR: &str = "/var/lib/a16-face";
-const YUNET_MODEL: &str = "/usr/local/lib/a16/models/face_detection_yunet_2023mar.onnx";
-const SFACE_MODEL: &str = "/usr/local/lib/a16/models/face_recognition_sface_2021dec.onnx";
+const MODEL_DIR: &str = "/var/lib/a16-face/models";
+const SYS_MODEL_DIR: &str = "/usr/lib/a16/models";
+const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
+const SFACE_FILE: &str = "face_recognition_sface_2021dec.onnx";
+const YUNET_URL: &str = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx";
+const SFACE_URL: &str = "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx";
+const YUNET_SHA256: &str = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
+const SFACE_SHA256: &str = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
+const PAM_HELPER: &str = "/usr/lib/a16/a16-face-pam-helper";
 const MEDIA_READY: &str = "/run/a16-face-media-ready";
 
 const WIDTH: usize = 560;
@@ -263,9 +271,76 @@ fn capture_active_ir(vdev: &mut String) -> Option<(Vec<u8>, Vec<u8>, f32, f32)> 
     Some((diff, enhanced, sum_d as f32 / n, sum_l as f32 / n))
 }
 
+fn resolve_model_path(file: &str) -> Result<String, String> {
+    for dir in [MODEL_DIR, SYS_MODEL_DIR] {
+        let p = format!("{}/{}", dir, file);
+        if Path::new(&p).is_file() {
+            return Ok(p);
+        }
+    }
+    Err(format!(
+        "missing {} in {} (run: sudo a16-ctl face fetch-models)",
+        file, MODEL_DIR
+    ))
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let hash = Sha256::digest(&data);
+    Ok(hash.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+fn fetch_one_model(file: &str, url: &str, expected_sha256: &str) -> Result<(), String> {
+    let _ = fs::create_dir_all(MODEL_DIR);
+    let _ = fs::set_permissions(MODEL_DIR, fs::Permissions::from_mode(0o755));
+    let dest = Path::new(MODEL_DIR).join(file);
+    if dest.is_file() && sha256_file(&dest).ok().as_deref() == Some(expected_sha256) {
+        println!("OK (cached): {}", dest.display());
+        return Ok(());
+    }
+    let tmp = Path::new(MODEL_DIR).join(format!("{}.tmp", file));
+    println!("Downloading {} ...", file);
+    let status = Command::new("curl")
+        .args(["-fsSL", "-o", &tmp.to_string_lossy(), url])
+        .status()
+        .map_err(|e| format!("curl spawn failed: {}", e))?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("download failed for {}", url));
+    }
+    let got = sha256_file(&tmp)?;
+    if got != expected_sha256 {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            file, expected_sha256, got
+        ));
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    fs::rename(&tmp, &dest).map_err(|e| format!("rename {}: {}", dest.display(), e))?;
+    println!("Verified and installed: {}", dest.display());
+    Ok(())
+}
+
+fn face_fetch_models() -> i32 {
+    for (file, url, sha) in [
+        (YUNET_FILE, YUNET_URL, YUNET_SHA256),
+        (SFACE_FILE, SFACE_URL, SFACE_SHA256),
+    ] {
+        if let Err(e) = fetch_one_model(file, url, sha) {
+            eprintln!("face fetch-models: {}", e);
+            return 1;
+        }
+    }
+    0
+}
+
 fn load_models() -> Result<FaceModels, String> {
+    let yunet_path = resolve_model_path(YUNET_FILE)?;
+    let sface_path = resolve_model_path(SFACE_FILE)?;
+
     let mut yunet_m = tract_onnx::onnx()
-        .model_for_path(YUNET_MODEL)
+        .model_for_path(&yunet_path)
         .map_err(|e| format!("YuNet load: {:#}", e))?;
     let _ = yunet_m.set_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, PAD_H, PAD_W)));
     let yunet = yunet_m
@@ -275,7 +350,7 @@ fn load_models() -> Result<FaceModels, String> {
         .map_err(|e| format!("YuNet runnable: {:#}", e))?;
 
     let mut sface_m = tract_onnx::onnx()
-        .model_for_path(SFACE_MODEL)
+        .model_for_path(&sface_path)
         .map_err(|e| format!("SFace load: {:#}", e))?;
     let _ = sface_m.set_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 112, 112)));
     let sface = sface_m
@@ -557,6 +632,7 @@ pub fn cmd_face(args: &[String]) -> i32 {
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
         "test" => face_test(),
+        "fetch-models" => face_fetch_models(),
         "enroll" => face_enroll(rest),
         "verify" => face_verify(rest),
         "status" => face_status(),
@@ -570,6 +646,12 @@ pub fn cmd_face(args: &[String]) -> i32 {
 }
 
 fn face_test() -> i32 {
+    if resolve_model_path(YUNET_FILE).is_err() || resolve_model_path(SFACE_FILE).is_err() {
+        if face_fetch_models() != 0 {
+            return 1;
+        }
+    }
+
     let mut vdev = setup_pipeline(false);
     let t0 = Instant::now();
     let models = match load_models() {
@@ -613,6 +695,12 @@ fn face_enroll(args: &[String]) -> i32 {
             other => user = other.to_string(),
         }
         i += 1;
+    }
+
+    if resolve_model_path(YUNET_FILE).is_err() || resolve_model_path(SFACE_FILE).is_err() {
+        if face_fetch_models() != 0 {
+            return 1;
+        }
     }
 
     let mut vdev = setup_pipeline(false);
@@ -700,6 +788,12 @@ fn face_verify(args: &[String]) -> i32 {
         return 1;
     }
 
+    if resolve_model_path(YUNET_FILE).is_err() || resolve_model_path(SFACE_FILE).is_err() {
+        if face_fetch_models() != 0 {
+            return 1;
+        }
+    }
+
     let mut vdev = setup_pipeline(false);
     let Ok(models) = load_models() else {
         return 1;
@@ -744,12 +838,12 @@ fn face_status() -> i32 {
 }
 
 fn face_pam_enable() -> i32 {
-    let hook_sudo = "auth\t\tsufficient\tpam_exec.so quiet /usr/local/lib/a16/a16-face-pam-helper";
-    let hook_login = "auth       sufficient   pam_exec.so quiet /usr/local/lib/a16/a16-face-pam-helper";
+    let hook_sudo = format!("auth\t\tsufficient\tpam_exec.so quiet {}", PAM_HELPER);
+    let hook_login = format!("auth       sufficient   pam_exec.so quiet {}", PAM_HELPER);
     if let Ok(s) = fs::read_to_string("/etc/pam.d/sudo") {
         if !s.contains("a16-face-pam-helper") {
             let mut lines: Vec<&str> = s.lines().collect();
-            lines.insert(1.min(lines.len()), hook_sudo);
+            lines.insert(1.min(lines.len()), hook_sudo.as_str());
             let _ = fs::write("/etc/pam.d/sudo", lines.join("\n") + "\n");
         }
     }
@@ -759,7 +853,7 @@ fn face_pam_enable() -> i32 {
             for l in s.lines() {
                 out.push(l);
                 if l.contains("pam_nologin.so") {
-                    out.push(hook_login);
+                    out.push(hook_login.as_str());
                 }
             }
             let _ = fs::write("/etc/pam.d/login", out.join("\n") + "\n");

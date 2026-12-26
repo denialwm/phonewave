@@ -515,9 +515,9 @@ pub fn cmd_export(args: &[String]) -> i32 {
         read_text_or("/sys/class/dmi/id/bios_date", "n/a"),
     );
     for (title, prog, cargs) in [
-        ("a16-ctl status", "/usr/local/bin/a16-ctl", vec!["status"]),
-        ("a16-ctl bios status", "/usr/local/bin/a16-ctl", vec!["bios", "status"]),
-        ("a16-ctl logo status", "/usr/local/bin/a16-ctl", vec!["logo", "status"]),
+        ("a16-ctl status", "/usr/bin/a16-ctl", vec!["status"]),
+        ("a16-ctl bios status", "/usr/bin/a16-ctl", vec!["bios", "status"]),
+        ("a16-ctl logo status", "/usr/bin/a16-ctl", vec!["logo", "status"]),
         ("bootctl status", "bootctl", vec!["status"]),
     ] {
         let (_, o, e) = run_capture(prog, &cargs);
@@ -533,7 +533,7 @@ pub fn cmd_export(args: &[String]) -> i32 {
     files.push(("sensors.txt", render_sensors()));
 
     // 4. power.txt
-    let (_, p_out, p_err) = run_capture("/usr/local/bin/a16-ctl", &["power"]);
+    let (_, p_out, p_err) = run_capture("/usr/bin/a16-ctl", &["power"]);
     files.push(("power.txt", if !p_out.is_empty() { p_out } else { p_err }));
 
     // 5. services.txt

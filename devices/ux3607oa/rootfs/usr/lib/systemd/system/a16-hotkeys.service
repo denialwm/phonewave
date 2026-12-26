@@ -4,7 +4,7 @@ After=systemd-udevd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/a16-ctl daemon hotkeys
+ExecStart=/usr/bin/a16-ctl daemon hotkeys
 Restart=always
 RestartSec=2
 

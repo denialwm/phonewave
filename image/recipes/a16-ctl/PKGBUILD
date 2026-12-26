@@ -1,0 +1,15 @@
+# ASUS Zenbook A16 (ux3607oa) hardware control utility. Build: image/pack a16-ctl
+pkgname=a16-ctl
+pkgdesc='ASUS Zenbook A16 (UX3607OA) hardware control, telemetry, and daemon utility'
+license=(MIT)
+_src=$startdir/../../../devices/ux3607oa/a16-ctl
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs)
+
+build() {
+  make -C "$_src" TARGET=$TARGET CC="$CC"
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET CC="$CC" DESTDIR="$pkgdir"
+}

@@ -1,1 +1,1 @@
-ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", RUN+="/bin/sh -c '/usr/local/bin/a16-ctl charge $(cat /var/lib/a16/charge-limit 2>/dev/null || echo 80)'"
+ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", TEST=="/var/lib/a16/charge-limit", RUN+="/bin/sh -c '/usr/bin/a16-ctl charge $(cat /var/lib/a16/charge-limit)'"

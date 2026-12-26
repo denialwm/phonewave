@@ -9,7 +9,7 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStartPre=-/usr/bin/mount -t debugfs none /sys/kernel/debug
-ExecStart=/usr/local/bin/a16-ctl daemon ltm
+ExecStart=/usr/bin/a16-ctl daemon ltm
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=5
