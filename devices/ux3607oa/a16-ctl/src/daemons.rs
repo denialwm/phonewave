@@ -104,7 +104,7 @@ fn handle_micmute() {
         println!("a16-hotkeys: mic {}", if muted { "muted" } else { "unmuted" });
         notify_desktop(
             if muted { "Microphone: Muted" } else { "Microphone: Unmuted" },
-            "Toggled via F9",
+            "Toggled via hotkey",
         );
     }
 }
@@ -160,7 +160,7 @@ fn handle_touchpad_toggle() {
     println!("a16-hotkeys: touchpad {}", if disabled { "disabled" } else { "enabled" });
     notify_desktop(
         if disabled { "Touchpad: Disabled" } else { "Touchpad: Enabled" },
-        "Toggled via F6",
+        "Toggled via hotkey",
     );
 }
 
@@ -204,6 +204,10 @@ fn handle_camera_toggle() {
             let _ = fs::write(&sysfs, format!("{}\n", dev));
         }
     }
+    let _ = fs::write(
+        "/sys/class/leds/orange:indicator/brightness",
+        if any_bound { "1\n" } else { "0\n" },
+    );
     println!(
         "a16-hotkeys: camera {} ({} sensors)",
         if any_bound { "disabled" } else { "enabled" },
@@ -215,7 +219,7 @@ fn handle_camera_toggle() {
         } else {
             "Camera: Enabled"
         },
-        "Toggled via F10",
+        "Toggled via hotkey",
     );
 }
 
