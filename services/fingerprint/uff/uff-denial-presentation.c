@@ -248,11 +248,19 @@ int main(int argc, char **argv) {
     if (wl_display_roundtrip(display) < 0 || !manager || !dmabuf) goto fail;
     session = denial_fingerprint_manager_v1_get_session(manager, sensor);
     denial_fingerprint_session_v1_add_listener(session, &session_listener, NULL);
-    int illumination=open(lighting,O_RDWR|O_CLOEXEC|O_NOFOLLOW);
-    if (illumination<0) goto fail;
-    denial_fingerprint_session_v1_set_illumination_fd(session,illumination);
+    /* Wait for the compositor to process get_session() and release any prior
+     * stage's illumination fd before opening the exclusive lighting device. */
+    if (wl_display_roundtrip(display) < 0 || !configured || !linear_argb || lost) goto fail;
+    int illumination = -1;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        illumination = open(lighting, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (illumination >= 0 || errno != EBUSY) break;
+        usleep(20000);
+    }
+    if (illumination < 0) goto fail;
+    denial_fingerprint_session_v1_set_illumination_fd(session, illumination);
     close(illumination);
-    if (wl_display_roundtrip(display) < 0 || !configured || !linear_argb || lost || make_image() || open_inputs()) goto fail;
+    if (wl_display_roundtrip(display) < 0 || lost || make_image() || open_inputs()) goto fail;
     if (wl_display_roundtrip(display) < 0) goto fail;
     alarm(0);
     puts("DFP1 waiting");
