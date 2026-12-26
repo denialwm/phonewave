@@ -127,7 +127,7 @@ rescue() {
 		cat /newroot/root/.ssh/authorized_keys >> /root/.ssh/authorized_keys
 		chmod 600 /root/.ssh/authorized_keys
 	fi
-	dropbearmulti dropbear -R -E -p 10.77.71.2:22 -P /run/dropbear.pid
+	dropbearmulti dropbear -R -p 10.77.71.2:22 -P /run/dropbear.pid
 	mark "rescue SSH on $ifname at 10.77.71.2 (rc=$?)"
 	mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts
 	mount -t pstore pstore /sys/fs/pstore 2>/dev/null
