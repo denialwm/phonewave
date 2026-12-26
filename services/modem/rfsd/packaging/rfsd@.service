@@ -9,6 +9,8 @@ After=dev-%i.device
 
 [Service]
 Type=exec
+# ProtectKernelModules hides the tail inside the service namespace.
+LoadCredential=rfsd.conf:/usr/lib/modules/%v/rfsd.conf
 ExecStart=/usr/bin/rfsd /dev/%i
 Restart=on-failure
 RestartSec=2

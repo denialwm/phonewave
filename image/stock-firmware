@@ -15,7 +15,8 @@
 # (required is then relative to target), or a layout of several:
 #   mounts    NAME=SOURCE ...: SOURCE mounted read-only (erofs, else ext4
 #             without its journal) at /run/stock-firmware/NAME. SOURCE is a
-#             partition's label, or super/LOGICAL for a logical partition
+#             partition's label, f2fs/LABEL for F2FS without recovery,
+#             or super/LOGICAL for a logical partition
 #             inside super.
 #   copies    MOUNT/PATH=FILE ...: a file copied into
 #             /run/stock-firmware/copies, for one the kernel wants by
@@ -146,13 +147,16 @@ else
 	for m in $mounts; do
 		name=${m%%=*} source=${m#*=}
 		case $source in
+		f2fs/*) dev=$(part_dev "${source#f2fs/}") ;;
 		super/*) dev=$(logical_dev "${source#super/}") ;;
 		*) dev=$(part_dev "$source") ;;
 		esac || { say "no $source"; continue; }
 		mkdir -p "$mnt/$name"
-		mount -t erofs -o ro "$dev" "$mnt/$name" 2>/dev/null ||
-			mount -t ext4 -o ro,noload "$dev" "$mnt/$name" 2>/dev/null ||
-			say "cannot mount $source"
+		case $source in
+		f2fs/*) mount -t f2fs -o ro,norecovery,nodev,nosuid,noexec "$dev" "$mnt/$name" ;;
+		*) mount -t erofs -o ro "$dev" "$mnt/$name" 2>/dev/null ||
+			mount -t ext4 -o ro,noload "$dev" "$mnt/$name" 2>/dev/null ;;
+		esac || say "cannot mount $source"
 		label="$label${label:+, }$source"
 	done
 	mkdir -p "$mnt/copies"

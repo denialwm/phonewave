@@ -47,9 +47,18 @@ const CARRIER_POKE: Duration = Duration::from_millis(200);
 const CARRIER_SETTLE: Duration = Duration::from_secs(5);
 /// Registration indications come in bursts.
 const CHECK_DELAY: Duration = Duration::from_millis(500);
+/// How often to poll packet registration while the radio is up and the CP
+/// has not attached yet; indications alone can be scarce on the S5300.
+const REG_POLL: Duration = Duration::from_secs(1);
 /// How long the radio stays off when it restarts.
 const RADIO_OFF: Duration = Duration::from_secs(2);
-const ASK: Duration = Duration::from_secs(10);
+/// After PS data permission is enabled, the CP sends a burst of
+/// indications (the reference sees registration failures and a re-attach):
+/// wait for quiet before the setup, as omamobile-sit does.
+const PERMIT_QUIET: Duration = Duration::from_secs(3);
+const PERMIT_LIMIT: Duration = Duration::from_secs(20);
+/// After the permission, registration may have to come back.
+const PERMIT_REG_WAIT: Duration = Duration::from_secs(60);
 /// The attach APN's context id.
 const ATTACH_CID: u8 = 1;
 /// A Dial waits this long for its call to show.
@@ -83,6 +92,31 @@ enum Sim {
     Ready,
 }
 
+// A cold S5300 can miss a SIM query during carrier configuration. Keep
+// the last confirmed state for two retries. A real card response, even
+// an absent card, always takes effect immediately.
+fn retry_sim(s5300: bool, timeouts: &mut u8, timed_out: bool) -> bool {
+    if s5300 && timed_out && *timeouts < 2 {
+        *timeouts += 1;
+        return true;
+    }
+    *timeouts = 0;
+    false
+}
+
+/// The bearer waiting on PS data permission and its settle window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bearer {
+    Data,
+    Ims,
+}
+
+struct Permit {
+    bearer: Bearer,
+    quiet_at: Instant,
+    limit: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Waiting for the SIM.
@@ -111,14 +145,21 @@ struct Life {
     phase: Phase,
     sim: Sim,
     started: Instant,
+    /// IMSI from the active USIM, used to identify the home APN before the
+    /// modem has selected a registered-network PLMN.
+    imsi: Option<String>,
     /// The confpack entry picked for this SIM, such as `us_vzw`.
     carrier: Option<String>,
     deadline: Option<Instant>,
     ask_at: Option<Instant>,
+    sim_timeouts: u8,
     check_at: Option<Instant>,
     poke_at: Option<Instant>,
     /// The last refusal published, by domain and cause.
     reject: Option<(u8, u8)>,
+    /// PS data permission was enabled for this bearer; waiting for the CP
+    /// to settle before its setup.
+    permit: Option<Permit>,
     /// Registered with packet service attached.
     attached: bool,
     /// The registered network's PLMN, for the APN.
@@ -216,18 +257,22 @@ impl Daemon<'_> {
             ims_up.clone(),
         );
         let sender = self.ex.spawn(sender.run(queue));
+        log("SIT life started");
         let mut life = Life {
             port,
             cfg,
             phase: Phase::Sim,
             sim: Sim::Unknown,
             started: Instant::now(),
+            imsi: None,
             carrier: None,
             deadline: None,
             ask_at: None,
+            sim_timeouts: 0,
             check_at: None,
             poke_at: None,
             reject: None,
+            permit: None,
             attached: false,
             plmn: None,
             data,
@@ -273,7 +318,10 @@ impl Daemon<'_> {
                     ),
                 );
                 let done = match event.await {
-                    Event::Ind(id, payload) => life.on_ind(self, &mut props, id, &payload).await,
+                    Event::Ind(id, payload) => {
+                        life.note_indication();
+                        life.on_ind(self, &mut props, id, &payload).await
+                    }
                     Event::Routes => {
                         life.data.follow_routes(self.bus.connection()).await;
                         Ok(())
@@ -303,8 +351,13 @@ impl Daemon<'_> {
 }
 
 impl Life {
+    fn request_timeout(&self) -> Duration {
+        // Waking the S5300 also retrains its PCIe link.
+        Duration::from_secs(if self.cfg.s5300 { 30 } else { 10 })
+    }
+
     async fn ask(&self, id: u16, payload: &[u8]) -> Result<Vec<u8>> {
-        self.port.request(id, payload, ASK).await
+        self.port.request(id, payload, self.request_timeout()).await
     }
 
     /// A step that may fail without ending anything: logged.
@@ -325,6 +378,7 @@ impl Life {
             self.ask_at,
             self.check_at,
             self.poke_at,
+            self.permit.as_ref().map(|p| p.quiet_at.min(p.limit)),
             self.data.retry_at,
             self.mms_at,
             self.ims.at,
@@ -340,15 +394,25 @@ impl Life {
         self.step(
             "slot mapping",
             id::SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING,
-            &msg::SLOT_MAP,
-            ASK,
+            &msg::slot_map(self.cfg.s5300),
+            self.request_timeout(),
         )
         .await?;
         self.read_sim(d, props).await
     }
 
     async fn read_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
-        let status = match self.ask(id::GET_SIM_STATUS, &[]).await {
+        let reply = self.ask(id::GET_SIM_STATUS, &[]).await;
+        if retry_sim(
+            self.cfg.s5300,
+            &mut self.sim_timeouts,
+            matches!(reply, Err(SitError::Timeout)),
+        ) {
+            log("SIM status timed out, retrying");
+            self.ask_at = Some(Instant::now() + SIM_ASK);
+            return Ok(());
+        }
+        let status = match reply {
             Ok(p) => msg::sim_status(&p),
             Err(SitError::Gone) => return Err(SitError::Gone),
             Err(e) => {
@@ -356,6 +420,9 @@ impl Life {
                 None
             }
         };
+        log(format!("SIM status: card={:?} app={:?}",
+            status.as_ref().map(|s| s.card),
+            status.as_ref().and_then(|s| s.app)));
         let read = match status {
             Some(s) if s.card == msg::CARD_PRESENT && s.app == Some(msg::APP_READY) => Sim::Ready,
             Some(s)
@@ -364,6 +431,18 @@ impl Life {
             {
                 props.pin_retries = s.pin1_retries.into();
                 Sim::Locked
+            }
+            // The S5300's firmware can report no application record while
+            // the card already answers APDUs (its IMSI and ICCID read): once
+            // the wait is over, a present card is ready enough to try. The
+            // carrier step logs and gives up on its own if a file fails.
+            Some(s)
+                if self.cfg.s5300
+                    && s.card == msg::CARD_PRESENT
+                    && s.app.is_none()
+                    && self.started.elapsed() >= SIM_WAIT =>
+            {
+                Sim::Ready
             }
             _ if self.sim == Sim::Unknown && self.started.elapsed() < SIM_WAIT => Sim::Unknown,
             _ => Sim::Missing,
@@ -427,6 +506,7 @@ impl Life {
                 return self.radio_up(d, props).await;
             }
         };
+        self.imsi = self.cfg.s5300.then(|| sim.imsi.clone());
         let found = carrier::open(&self.cfg.cfg_db)
             .map_err(|e| format!("{}: {e}", self.cfg.cfg_db.display()))
             .and_then(|db| carrier::lookup(&db, &sim));
@@ -458,7 +538,7 @@ impl Life {
             "radio off",
             id::SET_RADIO_POWER,
             &msg::radio_power(false),
-            ASK * 2,
+            self.request_timeout() * 2,
         )
         .await?;
         let payload = msg::carrier_config(&self.cfg.confpack, &c.manifest);
@@ -497,9 +577,8 @@ impl Life {
     /// selects by path from the MF, 0x00 by id under the USIM. `le` 0 reads
     /// the whole file.
     async fn read_ef(&self, p1: u8, file: [u8; 2], le: u8) -> Result<Vec<u8>> {
-        let open = self
-            .ask(id::OPEN_SIM_CHANNEL_WITH_P2, &msg::open_usim_channel())
-            .await?;
+        let (command, payload) = msg::open_usim_channel(self.cfg.s5300);
+        let open = self.ask(command, &payload).await?;
         let ch = msg::channel(&open).ok_or(SitError::Malformed("SIM channel"))?;
         let read = self.read_on(ch, p1, file, le).await;
         if let Err(e) = self.ask(id::CLOSE_SIM_CHANNEL, &ch.to_le_bytes()).await {
@@ -533,6 +612,7 @@ impl Life {
     /// Configures the radio and turns it on. Only radio on is fatal.
     async fn radio_up(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
         self.deadline = None;
+        self.permit = None;
         self.ims.stopped();
         self.publish_ims(d, props);
         self.calls.end_all();
@@ -544,36 +624,48 @@ impl Life {
             "radio off",
             id::SET_RADIO_POWER,
             &msg::radio_power(false),
-            ASK * 2,
+            self.request_timeout() * 2,
         )
         .await?;
         self.step(
             "indication filter",
             id::SET_IND_FILTER,
             &msg::IND_FILTER_ALL,
-            ASK,
+            self.request_timeout(),
         )
         .await?;
-        self.step("NR mode", id::SET_NR_MODE, &[cfg.nr_mode], ASK)
-            .await?;
+        if !cfg.nr_after_radio_on {
+            self.step("NR mode", id::SET_NR_MODE, &[cfg.nr_mode], self.request_timeout())
+                .await?;
+        }
         let pref = cfg.preferred_network_type.to_le_bytes();
         self.step(
             "preferred network type",
             id::SET_PREFERRED_NTW_TYPE,
             &pref,
-            ASK,
+            self.request_timeout(),
         )
         .await?;
+        // Register the default APN independently of the SIM enum: the UIM
+        // can transiently report no card while the CP is swapping slots.
+        // SETUP_DATA_CALL does not register the default profile by itself.
+        let data_apn = self.pick_apn();
+        if cfg.s5300 && !data_apn.is_empty() {
+            log(format!("setting default data profile for APN {data_apn:?}"));
+            let profile = msg::data_profile(0, &data_apn, 0x01, false);
+            self.step("default data profile", id::SET_DATA_PROFILE, &profile, self.request_timeout())
+                .await?;
+        }
         // The IMS profile, for every SIM: the carriers on Verizon's network
         // do not attach without it (with the attach flag), and the CP's IMS
         // stack uses its APN.
         if self.sim == Sim::Ready {
             let extras = cfg.extras(self.carrier.as_deref());
             let profile = msg::ims_data_profile(extras.ims_apn(), extras.ims_attach());
-            self.step("IMS data profile", id::SET_DATA_PROFILE, &profile, ASK)
+            self.step("IMS data profile", id::SET_DATA_PROFILE, &profile, self.request_timeout())
                 .await?;
         }
-        // The attach APN is the network's unless apn.toml names one.
+        // The network chooses its attach APN unless apn.toml names one.
         let apn = match config::apn_override(Path::new(config::APN_FILE)) {
             Ok(apn) => apn.unwrap_or_default(),
             Err(e) => {
@@ -586,21 +678,23 @@ impl Life {
             "attach APN",
             id::SET_INITIAL_ATTACH_APN,
             &attach,
-            ASK + ASK / 2,
+            self.request_timeout() + self.request_timeout() / 2,
         )
         .await?;
-        // Busy right after a carrier config: a few tries. Without a SIM it
-        // is refused (0x20000) however often it is asked.
-        let tries = if self.sim == Sim::Ready { 6 } else { 1 };
-        for attempt in 0..tries {
-            if attempt > 0 {
-                Timer::after(Duration::from_secs(3)).await;
-            }
-            if self
-                .step("allowing data", id::SET_PS_SERVICE, &[1], ASK * 3)
-                .await?
-            {
-                break;
+        if !cfg.s5300 {
+            // Busy right after a carrier config: a few tries. Without a SIM it
+            // is refused (0x20000) however often it is asked.
+            let tries = if self.sim == Sim::Ready { 6 } else { 1 };
+            for attempt in 0..tries {
+                if attempt > 0 {
+                    Timer::after(Duration::from_secs(3)).await;
+                }
+                if self
+                    .step("allowing data", id::SET_PS_SERVICE, &[1], self.request_timeout() * 3)
+                    .await?
+                {
+                    break;
+                }
             }
         }
         if !d.settings.radio_enabled {
@@ -618,7 +712,7 @@ impl Life {
             return Ok(());
         }
         self.port
-            .request(id::SET_RADIO_POWER, &msg::radio_power(true), ASK * 2)
+            .request(id::SET_RADIO_POWER, &msg::radio_power(true), self.request_timeout() * 2)
             .await
             .map_err(|e| match e {
                 SitError::Gone => SitError::Gone,
@@ -631,12 +725,27 @@ impl Life {
             "radio on, carrier config {}",
             self.carrier.as_deref().unwrap_or("default")
         ));
+        // On cheetah the CP can accept a setting while off, then reset
+        // it on power-up. Verify the effective mode before registration.
+        if cfg.nr_after_radio_on {
+            let mode = cfg.nr_mode;
+            self.step("NR mode", id::SET_NR_MODE, &[mode], self.request_timeout()).await?;
+            match self.ask(id::GET_NR_MODE, &[]).await {
+                Ok(p) => match p.as_slice() {
+                    [m] if *m == mode => log(format!("NR mode {mode} verified after radio on")),
+                    [m] => log(format!("NR mode {m} after radio on, requested {mode}")),
+                    _ => log("NR mode: unexpected response length"),
+                },
+                Err(SitError::Gone) => return Err(SitError::Gone),
+                Err(e) => log(format!("NR mode readback: {e}")),
+            }
+        }
         // Room for messages: the CP hands over what it held.
         self.step(
             "SMS memory status",
             id::SEND_SMS_MEM_STATUS,
             &sms::MEMORY_AVAILABLE,
-            ASK,
+            self.request_timeout(),
         )
         .await?;
         self.phase = Phase::Up;
@@ -664,6 +773,7 @@ impl Life {
             d.publish_data("off");
             return Ok(());
         }
+        let timeout = self.request_timeout();
         let state = |ps: bool| {
             let port = &self.port;
             async move {
@@ -672,7 +782,7 @@ impl Life {
                 } else {
                     id::GET_CS_REG_STATE
                 };
-                match port.request(which, &[], ASK).await {
+                match port.request(which, &[], timeout).await {
                     Ok(p) => Ok(msg::reg_state(&p, ps)),
                     Err(SitError::Gone) => Err(SitError::Gone),
                     Err(e) => {
@@ -765,14 +875,145 @@ impl Life {
         }
         d.publish_modem(props);
         self.attached = props.attached;
-        self.check_data(d).await?;
+        if self.cfg.s5300 && self.phase == Phase::Up && self.sim == Sim::Ready && !props.attached {
+            let at = Instant::now() + REG_POLL;
+            self.check_at = Some(self.check_at.map_or(at, |t| t.min(at)));
+        }
+        self.check_data(d, props).await?;
         self.check_ims(d, props).await
+    }
+
+    /// Resets the settle window on every indication the CP sends, as the
+    /// reference's settle() does.
+    fn note_indication(&mut self) {
+        if let Some(permit) = &mut self.permit {
+            permit.quiet_at = Instant::now() + PERMIT_QUIET;
+        }
+    }
+
+    fn begin_permit(&mut self, bearer: Bearer) {
+        let now = Instant::now();
+        self.permit = Some(Permit {
+            bearer,
+            quiet_at: now + PERMIT_QUIET,
+            limit: now + PERMIT_LIMIT,
+        });
+    }
+
+    /// Enables PS data permission the way omamobile-sit's allow_data does:
+    /// read it, send mobile data state, set PS service, read it back.
+    async fn allow_data(&mut self, props: &ModemProps) -> Result<bool> {
+        let previous = match self.ask(id::GET_PS_SERVICE, &[]).await {
+            Ok(p) => msg::ps_service(&p),
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("PS service permission: {e}"));
+                return Ok(false);
+            }
+        };
+        match previous {
+            Some(v) => log(format!("PS service permission before {v}")),
+            None => log("PS service permission before unexpected"),
+        }
+        let mobile = msg::mobile_data_state(true, props.roaming);
+        if !self
+            .step("mobile data state", id::SET_MOBILE_DATA_STATE, &mobile, self.request_timeout())
+            .await?
+        {
+            return Ok(false);
+        }
+        if !self
+            .step("allowing data", id::SET_PS_SERVICE, &[1], self.request_timeout() * 3)
+            .await?
+        {
+            return Ok(false);
+        }
+        let current = match self.ask(id::GET_PS_SERVICE, &[]).await {
+            Ok(p) => msg::ps_service(&p),
+            Err(SitError::Gone) => return Err(SitError::Gone),
+            Err(e) => {
+                log(format!("PS service permission: {e}"));
+                return Ok(false);
+            }
+        };
+        if current == Some(1) {
+            log("PS service permission enabled");
+            Ok(true)
+        } else {
+            log(format!("PS service permission still {current:?}"));
+            Ok(false)
+        }
+    }
+
+    /// After the settle window, confirms packet registration again and
+    /// starts the bearer the permission was for.
+    async fn finish_permit(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
+        let Some(permit) = self.permit.take() else {
+            return Ok(());
+        };
+        if !self.wait_registered().await? {
+            log("network: not registered after allowing data");
+            match permit.bearer {
+                Bearer::Data => self.retry_data(d),
+                Bearer::Ims => self.check_at = Some(Instant::now() + Duration::from_secs(5)),
+            }
+            return Ok(());
+        }
+        self.attached = true;
+        match permit.bearer {
+            Bearer::Data => {
+                self.start_data(d).await?;
+                self.check_ims(d, props).await
+            }
+            Bearer::Ims => {
+                let ready = self.phase == Phase::Up && self.sim == Sim::Ready;
+                let extras = self.cfg.extras(self.carrier.as_deref());
+                self.ims.check(&self.port, ready, &extras).await?;
+                self.publish_ims(d, props);
+                self.check_data(d, props).await
+            }
+        }
+    }
+
+    /// Waits for packet registration again after data permission moved it,
+    /// as the reference does before its setup.
+    async fn wait_registered(&mut self) -> Result<bool> {
+        let deadline = Instant::now() + PERMIT_REG_WAIT;
+        loop {
+            match self.ask(id::GET_PS_REG_STATE, &[]).await {
+                Ok(p) => {
+                    if msg::reg_state(&p, true).is_some_and(|r| {
+                        matches!(msg::reg(r.state), Reg::Home | Reg::Roaming)
+                    }) {
+                        return Ok(true);
+                    }
+                }
+                Err(SitError::Gone) => return Err(SitError::Gone),
+                Err(e) => log(format!("PS registration: {e}")),
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            Timer::after(Duration::from_secs(1)).await;
+        }
     }
 
     /// Starts IMS once packet service is attached with a SIM.
     async fn check_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<()> {
         let ready = self.phase == Phase::Up && self.sim == Sim::Ready && self.attached;
         let extras = self.cfg.extras(self.carrier.as_deref());
+        if self.cfg.s5300 && self.ims.wants_start(ready) {
+            if self.permit.is_some() {
+                return Ok(());
+            }
+            if !self.allow_data(props).await? {
+                log("IMS: PS data permission not enabled; trying again in 5 s");
+                self.check_at = Some(Instant::now() + Duration::from_secs(5));
+                return Ok(());
+            }
+            self.begin_permit(Bearer::Ims);
+            return Ok(());
+        }
         self.ims.check(&self.port, ready, &extras).await?;
         self.publish_ims(d, props);
         Ok(())
@@ -788,8 +1029,47 @@ impl Life {
     }
 
     /// Brings the data call up when it is wanted and possible, unless a
-    /// retry is pending.
-    async fn check_data(&mut self, d: &Daemon<'_>) -> Result<()> {
+    /// retry is pending. After PS data permission is enabled, the setup
+    /// waits out the settle window in the event loop (`finish_permit`).
+    async fn check_data(&mut self, d: &Daemon<'_>, props: &ModemProps) -> Result<()> {
+        if !self.cfg.s5300 {
+            return self.start_data(d).await;
+        }
+        if !d.settings.data_enabled {
+            if self
+                .permit
+                .as_ref()
+                .is_some_and(|p| p.bearer == Bearer::Data)
+            {
+                self.permit = None;
+            }
+            if self.data.call.is_some() {
+                self.data.stop(&self.port).await?;
+            }
+            d.publish_data("off");
+            return Ok(());
+        }
+        if self.data.call.is_some() || self.data.retry_at.is_some() {
+            return Ok(());
+        }
+        d.publish_data("connecting");
+        if self.phase != Phase::Up || self.sim != Sim::Ready || !self.attached {
+            return Ok(());
+        }
+        if self.permit.is_some() {
+            return Ok(());
+        }
+        if !self.allow_data(props).await? {
+            log("data: PS data permission not enabled");
+            self.retry_data(d);
+            return Ok(());
+        }
+        self.begin_permit(Bearer::Data);
+        Ok(())
+    }
+
+    /// The data setup after its permission and settle window.
+    async fn start_data(&mut self, d: &Daemon<'_>) -> Result<()> {
         if !d.settings.data_enabled {
             if self.data.call.is_some() {
                 self.data.stop(&self.port).await?;
@@ -810,7 +1090,7 @@ impl Life {
                 self.data.retry = data::FIRST_RETRY;
                 log(format!(
                     "data call up on {}: {} {}, mtu {}, dns {}",
-                    data::LINK,
+                    self.data.link_name(),
                     call.ipv4.map_or("-".into(), |a| a.to_string()),
                     call.ipv6.map_or("-".into(), |a| a.to_string()),
                     call.mtu,
@@ -821,9 +1101,10 @@ impl Life {
                         .collect::<Vec<_>>()
                         .join(" ")
                 ));
+                let interface = self.data.link_name();
                 d.update_data(|p| {
                     p.state = "connected".into();
-                    p.interface = data::LINK.into();
+                    p.interface = interface;
                     p.apn = apn;
                     p.address = data::shown_address(&call);
                     p.dns = call
@@ -1067,6 +1348,11 @@ impl Life {
         self.plmn
             .as_deref()
             .and_then(|plmn| data::apn_for_plmn(plmn, Some(extras.ims_apn())))
+            .or_else(|| {
+                self.imsi.as_deref().and_then(|imsi| {
+                    crate::apn::lookup_imsi_except(imsi, Some(extras.ims_apn()))
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -1179,20 +1465,20 @@ impl Life {
         if need && !self.audio_on {
             self.audio_on = true;
             log("call audio on the modem's side");
-            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_ON, ASK)
+            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_ON, self.request_timeout())
                 .await?;
             self.step(
                 "audio path",
                 id::SET_AUDIOPATH,
                 &calls::AUDIO_PATH_HANDSET,
-                ASK,
+                self.request_timeout(),
             )
             .await?;
-            self.step("unmute", id::SET_MUTE, &calls::UNMUTE, ASK)
+            self.step("unmute", id::SET_MUTE, &calls::UNMUTE, self.request_timeout())
                 .await?;
         } else if self.audio_on && self.calls.list.is_empty() {
             self.audio_on = false;
-            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_OFF, ASK)
+            self.step("audio clock", id::SET_AUDIO_CLK, &calls::AUDIO_CLK_OFF, self.request_timeout())
                 .await?;
         }
         Ok(())
@@ -1240,7 +1526,7 @@ impl Life {
         req: u16,
         payload: &[u8],
     ) -> Result<std::result::Result<(), Error>> {
-        match self.port.request(req, payload, ASK).await {
+        match self.port.request(req, payload, self.request_timeout()).await {
             Ok(_) => Ok(Ok(())),
             Err(SitError::Gone) => Err(SitError::Gone),
             Err(e) => {
@@ -1283,7 +1569,7 @@ impl Life {
             }
         };
         let (req, ack) = sms::ack(&m, taken);
-        self.step("SMS ack", req, &ack, ASK).await?;
+        self.step("SMS ack", req, &ack, self.request_timeout()).await?;
         Ok(())
     }
 
@@ -1309,9 +1595,16 @@ impl Life {
             self.check_at = None;
             self.refresh_network(d, props, false).await?;
         }
+        if self
+            .permit
+            .as_ref()
+            .is_some_and(|p| now >= p.quiet_at.min(p.limit))
+        {
+            self.finish_permit(d, props).await?;
+        }
         if due(self.data.retry_at) {
             self.data.retry_at = None;
-            self.check_data(d).await?;
+            self.check_data(d, props).await?;
         }
         if due(self.mms_at) {
             self.mms_at = None;
@@ -1357,7 +1650,7 @@ impl Life {
                 let _ = reply.try_send(Ok(()));
                 self.data.retry = data::FIRST_RETRY;
                 self.data.retry_at = None;
-                self.check_data(d).await?;
+                self.check_data(d, props).await?;
             }
             Command::Reconnect(reply) => {
                 if !d.settings.data_enabled {
@@ -1366,9 +1659,16 @@ impl Life {
                 }
                 let _ = reply.try_send(Ok(()));
                 log("reconnecting mobile data, as asked");
+                if self
+                    .permit
+                    .as_ref()
+                    .is_some_and(|p| p.bearer == Bearer::Data)
+                {
+                    self.permit = None;
+                }
                 self.data.stop(&self.port).await?;
                 self.data.retry = data::FIRST_RETRY;
-                self.check_data(d).await?;
+                self.check_data(d, props).await?;
             }
             Command::SetRadioPower(powered, reply) => {
                 d.settings.radio_enabled = powered;
@@ -1376,6 +1676,8 @@ impl Life {
                 props.radio_powered = powered;
                 if !powered {
                     log("turning cellular radio off");
+                    // Cancel pending data or IMS setup before entering airplane mode.
+                    self.permit = None;
                     self.data.stop(&self.port).await?;
                     self.ims.stopped();
                     self.publish_ims(d, props);
@@ -1383,7 +1685,7 @@ impl Life {
                         "radio off",
                         id::SET_RADIO_POWER,
                         &msg::radio_power(false),
-                        ASK * 2,
+                        self.request_timeout() * 2,
                     )
                     .await?;
                     props.state = "off".into();
@@ -1419,11 +1721,12 @@ impl Life {
                     return Ok(());
                 }
                 log("restarting the radio, as asked");
+                self.permit = None;
                 self.step(
                     "radio off",
                     id::SET_RADIO_POWER,
                     &msg::radio_power(false),
-                    ASK * 2,
+                    self.request_timeout() * 2,
                 )
                 .await?;
                 Timer::after(RADIO_OFF).await;
@@ -1511,11 +1814,12 @@ impl Life {
                     return Ok(());
                 };
                 let port = self.port.clone();
+                let timeout = self.request_timeout();
                 d.ex.spawn(async move {
                     let mut done = Ok(());
                     for digit in digits.bytes() {
                         if let Err(e) = port
-                            .request(id::AIMS_SEND_DTMF, &calls::dtmf(cp, digit), ASK)
+                            .request(id::AIMS_SEND_DTMF, &calls::dtmf(cp, digit), timeout)
                             .await
                         {
                             done = Err(Error::Failed(format!("the modem refused: {e}")));
@@ -1601,6 +1905,12 @@ pub async fn port_appeared(port: &str) {
 }
 
 async fn watch_dev(port: &str) -> std::io::Result<()> {
+    // CPIF creates its /dev/umts_* devices when the driver loads, which is
+    // before dmail starts: a port that is already there will send no
+    // IN_CREATE, so waiting for one would never return.
+    if port == "umts_ipc0" && Path::new("/dev").join(port).exists() {
+        return Ok(());
+    }
     // SAFETY: plain inotify(7) calls; the fd is owned from here on.
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -1655,6 +1965,18 @@ async fn watch_dev(port: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_sim_retries_are_bounded_and_s5300_only() {
+        let mut count = 0;
+        assert!(!retry_sim(false, &mut count, true));
+        assert!(retry_sim(true, &mut count, true));
+        assert!(!retry_sim(true, &mut count, false));
+        assert_eq!(count, 0);
+        assert!(retry_sim(true, &mut count, true));
+        assert!(retry_sim(true, &mut count, true));
+        assert!(!retry_sim(true, &mut count, true));
+    }
 
     #[test]
     fn iccids() {

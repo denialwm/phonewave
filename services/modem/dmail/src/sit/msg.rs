@@ -14,6 +14,7 @@ pub mod id {
     pub const CLOSE_SIM_CHANNEL: u16 = 0x020e;
     pub const TRANSMIT_SIM_APDU_CHANNEL: u16 = 0x020f;
     pub const OPEN_SIM_CHANNEL_WITH_P2: u16 = 0x0247;
+    pub const OPEN_SIM_CHANNEL: u16 = 0x020d;
     pub const IND_SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING: u16 = 0x0250;
     pub const GET_IMSI: u16 = 0x0400;
@@ -23,13 +24,17 @@ pub mod id {
     pub const SET_INITIAL_ATTACH_APN: u16 = 0x0603;
     pub const IND_DATA_CALL_LIST_CHANGED: u16 = 0x0604;
     pub const SET_DATA_PROFILE: u16 = 0x0613;
+    pub const SET_PDN_IP_ADDRESS: u16 = 0x0616;
     pub const GET_CS_REG_STATE: u16 = 0x0700;
     pub const GET_PS_REG_STATE: u16 = 0x0701;
     pub const GET_OPERATOR: u16 = 0x0702;
     pub const SET_PREFERRED_NTW_TYPE: u16 = 0x070a;
     pub const IND_NTW_STATE_CHANGED: u16 = 0x070e;
     pub const SET_PS_SERVICE: u16 = 0x0710;
+    pub const GET_PS_SERVICE: u16 = 0x0711;
+    pub const SET_MOBILE_DATA_STATE: u16 = 0x0625;
     pub const SET_NR_MODE: u16 = 0x0748;
+    pub const GET_NR_MODE: u16 = 0x0749;
     pub const IND_REGISTRATION_FAILED: u16 = 0x074a;
     pub const SET_RADIO_POWER: u16 = 0x0800;
     pub const GET_RADIO_POWER: u16 = 0x0801;
@@ -78,7 +83,7 @@ pub mod id {
     pub const IND_AIMS_NEW_SMS_STATUS_REPORT: u16 = 0x0d20;
 }
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn le32(p: &[u8], at: usize) -> Option<u32> {
     p.get(at..at + 4)
@@ -107,13 +112,29 @@ pub fn get_imsi() -> [u8; 17] {
 }
 
 /// SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING: u8 count, physical slot per logical
-/// slot [4]. The tray SIM (physical 0) to logical slot 0, which is the
-/// `wwan0sit0` channel; the second logical slot to physical 1.
-pub const SLOT_MAP: [u8; 5] = [2, 0, 1, 0, 0];
+/// slot [4]. On the Pixel 7 Pro the tray SIM is physical slot 1 and the
+/// soldered eUICC is slot 0: mapped the other way round, the CP serves the
+/// eUICC (no USIM application unless it has a profile) on logical slot 0,
+/// which is the SIT port dmail serves. The tray SIM to logical slot 0, the
+/// second logical slot to the eUICC.
+pub fn slot_map(s5300: bool) -> [u8; 5] {
+    if s5300 { [2, 1, 0, 0, 0] } else { [2, 0, 1, 0, 0] }
+}
 
 /// SET_RADIO_POWER: u32 state (1 off, 2 on), then two zero bytes.
 pub fn radio_power(on: bool) -> [u8; 6] {
     [if on { 2 } else { 1 }, 0, 0, 0, 0, 0]
+}
+
+/// SIT_SET_MOBILE_DATA_STATE: two boolean bytes (data allowed, roaming
+/// allowed), as built by the stock ProtocolNetworkBuilder.
+pub fn mobile_data_state(enabled: bool, roaming: bool) -> [u8; 2] {
+    [u8::from(enabled), u8::from(roaming)]
+}
+
+/// GET_PS_SERVICE: one byte, 1 allowed and 0 not allowed.
+pub fn ps_service(p: &[u8]) -> Option<u8> {
+    p.first().copied()
 }
 
 /// GET_RADIO_POWER: u32, 0 off, 1 unavailable, 2 to 10 on.
@@ -144,12 +165,9 @@ pub fn attach_apn(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
     p
 }
 
-/// SETUP_DATA_CALL, the v2 frame (0x27e bytes, request version 1 at 0xf5):
-/// the APN record of `attach_apn` (without the second PDP type), then 0xfc
-/// and 0x101 no slice (all ones), 0x105 match-all rule allowed, 0x106
-/// traffic descriptor type 2 (DNN), 0x10a the DNN. The v1 frame, or the
-/// match-all rule not allowed, fails with 2253 (MATCH_ALL_RULE_NOT_ALLOWED)
-/// on carrier configs that enforce URSP rules, such as Verizon's.
+/// SETUP_DATA_CALL, the 0x27e-byte frame used by dmail's tested Shannon
+/// path: the APN record, no slice at 0xfc and 0x101, match-all allowed at
+/// 0x105, and a DNN traffic descriptor at 0x106/0x10a.
 pub fn setup_data_call(cid: u8, apn: &str, pdp: u8) -> Vec<u8> {
     setup_call(cid, apn, pdp, 0, 0)
 }
@@ -187,6 +205,25 @@ fn setup_call(cid: u8, apn: &str, pdp: u8, apn_type: u8, pcscf: u8) -> Vec<u8> {
 /// DEACT_DATA_CALL: u8 cid, u8 reason (0, normal).
 pub fn deact_data_call(cid: u8) -> [u8; 2] {
     [cid, 0]
+}
+
+/// SIT_SET_PDN_IP_ADDRESS: `{u8 cid, u8 family, u32 IPv4, 16-byte IPv6}`.
+/// The stock ProtocolPsBuilder uses family 2 for IPv4 and 1 for IPv6; the
+/// unused address family remains zero-filled.
+pub fn pdn_ip_address(cid: u8, address: IpAddr) -> [u8; 22] {
+    let mut p = [0; 22];
+    p[0] = cid;
+    match address {
+        IpAddr::V4(a) => {
+            p[1] = 2;
+            p[2..6].copy_from_slice(&a.octets());
+        }
+        IpAddr::V6(a) => {
+            p[1] = 1;
+            p[6..22].copy_from_slice(&a.octets());
+        }
+    }
+    p
 }
 
 /// One data call, as SETUP_DATA_CALL answers and GET_DATA_CALL_LIST lists.
@@ -272,22 +309,23 @@ pub fn find_data_call(p: &[u8], cid: u8) -> Option<DataCall> {
 /// SET_DATA_PROFILE (ProtocolPsBuilder::BuildSetDataProfile): a 0xf6-byte
 /// frame. Frame offsets: 0x0c u32 profile id, 0x10 APN [101], 0x75 PDP,
 /// 0x76 roaming PDP, 0xe9 enabled, 0xea u32 APN types (Android's bitmap).
-/// dmail sends only the IMS profile: id 2, IPv4v6, type IMS (0x40), and
-/// initial attach (0x100) where the carrier attaches on its IMS APN (the
-/// carriers on Verizon's network). Elsewhere the attach flag would move the
-/// attach onto the IMS APN.
-pub fn ims_data_profile(apn: &str, attach: bool) -> Vec<u8> {
+pub fn data_profile(id: u32, apn: &str, apn_types: u32, attach: bool) -> Vec<u8> {
     let mut p = vec![0u8; 0xf6 - 12];
     let at = |frame: usize| frame - 12;
-    p[at(0x0c)..at(0x0c) + 4].copy_from_slice(&2u32.to_le_bytes());
+    p[at(0x0c)..at(0x0c) + 4].copy_from_slice(&id.to_le_bytes());
     let apn = &apn.as_bytes()[..apn.len().min(100)];
     p[at(0x10)..at(0x10) + apn.len()].copy_from_slice(apn);
     p[at(0x75)] = PDP_IPV4V6;
     p[at(0x76)] = PDP_IPV4V6;
     p[at(0xe9)] = 1;
-    let types: u32 = if attach { 0x140 } else { 0x40 };
+    let types = apn_types | if attach { 0x100 } else { 0 };
     p[at(0xea)..at(0xea) + 4].copy_from_slice(&types.to_le_bytes());
     p
+}
+
+/// IMS profile (profile id 2, APN type IMS). Verizon attaches on its IMS APN.
+pub fn ims_data_profile(apn: &str, attach: bool) -> Vec<u8> {
+    data_profile(2, apn, 0x40, attach)
 }
 
 /// SET_CP_CARRIER_CONFIG (ProtocolMiscBuilder::BuildSetCpCarrierConfig):
@@ -351,15 +389,22 @@ pub fn sim_status(p: &[u8]) -> Option<SimStatus> {
     })
 }
 
-/// OPEN_SIM_CHANNEL_WITH_P2: u8 AID length, AID [16], u8 P2. The partial
-/// USIM AID (RID A000000087, application code 1002) selects the USIM.
-pub fn open_usim_channel() -> [u8; 18] {
-    let mut p = [0u8; 18];
+/// The S5300 refuses the P2 variant with SW 6B00. Other SIT devices
+/// use the original 18-byte request with P2 = 0.
+pub fn open_usim_channel(s5300: bool) -> (u16, Vec<u8>) {
+    let (command, size) = if s5300 {
+        (id::OPEN_SIM_CHANNEL, 17)
+    } else {
+        (id::OPEN_SIM_CHANNEL_WITH_P2, 18)
+    };
+    let mut p = vec![0; size];
     p[..8].copy_from_slice(&[7, 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02]);
-    p
+    (command, p)
 }
 
-/// OPEN_SIM_CHANNEL_WITH_P2's answer: u32 channel.
+/// OPEN_SIM_CHANNEL's answer: u32 channel, then u8 SW1, u8 SW2 (the stock
+/// adapter's GetSessionID reads the first payload word; `03 00 00 00 90 00`
+/// is channel 3, SW 9000).
 pub fn channel(p: &[u8]) -> Option<u32> {
     le32(p, 0)
 }
@@ -495,6 +540,18 @@ mod tests {
             &ims_data_profile("ims", false)[0xea - 12..0xee - 12],
             &[0x40, 0, 0, 0]
         );
+        assert_eq!(mobile_data_state(true, false), [1, 0]);
+        assert_eq!(mobile_data_state(false, true), [0, 1]);
+        let p = data_profile(0, "fast.t-mobile.com", 0x01, false);
+        assert_eq!(p.len(), 0xf6 - 12);
+        assert_eq!(&p[..4], &[0, 0, 0, 0]);
+        assert_eq!(&p[4..21], b"fast.t-mobile.com");
+        assert_eq!(&p[0xea - 12..0xee - 12], &[0x01, 0, 0, 0]);
+        let v4 = pdn_ip_address(2, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(&v4[..6], &[2, 2, 192, 0, 2, 1]);
+        let v6 = pdn_ip_address(3, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(&v6[..2], &[3, 1]);
+        assert_eq!(&v6[6..22], &Ipv6Addr::LOCALHOST.octets());
         let p = ims_data_profile("VZWIMS", true);
         assert_eq!(p.len(), 0xf6 - 12);
         assert_eq!(&p[..4], &[2, 0, 0, 0]);
@@ -525,7 +582,7 @@ mod tests {
 
         let p = setup_ims_call(3, "ims", PDP_IPV4V6);
         let f = |at: usize| p[at - 12];
-        assert_eq!((f(0x0c), f(0x0f), f(0xda), f(0xdb)), (3, 1, 3, 3));
+        assert_eq!((f(0x0c), f(0x0e), f(0x0f), f(0xda), f(0xdb)), (3, 1, 1, 3, 3));
         assert_eq!(&p[0x10a - 12..0x10a - 12 + 3], b"ims");
     }
 
@@ -681,5 +738,26 @@ mod tests {
         assert_eq!(plmn.as_deref(), Some("311480"));
         assert_eq!(short.as_deref(), Some("Verizon"));
         assert_eq!(long, None);
+    }
+
+    #[test]
+    fn sim_requests_are_device_specific() {
+        assert_eq!(slot_map(false), [2, 0, 1, 0, 0]);
+        assert_eq!(slot_map(true), [2, 1, 0, 0, 0]);
+        let (cmd, normal) = open_usim_channel(false);
+        assert_eq!(cmd, id::OPEN_SIM_CHANNEL_WITH_P2);
+        assert_eq!(normal.len(), 18);
+        assert_eq!(normal[17], 0);
+        let (cmd, cpif) = open_usim_channel(true);
+        assert_eq!(cmd, id::OPEN_SIM_CHANNEL);
+        assert_eq!(cpif, normal[..17]);
+    }
+
+    #[test]
+    fn open_channel_session() {
+        // A live S5300 answer: channel 3, then SW1 SW2.
+        assert_eq!(channel(&[0x03, 0, 0, 0, 0x90, 0x00]), Some(3));
+        assert_eq!(channel(&[0x00, 0, 0, 0, 0x6a, 0x82]), Some(0));
+        assert_eq!(channel(&[0x01, 0x00]), None);
     }
 }

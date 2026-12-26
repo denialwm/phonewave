@@ -1,0 +1,20 @@
+# S5300 on Shannon WWAN. The CP names confpack by its stock path.
+[sit]
+port = "wwan0sit0"
+confpack = "/mnt/vendor/modem_img/images/default/confpack"
+cfg_db = "/run/stock-firmware/modem/images/default/confpack/cfg.db"
+# The S5300 may reject SET_NR_MODE while the radio is off.
+nr_mode = 0
+nr_after_radio_on = true
+s5300 = true
+preferred_network_type = 9
+
+# IMS: what the modem's IMS stack is told about the phone, as the stock
+# build the firmware comes from (CP4A.261105.040.A1) names it.
+[ims]
+manufacturer = "Google"
+model = "Pixel 7 Pro"
+build = "CP4A.261105.040.A1"
+device = "cheetah"
+release = "17"
+sdk = "37"

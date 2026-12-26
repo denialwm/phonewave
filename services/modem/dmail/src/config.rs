@@ -100,8 +100,14 @@ pub struct SitConfig {
     pub confpack: String,
     /// The confpack's carrier database as this side sees it.
     pub cfg_db: PathBuf,
-    /// SET_NR_MODE: 1 keeps 5G to NSA.
+    /// SET_NR_MODE: 0 disables NR, 1 keeps 5G to NSA.
     pub nr_mode: u8,
+    /// Some modems reset NR mode when radio power comes on.
+    #[serde(default)]
+    pub nr_after_radio_on: bool,
+    /// Samsung S5300 on CPIF (tray slot 1, plain SIM channel and deferred PS setup).
+    #[serde(default)]
+    pub s5300: bool,
     /// SET_PREFERRED_NTW_TYPE, Android's network type numbers.
     pub preferred_network_type: u32,
     /// Extras by confpack entry name, such as `us_vzw`.
@@ -374,11 +380,35 @@ ims_apn = "VZWIMS"
         let device = Device::load(&path).unwrap();
         let sit = device.sit.unwrap();
         assert_eq!(sit.preferred_network_type, 9);
+        assert!(!sit.nr_after_radio_on);
+        assert!(!sit.s5300);
+        assert_eq!(sit.nr_mode, 1);
         assert_eq!(sit.carrier["us_vzw"].ims_apn.as_deref(), Some("VZWIMS"));
         assert!(sit.extras(Some("us_vzw")).ims_attach());
         fs::write(&path, format!("{text}\n[data]\nipa_netdev = \"x\"\n")).unwrap();
         assert!(Device::load(&path).is_err());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn reads_lte_only_after_radio_on() {
+        let device: Device = toml::from_str(
+            r#"
+[sit]
+port = "umts_ipc0"
+confpack = "/modem/confpack"
+cfg_db = "/modem/confpack/cfg.db"
+nr_mode = 0
+nr_after_radio_on = true
+s5300 = true
+preferred_network_type = 9
+"#,
+        )
+        .unwrap();
+        let sit = device.sit.unwrap();
+        assert!(sit.nr_after_radio_on);
+        assert!(sit.s5300);
+        assert_eq!(sit.nr_mode, 0);
     }
 
     #[test]
