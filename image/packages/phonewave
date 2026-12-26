@@ -23,6 +23,7 @@ dmail
 rfsd
 battery-stats
 usb-sleep-inhibit
+clat
 hexagonrpcd
 fastrpc-audio
 steinerd

@@ -1,0 +1,26 @@
+# Phonewave's clat (services/modem/clat) and tayga, the translator it runs.
+# Build: image/pack clat
+pkgname=clat
+pkgdesc='464XLAT CLAT: IPv4 on IPv6-only mobile data, through tayga'
+license=(MIT GPL-2.0-only)
+_tayga=f6aa44676adf0bcdee0a3a04c3071a11393fba8c
+_src=$startdir/../../../services/modem/clat
+. "$startdir/../recipe.sh"
+depends=(glibc iproute2 nftables systemd)
+url="https://github.com/apalrd/tayga"
+source=("tayga-$_tayga.tar.gz::https://github.com/apalrd/tayga/archive/$_tayga.tar.gz")
+sha256sums=('ea52a14dab8077cfd961c72ba57526b2609234f2e27187177b847aea5171c6dd')
+
+build() {
+  cd "$srcdir/tayga-$_tayga"
+  aarch64-linux-gnu-gcc -Wall -O2 -g --sysroot="$sysroot" -isystem "$sysroot/usr/include" \
+    -B"$sysroot/usr/lib" -Wl,-rpath-link,"$sysroot/usr/lib" \
+    -o tayga nat64.c addrmap.c dynamic.c tayga.c conffile.c log.c tun.c -lpthread
+}
+
+package() {
+  make -C "$_src" install DESTDIR="$pkgdir"
+  cd "$srcdir/tayga-$_tayga"
+  install -Dm755 tayga -t "$pkgdir/usr/bin"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/clat/tayga-LICENSE"
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=464XLAT CLAT for IPv6-only mobile data
+After=network.target systemd-resolved.service dmail.service
+
+[Service]
+ExecStart=/usr/lib/clat/clat
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

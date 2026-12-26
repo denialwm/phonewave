@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# 464XLAT CLAT for an IPv6-only mobile data session.
+#
+# While the cellular link has a global IPv6 address and no IPv4 one, tayga
+# translates IPv4 from this phone (192.0.0.1) and from anything it routes
+# (USB, WireGuard) into IPv6 for the carrier's NAT64. Its private side,
+# fd64::/64, is masqueraded onto the session's own address, so a new
+# address on every session needs nothing. pref64 comes from ipv4only.arpa
+# (RFC 7050) through the carrier's DNS64.
+set -u
+LINK=${CLAT_LINK:-rmnet_data0}
+TUN=clat
+RUN=/run/clat
+TAYGA=${TAYGA:-/usr/bin/tayga}
+# Below the USB gadget's fallback route to the PC (15000), above Wi-Fi.
+METRIC=12000
+MTU=1420
+
+log() { echo "clat: $*"; }
+
+wanted() {
+	ip -6 -o addr show dev "$LINK" scope global 2>/dev/null | grep -q inet6 &&
+		! ip -4 -o addr show dev "$LINK" 2>/dev/null | grep -q inet
+}
+
+# The NAT64 prefix as a /96: the AAAA answer for ipv4only.arpa minus the
+# well-known address 192.0.0.170 (or .171) in its last 32 bits, which the
+# canonical form always writes as c000:aa (or c000:ab).
+pref64_of() {
+	sed -n 's/^\([0-9a-f:]*:\)c000:a[ab]$/\1/p' | head -n 1 |
+		sed 's/\([^:]\):$/\1::/; s|$|/96|; /^\/96$/d'
+}
+
+pref64() {
+	getent ahostsv6 ipv4only.arpa 2>/dev/null | awk '{print $1}' | pref64_of
+}
+
+up() {
+	pref=$(pref64)
+	[ -n "$pref" ] || { log "no pref64 yet"; return 1; }
+	mkdir -p "$RUN"
+	cat > "$RUN/tayga.conf" <<C
+tun-device $TUN
+ipv4-addr 192.0.0.2
+ipv6-addr fd64::1
+map 192.0.0.1 fd64::2
+prefix $pref
+C
+	sysctl -q -w "net.ipv6.conf.$LINK.accept_ra=2" net.ipv6.conf.all.forwarding=1 \
+		net.ipv4.ip_forward=1
+	nft -f - <<N
+table ip6 clat
+delete table ip6 clat
+table ip6 clat {
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip6 saddr fd64::/64 oifname "$LINK" masquerade
+	}
+}
+N
+	"$TAYGA" -c "$RUN/tayga.conf" --mktun >/dev/null
+	ip link set dev "$TUN" up mtu "$MTU"
+	ip addr replace 192.0.0.1/29 dev "$TUN"
+	ip addr replace fd64::/64 dev "$TUN"
+	ip route replace default dev "$TUN" metric "$METRIC" mtu "$MTU"
+	"$TAYGA" -c "$RUN/tayga.conf" --nodetach --journal &
+	echo $! > "$RUN/pid"
+	log "up on $LINK, pref64 $pref"
+}
+
+down() {
+	[ -f "$RUN/pid" ] && kill "$(cat "$RUN/pid")" 2>/dev/null
+	rm -f "$RUN/pid"
+	ip link del "$TUN" 2>/dev/null
+	nft delete table ip6 clat 2>/dev/null
+	log down
+}
+
+running() { [ -f "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; }
+
+sync() {
+	if wanted; then
+		running || { down >/dev/null; up || down >/dev/null; }
+	elif running; then
+		down
+	fi
+}
+
+[ "${CLAT_TEST:-}" ] && return 0
+trap 'down; exit 0' TERM INT
+sync
+# Re-check on every address or link change, and every minute in case
+# pref64 was not answerable yet.
+while true; do
+	timeout 60 ip monitor address link 2>/dev/null | while read -r _; do sync; done
+	sync
+done
