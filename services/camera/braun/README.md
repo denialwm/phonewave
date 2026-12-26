@@ -28,6 +28,10 @@ What it does not say comes from two kinds of file:
 | `/usr/share/braun/sensors/<driver>.toml` | A sensor model's black and white level, how its gain codes map to gain, the most gain auto exposure uses | braun (`sensors/`) |
 | `braun/<id>.toml` in the boot image's tail | One phone's camera: its role, how wide it sees, a rotation where the device tree is wrong, the focus travel, the illuminant locus, colour matrices and lens shading | the device (`devices/<codename>/boot/tail/braun/`); `/etc/braun/<id>.toml` overrides it |
 
+An optional `<id>.isp` TOML file alongside the calibration selects image
+processing per module, with the same override rules. Older versions ignore
+it and can still read the colour calibration.
+
 A camera's id is its driver's name, with the sensor's address after a `-`
 when a phone has two of the same sensor. A camera without a calibration
 file still works, untuned: grey world white balance, the raw colours, no
@@ -89,6 +93,10 @@ with the look, and the tone. The same pass gathers the statistics:
   every 3 frames. Longest time first (33 ms), then analogue gain, up to the
   camera's most, then digital gain, up to 8x. Digital gain lifts shadows
   and mid tones and leaves the sensor's clipping where it is.
+  With `centre_meter = true` the middle half of each axis contributes 70%
+  and the full frame 30%. The correction to mean metering is limited to
+  one stop. A separate centre histogram protects subject highlights while
+  the global highlight target can rise from 90% to 99% in backlight.
 - **White balance:** a 16x12 grid of zones of unclipped colour sums. Only
   zones within 0.06 of the calibration's locus count, and their grey is
   projected onto the locus. That gives the light's colour temperature. A
@@ -101,6 +109,15 @@ with the look, and the tone. The same pass gathers the statistics:
   tones, highlights rolling off, and light past clipping reaching white. A
   cell near clipping goes to white only when it is near grey (a light
   source); a saturated colour that clips keeps its colour.
+- **Noise reduction** is optional per module. Set `denoise = true` in its
+  `.isp` file to filter each preview after metering and focus scoring, and
+  each merged photo before resizing and JPEG encoding. The four nearest
+  neighbours smooth chroma more than luminance. The strength rises with
+  gain and in shadows, falls near edges and is lower on the merged photo.
+  At 2x gain or higher, stable preview pixels can also use the preceding
+  frame once focus and exposure settle. Motion, zoom and orientation changes
+  prevent blending across the change. JPEG keeps its own burst pipeline.
+  The optional raw file is unchanged.
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
   travel, then fine around the best position. It runs when the camera opens
   and on every focus request.

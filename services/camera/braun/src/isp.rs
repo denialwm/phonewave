@@ -76,14 +76,21 @@ impl Exposure {
     /// The longest time first, then analogue gain, then digital gain, for
     /// `total` microseconds x gain.
     pub fn of(total: f32, camera: &Camera) -> Self {
-        let longest = camera.max_lines as f32 * camera.line_us;
-        let time = total.clamp(camera.min_lines as f32 * camera.line_us, longest);
-        let step = camera.line_step;
-        let lines = ((time / camera.line_us) as u32 / step * step)
-            .clamp(camera.min_lines, camera.max_lines);
-        let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
-        // The gain the sensor will really apply.
-        let gain = camera.applied_gain(gain);
+        let lines_for = |time: f32| {
+            let step = camera.line_step;
+            let lines = ((time / camera.line_us) as u32).min(camera.max_lines);
+            (lines / step * step).max(camera.min_lines)
+        };
+        let lines = lines_for(total);
+        let requested = total / (lines as f32 * camera.line_us);
+        let gain = camera.applied_gain(requested.clamp(1.0, camera.max_gain));
+        // Digital gain cannot undo clipping. If the nearest analogue code
+        // rounded up (e.g. 1.5x to 2x), shorten the integration instead.
+        let lines = if gain > requested {
+            lines_for(total / gain)
+        } else {
+            lines
+        };
         let digital = (total / (lines as f32 * camera.line_us * gain)).clamp(1.0, MAX_DIGITAL);
         Self {
             lines,
@@ -213,6 +220,8 @@ pub struct Stats {
     pub mean: f32,
     /// The 96th percentile of each cell's brightest channel, 0 to 1.
     pub high: f32,
+    /// Mean and 96th percentile of white-balanced light in the middle quarter.
+    centre: Option<(f32, f32)>,
     /// Colour sums per zone over unclipped cells, and the cells.
     zones: Vec<[f64; 3]>,
     counts: Vec<u32>,
@@ -475,6 +484,7 @@ pub fn preview(
                 let mut counts = vec![0u32; ZONES_X * ZONES_Y];
                 let mut histogram = [0u32; 256];
                 let mut luminance = 0f64;
+                let mut middle = [0u32; 256];
                 let mut shader = has_shading.then(|| Shader::new(cells_x));
                 let rotated_90_270 = camera.rotation % 180 == 90;
                 let mut tile: Vec<[u8; 4]> = Vec::new();
@@ -580,8 +590,16 @@ pub fn preview(
                                         lut_b[raw[3] as usize],
                                     ]
                                 };
-                                luminance +=
-                                    (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
+                                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                                luminance += luma as f64;
+                                if camera.processing.centre_meter
+                                    && x >= width / 4
+                                    && x < width - width / 4
+                                    && y >= height / 4
+                                    && y < height - height / 4
+                                {
+                                    middle[(luma.min(1.) * 255. + 0.5) as usize] += 1;
+                                }
                                 if brightest > knee_u16 {
                                     let clipping =
                                         ((brightest as f32 - knee) * inv_clip_ramp).min(1.0);
@@ -664,7 +682,7 @@ pub fn preview(
                         y0 = y1;
                     }
                 }
-                (zones, counts, histogram, luminance)
+                (zones, counts, histogram, luminance, middle)
             }));
         }
         handles
@@ -677,7 +695,11 @@ pub fn preview(
     let mut counts = vec![0u32; ZONES_X * ZONES_Y];
     let mut histogram = [0u32; 256];
     let mut luminance = 0f64;
-    for (p_zones, p_counts, p_hist, p_luma) in partials {
+    let mut middle = [0u32; 256];
+    for (p_zones, p_counts, p_hist, p_luma, p_middle) in partials {
+        for (dst, src) in middle.iter_mut().zip(p_middle) {
+            *dst += src;
+        }
         for (dst, src) in zones.iter_mut().zip(p_zones) {
             for channel in 0..3 {
                 dst[channel] += src[channel];
@@ -693,7 +715,7 @@ pub fn preview(
     }
 
     let cells = (width * height) as u32;
-    let stats = stats_from_raw(&histogram, zones, counts, luminance, cells);
+    let stats = stats_from_raw(&histogram, zones, counts, luminance, cells, &middle);
     (
         Preview {
             width: out_width,
@@ -712,7 +734,28 @@ pub fn stats_from_raw(
     counts: Vec<u32>,
     luminance: f64,
     cells: u32,
+    middle: &[u32; 256],
 ) -> Stats {
+    let n = middle.iter().sum::<u32>();
+    let centre = (n > 0).then(|| {
+        // Limit the influence of small reflections, but include clipped cells.
+        let sum: u64 = middle
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| i.min(128) as u64 * v as u64)
+            .sum();
+        (sum as f32 / (255. * n as f32), high_percentile(middle, n))
+    });
+    Stats {
+        mean: (luminance / cells.max(1) as f64) as f32,
+        high: high_percentile(histogram, cells),
+        centre,
+        zones,
+        counts,
+    }
+}
+
+fn high_percentile(histogram: &[u32; 256], cells: u32) -> f32 {
     let mut seen = 0;
     let mut high = 1.0;
     for (bin, count) in histogram.iter().enumerate() {
@@ -722,12 +765,7 @@ pub fn stats_from_raw(
             break;
         }
     }
-    Stats {
-        mean: (luminance / cells.max(1) as f64) as f32,
-        high,
-        zones,
-        counts,
-    }
+    high
 }
 
 /// The most bytes a preview of `camera` takes, at any zoom: it is at most
@@ -774,7 +812,21 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32; 
 pub fn meter(stats: &Stats, current: Exposure, camera: &Camera) -> Option<Exposure> {
     let by_mean = TARGET_MEAN / stats.mean.max(1e-4);
     let by_highlights = HIGHLIGHT / stats.high.max(1e-4);
-    let wanted = by_mean.min(by_highlights);
+    let wanted = if camera.processing.centre_meter
+        && let Some((centre, high)) = stats.centre
+    {
+        // Give the subject 70% of the weight, within one stop of whole-frame
+        // metering. A bright window can reach clipping while the centre is
+        // dark, but keep the centre's own highlights under the usual limit.
+        let weighted = 0.7 * centre + 0.3 * stats.mean;
+        let subject = (TARGET_MEAN / weighted.max(1e-4)).clamp(by_mean * 0.5, by_mean * 2.);
+        let backlight = ((stats.mean - centre) / TARGET_MEAN).clamp(0., 1.);
+        subject
+            .min(by_highlights * (1. + 0.25 * backlight))
+            .min(HIGHLIGHT / high)
+    } else {
+        by_mean.min(by_highlights)
+    };
     if wanted < AE_DEAD_BAND && wanted > 1.0 / AE_DEAD_BAND {
         return None;
     }
@@ -927,6 +979,198 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
 #[cfg(test)]
 mod tests {
     use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+
+    fn camera() -> super::Camera {
+        use crate::camera::{Bayer, Colour, Facing, Pipeline};
+        use crate::profile::GainModel;
+        super::Camera {
+            id: String::new(),
+            model: String::new(),
+            name: String::new(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: 4080,
+            height: 3060,
+            bayer: Bayer::Grbg,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.514,
+            min_lines: 8,
+            max_lines: 3142,
+            line_step: 1,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 1.0,
+            }),
+            gain_codes: 1..=64,
+            max_gain: 16.0,
+            rotation: 0,
+            mirror: false,
+            lens: None,
+            processing: Default::default(),
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: vec![],
+        }
+    }
+
+    fn scene(centre: f32, surround: f32) -> super::Stats {
+        let bin = |x: f32| (x * 255.0).round().clamp(0., 255.) as usize;
+        let mut middle = [0; 256];
+        middle[bin(centre)] = 48;
+        let mut histogram = middle;
+        histogram[bin(surround)] += 144;
+        super::stats_from_raw(
+            &histogram,
+            vec![],
+            vec![],
+            (centre + 3. * surround) as f64 * 48.,
+            192,
+            &middle,
+        )
+    }
+
+    #[test]
+    fn centre_meter_balances_subject_against_background() {
+        let mut cam = camera();
+        let e = super::Exposure::of(20000., &cam);
+        let backlit = scene(0.045, 0.6);
+        let old = super::meter(&backlit, e, &cam).unwrap().total(&cam);
+        cam.processing.centre_meter = true;
+        let next = super::meter(&backlit, e, &cam).unwrap().total(&cam);
+        assert!(next > old * 1.25 && next < e.total(&cam));
+        assert!(super::meter(&scene(0.36, 0.02), e, &cam).unwrap().lines < e.lines);
+        assert!(super::meter(&scene(0.18, 0.18), e, &cam).is_none());
+        assert!(super::meter(&scene(1., 0.), e, &cam).unwrap().lines < e.lines);
+        assert!(super::meter(&scene(0., 0.), e, &cam).unwrap().lines > e.lines);
+    }
+
+    #[test]
+    fn centre_meter_settles_from_light_and_dark() {
+        let mut cam = camera();
+        cam.processing.centre_meter = true;
+        cam.gain = Some(crate::profile::GainModel {
+            m0: 0.,
+            c0: 1024.,
+            m1: -1.,
+            c1: 1024.,
+        });
+        cam.gain_codes = 0..=1008;
+        cam.line_us = 5.289;
+        cam.max_lines = 6278;
+        cam.min_lines = 1;
+        for (mid, outer) in [
+            (0.18, 0.18),
+            (0.05, 0.6),
+            (0.32, 0.025),
+            (0.001, 0.001),
+            (0., 0.),
+        ] {
+            for start in [200., 2_000_000.] {
+                let mut e = super::Exposure::of(start, &cam);
+                let mut settled = false;
+                for _ in 0..40 {
+                    let sample = |x: f32| lift((x * e.on_sensor(&cam) / 20000.).min(1.), e.digital);
+                    let stats = scene(sample(mid), sample(outer));
+                    let Some(next) = super::meter(&stats, e, &cam) else {
+                        if mid == outer && mid > 0. {
+                            assert!((stats.mean - 0.18).abs() < 0.016, "{}", stats.mean);
+                        }
+                        if mid == 0. {
+                            assert_eq!((e.gain, e.digital), (16., 8.));
+                        }
+                        settled = true;
+                        break;
+                    };
+                    e = next;
+                }
+                assert!(settled, "{mid} {outer} {start} {e:?}");
+            }
+        }
+    }
+    #[test]
+    fn rounded_gain_does_not_overexpose_the_sensor() {
+        let mut camera = camera();
+        for step in [1, 2, 4] {
+            camera.line_step = step;
+            let longest = camera.line_us * (camera.max_lines / step * step) as f32;
+            assert_eq!(super::Exposure::of(longest * 20.0, &camera).lines % step, 0);
+            for scale in [1.5, 1.51, 1.99, 2.5, 5.6, 15.75] {
+                let target = longest * scale;
+                let e = super::Exposure::of(target, &camera);
+                assert_eq!(e.lines % step, 0);
+                assert_eq!(camera.applied_gain(e.gain), e.gain);
+                assert!(e.on_sensor(&camera) <= target + 0.1, "{target} {e:?}");
+                assert!(
+                    target - e.on_sensor(&camera) <= step as f32 * camera.line_us * e.gain + 0.1
+                );
+                assert!((e.total(&camera) / target - 1.0).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn meter_converges_between_integer_gain_steps() {
+        let camera = camera();
+        let longest = camera.line_us * camera.max_lines as f32;
+        let target = longest * 1.6;
+        let mut e = super::Exposure::of(longest * 2.0, &camera);
+        for _ in 0..12 {
+            let mean = lift(
+                super::TARGET_MEAN * e.on_sensor(&camera) / target,
+                e.digital,
+            );
+            let stats = super::Stats {
+                mean,
+                high: mean,
+                centre: None,
+                zones: vec![],
+                counts: vec![],
+            };
+            if let Some(next) = super::meter(&stats, e, &camera) {
+                e = next;
+            } else {
+                assert!((mean / super::TARGET_MEAN - 1.0).abs() < 0.08, "{e:?}");
+                return;
+            }
+        }
+        panic!("unstable exposure {e:?}");
+    }
+
+    #[test]
+    fn reciprocal_gain_preserves_codes_and_exposure_limits() {
+        let mut camera = camera();
+        camera.gain = Some(crate::profile::GainModel {
+            m0: 0.0,
+            c0: 1024.0,
+            m1: -1.0,
+            c1: 1024.0,
+        });
+        camera.gain_codes = 0..=1008;
+        camera.line_us = 5.289;
+        camera.min_lines = 1;
+        camera.max_lines = 6278;
+        let longest = camera.line_us * camera.max_lines as f32;
+        assert_eq!(super::Exposure::of(0.0, &camera).lines, 1);
+        for i in 100..=1600 {
+            let target = longest * i as f32 / 100.0;
+            let e = super::Exposure::of(target, &camera);
+            assert_eq!(camera.applied_gain(e.gain), e.gain);
+            assert!((e.total(&camera) / target - 1.0).abs() < 1e-5);
+        }
+        let e = super::Exposure::of(longest * 150.0, &camera);
+        assert_eq!(
+            (e.lines, e.gain, e.digital),
+            (6278, 16.0, super::MAX_DIGITAL)
+        );
+    }
 
     #[test]
     fn curve_goes_through_its_points() {

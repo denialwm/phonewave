@@ -10,7 +10,7 @@ struct Params {
     // [stride, first_x, first_y, step]
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
-    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading
+    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = centre meter
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -29,10 +29,11 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read> raw_words: array<u32>;
 @group(0) @binding(1) var<storage, read_write> out_bgra: array<u32>;
-// stats layout (1028 u32s):
+// stats layout (1281 u32s):
 //   [0..256]: 256-bin highlight histogram
 //   [256..1024]: 16x12 zones, 4 u32s each: [r_q16, g_q16, b_q16, count]
 //   [1024]: total luminance scaled by 512
+//   [1025..1281]: optional centre luminance histogram
 @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
@@ -186,6 +187,10 @@ fn main(
         if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
             let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
+            if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {
+                let bin = u32(clamp(luma, 0.0, 1.0) * 255.0 + 0.5);
+                atomicAdd(&stats[1025u + bin], 1u);
+            }
             let hbin = min(u32(max(brightest - black, 0.0) * scale * 255.0), 255u);
             atomicAdd(&stats[hbin], 1u);
             if brightest < clip {

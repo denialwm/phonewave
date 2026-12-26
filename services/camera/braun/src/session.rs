@@ -99,6 +99,12 @@ pub fn cameras(refresh: bool) -> Arc<Vec<Arc<Camera>>> {
             if camera.lens.is_some() { ", focus" } else { "" },
             if camera.tuned { ", tuned" } else { "" },
         );
+        if camera.processing.centre_meter || camera.processing.denoise {
+            eprintln!(
+                "braun: {}: centre metering={}, denoise={}",
+                camera.id, camera.processing.centre_meter, camera.processing.denoise
+            );
+        }
         for note in &camera.notes {
             eprintln!("braun: {}: {note}", camera.id);
         }
@@ -262,6 +268,10 @@ impl Session {
                 }
             }
         });
+        let mut filter = crate::denoise::Filter::default();
+        let mut filtered = Vec::new();
+        let mut pair = crate::denoise::Pair::default();
+        let mut previous_rotation = camera.rotation;
         let mut exposure = Exposure::of(20_000.0, &camera);
         device
             .expose(exposure.lines, exposure.gain)
@@ -309,7 +319,12 @@ impl Session {
                     Request::Open(next) if next != id => return Ok(Stop::Open(next)),
                     Request::Open(_) => {}
                     Request::Close => return Ok(Stop::Close),
-                    Request::Zoom(zoom) => self.zoom = zoom,
+                    Request::Zoom(zoom) => {
+                        if self.zoom != zoom {
+                            pair.reset();
+                            self.zoom = zoom;
+                        }
+                    }
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
                             sweep = Some(Sweep::coarse(x, y, lens));
@@ -332,6 +347,11 @@ impl Session {
                 }
             }
 
+            // A half turn preserves the buffer size but changes every pixel's position.
+            if previous_rotation != device.camera.rotation {
+                pair.reset();
+                previous_rotation = device.camera.rotation;
+            }
             let frame = device.latest_frame().map_err(failed)?;
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
@@ -378,6 +398,7 @@ impl Session {
                 let preview = cpu_preview.insert(preview);
                 (preview.bgra.as_slice(), w, h, stats)
             };
+            let frame_exposure = exposure;
             since_exposure += 1;
             if since_exposure >= AE_EVERY
                 && let Some(next) = isp::meter(&stats, exposure, &camera)
@@ -395,9 +416,25 @@ impl Session {
                 sweep = None;
             }
             // A client still reading every slot misses this frame.
-            if let Some(slot) = held.iter().position(|held| !held)
-                && shared.write(slot * slot_bytes, bgra)
-            {
+            if let Some(slot) = held.iter().position(|held| !held) {
+                // Keep autofocus on the original image. The GPU mapping is
+                // read-only, so reuse one staging buffer for filtered frames.
+                let pixels = if camera.processing.denoise {
+                    filtered.clear();
+                    filtered.extend_from_slice(bgra);
+                    filter.apply::<4>(&mut filtered, pw, frame_exposure);
+                    if sweep.is_none() && since_exposure >= AE_EVERY {
+                        pair.blend(&mut filtered, frame_exposure);
+                    } else {
+                        pair.reset();
+                    }
+                    &filtered[..]
+                } else {
+                    bgra
+                };
+                if !shared.write(slot * slot_bytes, pixels) {
+                    continue;
+                }
                 held[slot] = true;
                 sequence += 1;
                 let frame = Reply::Frame {
@@ -409,6 +446,8 @@ impl Session {
                 if proto::send(self.socket.as_fd(), &frame.encode(), &[]).is_err() {
                     return Ok(Stop::Gone);
                 }
+            } else {
+                pair.reset();
             }
         }
     }
@@ -441,19 +480,10 @@ impl Session {
         let stride = device.stride();
         let socket = self.socket.clone();
         let rendering = *rendering;
-        let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
         std::thread::spawn(move || {
             let reply = match photo::develop(
-                &groups,
-                &camera,
-                stride,
-                base,
-                exposure.digital,
-                zoom,
-                size,
-                &rendering,
-                jpeg,
+                &groups, &camera, stride, exposure, zoom, size, &rendering, jpeg,
             ) {
                 Ok(()) => Reply::Saved(shot),
                 Err(error) => Reply::Failed(shot, format!("developing the photo: {error}")),

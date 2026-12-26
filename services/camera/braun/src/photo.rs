@@ -266,17 +266,15 @@ fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
 }
 
 /// Develops the burst into a JPEG written to `out`. `rendering` is the white
-/// balance and matrix of the preview when the shutter was pressed, `base`
-/// its exposure on the sensor (microseconds x analogue gain) and `digital`
-/// its digital gain. With a `size`, the photo is the middle of the frame
-/// at its aspect ratio, scaled to it.
+/// balance and matrix of the preview when the shutter was pressed,
+/// `exposure` its sensor settings and digital gain. With a `size`, the
+/// photo is the middle of the frame at its aspect ratio, scaled to it.
 #[allow(clippy::too_many_arguments)]
 pub fn develop(
     groups: &[Group],
     camera: &Camera,
     stride: usize,
-    base: f32,
-    digital: f32,
+    exposure: isp::Exposure,
     zoom: f32,
     size: Option<(u32, u32)>,
     rendering: &Rendering,
@@ -379,10 +377,10 @@ pub fn develop(
     // White balance, the preview's digital gain, the matrix, the tone the
     // preview shows, and light sources held white. Radiance is raw codes
     // per exposure; the tone takes light relative to clipping at the
-    // preview's exposure `base`.
+    // preview's exposure.
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
-    let scale = base / (1023.0 - camera.black);
+    let scale = exposure.on_sensor(camera) / (1023.0 - camera.black);
     let tone = Tone::new();
     let (out_width, out_height) = turned(width, height, camera.rotation);
     let mut pixels = vec![0u8; out_width * out_height * 3];
@@ -394,7 +392,7 @@ pub fn develop(
                 rgb[1].data[at] * wg,
                 rgb[2].data[at] * wb,
             ]
-            .map(|value| lift(value * scale, digital));
+            .map(|value| lift(value * scale, exposure.digital));
             let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
                 [TONE_RANGE; 3]
             } else {
@@ -412,7 +410,10 @@ pub fn develop(
         }
     }
     drop(rgb);
-    let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
+    let (mut pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
+    if camera.processing.denoise {
+        crate::denoise::Filter::default().apply::<3>(&mut pixels, out_width, exposure);
+    }
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),
         None => (pixels, out_width, out_height),
