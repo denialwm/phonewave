@@ -713,7 +713,7 @@ last.
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Fingerprint | not started |  | Needs Motorola's vendor stack (khaje-hawao-fps-overlay) |
-| Suspend | partial | 2026-12-05, 7.3.7+, probe | Deep sleep, 5 of 5 forced on a charger, UFS resumes clean; nothing suspends the phone on its own yet (`70-phone-no-sleep.conf`) |
+| Suspend | partial | 2026-12-24, 7.3.10-devices51-hawao, user | Deep sleep, the kernel's default. Denial suspends the phone when idle ("Sleep when idle", with `suspendMode` `deep`), now that the boot tail allows it (`systemd/sleep.conf.d/70-phone-sleep.conf`): 2 of 2 unplugged, 101 s and 16 min, `vmin` for about 97% of the time asleep, woken by the power key; Wi-Fi is back within a second. Not checked: calls and SMS (no SIM), alarms, a whole night, s2idle |
 | Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
 | Denial | works | 2026-12-07, 7.3.7+, user |  |
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
