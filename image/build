@@ -369,8 +369,8 @@ inside() {
   install -d "$root/usr/lib/modules"
 
   if [ -n "$generic" ]; then
-    # Configure Denial repository, DenialOS branding (keeping ID_LIKE=arch),
-    # and core desktop services for generic UEFI installations.
+    # Configure Denial repository and core desktop services for generic UEFI
+    # installations.
     install -Dm644 "$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc" \
       "$root/usr/share/denialos/denial-repo-key.asc"
     install -Dm644 /dev/stdin "$root/etc/pacman.d/denial.conf" <<'EOF'
@@ -380,16 +380,6 @@ Server = https://packages.denialwm.org/arch/$arch
 EOF
     grep -q '^Include = /etc/pacman.d/denial.conf$' "$root/etc/pacman.conf" ||
       printf '\nInclude = /etc/pacman.d/denial.conf\n' >> "$root/etc/pacman.conf"
-    echo "DenialOS" > "$root/etc/hostname"
-    cat > "$root/usr/lib/os-release" <<'EOF'
-NAME="DenialOS"
-PRETTY_NAME="DenialOS"
-ID=denialos
-ID_LIKE=arch
-ANSI_COLOR="38;2;23;147;209"
-HOME_URL="https://denialwm.org/"
-EOF
-    ln -sf ../usr/lib/os-release "$root/etc/os-release"
     for svc in NetworkManager.service bluetooth.service sshd.service \
                systemd-resolved.service systemd-timesyncd.service; do
       chroot "$root" systemctl enable "$svc" >/dev/null 2>&1 || true
@@ -410,6 +400,32 @@ EOF
       printf '\nInclude = /etc/pacman.d/droidloom.conf\n' >> "$root/etc/pacman.conf"
     fi
   fi
+
+  # Apply DenialOS branding (keeping ID_LIKE=arch) to all images and preserve
+  # it across future Arch `filesystem` package upgrades via a pacman hook.
+  echo "DenialOS" > "$root/etc/hostname"
+  install -Dm644 /dev/stdin "$root/usr/share/denialos/os-release" <<'EOF'
+NAME="DenialOS"
+PRETTY_NAME="DenialOS"
+ID=denialos
+ID_LIKE=arch
+ANSI_COLOR="38;2;23;147;209"
+HOME_URL="https://denialwm.org/"
+EOF
+  install -Dm644 "$root/usr/share/denialos/os-release" "$root/usr/lib/os-release"
+  ln -sf ../usr/lib/os-release "$root/etc/os-release"
+  install -Dm644 /dev/stdin "$root/etc/pacman.d/hooks/99-denialos-os-release.hook" <<'EOF'
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = filesystem
+
+[Action]
+Description = Applying DenialOS os-release branding...
+When = PostTransaction
+Exec = /usr/bin/install -Dm644 /usr/share/denialos/os-release /usr/lib/os-release
+EOF
 
   # Nothing that belongs to one phone: each makes its own on first boot.
   : > "$root/etc/machine-id"
