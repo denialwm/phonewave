@@ -126,9 +126,12 @@ levels (17 analog, 817 = 0 dB), left first. The profile waits for
 `/run/redfin-speakers/ready`; with the protection loaded the HiFi verb
 enables `QUIN_TDM_RX_0 Audio Mixer MultiMedia2` (playback, `hw:0,1`) and
 `MultiMedia1 Mixer PRIMARY_TDM_TX_0` (capture, `hw:0,0`) plus the stock
-VPBR/noise-gate controls. The Voice Call verb puts VoiceMMode1 (PCM 2) on
-the same TDM ports for modem calls and gives callaudio its Speaker and Mic
-devices. Both verbs live in
+VPBR/noise-gate controls. The HiFi Speaker path keeps the left
+(under-display) amplifier about 18 dB below the bottom speaker; stock's
+ADSP calibration is absent here. The Voice Call verb puts VoiceMMode1
+(PCM 2) on the same TDM ports and gives callaudio an Earpiece device (left
+amplifier only) and a Speaker device (right amplifier only), following
+stock's handset and voice-speaker paths. Both verbs live in
 `services/audio/ucm/ucm2/Qualcomm/sm7250/redfin`, selected by the card's
 `sm7250` driver and `redfin` name.
 

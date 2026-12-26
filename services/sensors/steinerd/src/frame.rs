@@ -190,11 +190,7 @@ impl MagFrame {
         let raw = [x, y, z];
         let out = self.map.map(|(axis, neg)| {
             let value = raw[axis as usize];
-            if neg {
-                -value
-            } else {
-                value
-            }
+            if neg { -value } else { value }
         });
         (out[0], out[1], out[2])
     }
