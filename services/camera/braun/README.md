@@ -49,7 +49,7 @@ max_gain = 16
 sensors describe it. A calibration file:
 
 ```toml
-role = "main"            # main, ultrawide, telephoto or auxiliary
+role = "main"            # main, ultrawide, telephoto, auxiliary or macro
 zoom = 1.0               # the main camera's zoom that shows what this one does
 rotation = 270           # optional, as camera_sensor_rotation states it
 

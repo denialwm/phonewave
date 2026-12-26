@@ -1,0 +1,12 @@
+[data]
+ipa_netdev = "mhi_hwip0"
+pcie_iface = 4
+qmap = "v5"
+dl_datagrams = 31
+dl_datagram_size = 31668
+ul_datagrams = 32
+ul_datagram_size = 16384
+mtu_max = 1500
+profile = 1
+# Route metrics: Wi-Fi 600, mobile 1500, USB 2048.
+route_metric = 1500

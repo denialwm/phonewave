@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Gatekeeper backend for legacy Qualcomm QSEECOM keymaster64 (Keymaster 4.1)
- * over /dev/qseecom_app. Uses CBOR integer-key maps for GK_NEW_ENROLL
- * (0x21001) and GK_NEW_VERIFY (0x21002). */
+/* Qualcomm QSEECOM keymaster64 over /dev/qseecom_app. API 4.0 uses
+ * offset/length pairs. API 4.1 uses GatekeeperSerialize CBOR maps. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -19,13 +18,16 @@
 
 #define QSEECOM_GK_DEVICE	"/dev/qseecom_app"
 #define QSEECOM_GK_APP_NAME	"keymaster64"
+#define QSEECOM_GET_VERSION	0x200u
+#define QSEECOM_GK_ENROLL_V40	0x1001u
+#define QSEECOM_GK_VERIFY_V40	0x1002u
 #define QSEECOM_GK_ENROLL	0x21001u
 #define QSEECOM_GK_VERIFY	0x21002u
 #define QSEECOM_GK_MAX		16384u
 #define QSEECOM_GK_REPLY_CAP	4096u
 #define QSEECOM_HANDLE_SIZE	58u
 
-/* Keymaster 4.1 Gatekeeper status codes returned in the 4-byte response header. */
+/* Keymaster Gatekeeper status codes returned in the 4-byte response header. */
 #define QSEECOM_KM_VERIFICATION_FAILED	(-30)
 #define QSEECOM_KM_INVALID_ARGUMENT	(-38)
 
@@ -49,6 +51,7 @@ enum {
 struct gatekeeper_backend {
 	int fd;
 	uint32_t app_id;
+	bool api40;
 	int (*exchange)(struct gatekeeper_backend *b,
 			const uint8_t *request, size_t request_size,
 			uint8_t *reply, size_t *reply_size);
@@ -219,6 +222,17 @@ int gatekeeper_backend_open(struct gatekeeper_backend **backend)
 	b->fd = fd;
 	b->app_id = lk.app_id;
 	b->exchange = qseecom_exchange;
+	/* Select the wire format before any credential operation. An error
+	 * from a PIN request must never trigger a second attempt. */
+	uint8_t request[4], version[64] = { 0 };
+	size_t size = sizeof(version);
+	le32_put(request, QSEECOM_GET_VERSION);
+	int ret = b->exchange(b, request, sizeof(request), version, &size);
+	if (ret || size < 20 || le32_get(version)) {
+		gatekeeper_backend_close(b);
+		return ret ? ret : -EPROTO;
+	}
+	b->api40 = le32_get(version + 4) == 4 && le32_get(version + 8) == 0;
 	*backend = b;
 	return 0;
 }
@@ -265,6 +279,44 @@ static int map_service_status(int32_t status, bool auth_check, struct gatekeeper
 	if (status == QSEECOM_KM_INVALID_ARGUMENT)
 		return -EINVAL;
 	return -EREMOTEIO;
+}
+
+/* In API 4.0, offsets are relative to the start of the request or reply.
+ * The request has a 32-byte header and no padding between its fields. */
+static void api40_field(uint8_t *buf, size_t *used, size_t at,
+			const uint8_t *data, size_t size)
+{
+	le32_put(buf + at, *used);
+	le32_put(buf + at + 4, size);
+	memcpy(buf + *used, data, size);
+	*used += size;
+}
+
+static int api40_exchange(struct gatekeeper_backend *backend, uint8_t *request,
+			  size_t size, uint8_t *reply, bool auth_check,
+			  uint8_t *data, size_t expected, struct gatekeeper_result *result)
+{
+	size_t len = QSEECOM_GK_REPLY_CAP;
+	int ret = backend->exchange(backend, request, size, reply, &len);
+
+	result->exchange_status = ret;
+	result->reply_size = len;
+	if (ret)
+		return ret > 0 ? -EIO : ret;
+	result->stage = "API 4.0 response";
+	if (len < 4 || len > QSEECOM_GK_REPLY_CAP)
+		return -EPROTO;
+	ret = map_service_status((int32_t)le32_get(reply), auth_check, result);
+	if (ret)
+		return ret;
+	if (len < 12)
+		return -EPROTO;
+	uint32_t offset = le32_get(reply + 4);
+	if (offset < 12 || offset > len || le32_get(reply + 8) != expected ||
+	    expected > len - offset)
+		return -EPROTO;
+	memcpy(data, reply + offset, expected);
+	return 0;
 }
 
 static int send_and_check_header(struct gatekeeper_backend *backend,
@@ -327,70 +379,84 @@ int gatekeeper_backend_enroll(struct gatekeeper_backend *backend, uint32_t uid,
 		return -ENOMEM;
 	}
 
-	uint8_t cmd_bytes[4];
-	le32_put(cmd_bytes, QSEECOM_GK_ENROLL);
-	struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
-	enc_put(&enc, cmd_bytes, sizeof(cmd_bytes));
-	enc_head(&enc, 5, current ? 4 : 2);
-	enc_uint(&enc, GK_KEY_UID, uid);
-	if (current) {
-		enc_bytes(&enc, GK_KEY_CURRENT_HANDLE, current->handle, current->handle_size);
-		enc_bytes(&enc, GK_KEY_CURRENT_PASSWORD, password, password_size);
-	}
-	enc_bytes(&enc, GK_KEY_DESIRED_PASSWORD, desired, desired_size);
+	uint8_t handle[QSEECOM_HANDLE_SIZE] = { 0 };
+	int ret;
+	if (backend->api40) {
+		size_t used = 32;
+		le32_put(request, QSEECOM_GK_ENROLL_V40);
+		le32_put(request + 4, uid);
+		if (current) {
+			api40_field(request, &used, 8, current->handle, current->handle_size);
+			api40_field(request, &used, 16, password, password_size);
+		}
+		api40_field(request, &used, 24, desired, desired_size);
+		ret = api40_exchange(backend, request, used, reply, current != NULL,
+				     handle, sizeof(handle), result);
+	} else {
+		uint8_t cmd_bytes[4];
+		le32_put(cmd_bytes, QSEECOM_GK_ENROLL);
+		struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
+		enc_put(&enc, cmd_bytes, sizeof(cmd_bytes));
+		enc_head(&enc, 5, current ? 4 : 2);
+		enc_uint(&enc, GK_KEY_UID, uid);
+		if (current) {
+			enc_bytes(&enc, GK_KEY_CURRENT_HANDLE, current->handle, current->handle_size);
+			enc_bytes(&enc, GK_KEY_CURRENT_PASSWORD, password, password_size);
+		}
+		enc_bytes(&enc, GK_KEY_DESIRED_PASSWORD, desired, desired_size);
 
-	size_t cbor_len = 0;
-	int ret = send_and_check_header(backend, &enc, current != NULL, reply, &cbor_len, result);
-	if (!ret) {
-		struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
-		unsigned major;
-		uint64_t fields = 0;
-		bool got_handle = false;
-		uint8_t handle[QSEECOM_HANDLE_SIZE] = { 0 };
+		size_t cbor_len = 0;
+		ret = send_and_check_header(backend, &enc, current != NULL, reply, &cbor_len, result);
+		if (!ret) {
+			struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
+			unsigned major;
+			uint64_t fields = 0;
+			bool got_handle = false;
 
-		dec_stage(result, "enroll map", reply, &d);
-		if (dec_head(&d, &major, &fields) || major != 5 || fields != 1) {
-			ret = -EPROTO;
-		} else {
-			uint64_t key = 0, val_len = 0;
-			unsigned val_major = 0;
-
-			dec_stage(result, "enroll key", reply, &d);
-			if (dec_uint(&d, &key) || key != GK_KEY_ENROLLED_HANDLE) {
+			dec_stage(result, "enroll map", reply, &d);
+			if (dec_head(&d, &major, &fields) || major != 5 || fields != 1) {
 				ret = -EPROTO;
 			} else {
-				dec_stage(result, "enroll handle", reply, &d);
-				if (dec_head(&d, &val_major, &val_len) || val_major != 2 ||
-				    val_len != QSEECOM_HANDLE_SIZE ||
-				    (size_t)(d.end - d.next) < val_len) {
+				uint64_t key = 0, val_len = 0;
+				unsigned val_major = 0;
+
+				dec_stage(result, "enroll key", reply, &d);
+				if (dec_uint(&d, &key) || key != GK_KEY_ENROLLED_HANDLE) {
 					ret = -EPROTO;
 				} else {
-					memcpy(handle, d.next, QSEECOM_HANDLE_SIZE);
-					d.next += QSEECOM_HANDLE_SIZE;
-					got_handle = true;
+					dec_stage(result, "enroll handle", reply, &d);
+					if (dec_head(&d, &val_major, &val_len) || val_major != 2 ||
+					    val_len != QSEECOM_HANDLE_SIZE ||
+					    (size_t)(d.end - d.next) < val_len) {
+						ret = -EPROTO;
+					} else {
+						memcpy(handle, d.next, QSEECOM_HANDLE_SIZE);
+						d.next += QSEECOM_HANDLE_SIZE;
+						got_handle = true;
+					}
 				}
 			}
-		}
-		if (!ret) {
-			dec_stage(result, "enroll end", reply, &d);
-			if (!got_handle || d.next != d.end)
-				ret = -EPROTO;
-		}
-		if (!ret) {
-			result->stage = "credential binding";
-			uint64_t sid = le64_get(handle + 1);
-			if (handle[0] != 0 || handle[57] != 1 || !sid ||
-			    (current && sid != current->secure_user_id)) {
-				ret = -EPROTO;
-			} else {
-				output->uid = uid;
-				output->secure_user_id = sid;
-				output->handle_size = QSEECOM_HANDLE_SIZE;
-				memcpy(output->handle, handle, QSEECOM_HANDLE_SIZE);
+			if (!ret) {
+				dec_stage(result, "enroll end", reply, &d);
+				if (!got_handle || d.next != d.end)
+					ret = -EPROTO;
 			}
 		}
-		gatekeeper_clear(handle, sizeof(handle));
 	}
+	if (!ret) {
+		result->stage = "credential binding";
+		uint64_t sid = le64_get(handle + 1);
+		if (handle[0] != 0 || handle[57] != 1 || !sid ||
+		    (current && sid != current->secure_user_id)) {
+			ret = -EPROTO;
+		} else {
+			output->uid = uid;
+			output->secure_user_id = sid;
+			output->handle_size = QSEECOM_HANDLE_SIZE;
+			memcpy(output->handle, handle, QSEECOM_HANDLE_SIZE);
+		}
+	}
+	gatekeeper_clear(handle, sizeof(handle));
 
 	gatekeeper_clear(request, QSEECOM_GK_MAX);
 	gatekeeper_clear(reply, QSEECOM_GK_REPLY_CAP);
@@ -423,120 +489,132 @@ int gatekeeper_backend_verify(struct gatekeeper_backend *backend,
 		return -ENOMEM;
 	}
 
-	uint8_t cmd_bytes[4];
-	le32_put(cmd_bytes, QSEECOM_GK_VERIFY);
-	struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
-	enc_put(&enc, cmd_bytes, sizeof(cmd_bytes));
-	enc_head(&enc, 5, 4);
-	enc_uint(&enc, GK_KEY_UID, credential->uid);
-	enc_uint(&enc, GK_KEY_CHALLENGE, challenge);
-	enc_bytes(&enc, GK_KEY_ENROLLED_HANDLE, credential->handle, credential->handle_size);
-	enc_bytes(&enc, GK_KEY_PROVIDED_PASSWORD, password, password_size);
+	uint8_t hat[GATEKEEPER_HAT_SIZE] = { 0 };
+	int ret;
+	if (backend->api40) {
+		size_t used = 32;
+		le32_put(request, QSEECOM_GK_VERIFY_V40);
+		le32_put(request + 4, credential->uid);
+		le64_put(request + 8, challenge);
+		api40_field(request, &used, 16, credential->handle, credential->handle_size);
+		api40_field(request, &used, 24, password, password_size);
+		ret = api40_exchange(backend, request, used, reply, true,
+				     hat, sizeof(hat), result);
+	} else {
+		uint8_t cmd_bytes[4];
+		le32_put(cmd_bytes, QSEECOM_GK_VERIFY);
+		struct cbor_enc enc = { .data = request, .cap = QSEECOM_GK_MAX };
+		enc_put(&enc, cmd_bytes, sizeof(cmd_bytes));
+		enc_head(&enc, 5, 4);
+		enc_uint(&enc, GK_KEY_UID, credential->uid);
+		enc_uint(&enc, GK_KEY_CHALLENGE, challenge);
+		enc_bytes(&enc, GK_KEY_ENROLLED_HANDLE, credential->handle, credential->handle_size);
+		enc_bytes(&enc, GK_KEY_PROVIDED_PASSWORD, password, password_size);
 
-	size_t cbor_len = 0;
-	int ret = send_and_check_header(backend, &enc, true, reply, &cbor_len, result);
-	if (!ret) {
-		struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
-		unsigned major;
-		uint64_t fields = 0;
-		uint8_t hat[GATEKEEPER_HAT_SIZE] = { 0 };
-		unsigned seen = 0;
-
-		dec_stage(result, "verify map", reply, &d);
-		if (dec_head(&d, &major, &fields) || major != 5 || fields != 7) {
-			ret = -EPROTO;
-		} else {
-			for (unsigned i = 0; i < 7 && !ret; i++) {
-				uint64_t key = 0, val = 0;
-				unsigned vmaj = 0;
-
-				dec_stage(result, "verify key", reply, &d);
-				if (dec_uint(&d, &key)) {
-					ret = -EPROTO;
-					break;
-				}
-				unsigned bit;
-				switch (key) {
-				case GK_KEY_HAT_VERSION:   bit = 0; break;
-				case GK_KEY_CHALLENGE:     bit = 1; break;
-				case GK_KEY_HAT_USER_ID:   bit = 2; break;
-				case GK_KEY_HAT_AUTH_ID:   bit = 3; break;
-				case GK_KEY_HAT_AUTH_TYPE: bit = 4; break;
-				case GK_KEY_HAT_TIMESTAMP: bit = 5; break;
-				case GK_KEY_HAT_HMAC:      bit = 6; break;
-				default:
-					ret = -EPROTO;
-					continue;
-				}
-				if (seen & (1u << bit)) {
-					ret = -EPROTO;
-					break;
-				}
-				seen |= 1u << bit;
-
-				dec_stage(result, "verify field", reply, &d);
-				if (key == GK_KEY_HAT_HMAC) {
-					if (dec_head(&d, &vmaj, &val) || vmaj != 2 ||
-					    val != 32 || (size_t)(d.end - d.next) < 32) {
-						ret = -EPROTO;
-						break;
-					}
-					memcpy(hat + 37, d.next, 32);
-					d.next += 32;
-				} else {
-					if (dec_uint(&d, &val)) {
-						ret = -EPROTO;
-						break;
-					}
-					if (key == GK_KEY_HAT_VERSION) {
-						if (val > UINT8_MAX) {
-							ret = -EPROTO;
-							break;
-						}
-						hat[0] = (uint8_t)val;
-					} else if (key == GK_KEY_CHALLENGE) {
-						le64_put(hat + 1, val);
-					} else if (key == GK_KEY_HAT_USER_ID) {
-						le64_put(hat + 9, val);
-					} else if (key == GK_KEY_HAT_AUTH_ID) {
-						le64_put(hat + 17, val);
-					} else if (key == GK_KEY_HAT_AUTH_TYPE) {
-						if (val > UINT32_MAX) {
-							ret = -EPROTO;
-							break;
-						}
-						/* keymaster64 already encodes network-order bytes
-						 * into the CBOR integer's little-endian layout. */
-						le32_put(hat + 25, (uint32_t)val);
-					} else if (key == GK_KEY_HAT_TIMESTAMP) {
-						le64_put(hat + 29, val);
-					}
-				}
-			}
-		}
-
+		size_t cbor_len = 0;
+		ret = send_and_check_header(backend, &enc, true, reply, &cbor_len, result);
 		if (!ret) {
-			dec_stage(result, "verify end", reply, &d);
-			if (d.next != d.end || seen != 0x7fu)
-				ret = -EPROTO;
-		}
-		if (!ret) {
-			result->stage = "token binding";
-			unsigned mac_nonzero = 0;
-			for (unsigned i = 37; i < GATEKEEPER_HAT_SIZE; i++)
-				mac_nonzero |= hat[i];
-			if (hat[0] != 0 ||
-			    le64_get(hat + 1) != challenge ||
-			    le64_get(hat + 9) != credential->secure_user_id ||
-			    memcmp(hat + 25, "\0\0\0\1", 4) != 0 ||
-			    !mac_nonzero) {
+			struct cbor_dec d = { .next = reply + 8, .end = reply + 8 + cbor_len };
+			unsigned major;
+			uint64_t fields = 0;
+			unsigned seen = 0;
+
+			dec_stage(result, "verify map", reply, &d);
+			if (dec_head(&d, &major, &fields) || major != 5 || fields != 7) {
 				ret = -EPROTO;
 			} else {
-				memcpy(token, hat, GATEKEEPER_HAT_SIZE);
+				for (unsigned i = 0; i < 7 && !ret; i++) {
+					uint64_t key = 0, val = 0;
+					unsigned vmaj = 0;
+
+					dec_stage(result, "verify key", reply, &d);
+					if (dec_uint(&d, &key)) {
+						ret = -EPROTO;
+						break;
+					}
+					unsigned bit;
+					switch (key) {
+					case GK_KEY_HAT_VERSION:   bit = 0; break;
+					case GK_KEY_CHALLENGE:     bit = 1; break;
+					case GK_KEY_HAT_USER_ID:   bit = 2; break;
+					case GK_KEY_HAT_AUTH_ID:   bit = 3; break;
+					case GK_KEY_HAT_AUTH_TYPE: bit = 4; break;
+					case GK_KEY_HAT_TIMESTAMP: bit = 5; break;
+					case GK_KEY_HAT_HMAC:      bit = 6; break;
+					default:
+						ret = -EPROTO;
+						continue;
+					}
+					if (seen & (1u << bit)) {
+						ret = -EPROTO;
+						break;
+					}
+					seen |= 1u << bit;
+
+					dec_stage(result, "verify field", reply, &d);
+					if (key == GK_KEY_HAT_HMAC) {
+						if (dec_head(&d, &vmaj, &val) || vmaj != 2 ||
+						    val != 32 || (size_t)(d.end - d.next) < 32) {
+							ret = -EPROTO;
+							break;
+						}
+						memcpy(hat + 37, d.next, 32);
+						d.next += 32;
+					} else {
+						if (dec_uint(&d, &val)) {
+							ret = -EPROTO;
+							break;
+						}
+						if (key == GK_KEY_HAT_VERSION) {
+							if (val > UINT8_MAX) {
+								ret = -EPROTO;
+								break;
+							}
+							hat[0] = (uint8_t)val;
+						} else if (key == GK_KEY_CHALLENGE) {
+							le64_put(hat + 1, val);
+						} else if (key == GK_KEY_HAT_USER_ID) {
+							le64_put(hat + 9, val);
+						} else if (key == GK_KEY_HAT_AUTH_ID) {
+							le64_put(hat + 17, val);
+						} else if (key == GK_KEY_HAT_AUTH_TYPE) {
+							if (val > UINT32_MAX) {
+								ret = -EPROTO;
+								break;
+							}
+							/* keymaster64 already encodes network-order bytes
+							 * into the CBOR integer's little-endian layout. */
+							le32_put(hat + 25, (uint32_t)val);
+						} else if (key == GK_KEY_HAT_TIMESTAMP) {
+							le64_put(hat + 29, val);
+						}
+					}
+				}
+			}
+
+			if (!ret) {
+				dec_stage(result, "verify end", reply, &d);
+				if (d.next != d.end || seen != 0x7fu)
+					ret = -EPROTO;
 			}
 		}
-		gatekeeper_clear(hat, sizeof(hat));
 	}
+	if (!ret) {
+		result->stage = "token binding";
+		unsigned mac_nonzero = 0;
+		for (unsigned i = 37; i < GATEKEEPER_HAT_SIZE; i++)
+			mac_nonzero |= hat[i];
+		if (hat[0] != 0 ||
+		    le64_get(hat + 1) != challenge ||
+		    le64_get(hat + 9) != credential->secure_user_id ||
+		    memcmp(hat + 25, "\0\0\0\1", 4) != 0 ||
+		    !mac_nonzero) {
+			ret = -EPROTO;
+		} else {
+			memcpy(token, hat, GATEKEEPER_HAT_SIZE);
+		}
+	}
+	gatekeeper_clear(hat, sizeof(hat));
 
 	gatekeeper_clear(request, QSEECOM_GK_MAX);
 	gatekeeper_clear(reply, QSEECOM_GK_REPLY_CAP);

@@ -14,6 +14,7 @@ its own.
 | `gs101/Pixel 6` | Google Pixel 6 |
 | `sm8550/astonsnd` | OnePlus 12R |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
+| `sm8250/OnePlus8` | OnePlus 8 |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
 | `kaanapali/OnePlus-Pad4` | OnePlus Pad 4 |

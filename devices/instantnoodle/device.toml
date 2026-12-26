@@ -1,0 +1,12 @@
+codename = "instantnoodle"
+model = "OnePlus 8"
+chassis = "handset"
+soc = "sm8250"
+dtb = "qcom/sm8250-oneplus-instantnoodle.dtb"
+
+[display]
+panel = "samsung,amb655uv01"
+resolution = [1080, 2400]
+
+[touch]
+controller = "samsung,s6sy761"

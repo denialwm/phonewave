@@ -53,7 +53,6 @@ const CRASH_WINDOW: Duration = Duration::from_secs(600);
 const REMOTEPROC: &str = "/sys/class/remoteproc";
 const LINK: &str = "rmnet_data0";
 const MUX_ID: u8 = 1;
-const ROUTE_METRIC: u32 = 10000;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How long the radio stays off when it restarts.
@@ -177,10 +176,11 @@ impl Daemon<'_> {
             Stop,
         }
         let sit_port = self.device.sit.as_ref().map(|s| s.port.clone());
+        let embedded = self.device.data.pcie_iface.is_none();
         let mut restarted = pin!(async move {
             match sit_port {
                 Some(port) => crate::sit::life::port_appeared(&port).await,
-                None => modem_restarted().await,
+                None => modem_restarted(embedded).await,
             }
         });
         loop {
@@ -227,6 +227,9 @@ impl Daemon<'_> {
                         ..ModemProps::starting(self.settings.sim_slot)
                     };
                     self.publish_modem(&props);
+                }
+                Command::SetSleepMute(_, reply) => {
+                    let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
@@ -340,7 +343,9 @@ impl Daemon<'_> {
         };
         self.publish_modem(&props);
         run_setup().await?;
-        let (lookup, found) = wait_services().await?;
+        let endpoint = self.device.endpoint()?;
+        let embedded = endpoint.kind == data::ENDPOINT_EMBEDDED;
+        let (lookup, found) = wait_services(embedded).await?;
         let client = |id: u32| -> Result<Rc<Client>, String> {
             Client::new(found[&id])
                 .map(Rc::new)
@@ -352,14 +357,16 @@ impl Daemon<'_> {
             nas: client(service::NAS)?,
             wds: client(service::WDS)?,
             wms: client(service::WMS)?,
-            dpm: client(service::DPM)?,
+            dpm: embedded.then(|| client(service::DPM)).transpose()?,
             wda: client(service::WDA)?,
             voice: client(service::VOICE)?,
         };
         // Watched from here on: the modem can go away while it comes up.
         let (tx, rx) = async_channel::unbounded();
-        let watch = watch_services(self.ex, lookup, found, tx.clone());
-        let crash = watch_crash(self.ex, tx.clone());
+        let mut tasks = vec![watch_services(self.ex, lookup, found, tx.clone())];
+        if embedded {
+            tasks.push(watch_crash(self.ex, tx.clone()));
+        }
         let gone = async {
             let _ = rx.recv().await;
             Ok(false)
@@ -375,15 +382,13 @@ impl Daemon<'_> {
             return Ok(End::ModemGone);
         }
 
-        let mut tasks = vec![
+        tasks.extend([
             forward(self.ex, m.uim.clone(), Event::Uim, tx.clone()),
             forward(self.ex, m.nas.clone(), Event::Nas, tx.clone()),
             forward(self.ex, m.wds.clone(), Event::Wds, tx.clone()),
             forward(self.ex, m.wms.clone(), Event::Wms, tx.clone()),
             forward(self.ex, m.voice.clone(), Event::Voice, tx.clone()),
-            watch,
-            crash,
-        ];
+        ]);
         let ims_tx = tx.clone();
         let events = tx.clone();
         match RouteWatch::new() {
@@ -393,7 +398,7 @@ impl Daemon<'_> {
         let mut life = Life {
             m,
             netlink: Netlink::new().map_err(|e| format!("rtnetlink: {e}"))?,
-            endpoint: self.device.endpoint()?,
+            endpoint,
             qmap: self.device.data.qmap().ok_or("qmap is \"v4\" or \"v5\"")?,
             sim: Sim::Missing,
             attached: false,
@@ -716,21 +721,29 @@ pub(crate) async fn run_setup() -> Result<(), String> {
     }
 }
 
+fn needed_services(embedded: bool) -> Vec<u32> {
+    NEEDED
+        .into_iter()
+        .filter(|&id| embedded || id != service::DPM)
+        .collect()
+}
+
 /// Waits until every service dmail uses is up. Returns the lookup, which keeps
 /// reporting, and the services found, the lowest instance of each.
-async fn wait_services() -> Result<(Lookup, HashMap<u32, Addr>), String> {
+async fn wait_services(embedded: bool) -> Result<(Lookup, HashMap<u32, Addr>), String> {
+    let needed = needed_services(embedded);
     let lookup = Lookup::new(0)
         .await
         .map_err(|e| format!("QRTR lookup: {e}"))?;
     let deadline = Instant::now() + SERVICES_TIMEOUT;
     let mut found: HashMap<u32, Service> = HashMap::new();
-    while found.len() < NEEDED.len() {
+    while found.len() < needed.len() {
         let timeout = async {
             Timer::at(deadline).await;
             None
         };
         match future::or(async { Some(lookup.next().await) }, timeout).await {
-            Some(Ok(QrtrEvent::Up(s))) if NEEDED.contains(&s.id) => {
+            Some(Ok(QrtrEvent::Up(s))) if needed.contains(&s.id) => {
                 if found.get(&s.id).is_none_or(|old| s.instance < old.instance) {
                     found.insert(s.id, s);
                 }
@@ -739,7 +752,7 @@ async fn wait_services() -> Result<(Lookup, HashMap<u32, Addr>), String> {
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(format!("QRTR lookup: {e}")),
             None => {
-                let missing: Vec<_> = NEEDED
+                let missing: Vec<_> = needed
                     .iter()
                     .filter(|id| !found.contains_key(id))
                     .map(|&id| service::name(id).unwrap_or("?"))
@@ -759,7 +772,8 @@ async fn wait_services() -> Result<(Lookup, HashMap<u32, Addr>), String> {
 /// Resolves when a service dmail uses registers after the first listing:
 /// the modem started again, by kernel recovery or by hand. Never resolves if
 /// the name service cannot be followed.
-async fn modem_restarted() {
+async fn modem_restarted(embedded: bool) {
+    let needed = needed_services(embedded);
     let lookup = match Lookup::new(0).await {
         Ok(lookup) => lookup,
         Err(e) => {
@@ -771,7 +785,7 @@ async fn modem_restarted() {
     loop {
         match lookup.next().await {
             Ok(QrtrEvent::Listed) => listed = true,
-            Ok(QrtrEvent::Up(s)) if listed && NEEDED.contains(&s.id) => return,
+            Ok(QrtrEvent::Up(s)) if listed && needed.contains(&s.id) => return,
             Ok(_) => {}
             Err(e) => {
                 log(format!("QRTR lookup: {e}"));
@@ -957,7 +971,7 @@ struct Modem {
     nas: Rc<Client>,
     wds: Rc<Client>,
     wms: Rc<Client>,
-    dpm: Rc<Client>,
+    dpm: Option<Rc<Client>>,
     wda: Rc<Client>,
     voice: Rc<Client>,
 }
@@ -1475,7 +1489,7 @@ impl Life {
         let apn = match &self.apn {
             Some(apn) => apn.clone(),
             None => {
-                let apn = self.pick_apn().await;
+                let apn = self.pick_apn(cfg.profile).await;
                 log(format!("APN {apn:?}"));
                 self.apn.insert(apn).clone()
             }
@@ -1502,7 +1516,7 @@ impl Life {
         data::prefer_ipv4(&self.m.wds)
             .await
             .map_err(qmi_error("IP family"))?;
-        let started = data::start(&self.m.wds, &apn)
+        let started = data::start(&self.m.wds, &apn, cfg.profile)
             .await
             .map_err(qmi_error("starting"))?;
         self.session = Some(match started {
@@ -1519,7 +1533,7 @@ impl Life {
             .add_address(LINK, s.address, s.prefix)
             .map_err(net)?;
         self.netlink
-            .add_default_route(LINK, ROUTE_METRIC)
+            .add_default_route(LINK, cfg.route_metric())
             .map_err(net)?;
         let dns: Vec<_> = s.dns.iter().map(ToString::to_string).collect();
         log(format!(
@@ -1536,18 +1550,14 @@ impl Life {
             return Ok(());
         }
         let cfg = &d.device.data;
-        data::open_port(&self.m.dpm, self.endpoint, cfg.dpm.rx, cfg.dpm.tx)
+        if let Some(dpm) = &self.m.dpm {
+            data::open_port(dpm, self.endpoint, cfg.dpm.rx, cfg.dpm.tx)
+                .await
+                .map_err(qmi_error("data port"))?;
+        }
+        data::set_format(&self.m.wda, self.endpoint, self.qmap, cfg)
             .await
-            .map_err(qmi_error("data port"))?;
-        data::set_format(
-            &self.m.wda,
-            self.endpoint,
-            self.qmap,
-            cfg.dl_datagrams,
-            cfg.dl_datagram_size,
-        )
-        .await
-        .map_err(qmi_error("data format"))?;
+            .map_err(qmi_error("data format"))?;
         self.netlink
             .set_up(&cfg.ipa_netdev, None)
             .map_err(|e| format!("{}: {e}", cfg.ipa_netdev))?;
@@ -1588,13 +1598,16 @@ impl Life {
         }
     }
 
-    /// The device's override, else the provider database for the SIM's home
-    /// network and provider name, else the modem's default.
-    async fn pick_apn(&self) -> String {
+    /// An explicit APN wins. Without one, use the configured profile's APN
+    /// or look up the SIM's home network and provider name.
+    async fn pick_apn(&self, profile: Option<u8>) -> String {
         match config::apn_override(Path::new(config::APN_FILE)) {
             Ok(Some(apn)) => return apn,
             Ok(None) => {}
             Err(e) => log(e),
+        }
+        if profile.is_some() {
+            return String::new();
         }
         let spn = match sim::service_provider_name(&self.m.uim).await {
             Ok(spn) => spn,
@@ -1650,6 +1663,19 @@ impl Life {
                 } else {
                     d.publish_modem(props);
                 }
+            }
+            Command::SetSleepMute(mute, reply) => {
+                let res = match mute {
+                    true => network::mute(&self.m.nas).await,
+                    false => network::report_changes(&self.m.nas).await,
+                };
+                if let Err(e) = &res {
+                    log(format!("sleep mute: {e}"));
+                }
+                if mute && res.is_ok() {
+                    self.stop_gnss().await;
+                }
+                let _ = reply.try_send(res.map_err(|e| Error::Failed(format!("sleep mute: {e}"))));
             }
             Command::SetData(enabled, reply) => {
                 d.settings.data_enabled = enabled;

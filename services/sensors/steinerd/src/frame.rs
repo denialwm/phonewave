@@ -12,7 +12,6 @@
 //! taken to share the accelerometer's frame.
 
 use std::fs;
-use std::path::Path;
 
 /// The file a boot image carries in its tail, which the phone mounts as its
 /// modules folder.
@@ -46,10 +45,7 @@ impl Frame {
 
     /// The frame in the tail's `file`, if it has one that reads.
     fn read(file: &str) -> Option<Self> {
-        let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
-        let path = Path::new("/usr/lib/modules")
-            .join(release.trim())
-            .join(file);
+        let path = crate::tail_file(file)?;
         let text = fs::read_to_string(&path).ok()?;
         let frame = Self::parse(text.trim());
         if frame.is_none() {

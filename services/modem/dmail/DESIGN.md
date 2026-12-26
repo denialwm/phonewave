@@ -46,9 +46,10 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
    No script: dmail goes straight on. Aston has one, roadstr has none.
    On SM7250 it also keeps the ADSP offline while the modem boots the
    WCN3990's WLAN firmware and starts it once WLFW is up (Pixel 5a,
-   issue #10).
+   issue #10). For the flashless SDX55M it waits for tqftpserv to publish
+   version 3 before starting the firmware loader.
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
-   WDA, Voice. Not all of them within 30 s: `failed`.
+   WDA, Voice. A PCIe modem has no DPM. Not all of them within 30 s: `failed`.
 3. DMS: operating mode online.
 4. NAS: usage data-centric, voice over 2G/3G preferred, until the modem
    restarts. The carrier profile the modem picks (Iliad's VoLTE one on aston)
@@ -144,6 +145,9 @@ One internet session on mux 1. The proven sequence:
    settings.
 5. dmail sets address, MTU and routes on `rmnet_data0` over rtnetlink.
 
+On PCIe, skip DPM and put `rmnet_data0` on the MHI interface. WDA also
+sets the uplink limits and reads the negotiated format back.
+
 **dmail owns `rmnet_data0`.** NetworkManager passes rmnet links only to its
 ModemManager plugin. Tested on aston (NetworkManager 1.56.1): it logged
 "Device factory NMWwanFactory ignores device rmnet_test0" and never created a
@@ -154,7 +158,8 @@ it either.
 (aston's profile sets 3015), so Wi-Fi wins. NetworkManager adds 20000 to the
 default route of a device without internet (`NetworkManager.conf`,
 connectivity section), so behind a captive portal or on dead Wi-Fi, cellular
-wins. No extra routing tables.
+wins. No extra routing tables. A device can set `route_metric` to put mobile
+data ahead of its USB gateway.
 
 **DNS through systemd-resolved.** NetworkManager gives resolved the Wi-Fi DNS;
 dmail gives it the carrier DNS for `rmnet_data0` (`SetLinkDNS`). resolved sends
@@ -186,7 +191,8 @@ the last drop and the last reject. dmail never takes them by itself.
 
 **APN.** `/etc/dmail/apn.toml` if present, else mobile-broadband-provider-info
 (installed on aston) by the SIM's home network, else the modem's default
-profile.
+profile. Where the device specifies a 3GPP `profile`, dmail uses it in
+place of the provider database. An explicit APN still wins.
 
 IPv4 only in the MVP.
 
@@ -855,6 +861,9 @@ mtu_max = 1492
 
 `qmap` is `"v5"` for an IPA v4.5 or later, `"v4"` before that (WDA QMAPv4:
 QMAP with the MAPv4 checksum header and trailer).
+
+For a PCIe modem, use `pcie_iface` instead of `dpm`. See the
+[OnePlus 8 device file](../../../devices/instantnoodle/boot/tail/dmail/device.toml).
 
 With VoLTE or, on a Shannon modem, IMS, `[ims]` names the phone as its
 stock Android does, from the stock build's properties (`device`, the code

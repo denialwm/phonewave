@@ -16,6 +16,7 @@ post_upgrade() {
   systemctl try-restart \
     g3s-resident.service \
     g6-resident.service \
+    g5-qtee-resident.service \
     gf3626-resident.service \
     fpc-resident.service \
     fpc-qtee-resident.service >/dev/null 2>&1 || true

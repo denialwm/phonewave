@@ -15,7 +15,9 @@
 #include "fs_msg.h"
 #include "gpfs_msg.h"
 
+#ifndef GOODIX_TEMPLATE_ROOT
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
+#endif
 /* Factory calibration the trusted apps read from persist's goodix/, served
  * read-only from the calibration copy. One list for every Goodix family, as
  * secure storage serves them all: the NX809J's ultrasonic app, then the
@@ -48,6 +50,7 @@ struct goodix_storage {
 
 /* Which directory a TA path names: 0 calibration (read-only), 1 private
  * store, -1 denied. The basename is copied to name. */
+#ifndef GOODIX_STORAGE_NAME
 static int storage_name(const char *path,char name[80])
 {
     static const char *calibration[]={GOODIX_CALIBRATION_NAMES};
@@ -69,8 +72,15 @@ static int storage_name(const char *path,char name[80])
     }
     snprintf(name,80,"%s",base);return 1;
 }
+#else
+#define storage_name GOODIX_STORAGE_NAME
+#endif
 static void storage_log(uint32_t id,uint32_t cmd,const char *path)
 {
+#ifdef GOODIX_STORAGE_NAME
+    (void)path;
+    fprintf(stderr,"storage listener=%#x command=%#x\n",id,cmd);
+#else
     fprintf(stderr,"storage listener=%#x command=%#x path=\"",id,cmd);
     for (size_t i=0;i<TZ_CM_MAX_NAME_LEN && path[i];i++) {
         unsigned char c=path[i];
@@ -78,6 +88,7 @@ static void storage_log(uint32_t id,uint32_t cmd,const char *path)
         else fprintf(stderr,"\\x%02x",c);
     }
     fputs("\"\n",stderr);
+#endif
 }
 static int storage_check(int fd,struct stat *st)
 {

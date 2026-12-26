@@ -2,6 +2,8 @@
 //! sensor. Requests and events are protobuf messages addressed by a sensor's
 //! 128-bit UID; the QMI layer only carries them.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::io;
 use std::time::Duration;
 
@@ -11,6 +13,15 @@ use futures_lite::future;
 use crate::pb::{self, Reader, Value, Writer};
 use crate::qmi::{self, Client, Message};
 use crate::qrtr;
+
+pub fn types() -> BTreeSet<String> {
+    crate::tail_file("steinerd/ssc")
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
 
 /// The sensor core's QMI service id.
 pub const SERVICE: u32 = 400;
@@ -34,9 +45,11 @@ pub mod msg {
     /// The SUID lookup's answer, and also the acknowledgement of an enable.
     pub const SUID_OR_CONFIG: u32 = 768;
     pub const PROXIMITY_EVENT: u32 = 769;
+    pub const STEP_CONFIG: u32 = 775;
     /// A calibration's bias, from a `_cal` sensor.
     pub const CALIBRATION: u32 = 1022;
     pub const MEASUREMENT: u32 = 1025;
+    pub const STEP_EVENT: u32 = 1028;
 }
 
 /// Attribute ids the daemon reads.
