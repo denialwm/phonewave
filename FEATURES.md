@@ -776,7 +776,7 @@ last.
 | Haptics | none | | No vibration motor |
 | Storage | works | 2026-12-20, 7.3.7+, probe |  |
 | USB device | works | 2026-12-20, 7.3.7+, probe |  |
-| USB host | works | 2026-12-20, 7.3.7+, user | Dual-role OTG, `role-switch-default-mode = "host"`, QMP combo PHY and UCSI connector; a USB mouse connected through USB-C OTG works |
+| USB host | works | 2026-12-20, 7.3.7+, user | The v7.4 tree is peripheral-only. The earlier test used dual-role OTG, `role-switch-default-mode = "host"`, QMP combo PHY and UCSI connector. A USB mouse worked through a USB-C OTG adapter |
 | Video out (USB-C) | untested | | QMP DisplayPort alternate mode is described in the device tree, but no DisplayPort path has been verified |
 | Charging | works | 2026-12-20, 7.3.7+, probe | `qcom_battmgr` over PMIC GLINK reports the USB charger and battery |
 | Battery | works | 2026-12-20, 7.3.7+, probe | `qcom_battmgr-bat`, `M81_8600mah`; reports capacity, voltage, current, temperature and health |
