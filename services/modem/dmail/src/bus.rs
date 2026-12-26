@@ -54,6 +54,9 @@ pub enum Command {
     Restart(Reply),
     SetSimSlot(u8, Reply),
     SetDeliveryReports(bool, Reply),
+    /// Silence or restore the NAS telemetry indications on this session's
+    /// own QMI client id, so sleep never sees serving-system pushes.
+    SetSleepMute(bool, Reply),
     /// Send the stored outgoing message with this id.
     Send(u64),
     Dial(String, Sender<Result<u8, Error>>),
@@ -166,6 +169,12 @@ impl Modem {
     #[zbus(property)]
     fn pin_retries(&self) -> u32 {
         self.props.pin_retries
+    }
+
+    /// Silence or restore the NAS telemetry indications on the daemon's own
+    /// QMI session; a separate client id would leave the live one voting.
+    async fn set_sleep_mute(&self, mute: bool) -> Result<(), Error> {
+        ask(&self.commands, move |reply| Command::SetSleepMute(mute, reply)).await
     }
 
     /// The slot whose SIM carries SMS and data, 1-based.

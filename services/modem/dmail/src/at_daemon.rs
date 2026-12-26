@@ -1851,6 +1851,9 @@ impl AtLife {
                     }
                 }
             }
+            Command::SetSleepMute(_, reply) => {
+                let _ = reply.try_send(Ok(()));
+            }
             Command::SetData(on, reply) => {
                 d.settings.data_enabled = on;
                 let _ = config::save(&d.state_dir, config::DATA_ENABLED, u8::from(on));
