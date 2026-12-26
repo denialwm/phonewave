@@ -792,7 +792,7 @@ last.
 | VoLTE | none | | No cellular modem |
 | GNSS | none | | No GNSS device |
 | NFC | none | | No NFC device |
-| Camera | works | 2026-12-20, 7.3.7+, probe | Rear S5KJN1 4080x3060 with GT9764 focus and front IMX596 2592x1952 through CAMSS/IFE680; braun has sensor profiles but no stock colour tuning, so both are untuned |
+| Camera | works | 2026-12-20, 7.3.7+, probe | Rear S5KJN1 4080x3060 with GT9764 focus and front IMX596 2592x1952 through CAMSS/IFE680; braun has mount corrections and module-specific white balance, colour matrices and lens shading |
 | Video decode | works | 2026-12-20, 7.3.7+, probe | Iris2 decoder `/dev/video3` (encoder `/dev/video4`) with `vpu20_4v.mbn` in the tail |
 | Rotation | works | 2026-12-20, 7.3.7+, probe | steinerd reads the SLPI sensor core (bmi3x0 accelerometer and gyroscope); orientation is reported, with no `steinerd/top` override |
 | Light and proximity | partial | 2026-12-20, 7.3.7+, probe | tcs3701 ambient light through steinerd; no proximity (`HasProximity=false`), as on a tablet |

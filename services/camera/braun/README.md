@@ -206,4 +206,4 @@ and focus settle.
 |---|---|
 | `aston` (OnePlus 12R) | IMX890 main with DW9719 focus, S5K3P9 front, both calibrated from the stock tuning; IMX355 ultrawide, untuned |
 | `nx809j` (RedMagic 11 Pro) | OV50E40 main with DW9785 focus, OV50D40 ultrawide, OV02F10 auxiliary, OV16A1Q front; untuned |
-| `liuqin` (Xiaomi Pad 6 Pro) | S5KJN1 main with GT9764 focus, IMX596 front; no stock colour calibration (untuned) |
+| `liuqin` (Xiaomi Pad 6 Pro) | S5KJN1 main with GT9764 focus, IMX596 front, both calibrated from the stock tuning |
