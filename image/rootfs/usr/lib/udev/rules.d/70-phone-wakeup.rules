@@ -1,0 +1,9 @@
+# Wake sources a kernel offers with wakeup off, as their drivers' authors
+# meant userspace to choose: a phone wants them on. Each line acts only where
+# the driver made its device wakeup capable as it bound (power/wakeup exists),
+# so on any other kernel it does nothing.
+# A call or an SMS: QRTR packets from the modem for a userspace socket wake
+# the system. The modem's channel binds again after every modem restart.
+ACTION=="bind", SUBSYSTEM=="rpmsg", DRIVER=="qcom_smd_qrtr", ATTRS{name}=="modem", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+# A charger plugged in: the battery manager's USB and wireless notifications.
+ACTION=="bind", SUBSYSTEM=="auxiliary", DRIVER=="qcom_battmgr.pmic_glink_power_supply", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"

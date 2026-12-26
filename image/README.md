@@ -236,7 +236,10 @@ which Denial merges into the package's `/etc/denial/outputs.conf`.
 Sleep stays off (`70-phone-sleep.conf` in phonewave-system) unless the
 tail carries `systemd/sleep.conf.d/70-phone-sleep.conf`: tmpfiles copies it
 to `/run` at boot, where it replaces the default, so the phone sleeps only
-with a kernel that resumes reliably.
+with a kernel that resumes reliably. Some kernels offer wake sources with
+wakeup off, for userspace to choose: `70-phone-wakeup.rules` turns on the
+modem's QRTR channel (calls and SMS) and the battery manager (a charger
+plugged in) wherever their drivers made them wakeup capable.
 
 A package only some phones need stays out of `packages/` and goes in the
 tail: the device's `tail-packages` names it, one name a line, and
