@@ -1,0 +1,48 @@
+# Xiaomi Redmi K40 / POCO F3 / Mi 11X.
+codename = "alioth"
+model = "Xiaomi Redmi K40"
+chassis = "handset"
+soc = "sm8250"
+dtb = "qcom/sm8250-xiaomi-alioth.dtb"
+
+[display]
+panel = "xiaomi,alioth-ams667xx01"
+resolution = [1080, 2400]
+refresh_hz = [90, 120]
+
+[touch]
+controller = "focaltech,ft8756-spi"
+
+[audio]
+card = "qcom,sm8250-sndcard"
+codec = "qcom,wcd9380-codec"
+amps = ["cirrus,cs35l41 (RCV)", "cirrus,cs35l41 (LCV)"]
+
+[haptics]
+actuator = "awinic,aw8697"
+input_name = "aw8697-haptics"
+
+[rtc]
+driver = "rtc-pm8xxx"
+compatible = "qcom,pm8941-rtc"
+settable = false
+
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true
+
+[sensors]
+dsp = "slpi"
+fastrpc = "/dev/fastrpc-sdsp"
+
+[modem]
+chip = "qcom,sdx55"
+bus = "pcie2/mhi"
+
+[ir]
+emitter = "ir-spi-led"
+
+[wifi]
+controller = "qcom,qca6390"
+driver = "ath11k_pci"

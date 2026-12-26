@@ -1,0 +1,13 @@
+[Unit]
+Description=Bring up external SDX55 5G/4G modem over PCIe2/MHI
+After=alioth-modem-firmware.service qrtr-ns.service
+Requires=alioth-modem-firmware.service
+ConditionPathExists=/dev/disk/by-partlabel/mdm1m9kefs1
+
+[Service]
+Type=exec
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'exec python3 -u "/usr/lib/modules/$(uname -r)/alioth-modem/modem-up.py"'
+
+[Install]
+WantedBy=multi-user.target

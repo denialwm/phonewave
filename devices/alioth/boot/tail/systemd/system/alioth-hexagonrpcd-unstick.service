@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart hexagonrpcd once if initial SLPI FastRPC handshake stalls
+After=hexagonrpcd@sdsp.service
+Wants=hexagonrpcd@sdsp.service
+
+[Service]
+Type=exec
+ExecStart=/bin/sh -c 'exec "/usr/lib/modules/$(uname -r)/hexagonrpcd/unstick-slpi.sh"'
+
+[Install]
+WantedBy=multi-user.target
