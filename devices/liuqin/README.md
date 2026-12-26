@@ -153,7 +153,7 @@ Older versions still use the portrait correction and colour data.
 
 ### Fingerprint
 
-The FPC1264 sensor is driven by the signed `fpcliu` TA through QSEECOM. The
+The FPC1264 requires the fpc-qsee worker from Phonewave #125. It uses the signed `fpcliu` TA through QSEECOM. The
 kernel's `fpc-qsee` platform driver (`CONFIG_FPC_QSEE=m`, node
 `fingerprint` with compatible `fpc,fpc1264`) controls reset, interrupt and
 the `pm8350c_l9` supply, loads the split ELF64 TA from the tail and exposes
@@ -161,7 +161,7 @@ the `pm8350c_l9` supply, loads the split ELF64 TA from the tail and exposes
 `fingerprint/sensor.conf` selects `Worker=fpc-qsee`; `phone.conf` selects
 `secure-storage=qseecom` and `gatekeeper=qseecom`. `qseecom-secure-storage`
 serves the FPC file-system listeners (0xa and 0x7000) through the kernel
-listener node while keeping RPMB 0x2000 on `/dev/qseecom_app`.
+listener node while keeping RPMB 0x2000 and TIME 0x0b on `/dev/qseecom_app`.
 `fpc-qsee-resident.service` keeps the TA session, hardware-auth key and
 template database loaded so verification is immediate; enrollment and
 verification use the Gatekeeper authorization broker. Denial's
