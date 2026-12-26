@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::camera::{self, Camera, Lens};
+use crate::camera::{self, Camera, Facing, Lens};
 use crate::device::Device;
 use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
@@ -135,6 +135,70 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Only the stream owns this connection. Closing it releases the orientation
+/// claim. Populate the proxy cache once and read it without IPC per frame.
+fn orientation() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    let bus = zbus::blocking::connection::Builder::system()?
+        .method_timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    let sensors = zbus::blocking::Proxy::new_owned(
+        bus,
+        "org.steinerd",
+        "/org/steinerd",
+        "org.steinerd.Sensors1",
+    )?;
+    sensors.call::<_, _, ()>("Claim", &("orientation",))?;
+    let _: String = sensors.get_property("Orientation")?;
+    Ok(sensors)
+}
+
+/// The two cameras see a turn in opposite directions. Mirroring comes last.
+fn rotation(mount: u32, facing: Facing, edge: &str) -> Option<u32> {
+    let angle = match edge {
+        "normal" => 0,
+        "right-up" => 90,
+        "bottom-up" => 180,
+        "left-up" => 270,
+        _ => return None,
+    };
+    match facing {
+        Facing::Back => Some((mount + 360 - angle) % 360),
+        Facing::Front => Some((mount + angle) % 360),
+        Facing::External => None,
+    }
+}
+
+#[test]
+fn focus_tracks_the_same_cell_after_a_turn() {
+    let lens = Lens {
+        entity: String::new(),
+        travel: 0..=1023,
+        start: 511,
+    };
+    let mut active = Sweep::coarse(0.5, 0.5, &lens);
+    active.x = 0.25;
+    active.y = 0.5;
+    active.turn(270, 180, false);
+    assert_eq!((active.x, active.y), (0.5, 0.75));
+    active.turn(90, 0, true);
+    assert_eq!((active.x, active.y), (0.25, 0.5));
+}
+
+#[test]
+fn portrait_and_both_landscapes() {
+    for (edge, back, front) in [
+        ("normal", 270, 90),
+        ("right-up", 180, 180),
+        ("bottom-up", 90, 270),
+        ("left-up", 0, 0),
+    ] {
+        assert_eq!(rotation(270, Facing::Back, edge), Some(back));
+        assert_eq!(rotation(90, Facing::Front, edge), Some(front));
+    }
+    assert_eq!(rotation(270, Facing::Back, "undefined"), None);
+    assert_eq!(rotation(0, Facing::External, "left-up"), None);
+}
+
 struct Sweep {
     x: f32,
     y: f32,
@@ -150,6 +214,18 @@ struct Sweep {
 }
 
 impl Sweep {
+    /// Keep a tap on the same part of the sensor during a turn.
+    fn turn(&mut self, from: u32, to: u32, mirror: bool) {
+        let turn = if mirror {
+            from + 360 - to
+        } else {
+            to + 360 - from
+        } % 360;
+        for _ in 0..turn / 90 {
+            (self.x, self.y) = (1.0 - self.y, self.x);
+        }
+    }
+
     fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
         let span = lens.travel.end() - lens.travel.start();
         let coarse_step = (COARSE * span / TRAVEL).max(1);
@@ -277,17 +353,14 @@ impl Session {
         let slot_bytes = isp::largest_preview(&camera);
         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
         let mut held = [false; SLOTS];
-        let (width, height) = camera.upright();
-        let opened = Reply::Opened {
-            width,
-            height,
-            lens: camera.lens.is_some(),
-            slots: SLOTS as u32,
-            slot_bytes: slot_bytes as u32,
+        let sensors = if camera.facing != Facing::External && crate::profile::follow_orientation() {
+            orientation()
+                .map_err(|e| eprintln!("braun: orientation unavailable: {e}"))
+                .ok()
+        } else {
+            None
         };
-        if proto::send(self.socket.as_fd(), &opened.encode(), &[shared.fd()]).is_err() {
-            return Ok(Stop::Gone);
-        }
+        let mut announced = None;
         let tone = Tone::new();
         let mut since_exposure = 0;
         let mut sequence = 0u64;
@@ -298,6 +371,33 @@ impl Session {
                     &Reply::Failed(0, "another app took the camera".into()),
                 );
                 return Ok(Stop::Close);
+            }
+            if let Some(sensors) = &sensors
+                && let Ok(Some(edge)) = sensors.cached_property::<String>("Orientation")
+                && let Some(turn) = rotation(camera.rotation, camera.facing, &edge)
+                && turn != device.camera.rotation
+            {
+                // Keep the cached mount and any photo being developed immutable.
+                if let Some(active) = &mut sweep {
+                    active.turn(device.camera.rotation, turn, camera.mirror);
+                }
+                Arc::make_mut(&mut device.camera).rotation = turn;
+            }
+            let view = device.camera.clone();
+            let (width, height) = view.upright();
+            if announced != Some((width, height)) {
+                // Only the aspect changed. Reuse the mapping and keep held slots.
+                let opened = Reply::Opened {
+                    width,
+                    height,
+                    lens: camera.lens.is_some(),
+                    slots: SLOTS as u32,
+                    slot_bytes: slot_bytes as u32,
+                };
+                if proto::send(self.socket.as_fd(), &opened.encode(), &[shared.fd()]).is_err() {
+                    return Ok(Stop::Gone);
+                }
+                announced = Some((width, height));
             }
             loop {
                 let (request, fds) = match self.next(false) {
@@ -338,7 +438,7 @@ impl Session {
                 match gs.preview(
                     frame.index,
                     frame.data,
-                    &camera,
+                    &view,
                     &rendering,
                     exposure.digital,
                     self.zoom,
@@ -353,7 +453,7 @@ impl Session {
                         let (preview, stats) = isp::preview(
                             frame.data,
                             frame.stride,
-                            &camera,
+                            &view,
                             &rendering,
                             exposure.digital,
                             self.zoom,
@@ -368,7 +468,7 @@ impl Session {
                 let (preview, stats) = isp::preview(
                     frame.data,
                     frame.stride,
-                    &camera,
+                    &view,
                     &rendering,
                     exposure.digital,
                     self.zoom,

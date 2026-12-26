@@ -172,11 +172,13 @@ pub const SHADING_NODES: usize = SHADING_COLUMNS * SHADING_ROWS;
 
 /// The gains, red, green and blue, that undo the lens's fall-off under a
 /// light of `ct` kelvin: row by row, corner to corner over the sensor.
+#[derive(Clone)]
 pub struct Shading {
     pub ct: f32,
     pub gains: [[f32; SHADING_NODES]; 3],
 }
 
+#[derive(Clone)]
 pub struct Colour {
     /// Grey under the known illuminants, warm to cool; empty when the
     /// camera has no tuning, which leaves white balance to grey world.
@@ -204,6 +206,7 @@ impl Colour {
 }
 
 /// A focus motor.
+#[derive(Clone)]
 pub struct Lens {
     /// Its media entity.
     pub entity: String,
@@ -213,6 +216,7 @@ pub struct Lens {
     pub start: u32,
 }
 
+#[derive(Clone)]
 pub struct Camera {
     /// How clients name it: the sensor's driver, with its I2C address when
     /// the phone has two of the same sensor. Also its calibration's name.
@@ -403,7 +407,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         }
     };
     let rotation = v4l2::value(&sensor, cid::CAMERA_SENSOR_ROTATION).unwrap_or_else(|_| {
-        notes.push("no rotation: none assumed".into());
+        notes.push("no kernel rotation".into());
         0
     });
 
