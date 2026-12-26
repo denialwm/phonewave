@@ -1,6 +1,10 @@
 # The Pad 6 Pro's rear camera: the Q-Tech S5KJN1 50 MP module (binned to
 # 4080x3060) with a GT9764 focus actuator.
 role = "main"
+# Stock turns the stream 90 degrees clockwise with both sensor flips on.
+# Linux reads it unflipped, so correct 90 degrees counter-clockwise.
+rotation = 90
+
 [focus]
 travel = [0, 1023]
 start = 511
