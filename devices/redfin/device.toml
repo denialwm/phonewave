@@ -1,0 +1,18 @@
+# Google Pixel 5.
+codename = "redfin"
+model = "Google Pixel 5"
+chassis = "handset"
+soc = "sm7250"
+dtb = "qcom/sm7250-google-redfin.dtb"
+
+[display]
+panel = "samsung,s6e3hc2"
+resolution = [1080, 2340]
+refresh_hz = [90]
+
+[touch]
+controller = "samsung,s6sy79x"
+
+[haptics]
+actuator = "TI DRV2624"
+input_name = "drv2624:haptics"

@@ -73,6 +73,9 @@ ffmpeg-denial
 # BlueZ that reads HID Report Maps past 512 octets (the OnePlus Pad 3
 # Keyboard), in place of Arch's.
 bluez-denial
+# PipeWire audio plugins with an explicit Role on the native HSP/HFP
+# profile registrations, in place of Arch's.
+pipewire-audio-denial
 # NetworkManager that keeps WoWLAN-enabled Wi-Fi associated across s2idle wake
 # instead of tearing down and re-scanning, in place of Arch's.
 networkmanager-denial

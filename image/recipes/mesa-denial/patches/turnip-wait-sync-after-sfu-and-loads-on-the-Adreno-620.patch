@@ -1,0 +1,43 @@
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -508,6 +508,14 @@
+ 
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
++
++      /* A620 shaders need two explicit (sy)+(ss) sync NOPs after instructions
++       * that produce shared registers or texture/local-memory results (SFU,
++       * uniform/shared, local/global loads, tex): without them the SP wedges
++       * and hangcheck recovers with RBBM_STATUS busy bits and a flutter or
++       * Impeller task. The glass color/compute path needs this in every stage.
++       */
++      bool a620_sync_quirk;
+    } props;
+ 
+ #define FD_QUIRK(info, name) (info)->quirks.name
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -381,7 +381,8 @@
+     ], A6xxGPUInfo(
+         CHIP.A6XX,
+         [a6xx_base, a6xx_gen1, GPUProps(draw_auto_stale_stride_quirk = False,
+-                                         predicated_binning_quirk = False)],
++                                         predicated_binning_quirk = False,
++                                         a620_sync_quirk = True)],
+         num_ccu = 1,
+         tile_align_w = 32,
+         tile_align_h = 16,
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -2655,6 +2655,11 @@
+       dbg_sync_sched(ir, so);
+    }
+ 
++   if (so->compiler->info->props.a620_sync_quirk) {
++      dbg_sync_sched(ir, so);
++      dbg_sync_sched(ir, so);
++   }
++
+    if (ir3_shader_debug & IR3_DBG_FULLNOP) {
+       dbg_nop_sched(ir, so);
+    }

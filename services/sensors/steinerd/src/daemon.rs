@@ -12,7 +12,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
-use crate::frame::Frame;
+use crate::frame::{Frame, MagFrame};
 use crate::fusion::{Fusion, heading};
 use crate::iio;
 use crate::magcal::{self, HardIron};
@@ -44,16 +44,18 @@ enum Source {
     /// channels.
     WiseRgb,
     Proximity,
-    // USF only, for now.
     Pressure,
+    // USF only.
     StepCounter,
+    /// The sensor core's step detector: one event per detected step.
+    StepDetect,
     Pickup,
     DoubleTwist,
     SignificantMotion,
 }
 
 impl Source {
-    const ALL: [Source; 14] = [
+    const ALL: [Source; 15] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -65,6 +67,7 @@ impl Source {
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
+        Source::StepDetect,
         Source::Pickup,
         Source::DoubleTwist,
         Source::SignificantMotion,
@@ -74,11 +77,7 @@ impl Source {
     fn ssc(self) -> bool {
         !matches!(
             self,
-            Source::Pressure
-                | Source::StepCounter
-                | Source::Pickup
-                | Source::DoubleTwist
-                | Source::SignificantMotion
+            Source::StepCounter | Source::Pickup | Source::DoubleTwist | Source::SignificantMotion
         )
     }
 
@@ -95,6 +94,7 @@ impl Source {
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
+            Source::StepDetect => "step_detect",
             Source::Pickup => "pickup",
             Source::DoubleTwist => "double_twist",
             Source::SignificantMotion => "sig_motion",
@@ -114,6 +114,7 @@ impl Source {
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
+            Source::StepDetect => return None,
             // Of the AoC's two pickup sensors, the quick one fires as the
             // phone leaves the table; "Device Pickup" lags by seconds.
             Source::Pickup => usf::kind::QUICK_PICKUP,
@@ -129,6 +130,7 @@ impl Source {
         match self {
             _ if info.on_change() => None,
             Source::Pressure => Some(info.max_period_ns.min(NS as i64)),
+            Source::StepDetect => None,
             _ => Some(info.max_period_ns),
         }
     }
@@ -155,7 +157,7 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Light => &[Source::Light, Source::WiseRgb],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
-        Kind::Steps => &[Source::StepCounter],
+        Kind::Steps => &[Source::StepCounter, Source::StepDetect],
         Kind::Pickup => &[Source::Pickup],
         Kind::DoubleTwist => &[Source::DoubleTwist],
         Kind::SignificantMotion => &[Source::SignificantMotion],
@@ -222,7 +224,14 @@ impl Sensor {
         if attrs.on_change() {
             return None;
         }
-        attrs.rates().into_iter().reduce(f32::min)
+        // Some sensors list 0.0 beside their real rates (LIS2MDL's mag has
+        // [0, 10, 20, 50, 100]); 0 Hz is not a usable stream rate, so ask
+        // for the slowest positive rate instead.
+        attrs
+            .rates()
+            .into_iter()
+            .filter(|r| *r > 0.0)
+            .reduce(f32::min)
     }
 
     /// The hub knows it.
@@ -260,6 +269,8 @@ enum Reading {
     Pressure(f32),
     /// The step counter's count since it started.
     StepCount(u64),
+    /// One step detected by the sensor core.
+    Step,
     Fired(Signal),
 }
 
@@ -288,7 +299,7 @@ struct State {
     /// The sensor hub's axes against the screen's.
     frame: Frame,
     /// The magnetometer's axes against the screen's.
-    mag_frame: Frame,
+    mag_frame: MagFrame,
     /// The gyroscope's bias in rad/s, as the core last reported it.
     gyro_bias: [f32; 3],
     /// The magnetometer's bias in µT, as `mag_cal` last reported it, and
@@ -344,7 +355,7 @@ impl Daemon {
         let frame = Frame::load();
         let mut state = State {
             frame,
-            mag_frame: Frame::load_mag(frame),
+            mag_frame: MagFrame::load(frame),
             ..State::default()
         };
         if let Some(registry) = Registry::load() {
@@ -846,7 +857,15 @@ impl State {
             }
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
-                    core.enable(uid, sensor.rate()).await
+                    core.enable(
+                        uid,
+                        if source == Source::StepDetect {
+                            None
+                        } else {
+                            sensor.rate()
+                        },
+                    )
+                    .await
                 } else {
                     core.disable(uid).await
                 }
@@ -1112,6 +1131,11 @@ impl State {
                     None => return,
                 }
             }
+            (Source::Pressure, msg::MEASUREMENT) => match floats()[..] {
+                [hpa, ..] => Reading::Pressure(hpa),
+                _ => return,
+            },
+            (Source::StepDetect, msg::STEP_DETECT_EVENT) => Reading::Step,
             _ => return,
         };
         self.reading(reading, ssc_ns(e.timestamp));
@@ -1268,6 +1292,7 @@ impl State {
                 }
                 self.step_count = Some(count);
             }
+            Reading::Step => self.props.steps += 1,
             Reading::Fired(event) => self.fired.push(event),
         }
     }
@@ -1292,7 +1317,7 @@ impl State {
                 && has(Kind::Gyro)
                 && self.sensors.get(&Source::Mag).is_some_and(|s| s.available));
         self.props.has_pressure = has(Kind::Pressure);
-        self.props.has_steps = has(Kind::Steps);
+        self.props.has_steps = has(Kind::Steps) || available(Source::StepDetect);
         self.props.has_pickup = has(Kind::Pickup);
         self.props.has_double_twist = has(Kind::DoubleTwist);
         self.props.has_significant_motion = has(Kind::SignificantMotion);

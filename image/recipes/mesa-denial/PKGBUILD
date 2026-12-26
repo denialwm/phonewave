@@ -22,7 +22,9 @@ _patches=(turnip-no-BV-pipe-on-the-Adreno-722.patch
           turnip-linear-storage-images-and-wave64-compute-on-the-Adreno-722.patch
           panfrost-add-the-Mali-G78.patch
           panvk-add-Valhall-v9-JM-support.patch
-          panvk-run-on-Valhall-v11.patch)
+          panvk-run-on-Valhall-v11.patch
+          turnip-wait-sync-after-sfu-and-loads-on-the-Adreno-620.patch
+          turnip-disable-8bpp-ubwc-on-the-Adreno-620.patch)
 pkgver=27.0.0_devel.20261103.${_commit:0:8}
 # 7: libdisplay-info 0.4 (libdisplay-info.so.4); 6 linked .so.3, so Turnip
 # and PanVK stopped loading once pacman took the new one.
