@@ -101,19 +101,30 @@ lp_slot_table() {
 	return 1
 }
 
-# A block device for logical partition $1 of super, read-only.
+# A block device for logical partition $1 of super, read-only. If a slotted
+# partition (_a or _b) is absent from super (dual-boot phones whose Android
+# dynamic partitions stay on one slot), fall back to the other slot.
 logical_dev() {
 	super=$(part_dev super) || return 1
-	table=$(lp_slot_table "$super" "$1") || return 1
+	name=$1
+	if ! table=$(lp_slot_table "$super" "$name"); then
+		case $name in
+		*_a) alt=${name%_a}_b ;;
+		*_b) alt=${name%_b}_a ;;
+		*) return 1 ;;
+		esac
+		table=$(lp_slot_table "$super" "$alt") || return 1
+		name=$alt
+	fi
 	if [ "$(echo "$table" | wc -l)" = 1 ] && [ "$(echo "$table" | cut -d' ' -f3)" = linear ]; then
 		lo=$(losetup -f) &&
 			losetup -r -o $(($(echo "$table" | cut -d' ' -f5) * 512)) "$lo" "$super" &&
 			echo "$lo"
 		return
 	fi
-	echo "$table" | dmsetup_root create "stock-$1" --readonly --noudevsync >/dev/null 2>&1 || return 1
+	echo "$table" | dmsetup_root create "stock-$name" --readonly --noudevsync >/dev/null 2>&1 || return 1
 	for b in /sys/class/block/dm-*; do
-		[ "$(cat "$b/dm/name" 2>/dev/null)" = "stock-$1" ] && { echo "/dev/${b##*/}"; return 0; }
+		[ "$(cat "$b/dm/name" 2>/dev/null)" = "stock-$name" ] && { echo "/dev/${b##*/}"; return 0; }
 	done
 	return 1
 }
@@ -152,6 +163,7 @@ else
 		mkdir -p "$mnt/$name"
 		mount -t erofs -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			mount -t ext4 -o ro,noload "$dev" "$mnt/$name" 2>/dev/null ||
+			mount -t vfat -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			say "cannot mount $source"
 		label="$label${label:+, }$source"
 	done
