@@ -19,6 +19,7 @@ build() {
   # pkg-config lookup takes this computer's libalpm, not the phone's.
   export HOST_PKG_CONFIG_SYSROOT_DIR=/
   export HOST_PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/share/pkgconfig
+  fresh_crates "$_src"
   cargo build --release --locked --target $TARGET -p camera -p clock -p clock-service \
     -p files -p gallery -p packages -p packages-service -p phone -p sensors
 }
