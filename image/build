@@ -401,10 +401,11 @@ EOF
     fi
   fi
 
-  # Apply DenialOS branding (keeping ID_LIKE=arch) to all images and preserve
-  # it across future Arch `filesystem` package upgrades via a pacman hook.
-  echo "DenialOS" > "$root/etc/hostname"
-  install -Dm644 /dev/stdin "$root/usr/share/denialos/os-release" <<'EOF'
+  # A PC image is named DenialOS (keeping ID_LIKE=arch), and a pacman hook keeps
+  # the name when Arch's `filesystem` package updates. A phone's image is not.
+  if [ -n "$rootfs_only" ]; then
+    echo "DenialOS" > "$root/etc/hostname"
+    install -Dm644 /dev/stdin "$root/usr/share/denialos/os-release" <<'EOF'
 NAME="DenialOS"
 PRETTY_NAME="DenialOS"
 ID=denialos
@@ -412,9 +413,9 @@ ID_LIKE=arch
 ANSI_COLOR="38;2;23;147;209"
 HOME_URL="https://denialwm.org/"
 EOF
-  install -Dm644 "$root/usr/share/denialos/os-release" "$root/usr/lib/os-release"
-  ln -sf ../usr/lib/os-release "$root/etc/os-release"
-  install -Dm644 /dev/stdin "$root/etc/pacman.d/hooks/99-denialos-os-release.hook" <<'EOF'
+    install -Dm644 "$root/usr/share/denialos/os-release" "$root/usr/lib/os-release"
+    ln -sf ../usr/lib/os-release "$root/etc/os-release"
+    install -Dm644 /dev/stdin "$root/etc/pacman.d/hooks/99-denialos-os-release.hook" <<'EOF'
 [Trigger]
 Type = Package
 Operation = Install
@@ -426,6 +427,7 @@ Description = Applying DenialOS os-release branding...
 When = PostTransaction
 Exec = /usr/bin/install -Dm644 /usr/share/denialos/os-release /usr/lib/os-release
 EOF
+  fi
 
   # Nothing that belongs to one phone: each makes its own on first boot.
   : > "$root/etc/machine-id"
