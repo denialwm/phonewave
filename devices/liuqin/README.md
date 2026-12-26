@@ -112,6 +112,12 @@ BL 2/3, BR 3/2). Both wait for `/run/liuqin-speakers/ready`, which
 `cs35l41-protection` creates after loading the protection DSP and verifying
 the unit's persist calibration; without it the amplifiers stay muted.
 
+### Display
+
+The liuqin NT36532 panel mode list offers 60, 90 and 120 Hz on kernels
+with the liuqin panel compatible. The default is 120 Hz. The two slower
+modes extend the vertical front porch at the same DSI link rate.
+
 ### Cameras
 
 braun finds the rear S5KJN1 (4080x3060, GRBG, CSIPHY3) with its GT9764
@@ -133,7 +139,10 @@ The IMX596 uses centre-weighted exposure to favour a subject against a
 bright background. The rear module retains whole-frame metering. Both
 modules enable spatial noise reduction for preview and JPEG in their
 `braun/<id>.isp` files. These options require a braun with processing
-profile support.
+profile support. At higher gain, stable preview pixels are averaged over
+two frames after focus and exposure settle. JPEG uses its own burst.
+The rear lens is scored on the third frame after each move. The front
+module has fixed focus.
 
 The tail's `braun/orientation` selects steinerd for automatic rotation of
 both previews and photos. This needs a braun with orientation support.
@@ -175,6 +184,15 @@ sensor. No `steinerd/top` override is installed.
 
 Battery and USB charging state come from the ADSP's PMIC GLINK
 `qcom_battmgr` (the battery model is `M81_8600mah`).
+
+With Xiaomi charge hold support, the battery exposes `charge_behaviour`
+and both charge control thresholds. UPower offers the Phonewave 75–80%
+limit. With the limit off, selecting `inhibit-charge` in place of `auto`
+asks the charger to power the tablet while holding battery charge. The
+manual hold releases below 15% and resumes at 20% by default. The host
+keeps the limit independently, so returning to `auto` still observes an
+enabled limit. A computer USB port may supply less than the display and
+SoC draw, in which case the battery still discharges.
 
 ### Clock
 
