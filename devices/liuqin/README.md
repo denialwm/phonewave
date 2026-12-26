@@ -129,6 +129,10 @@ at 0x0100 enables both flips. Linux leaves both off, so the grids are turned
 clockwise for the rear camera and 90 for the front. Only the front preview
 is mirrored. These are module profiles without individual EEPROM trims.
 
+The tail's `braun/orientation` selects steinerd for automatic rotation of
+both previews and photos. This needs a braun with orientation support.
+Older versions still use the portrait correction and colour data.
+
 `rootfs/usr/lib/modprobe.d/liuqin-camera.conf` orders `camcc_sm8450` before
 `qcom_camss`.
 
