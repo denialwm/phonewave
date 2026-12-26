@@ -1,21 +1,22 @@
-# The Pixel 6's fingerprint session, kept open as the stock HAL keeps it:
+# The Goodix fingerprint session, kept open as the stock HAL keeps it:
 # the G6 app's setup takes seconds, so each attempt would wait for it.
 # g6-worker, started by the fingerprint helper, finds it at
 # /run/phonewave-fingerprint/worker.sock and hands it the attempt; without
 # it the worker opens a session of its own. A phone turns it on from its
 # tail.
 [Unit]
-Description=Goodix G6 fingerprint session
+Description=Goodix G6/G7 fingerprint session
 Requires=trusty-apploader.service trusty-keymaster.service
 After=trusty-apploader.service trusty-keymaster.service systemd-tmpfiles-setup.service
 # Up before fprintd: a cold worker that takes the sensor first keeps the
 # session from opening until it ends.
 Before=fprintd.service
-ConditionPathExists=/usr/lib/modules/%v/firmware/trusty/g6.app
+ConditionPathExists=/usr/lib/modules/%v/fingerprint/sensor.conf
 
 [Service]
 Type=notify
-ExecStart=/usr/lib/phonewave-fingerprint/g6-worker serve /usr/lib/modules/%v/firmware/trusty/g6.app
+BindReadOnlyPaths=/usr/lib/modules/%v:/run/phonewave-fingerprint/tail
+ExecStart=/usr/lib/phonewave-fingerprint/helper g6-resident
 WatchdogSec=30
 Restart=on-failure
 RestartSec=5

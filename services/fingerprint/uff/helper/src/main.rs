@@ -324,6 +324,9 @@ struct Contact {
      * contact as cleanly as a finish does. */
     released: bool,
     lifted: bool,
+    /* Before capture begins during enrollment, an early lift retries the
+     * touch instead of ending the whole enrollment session. */
+    early_retry: bool,
     suspended: bool,
     pending: Option<bool>,
 }
@@ -334,6 +337,7 @@ impl Contact {
             stopped: false,
             released: false,
             lifted: false,
+            early_retry: false,
             suspended: false,
             pending: None,
         }
@@ -348,8 +352,27 @@ impl Contact {
             "DFP1 stopped 1 0" if self.state == CState::Finishing && !self.stopped => {
                 self.stopped = true
             }
+            line if self.early_retry
+                && self.state == CState::Finishing
+                && self.lifted
+                && !self.released
+                && !self.stopped
+                && line.starts_with("DFP1 stopped 1 ")
+                && number(&line["DFP1 stopped 1 ".len()..]).is_ok() =>
+            {
+                self.stopped = true
+            }
             "DFP1 lost 1" if self.state == CState::Finishing && self.released && !self.stopped => {
                 self.stopped = true;
+                self.lifted = true;
+            }
+            "DFP1 lost 1"
+                if self.early_retry
+                    && !self.released
+                    && !self.lifted
+                    && matches!(self.state, CState::Down | CState::Presenting | CState::Ready) =>
+            {
+                self.state = CState::Finishing;
                 self.lifted = true;
             }
             "DFP1 suspended" if self.pending == Some(true) && self.state == CState::Waiting => {
@@ -372,7 +395,9 @@ impl Contact {
     }
     fn complete(&self, success: bool) -> Result<()> {
         require(
-            self.state == CState::Finishing && self.stopped && (success || self.lifted),
+            self.state == CState::Finishing
+                && (self.stopped || (self.early_retry && self.lifted && !self.released))
+                && (success || self.lifted),
             "contact cleanup unconfirmed",
         )
     }
@@ -725,6 +750,7 @@ impl Process {
 }
 struct Bridge {
     config: Config,
+    retry_early_lift: bool,
     operation: String,
     argument: Option<String>,
     native: Option<Process>,
@@ -740,6 +766,10 @@ impl Bridge {
     fn new(config: Config, operation: &str, argument: Option<String>) -> Self {
         let sensor_contact = config.contact.is_none();
         Self {
+            retry_early_lift: config
+                .presentation
+                .as_ref()
+                .is_some_and(|(profile, _)| profile == "goodix-g7"),
             n: Native::new(operation, config.templates, sensor_contact),
             config,
             operation: operation.into(),
@@ -784,6 +814,10 @@ impl Bridge {
             None => {
                 c.arg("-");
             }
+        }
+        c.env("UFF_CONTACT_AREA", &self.config.area);
+        if let Some((profile, _)) = &self.config.presentation {
+            c.env("UFF_PRESENTATION", profile);
         }
         if let Some(a) = &self.argument {
             c.arg(a);
@@ -1024,14 +1058,22 @@ impl Bridge {
                     (now, now)
                 }
             } else {
+                self.c.early_retry = self.retry_early_lift && self.operation == "enroll";
                 self.wait(
                     if self.operation == "enroll" {
                         120
                     } else {
                         86400
                     },
-                    |s| s.c.state == CState::Down,
+                    |s| s.c.state == CState::Down || (s.c.early_retry && s.c.lifted),
                 )?;
+                if self.c.lifted {
+                    if let Some(p) = self.contact.as_mut() {
+                        p.stop()?;
+                    }
+                    emit("retry")?;
+                    continue;
+                }
                 let touch = Instant::now();
                 self.touch_at = Some(touch);
                 if self.operation == "verify" {
@@ -1042,8 +1084,15 @@ impl Bridge {
                 self.c.state = CState::Presenting;
                 self.contact.as_mut().unwrap().send("present")?;
                 self.wait(15, |s| {
-                    s.c.state == CState::Ready && s.n.state == NState::Prepared
+                    (s.c.state == CState::Ready && s.n.state == NState::Prepared)
+                        || (s.c.early_retry && s.c.lifted)
                 })?;
+                if self.c.lifted {
+                    self.wait(5, |s| s.joined_contact())?;
+                    self.touch_at = None;
+                    emit("retry")?;
+                    continue;
+                }
                 (touch, Instant::now())
             };
             self.n.state = NState::Capturing;
@@ -1060,7 +1109,7 @@ impl Bridge {
             let captured = Instant::now();
             // The finger may lift once the image is taken; the comparison
             // goes on without it.
-            if !sensor_contact && self.n.captured {
+            if !sensor_contact && self.n.captured && self.c.state != CState::Finishing {
                 self.release_contact()?;
             }
             self.wait(25, |s| s.n.state == NState::Sample)?;
@@ -1175,6 +1224,7 @@ impl Bridge {
         }
     }
     fn release_contact(&mut self) -> Result<()> {
+        self.c.early_retry = false;
         self.c.state = CState::Finishing;
         self.c.released = true;
         // A finger that lifted first has ended the child already; its
@@ -1208,6 +1258,20 @@ fn main_inner() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     require(args.len() >= 2 && args.len() <= 3, "invalid arguments")?;
     let op = &args[1];
+    if op == "g6-resident" && args.len() == 2 {
+        use std::os::unix::process::CommandExt;
+        let config = configuration()?;
+        require(
+            config.worker == Path::new(PROGRAMS).join("g6-worker"),
+            "not a G6 worker",
+        )?;
+        let firmware = config.firmware.ok_or("missing Goodix firmware")?;
+        let error = std::process::Command::new(config.worker)
+            .arg("serve")
+            .arg(firmware)
+            .exec();
+        return fail(&format!("cannot start resident worker: {error}"));
+    }
     require(
         matches!(
             op.as_str(),
@@ -1350,6 +1414,18 @@ mod tests {
         contact: &str,
         warm: Option<&Path>,
     ) -> Result<()> {
+        run_with_lift_policy(name, operation, warm_sensor, worker, contact, warm, false)
+    }
+
+    fn run_with_lift_policy(
+        name: &str,
+        operation: &str,
+        warm_sensor: bool,
+        worker: &str,
+        contact: &str,
+        warm: Option<&Path>,
+        retry_early_lift: bool,
+    ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         // A script written while another test forks is busy text for exec.
         static SCRIPTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1379,6 +1455,8 @@ mod tests {
             operation,
             None,
         );
+        // The mock contact does not use a live compositor presentation.
+        bridge.retry_early_lift = retry_early_lift;
         bridge.control_fd = fds[0];
         bridge.warm = warm.map_or_else(|| dir.join("warm.sock"), Path::to_path_buf);
         let result = bridge.run();
@@ -1428,6 +1506,59 @@ mod tests {
         assert!(verify_at("lifted", lifted, early, None).is_err());
         assert!(scratch("lifted").join("rested").exists());
         std::fs::remove_dir_all(scratch("lifted")).unwrap();
+    }
+
+    #[test]
+    fn lift_during_enrollment_capture_keeps_session() {
+        let dir = scratch("enroll-lift-capture");
+        let contact = dir.to_string_lossy().into_owned();
+        let contact_script = format!(
+            "#!/bin/sh\nn=0\n[ -f \"{contact}/n\" ] && n=$(cat \"{contact}/n\")\n\
+             n=$((n + 1))\necho \"$n\" > \"{contact}/n\"\n\
+             echo 'DFP1 waiting'\necho 'DFP1 down 1'\n\
+             read c; [ \"$c\" = present ] || exit 2\n\
+             echo 'DFP1 ready 1'\n\
+             if [ \"$n\" -eq 1 ]; then\n  sleep 0.05\n  echo 'DFP1 lost 1'\n  echo 'DFP1 stopped 1 1'\n  exit 2\nfi\n\
+             read c; [ \"$c\" = finish ] || exit 2\n\
+             echo 'DFP1 stopped 1 0'\n"
+        );
+        let worker = "#!/bin/sh\necho 'UFW1 prepared'\n\
+                      read c; [ \"$c\" = capture ] || exit 2\nsleep 0.15\necho 'UFW1 captured'\necho 'UFW1 sample 3 1 0 2'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 idle'\n\
+                      read c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 captured'\necho 'UFW1 sample 0 0 77 2'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n";
+        let result = run_with_lift_policy(
+            "enroll-lift-capture",
+            "enroll",
+            false,
+            worker,
+            &contact_script,
+            None,
+            true,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn early_contact_loss_during_enrollment_retries() {
+        let dir = scratch("enroll-retry");
+        let contact = dir.to_string_lossy().into_owned();
+        let contact_script = format!(
+            "#!/bin/sh\nn=0\n[ -f \"{contact}/n\" ] && n=$(cat \"{contact}/n\")\n\
+             n=$((n + 1))\necho \"$n\" > \"{contact}/n\"\n\
+             echo 'DFP1 waiting'\necho 'DFP1 down 1'\n\
+             if [ \"$n\" -eq 1 ]; then\n  read c\n  echo 'DFP1 lost 1'\n  echo 'DFP1 stopped 1 1'\n  exit 2\nfi\n\
+             if [ \"$n\" -eq 2 ]; then\n  echo 'DFP1 lost 1'\n  exit 1\nfi\n\
+             read c; [ \"$c\" = present ] || exit 2\n\
+             echo 'DFP1 ready 1'\n\
+             read c; [ \"$c\" = finish ] || exit 2\n\
+             echo 'DFP1 stopped 1 0'\n"
+        );
+        let worker = "#!/bin/sh\necho 'UFW1 prepared'\nread c; [ \"$c\" = capture ] || exit 2\necho 'UFW1 sample 0 0 77 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'UFW1 cleaned'\necho 'UFF1 result 0 77'\n";
+        let result = run_with_lift_policy(
+            "enroll-retry", "enroll", false, worker, &contact_script, None, true,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
     }
 
     #[test]
