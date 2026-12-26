@@ -224,9 +224,35 @@ impl Daemon<'_> {
                     let props = ModemProps {
                         state: if powered { "failed" } else { "off" }.into(),
                         radio_powered: powered,
+                        preferred_mode: network::PreferredMode::from_code(
+                            self.settings.preferred_mode,
+                        )
+                        .as_str()
+                        .into(),
                         ..ModemProps::starting(self.settings.sim_slot)
                     };
                     self.publish_modem(&props);
+                }
+                Command::SetPreferredMode(mode, reply) => {
+                    if let Some(parsed) = network::PreferredMode::parse(&mode) {
+                        self.settings.preferred_mode = parsed.code();
+                        self.save(config::PREFERRED_MODE, parsed.code());
+                        let _ = reply.try_send(Ok(()));
+                        let props = ModemProps {
+                            state: if self.settings.radio_enabled {
+                                "failed"
+                            } else {
+                                "off"
+                            }
+                            .into(),
+                            radio_powered: self.settings.radio_enabled,
+                            preferred_mode: parsed.as_str().into(),
+                            ..ModemProps::starting(self.settings.sim_slot)
+                        };
+                        self.publish_modem(&props);
+                    } else {
+                        let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
+                    }
                 }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
@@ -336,6 +362,9 @@ impl Daemon<'_> {
                 "off"
             }
             .into(),
+            preferred_mode: network::PreferredMode::from_code(self.settings.preferred_mode)
+                .as_str()
+                .into(),
             ..ModemProps::starting(self.settings.sim_slot)
         };
         self.publish_modem(&props);
@@ -365,8 +394,9 @@ impl Daemon<'_> {
             Ok(false)
         };
         let radio_enabled = self.settings.radio_enabled;
+        let preferred_mode = network::PreferredMode::from_code(self.settings.preferred_mode);
         let up = async {
-            when_ready(|| configure(&m, radio_enabled))
+            when_ready(|| configure(&m, radio_enabled, preferred_mode))
                 .await
                 .map(|()| true)
                 .map_err(|(step, e)| format!("{step}: {e}"))
@@ -547,7 +577,11 @@ where
 
 /// Puts the modem online (or low power when radio is disabled) and asks for
 /// the indications dmail follows. Every step is safe to repeat.
-async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, qmi::Error)> {
+async fn configure(
+    m: &Modem,
+    radio_enabled: bool,
+    preferred_mode: network::PreferredMode,
+) -> Result<(), (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
@@ -564,6 +598,11 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
     network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
         .await
         .map_err(|e| ("voice preference", e))?;
+    if preferred_mode != network::PreferredMode::Auto5g
+        && let Err(e) = network::set_mode_preference(&m.nas, preferred_mode).await
+    {
+        log(format!("preferred mode {}: {e}", preferred_mode.as_str()));
+    }
     network::report_changes(&m.nas)
         .await
         .map_err(|e| ("NAS indications", e))?;
@@ -596,6 +635,34 @@ pub(crate) struct Tracked {
     pub(crate) connected: i64,
     /// Turned down here, with Hangup while it rang.
     pub(crate) declined: bool,
+    /// True once the network provides in-band early media or active speech.
+    pub(crate) inband_audio: bool,
+}
+
+fn merge_inband_audio(previous: Option<bool>, call: &voice::Call) -> bool {
+    if call.state == voice::State::Active {
+        return true;
+    }
+    call.inband_audio.or(previous).unwrap_or(false)
+}
+
+fn early_media_ids(calls: &[Tracked]) -> Vec<u8> {
+    let mut ids: Vec<u8> = calls
+        .iter()
+        .filter(|t| {
+            t.inband_audio
+                && matches!(
+                    t.call.state,
+                    voice::State::Dialing
+                        | voice::State::Alerting
+                        | voice::State::Active
+                        | voice::State::Held
+                )
+        })
+        .map(|t| t.call.id)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn bus_call(t: &Tracked) -> bus::Call {
@@ -648,13 +715,25 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         if connected == 0 && call.state == voice::State::Active {
             connected = now();
         }
-        if was.map(|t| t.call.state) != Some(call.state) {
-            log(format!("call {}: {}", call.id, call.state.as_str()));
+        let inband_audio = merge_inband_audio(was.map(|t| t.inband_audio), &call);
+        if was.map(|t| t.call.state) != Some(call.state)
+            || was.map(|t| t.inband_audio) != Some(inband_audio)
+        {
+            if matches!(call.state, voice::State::Dialing | voice::State::Alerting) {
+                log(format!(
+                    "call {}: {} (early-media={inband_audio})",
+                    call.id,
+                    call.state.as_str()
+                ));
+            } else {
+                log(format!("call {}: {}", call.id, call.state.as_str()));
+            }
         }
         let tracked = Tracked {
             started: was.map_or_else(now, |t| t.started),
             connected,
             declined: was.is_some_and(|t| t.declined),
+            inband_audio,
             call,
         };
         match tracked.call.state {
@@ -671,6 +750,7 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         }
     }
     *calls = kept;
+    d.bus.publish_early_media(early_media_ids(calls));
     d.bus.publish_calls(calls.iter().map(bus_call).collect());
     for t in &ended {
         d.bus.call_ended(&bus_call(t));
@@ -1381,8 +1461,11 @@ impl Life {
         }
         if let Some((data::Status::Disconnected, why)) = data::parse_status(&msg) {
             // The end of a session dmail stopped itself can come in after
-            // the next one started.
-            if why.client_end() {
+            // the next one started, and on 5G SA the modem may report 3GPP
+            // cause 36 (regular deactivation) instead of client end (3, 2000).
+            if why.client_end()
+                || matches!(data::status(&self.m.wds).await, Ok(data::Status::Connected))
+            {
                 return;
             }
             log(format!("the network ended the data session: {why}"));
@@ -1685,6 +1768,30 @@ impl Life {
                     self.connect(d).await;
                 }
             }
+            Command::SetPreferredMode(mode, reply) => {
+                let Some(parsed) = network::PreferredMode::parse(&mode) else {
+                    let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
+                    return;
+                };
+                match network::set_mode_preference(&self.m.nas, parsed).await {
+                    Ok(mask) => {
+                        log(format!(
+                            "preferred mode set to {} (0x{mask:04x})",
+                            parsed.as_str()
+                        ));
+                        d.settings.preferred_mode = parsed.code();
+                        d.save(config::PREFERRED_MODE, parsed.code());
+                        props.preferred_mode = parsed.as_str().into();
+                        d.publish_modem(props);
+                        let _ = reply.try_send(Ok(()));
+                        self.refresh_network(d, props).await;
+                    }
+                    Err(e) => {
+                        let _ =
+                            reply.try_send(Err(Error::Failed(format!("the modem refused: {e}"))));
+                    }
+                }
+            }
             Command::RestartRadio(reply) => {
                 if !d.settings.radio_enabled {
                     let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
@@ -1797,12 +1904,14 @@ impl Life {
             }
             Command::Send(id) => {
                 let report = d.settings.delivery_reports;
+                let on_ims = self.ims == Registration::Registered;
                 let task = send(
                     d.bus.clone(),
                     d.store.clone(),
                     self.m.wms.clone(),
                     id,
                     report,
+                    on_ims,
                 );
                 d.ex.spawn(task).detach();
             }
@@ -2099,7 +2208,14 @@ async fn settle(d: &Daemon<'_>, r: &pdu::StatusReport) {
 
 /// Sends a stored outgoing message, part by part; with `report`, every part
 /// asks for a status report.
-async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, report: bool) {
+async fn send(
+    bus: Bus,
+    store: Arc<Mutex<Store>>,
+    wms: Rc<Client>,
+    id: u64,
+    report: bool,
+    on_ims: bool,
+) {
     let message = store.lock().unwrap().outgoing(id);
     let parts = match message {
         Ok(Some((peer, text))) => pdu::encode_submit(&peer, &text, (now() & 0xff) as u8, report)
@@ -2108,7 +2224,7 @@ async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, repo
         Err(e) => Err(e.to_string()),
     };
     let sent = match parts {
-        Ok(parts) => send_parts(&store, &wms, id, &parts, report).await,
+        Ok(parts) => send_parts(&store, &wms, id, &parts, report, on_ims).await,
         Err(e) => Err(e),
     };
     let state = match sent {
@@ -2125,16 +2241,29 @@ async fn send(bus: Bus, store: Arc<Mutex<Store>>, wms: Rc<Client>, id: u64, repo
 }
 
 /// Sends the parts in order. A part asking for a report is recorded as soon
-/// as it is out, before its report can arrive.
+/// as it is out, before its report can arrive. When the modem rejects the
+/// preferred domain locally without a network RP/TP cause (for example
+/// QMI_ERR_NETWORK_NOT_READY 0x0035 on 5G SA when CS SMS is unavailable, or
+/// voice-only IMS), retries once on the alternate domain.
 async fn send_parts(
     store: &Mutex<Store>,
     wms: &Client,
     id: u64,
     parts: &[Vec<u8>],
     report: bool,
+    on_ims: bool,
 ) -> Result<(), String> {
+    let mut use_ims = on_ims;
     for part in parts {
-        match wms::raw_send(wms, part).await {
+        let mut res = wms::raw_send(wms, part, use_ims).await;
+        if let Ok((Err(qmi::Error::Qmi(_)), None)) = &res {
+            let alt = !use_ims;
+            if let Ok((Ok(reference), _)) = wms::raw_send(wms, part, alt).await {
+                use_ims = alt;
+                res = Ok((Ok(reference), None));
+            }
+        }
+        match res {
             Ok((Ok(reference), _)) => {
                 if report && let Err(e) = store.lock().unwrap().await_report(id, reference) {
                     log(format!("SMS {id}: {e}"));
@@ -2499,5 +2628,56 @@ mod tests {
         drop(cancel);
         assert!(!waiter.join().unwrap());
         std::fs::remove_file(&state).unwrap();
+    }
+
+    #[test]
+    fn tracks_early_media_across_call_lifecycle() {
+        let mut call = voice::Call {
+            id: 1,
+            state: voice::State::Dialing,
+            incoming: false,
+            number: "10010".into(),
+            inband_audio: None,
+        };
+        // Dialing without Alerting Type TLV: no early media yet.
+        let inband = merge_inband_audio(None, &call);
+        assert!(!inband);
+
+        // SIP 180 Alerting with UE alerting type (0x01): still local ringback.
+        call.state = voice::State::Alerting;
+        call.inband_audio = Some(false);
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(!inband);
+        let tracked = Tracked {
+            call: call.clone(),
+            started: 100,
+            connected: 0,
+            declined: false,
+            inband_audio: inband,
+        };
+        assert!(early_media_ids(&[tracked]).is_empty());
+
+        // SIP 183 Alerting with network alerting type (0x00): early media arrives.
+        call.inband_audio = Some(true);
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(inband);
+
+        // Subsequent indication omitting the optional TLV retains early media.
+        call.inband_audio = None;
+        let inband = merge_inband_audio(Some(inband), &call);
+        assert!(inband);
+        let tracked = Tracked {
+            call: call.clone(),
+            started: 100,
+            connected: 0,
+            declined: false,
+            inband_audio: inband,
+        };
+        assert_eq!(early_media_ids(&[tracked]), vec![1]);
+
+        // Active call always counts as in-band even if TLV was never seen.
+        call.state = voice::State::Active;
+        call.inband_audio = None;
+        assert!(merge_inband_audio(Some(false), &call));
     }
 }

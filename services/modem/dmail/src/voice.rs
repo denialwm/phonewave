@@ -24,6 +24,12 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const DTMF_TONE: Duration = Duration::from_millis(120);
 const DTMF_GAP: Duration = Duration::from_millis(80);
 
+/// QMI Voice alerting type (`ALL_CALL_STATUS_IND` TLV `0x12`,
+/// `GET_ALL_CALL_INFO` TLV `0x13`): network supplies in-band audio/ringback
+/// (`0x00`), or the UE must generate a local ringback tone (`0x01`).
+pub const ALERTING_TYPE_NETWORK: u8 = 0x00;
+pub const ALERTING_TYPE_UE: u8 = 0x01;
+
 /// One call as the modem lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -32,6 +38,10 @@ pub struct Call {
     pub incoming: bool,
     /// Empty when the caller withheld it.
     pub number: String,
+    /// Whether the network provides in-band early media/ringback for this call
+    /// (`Some(true)` for network alerting, `Some(false)` for UE local alerting,
+    /// `None` when the modem omitted the optional Alerting Type TLV).
+    pub inband_audio: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,19 +98,21 @@ pub async fn report_calls(voice: &Client) -> Result<(), Error> {
 /// The calls the modem has now, ended ones left out.
 pub async fn calls(voice: &Client) -> Result<Vec<Call>, Error> {
     let reply = voice.call(Message::request(ALL_CALL_INFO), TIMEOUT).await?;
-    let mut calls = parse_calls(&reply, 0x10, 0x11);
+    let mut calls = parse_calls(&reply, 0x10, 0x11, 0x13);
     calls.retain(|c| c.state != State::Ended);
     Ok(calls)
 }
 
 /// Every call in an All Call Status indication, the ending ones included.
 pub fn parse_status(msg: &Message) -> Vec<Call> {
-    parse_calls(msg, 0x01, 0x10)
+    parse_calls(msg, 0x01, 0x10, 0x12)
 }
 
 /// Call information records are 7 bytes: id, state, type, direction, mode,
-/// multipart, ALS. Numbers come as id, presentation, length, digits.
-fn parse_calls(msg: &Message, info: u8, numbers: u8) -> Vec<Call> {
+/// multipart, ALS. Numbers come as id, presentation, length, digits. Optional
+/// alerting type records are 2 bytes: id, alert_type (`0` = network in-band,
+/// `1` = UE local ringback).
+fn parse_calls(msg: &Message, info: u8, numbers: u8, alerting: u8) -> Vec<Call> {
     let mut calls: Vec<Call> = match msg.tlv(info) {
         Some([count, records @ ..]) => records
             .chunks_exact(7)
@@ -110,6 +122,7 @@ fn parse_calls(msg: &Message, info: u8, numbers: u8) -> Vec<Call> {
                 state: State::from_qmi(r[1], r[3] == 2),
                 incoming: r[3] == 2,
                 number: String::new(),
+                inband_audio: None,
             })
             .collect(),
         _ => Vec::new(),
@@ -127,6 +140,18 @@ fn parse_calls(msg: &Message, info: u8, numbers: u8) -> Vec<Call> {
                 call.number = String::from_utf8_lossy(digits).into_owned();
             }
             rest = &tail[usize::from(len)..];
+        }
+    }
+    if let Some([count, records @ ..]) = msg.tlv(alerting) {
+        for r in records.chunks_exact(2).take(usize::from(*count)) {
+            let inband = match r[1] {
+                ALERTING_TYPE_NETWORK => Some(true),
+                ALERTING_TYPE_UE => Some(false),
+                _ => None,
+            };
+            if let Some(call) = calls.iter_mut().find(|c| c.id == r[0]) {
+                call.inband_audio = inband;
+            }
         }
     }
     calls
@@ -233,8 +258,37 @@ mod tests {
                 state: State::Incoming,
                 incoming: true,
                 number: "+393279994733".into(),
+                inband_audio: None,
             }]
         );
+    }
+
+    #[test]
+    fn reads_alerting_type_network_and_ue() {
+        // Call 1 alerting with UE local ringback (0x01), call 2 alerting with
+        // network in-band early media (0x00).
+        let info = [2, 1, 5, 0, 1, 4, 0, 0, 2, 5, 0, 1, 4, 0, 0];
+        let alerting = [2, 1, ALERTING_TYPE_UE, 2, ALERTING_TYPE_NETWORK];
+        let msg = indication(&[(0x01, &info), (0x12, &alerting)]);
+        let calls = parse_status(&msg);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].inband_audio, Some(false));
+        assert_eq!(calls[1].inband_audio, Some(true));
+
+        // Dialing without Alerting Type TLV leaves inband_audio as None.
+        let dialing = indication(&[(0x01, &[1, 3, 1, 0, 1, 4, 0, 0])]);
+        assert_eq!(parse_status(&dialing)[0].inband_audio, None);
+    }
+
+    #[test]
+    fn reads_all_call_info_alerting_type() {
+        let reply = Message::request(ALL_CALL_INFO)
+            .with(0x10, [1, 1, 5, 0, 1, 4, 0, 0])
+            .with(0x13, [1, 1, ALERTING_TYPE_NETWORK]);
+        let calls = parse_calls(&reply, 0x10, 0x11, 0x13);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].state, State::Alerting);
+        assert_eq!(calls[0].inband_audio, Some(true));
     }
 
     #[test]

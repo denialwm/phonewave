@@ -48,6 +48,8 @@ pub enum Command {
     Reconnect(Reply),
     /// Radio off (airplane mode) or on.
     SetRadioPower(bool, Reply),
+    /// Preferred network mode: "5g" (auto), "4g", or "4g-only".
+    SetPreferredMode(String, Reply),
     /// Radio off and on.
     RestartRadio(Reply),
     /// Start the modem over, from its setup.
@@ -104,6 +106,8 @@ pub struct ModemProps {
     pub ims: String,
     /// Whether the cellular radio is powered on; false in airplane mode.
     pub radio_powered: bool,
+    /// Preferred network mode: 5g, 4g, or 4g-only.
+    pub preferred_mode: String,
     /// What the network last refused and when; empty and 0 for nothing.
     pub last_reject: (String, i64),
 }
@@ -123,6 +127,7 @@ impl ModemProps {
             attached: false,
             ims: "off".into(),
             radio_powered: true,
+            preferred_mode: "5g".into(),
             last_reject: (String::new(), 0),
         }
     }
@@ -199,6 +204,12 @@ impl Modem {
         self.props.radio_powered
     }
 
+    /// Preferred cellular mode: `5g`, `4g`, or `4g-only`.
+    #[zbus(property)]
+    fn preferred_mode(&self) -> String {
+        self.props.preferred_mode.clone()
+    }
+
     /// The last registration the network refused, in words, and when (Unix
     /// time); empty and 0 while there was none. Kept when the modem starts
     /// over.
@@ -232,6 +243,20 @@ impl Modem {
     async fn set_radio_power(&self, powered: bool) -> Result<(), Error> {
         ask(&self.commands, |reply| {
             Command::SetRadioPower(powered, reply)
+        })
+        .await
+    }
+
+    /// Selects preferred cellular RAT mode: `"5g"` (or `"auto"`), `"4g"`, or
+    /// `"4g-only"`. Saved across restarts.
+    async fn set_preferred_mode(&self, mode: String) -> Result<(), Error> {
+        let Some(parsed) = crate::network::PreferredMode::parse(&mode) else {
+            return Err(Error::InvalidArgs(
+                "mode must be \"5g\", \"4g\", or \"4g-only\"".into(),
+            ));
+        };
+        ask(&self.commands, |reply| {
+            Command::SetPreferredMode(parsed.as_str().into(), reply)
         })
         .await
     }
@@ -652,6 +677,7 @@ pub type Call = (u8, String, String, String, i64);
 
 pub struct Voice {
     calls: Vec<Call>,
+    early_media: Vec<u8>,
     commands: Sender<Command>,
     store: Arc<Mutex<Store>>,
 }
@@ -663,6 +689,15 @@ impl Voice {
     #[zbus(property)]
     fn calls(&self) -> Vec<Call> {
         self.calls.clone()
+    }
+
+    /// Ids of calls whose audio path is supplied in-band by the network
+    /// (early media during dialing/alerting, or active speech). Empty while
+    /// an outgoing call alerts without early media so callaudio can play a
+    /// local ringback tone instead of locking the Voice Call profile early.
+    #[zbus(property)]
+    fn early_media(&self) -> Vec<u8> {
+        self.early_media.clone()
     }
 
     /// Returns the new call's id.
@@ -1048,6 +1083,7 @@ enum Out {
     Modem(ModemProps),
     Data(DataProps),
     Calls(Vec<Call>),
+    EarlyMedia(Vec<u8>),
     DeliveryReports(bool),
     MessageReceived(u64, String),
     MessageChanged(u64, String),
@@ -1083,6 +1119,9 @@ impl Bus {
     ) -> zbus::Result<Self> {
         let mut modem = ModemProps::starting(settings.sim_slot);
         modem.radio_powered = settings.radio_enabled;
+        modem.preferred_mode = crate::network::PreferredMode::from_code(settings.preferred_mode)
+            .as_str()
+            .into();
         if !settings.radio_enabled {
             modem.state = "off".into();
         }
@@ -1124,6 +1163,7 @@ impl Bus {
                 PATH,
                 Voice {
                     calls: Vec::new(),
+                    early_media: Vec::new(),
                     commands: commands.clone(),
                     store,
                 },
@@ -1207,6 +1247,11 @@ impl Bus {
     /// Sets Voice1.Calls, announcing a change.
     pub fn publish_calls(&self, calls: Vec<Call>) {
         self.send(Out::Calls(calls));
+    }
+
+    /// Sets Voice1.EarlyMedia, announcing a change.
+    pub fn publish_early_media(&self, ids: Vec<u8>) {
+        self.send(Out::EarlyMedia(ids));
     }
 
     pub fn call_ended(&self, c: &Call) {
@@ -1326,6 +1371,9 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             if old.radio_powered != p.radio_powered {
                 m.radio_powered_changed(e).await?;
             }
+            if old.preferred_mode != p.preferred_mode {
+                m.preferred_mode_changed(e).await?;
+            }
             if old.last_reject != p.last_reject {
                 m.last_reject_changed(e).await?;
             }
@@ -1375,6 +1423,14 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             if v.calls != calls {
                 v.calls = calls;
                 v.calls_changed(iface.signal_emitter()).await?;
+            }
+        }
+        Out::EarlyMedia(ids) => {
+            let iface = server.interface::<_, Voice>(PATH).await?;
+            let mut v = iface.get_mut().await;
+            if v.early_media != ids {
+                v.early_media = ids;
+                v.early_media_changed(iface.signal_emitter()).await?;
             }
         }
         Out::DeliveryReports(enabled) => {

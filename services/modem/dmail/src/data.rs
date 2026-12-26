@@ -12,10 +12,13 @@ const WDA_SET_DATA_FORMAT: u16 = 0x20;
 const WDS_START_NETWORK: u16 = 0x20;
 const WDS_STOP_NETWORK: u16 = 0x21;
 pub const WDS_PACKET_SERVICE_STATUS: u16 = 0x22;
+const WDS_GET_PROFILE_LIST: u16 = 0x2a;
+const WDS_GET_PROFILE_SETTINGS: u16 = 0x2b;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
 const WDS_SET_IP_FAMILY: u16 = 0x4d;
 const WDS_BIND_MUX_DATA_PORT: u16 = 0xa2;
 const WDS_BIND_SUBSCRIPTION: u16 = 0xaf;
+const PROFILE_TYPE_3GPP: u8 = 0;
 
 /// The QMI error for a request that changes nothing.
 const NO_EFFECT: u16 = 0x1a;
@@ -192,12 +195,72 @@ pub fn end_reason(msg: &Message) -> EndReason {
     }
 }
 
-/// Starts an IPv4 session on `apn`. Returns the outcome, the session handle on
-/// success, and the network's reasons on failure.
+/// Parses TLV 0x01 of WDS_GET_PROFILE_LIST: count, then (type, index, name_len, name).
+fn parse_profile_indices(msg: &Message) -> Vec<(u8, u8)> {
+    let Some(&[count, ref rest @ ..]) = msg.tlv(0x01) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(usize::from(count));
+    let mut tail = rest;
+    for _ in 0..count {
+        let &[ptype, index, name_len, ref next @ ..] = tail else {
+            break;
+        };
+        let Some(after) = next.get(usize::from(name_len)..) else {
+            break;
+        };
+        out.push((ptype, index));
+        tail = after;
+    }
+    out
+}
+
+/// Parses TLV 0x14 (APN name) from WDS_GET_PROFILE_SETTINGS.
+fn parse_profile_apn(msg: &Message) -> Option<&str> {
+    let raw = msg.tlv(0x14)?;
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    std::str::from_utf8(trimmed).ok()
+}
+
+/// Finds a 3GPP modem profile whose APN matches `apn` (case-insensitive).
+async fn find_profile(wds: &Client, apn: &str) -> Option<u8> {
+    let list_req = Message::request(WDS_GET_PROFILE_LIST).with(0x10, [PROFILE_TYPE_3GPP]);
+    let list_reply = wds.call(list_req, TIMEOUT).await.ok()?;
+    for (ptype, index) in parse_profile_indices(&list_reply) {
+        if ptype != PROFILE_TYPE_3GPP {
+            continue;
+        }
+        let get_req = Message::request(WDS_GET_PROFILE_SETTINGS).with(0x01, [ptype, index]);
+        if let Ok(settings) = wds.call(get_req, TIMEOUT).await
+            && parse_profile_apn(&settings).is_some_and(|a| a.eq_ignore_ascii_case(apn))
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn start_request(apn: &str, profile: Option<u8>) -> Message {
+    let msg = Message::request(WDS_START_NETWORK).with(0x19, [IPV4]);
+    match profile {
+        Some(index) => msg.with(0x31, [index]),
+        None => msg.with(0x14, apn.as_bytes()),
+    }
+}
+
+/// Starts an IPv4 session on `apn`. When the modem has a 3GPP profile matching
+/// `apn`, starts it by profile index (TLV 0x31) so carriers whose default
+/// attach profile is a walled-garden APN (such as China Unicom `3GWAP` on
+/// profile 2 while `3GNET` is profile 1) open the intended PDN instead of
+/// falling back to the default profile. Returns the outcome, the session
+/// handle on success, and the network's reasons on failure.
 pub async fn start(wds: &Client, apn: &str) -> Result<(Result<u32, Error>, EndReason), Error> {
-    let msg = Message::request(WDS_START_NETWORK)
-        .with(0x14, apn.as_bytes())
-        .with(0x19, [IPV4]);
+    let profile = if apn.is_empty() {
+        None
+    } else {
+        find_profile(wds, apn).await
+    };
+    let msg = start_request(apn, profile);
     let reply = wds.request(msg, START_TIMEOUT).await?;
     let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
         Some(&[a, b, c, d]) => Ok(u32::from_le_bytes([a, b, c, d])),
@@ -252,6 +315,16 @@ pub async fn settings(wds: &Client) -> Result<Settings, Error> {
     parse_settings(&wds.call(msg, TIMEOUT).await?)
 }
 
+/// Queries this WDS client's current packet service status.
+pub async fn status(wds: &Client) -> Result<Status, Error> {
+    let reply = wds
+        .call(Message::request(WDS_PACKET_SERVICE_STATUS), TIMEOUT)
+        .await?;
+    parse_status(&reply)
+        .map(|(status, _)| status)
+        .ok_or(Error::Malformed("packet service status"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Disconnected,
@@ -301,5 +374,26 @@ mod tests {
         let (status, why) = parse_status(&msg).unwrap();
         assert_eq!(status, Status::Disconnected);
         assert_eq!((why.reason, why.verbose), (Some(2), Some((3, 0x21))));
+    }
+
+    #[test]
+    fn encodes_start_request_by_profile_or_apn() {
+        let by_profile = start_request("3gnet", Some(1));
+        assert_eq!(by_profile.tlv(0x31), Some(&[1][..]));
+        assert_eq!(by_profile.tlv(0x14), None);
+        assert_eq!(by_profile.tlv(0x19), Some(&[IPV4][..]));
+
+        let by_apn = start_request("3gnet", None);
+        assert_eq!(by_apn.tlv(0x14), Some(&b"3gnet"[..]));
+        assert_eq!(by_apn.tlv(0x31), None);
+        assert_eq!(by_apn.tlv(0x19), Some(&[IPV4][..]));
+    }
+
+    #[test]
+    fn parses_pkt_srvc_status_response() {
+        let connected = Message::request(WDS_PACKET_SERVICE_STATUS).with(0x01, [2]);
+        assert_eq!(parse_status(&connected).unwrap().0, Status::Connected);
+        let disconnected = Message::request(WDS_PACKET_SERVICE_STATUS).with(0x01, [1]);
+        assert_eq!(parse_status(&disconnected).unwrap().0, Status::Disconnected);
     }
 }

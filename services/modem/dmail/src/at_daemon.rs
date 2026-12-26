@@ -1922,6 +1922,11 @@ impl AtLife {
                 self.refresh_modem(d).await;
                 self.maybe_connect_data(d).await;
             }
+            Command::SetPreferredMode(_, reply) => {
+                let _ = reply.try_send(Err(Error::NotSupported(
+                    "preferred network mode is not implemented on AT modems".into(),
+                )));
+            }
             Command::Restart(reply) => {
                 if !self.calls.is_empty() {
                     let _ = reply.try_send(Err(Error::Failed("call in progress".into())));

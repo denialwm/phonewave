@@ -238,6 +238,7 @@ impl Calls {
                 state: State::Incoming,
                 incoming: true,
                 number,
+                inband_audio: None,
             }),
         }
     }
@@ -271,6 +272,7 @@ impl Calls {
             state: s.state,
             incoming,
             number,
+            inband_audio: None,
         });
         !incoming
     }
