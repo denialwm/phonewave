@@ -148,6 +148,30 @@ if [ -z "$generic" ]; then
     fi
     mkdir -p "$stage_root/usr/lib/modules"
     cp -a --reflink=auto "$mod_src/." "$stage_root/usr/lib/modules/"
+
+    tail_dir="$repo/devices/$device/boot/tail"
+    if [ -d "$tail_dir" ]; then
+        built_pkgs=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}/image/packages
+        for rel_dir in "$stage_root/usr/lib/modules"/*; do
+            [ -d "$rel_dir" ] || continue
+            cp -a "$tail_dir/." "$rel_dir/"
+            if [ -f "$tail_dir/tail-packages" ]; then
+                rm -f "$rel_dir/tail-packages"
+                mkdir -p "$rel_dir/packages"
+                while read -r package; do
+                    case $package in ''|'#'*) continue ;; esac
+                    found=
+                    for file in "$built_pkgs/$package"-*.pkg.tar.zst; do
+                        [ -e "$file" ] || continue
+                        [ "$(bsdtar -xOf "$file" .PKGINFO | sed -n 's/^pkgname = //p')" = "$package" ] || continue
+                        found=$file
+                    done
+                    [ -n "$found" ] || { echo "build-uefi: no built $package in $built_pkgs: image/pack its recipe" >&2; exit 1; }
+                    install -m644 "$found" "$rel_dir/packages/"
+                done < "$tail_dir/tail-packages"
+            fi
+        done
+    fi
 fi
 
 if [ -n "$firmware_dir" ]; then

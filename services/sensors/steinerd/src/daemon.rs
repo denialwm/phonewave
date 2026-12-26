@@ -43,6 +43,10 @@ enum Source {
     /// ambient_light: its readings carry the illuminance among the colour
     /// channels.
     WiseRgb,
+    /// Qualcomm QSH colour/RGBC sensor (e.g. Vishay VEML3328), on platforms
+    /// whose core has no ambient_light or wise_rgb: values[0] carries the
+    /// illuminance in lux.
+    Color,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -53,7 +57,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 14] = [
+    const ALL: [Source; 15] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -62,6 +66,7 @@ impl Source {
         Source::RotationVector,
         Source::Light,
         Source::WiseRgb,
+        Source::Color,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -92,6 +97,7 @@ impl Source {
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
+            Source::Color => "color",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -110,7 +116,7 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb => return None,
+            Source::WiseRgb | Source::Color => return None,
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -146,13 +152,14 @@ const FUSION_SOURCES: &[Source] = &[
 
 /// The sources a claim runs. The first gives the readings and says whether
 /// the phone has the sensor; the gyroscope's calibration comes along where
-/// the core has one, and wise_rgb stands in for a missing ambient_light.
+/// the core has one, and wise_rgb or color stands in for a missing
+/// ambient_light.
 fn sources(kind: Kind) -> &'static [Source] {
     match kind {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light, Source::WiseRgb],
+        Kind::Light => &[Source::Light, Source::WiseRgb, Source::Color],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -828,14 +835,19 @@ impl State {
                 self.sources(kind).contains(&source)
                     && self.claims.get(&kind).is_some_and(|c| !c.is_empty())
             });
-            // The stand-in runs only once the hub has said it has no
-            // ambient_light, so it never starts for a moment on a phone
-            // that has one.
-            let stand_in = source == Source::WiseRgb
-                && !self
-                    .sensors
-                    .get(&Source::Light)
-                    .is_some_and(|s| s.looked_up && !s.available);
+            // The stand-ins run only once the hub has said it has no
+            // preferred light source, so they never start for a moment on a
+            // device that has ambient_light (or wise_rgb before color).
+            let light_missing = self
+                .sensors
+                .get(&Source::Light)
+                .is_some_and(|s| s.looked_up && !s.available);
+            let wise_rgb_missing = self
+                .sensors
+                .get(&Source::WiseRgb)
+                .is_some_and(|s| s.looked_up && !s.available);
+            let stand_in = (source == Source::WiseRgb && !light_missing)
+                || (source == Source::Color && !(light_missing && wise_rgb_missing));
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
@@ -1096,7 +1108,7 @@ impl State {
                     _ => return,
                 }
             }
-            (Source::Light, msg::MEASUREMENT) => {
+            (Source::Light | Source::Color, msg::MEASUREMENT) => {
                 match pb::field(&e.payload, 1).and_then(|v| v.floats().first().copied()) {
                     Some(lux) => Reading::Lux(lux),
                     None => return,
@@ -1277,7 +1289,9 @@ impl State {
     fn refresh_has(&mut self) {
         let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
-            available(sources(kind)[0]) || (kind == Kind::Light && available(Source::WiseRgb))
+            available(sources(kind)[0])
+                || (kind == Kind::Light
+                    && (available(Source::WiseRgb) || available(Source::Color)))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);

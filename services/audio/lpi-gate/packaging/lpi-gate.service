@@ -5,7 +5,7 @@ After=sound.target adsprpcd_audiopd.service
 # to dynamically load stock eNPU/ACD libraries from /run/dsp/adsp.
 Wants=adsprpcd_audiopd.service
 ConditionPathExists=/dev/q6apm-lpi
-ConditionPathExists=/var/lib/lpi-gate/speech.eai
+ConditionDirectoryNotEmpty=/var/lib/lpi-gate
 
 [Service]
 Type=simple

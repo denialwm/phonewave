@@ -121,6 +121,17 @@ int lpi_config_parse_line(struct lpi_config *cfg, const char *line)
 	k = trim(s);
 	v = trim(eq + 1);
 
+	if (!strcmp(k, "engine")) {
+		if (!strcmp(v, "acd")) {
+			cfg->engine = LPI_ENGINE_ACD;
+			return 0;
+		}
+		if (!strcmp(v, "pdk")) {
+			cfg->engine = LPI_ENGINE_PDK;
+			return 0;
+		}
+		return -EINVAL;
+	}
 	if (!strcmp(k, "device"))
 		return copy_str(cfg->device, sizeof(cfg->device), v);
 	if (!strcmp(k, "card"))
@@ -145,7 +156,7 @@ int lpi_config_parse_line(struct lpi_config *cfg, const char *line)
 		return parse_subgraphs(cfg, v);
 	if (!strcmp(k, "codec_dma_miid"))
 		return parse_u32(v, &cfg->codec_dma_miid);
-	if (!strcmp(k, "acd_miid"))
+	if (!strcmp(k, "acd_miid") || !strcmp(k, "pdk_miid"))
 		return parse_u32(v, &cfg->acd_miid);
 	if (!strcmp(k, "model_id"))
 		return parse_u32(v, &cfg->model_id);
