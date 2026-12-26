@@ -194,6 +194,11 @@ build() {
     "$_src/fpc/fpc-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/fpc-qtee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -I"$include" \
     "$_src/gf3626/gf3626-worker.c" -o "$out/gf3626-worker"
+  # The same sensor on Qualcomm QTEE (Zenfone 9): Goodix's goodixfp64 app,
+  # with its files served through goodix-storage.h.
+  aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
+    -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
+    "$_src/gf3626/gf3626-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/gf3626-qtee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static \
@@ -229,17 +234,24 @@ build() {
   "${cc[@]}" "$_src/g6/test-packets.c" -o "$tests/test-g6-packets"
   "${cc[@]}" "$_src/g3s/test-packets.c" -o "$tests/test-g3s-packets"
   "${cc[@]}" "$_src/gf3626/test-packets.c" -o "$tests/test-gf3626-packets"
+  "${cc[@]}" "$_src/gf3626/test-qtee-packets.c" -o "$tests/test-gf3626-qtee-packets"
+  "${cc[@]}" -Wno-unused-function -I"$include" -Iquic-teec/libqcomtee/include \
+    "$_src/gf3626/test-qtee-worker.c" -o "$tests/test-gf3626-qtee-worker"
   for t in test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
   "${cc[@]}" "$_src/goodix/test_secure_storage.c" "$_src/goodix/secure-storage.c" -o "$tests/test_secure_storage"
-  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
+  for t in test-files test-protocol test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test-gf3626-qtee-packets test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
   rm -rf "$tests/secure-storage-fixture"
   mkdir -p "$tests/secure-storage-fixture"
   ASAN_OPTIONS=detect_leaks=0 "$tests/test_secure_storage" "$tests/secure-storage-fixture" > /dev/null
   rm -rf "$tests/secure-storage-fixture"
+  rm -rf "$tests/gf3626-qtee-fixture"
+  mkdir -p "$tests/gf3626-qtee-fixture"
+  ASAN_OPTIONS=detect_leaks=0 "$tests/test-gf3626-qtee-worker" "$tests/gf3626-qtee-fixture" > /dev/null
+  rm -rf "$tests/gf3626-qtee-fixture"
 }
 
 package_libfprint-phonewave() {
@@ -260,7 +272,7 @@ package_fingerprint-phonewave() {
   install -Dm755 "helper-target/$TARGET/release/phonewave-fingerprint-helper" "$lib/helper"
   install -Dm755 "$_src/uff/calibration" "$lib/calibration"
   install -Dm755 uff/uff-worker uff/goodix-worker uff/goodix-sz-worker uff/jiiov-worker uff/g6-worker uff/g3s-worker \
-    uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
+    uff/fpc-worker uff/fpc-qtee-worker uff/gf3626-worker uff/gf3626-qtee-worker uff/trustonic-daemon uff/beanpod-daemon uff/presentation uff/touch \
     uff/goodix-gatekeeper-worker uff/goodix-secure-storage uff/qseecom-gatekeeper-worker uff/qseecom-secure-storage \
     uff/trusty-gatekeeper-worker uff/trustonic-gatekeeper-worker uff/beanpod-gatekeeper-worker -t "$lib"
   # The units below run on the phones whose boot tail asks for them:
@@ -274,9 +286,9 @@ package_fingerprint-phonewave() {
   # Trustonic TEE daemon and Goodix G3s resident session, for MediaTek Trustonic phones.
   install -Dm644 "$_src"/g3s/system/{trustonic-daemon.service,g3s-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
-  # Beanpod TEE daemon and resident sessions, for MediaTek Beanpod iSEE and Qualcomm QTEE FPC devices.
+  # Beanpod TEE daemon and resident sessions, for MediaTek Beanpod iSEE and Qualcomm QTEE FPC and GF3626 devices.
   install -Dm644 "$_src"/fpc/system/{beanpod-daemon.service,fpc-resident.service,fpc-qtee-resident.service} \
-    "$_src/gf3626/system/gf3626-resident.service" \
+    "$_src"/gf3626/system/{gf3626-resident.service,gf3626-qtee-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   # Trusty's, Trustonic's, Beanpod's, and QSEECOM's PIN providers.
   install -Dm644 "$_src"/gatekeeper/system/{trusty-gatekeeper.socket,trusty-gatekeeper@.service,trustonic-gatekeeper.socket,trustonic-gatekeeper@.service,beanpod-gatekeeper.socket,beanpod-gatekeeper@.service,qseecom-secure-storage.service,qseecom-gatekeeper.socket,qseecom-gatekeeper@.service} \

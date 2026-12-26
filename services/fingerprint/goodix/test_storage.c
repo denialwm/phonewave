@@ -38,6 +38,11 @@ int main(int argc,char **argv)
     for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) assert(storage_name(path(input,bad[i]),name)<0);
     memset(input,'x',sizeof(input));assert(storage_name(input,name)<0);
     puts("PASS: calibration read-only and unrecognized/traversal paths denied");
+    assert(storage_root_dir("/data/vendor/goodix") && storage_root_dir("/data/vendor/goodix/") &&
+           storage_root_dir("/data/vendor") && storage_root_dir("/data//"));
+    assert(!storage_root_dir("/") && !storage_root_dir("/dat") && !storage_root_dir("/etc") &&
+           !storage_root_dir("/data/vendor/goodix/sub") && !storage_root_dir("data/vendor"));
+    puts("PASS: only the template root and the folders above it can be made or tested");
     path(input,"/data/vendor/goodix/template.bin");
     fd=storage_openat(&s,input,O_RDWR|O_CREAT|O_EXCL);assert(fd>=0 && write(fd,"native",6)==6);close(fd);
     assert(storage_openat(&s,input,O_RDWR|O_CREAT|O_EXCL)<0 && errno==EEXIST);

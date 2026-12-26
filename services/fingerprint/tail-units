@@ -4,6 +4,7 @@
 fingerprint/sensor.conf:Worker=g3s	multi-user.target.wants	g3s-resident.service
 fingerprint/sensor.conf:Worker=g6	multi-user.target.wants	g6-resident.service
 fingerprint/sensor.conf:Worker=gf3626	multi-user.target.wants	gf3626-resident.service
+fingerprint/sensor.conf:Worker=gf3626-qtee	multi-user.target.wants	gf3626-qtee-resident.service
 fingerprint/sensor.conf:Worker=fpc	multi-user.target.wants	fpc-resident.service
 fingerprint/sensor.conf:Worker=fpc-qtee	multi-user.target.wants	fpc-qtee-resident.service
 # The TEE's daemon, from phone.conf.
