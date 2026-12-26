@@ -6,7 +6,7 @@ use std::{fs, io};
 
 use serde::Deserialize;
 
-use crate::data::{ENDPOINT_EMBEDDED, Endpoint};
+use crate::data::{ENDPOINT_EMBEDDED, ENDPOINT_PCIE, Endpoint};
 
 pub const DEVICE_FILE: &str = "/etc/dmail/device.toml";
 /// The device file a boot image carries in its tail, which the phone mounts
@@ -72,9 +72,11 @@ pub struct DataConfig {
 }
 
 /// The data port's framing: QMAPv5 on IPA v4.5 and later, QMAPv4 (QMAP
-/// with the MAPv4 checksum header and trailer) before that.
+/// with the MAPv4 checksum header and trailer) before that, or plain QMAP
+/// ("v1") for external PCIe modems such as SDX55.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qmap {
+    V1,
     V4,
     V5,
 }
@@ -82,6 +84,7 @@ pub enum Qmap {
 impl DataConfig {
     pub fn qmap(&self) -> Option<Qmap> {
         match self.qmap.as_str() {
+            "v1" => Some(Qmap::V1),
             "v4" => Some(Qmap::V4),
             "v5" => Some(Qmap::V5),
             _ => None,
@@ -235,7 +238,7 @@ impl Device {
         }
         device.endpoint()?;
         if device.data.qmap().is_none() {
-            return Err(format!("{}: qmap is \"v4\" or \"v5\"", path.display()));
+            return Err(format!("{}: qmap is \"v1\", \"v4\" or \"v5\"", path.display()));
         }
         Ok(device)
     }
@@ -243,6 +246,7 @@ impl Device {
     pub fn endpoint(&self) -> Result<Endpoint, String> {
         let kind = match self.data.dpm.ep_type.as_str() {
             "embedded" => ENDPOINT_EMBEDDED,
+            "pcie" => ENDPOINT_PCIE,
             other => return Err(format!("unknown data endpoint type {other:?}")),
         };
         Ok(Endpoint {
@@ -337,6 +341,26 @@ mtu_max = 1492
         let device: Device = toml::from_str(text).unwrap();
         assert_eq!(device.data.dpm.tx, 24);
         assert_eq!(device.endpoint().unwrap().kind, ENDPOINT_EMBEDDED);
+        assert_eq!(device.data.qmap(), Some(Qmap::V5));
+        assert_eq!(crate::netlink::rmnet_flags(Qmap::V5), 0b0011_0001);
+    }
+
+    #[test]
+    fn reads_pcie_qmap_v1_config() {
+        let text = r#"
+[data]
+ipa_netdev = "mhi_hwip0"
+dpm = { ep_type = "pcie", iface = 4, rx = 101, tx = 100 }
+qmap = "v1"
+dl_datagrams = 32
+dl_datagram_size = 31744
+mtu_max = 1500
+"#;
+        let device: Device = toml::from_str(text).unwrap();
+        let ep = device.endpoint().unwrap();
+        assert_eq!((ep.kind, ep.iface), (ENDPOINT_PCIE, 4));
+        assert_eq!(device.data.qmap(), Some(Qmap::V1));
+        assert_eq!(crate::netlink::rmnet_flags(Qmap::V1), 0b0000_0001);
     }
 
     #[test]
@@ -345,13 +369,16 @@ mtu_max = 1492
             qmap: qmap.into(),
             ..DataConfig::default()
         };
+        assert_eq!(data("v1").qmap(), Some(Qmap::V1));
         assert_eq!(data("v4").qmap(), Some(Qmap::V4));
         assert_eq!(data("v5").qmap(), Some(Qmap::V5));
         assert_eq!(data("v3").qmap(), None);
         assert_eq!(data("").qmap(), None);
-        // Each version its own checksum offload, both with deaggregation.
+        // Each version its own checksum offload, all with deaggregation.
+        let v1 = crate::netlink::rmnet_flags(Qmap::V1);
         let v4 = crate::netlink::rmnet_flags(Qmap::V4);
         let v5 = crate::netlink::rmnet_flags(Qmap::V5);
+        assert_eq!(v1, 0b0000_0001);
         assert_eq!(v4, 0b0000_1101);
         assert_eq!(v5, 0b0011_0001);
     }
