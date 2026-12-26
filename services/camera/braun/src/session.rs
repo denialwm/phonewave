@@ -147,12 +147,17 @@ struct Sweep {
     travel: RangeInclusive<u32>,
     coarse_step: u32,
     fine_step: u32,
+    skip_frames: usize,
 }
 
 impl Sweep {
     fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
         let span = lens.travel.end() - lens.travel.start();
-        let coarse_step = (COARSE * span / TRAVEL).max(1);
+        // On the GT9764 the second frame can still show the previous
+        // position. Take fewer coarse samples to stay within 60 frames.
+        let delayed = lens.entity.split_whitespace().next() == Some("gt9764");
+        let coarse = if delayed { 96 } else { COARSE };
+        let coarse_step = (coarse * span / TRAVEL).max(1);
         Self {
             x,
             y,
@@ -164,6 +169,7 @@ impl Sweep {
             travel: lens.travel.clone(),
             coarse_step,
             fine_step: (FINE * span / TRAVEL).max(1),
+            skip_frames: if delayed { 2 } else { 1 },
         }
     }
 
@@ -176,6 +182,25 @@ impl Sweep {
         positions
     }
 
+    /// Fit a parabola only across an interior maximum with equally
+    /// spaced neighbours. Clipped end steps and plateaus keep the sample.
+    fn refine(&self, best: u32) -> u32 {
+        let Some(i) = self.scores.iter().position(|&(pos, _)| pos == best) else {
+            return best;
+        };
+        if i == 0 || i + 1 == self.scores.len() {
+            return best;
+        }
+        let (left, a) = self.scores[i - 1];
+        let (_, b) = self.scores[i];
+        let (right, c) = self.scores[i + 1];
+        if best - left != right - best || b <= a || b <= c {
+            return best;
+        }
+        let offset = (c - a) / ((b - a) + (b - c)) * 0.5;
+        best.saturating_add_signed((offset * (right - best) as f32).round() as i32)
+    }
+
     /// Return the chosen focus, or set up a finer pass around the peak.
     fn finish_pass(&mut self, focus: u32) -> Option<u32> {
         let &(best, score) = self.scores.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -184,7 +209,7 @@ impl Sweep {
             return Some(self.coarse_peak.unwrap_or(focus));
         }
         if self.coarse_peak.is_some() {
-            return Some(best);
+            return Some(self.refine(best));
         }
         self.coarse_peak = Some(best);
         let radius = self.coarse_step.div_ceil(2);
@@ -527,8 +552,7 @@ fn step_sweep(
     let at = sweep.positions[sweep.next];
     device.focus(at)?;
     sweep.next += 1;
-    // The frame being exposed while the lens moves is soft; measure the next.
-    sweep.wait = 1;
+    sweep.wait = sweep.skip_frames;
     Ok(false)
 }
 
@@ -631,6 +655,35 @@ mod tests {
                     assert!(pass.positions.iter().all(|p| pass.travel.contains(p)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fine_resolves_a_peak_between_steps() {
+        let mut pass = sweep(0, 1023);
+        pass.coarse_peak = Some(560);
+        pass.scores = vec![(520, 424.), (536, 936.), (552, 936.)];
+        assert_eq!(pass.refine(536), 536);
+        pass.scores = vec![(520, 516.), (536, 964.), (552, 900.)];
+        assert_eq!(pass.finish_pass(511), Some(542));
+        pass.scores[2].0 = 548;
+        assert_eq!(pass.finish_pass(511), Some(536));
+    }
+
+    #[test]
+    fn gt9764_settles_before_the_preview_snapshot() {
+        let lens = Lens {
+            entity: "gt9764 6-000c".into(),
+            travel: 0..=1023,
+            start: 511,
+        };
+        let coarse = Sweep::coarse(0.5, 0.5, &lens);
+        assert_eq!(coarse.skip_frames, 2);
+        for &peak in &coarse.positions {
+            let mut pass = Sweep::coarse(0.5, 0.5, &lens);
+            pass.scores = vec![(0, 0.), (peak, 1.)];
+            pass.finish_pass(511);
+            assert!((coarse.positions.len() + pass.positions.len() + 1) * 3 <= 60);
         }
     }
 

@@ -916,12 +916,18 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
     for y in top..top + 2 * half {
         for x in left..left + 2 * half {
             let here = green(x, y);
-            gradient += (green(x + 1, y) - here).powi(2) + (green(x, y + 1) - here).powi(2);
+            // Correlate parallel gradients in a 2x2 square. Text strokes
+            // repeat on adjacent rows or columns, independent noise does not.
+            let right = green(x + 1, y);
+            let down = green(x, y + 1);
+            let diagonal = green(x + 1, y + 1);
+            gradient += (right - here) * (diagonal - down) + (down - here) * (diagonal - right);
             sum += here;
         }
     }
     let mean = sum / (4 * half * half) as f32;
-    gradient / (mean * mean).max(1.0)
+    // The first underexposed frames must not amplify read noise.
+    gradient.max(0.) / mean.max(32.).powi(2)
 }
 
 #[cfg(test)]
@@ -943,6 +949,21 @@ mod tests {
             assert!(value >= last);
             last = value;
         }
+    }
+
+    #[test]
+    fn coherent_strokes_beat_dark_noise() {
+        let score = |f: fn(usize, usize) -> u8| {
+            let data: Vec<u8> = (0..128 * 128)
+                .flat_map(|i| [0, f(i % 128, i / 128), 0, 255])
+                .collect();
+            super::sharpness_slice(&data, 128, 128, 0.5, 0.5)
+        };
+        let dark = score(|x, y| if (x + y) % 2 == 0 { 16 } else { 0 });
+        let text = score(|x, _| if x % 4 == 0 { 84 } else { 64 });
+        assert!(text > dark);
+        assert_eq!(score(|_, _| 0), 0.);
+        assert_eq!(text, score(|_, y| if y % 4 == 0 { 84 } else { 64 }));
     }
 
     #[test]
