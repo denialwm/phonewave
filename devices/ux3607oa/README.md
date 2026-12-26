@@ -30,7 +30,10 @@ image/build-uefi ux3607oa /path/to/uefi-bundle /path/to/modules-root /path/to/ro
 ```
 
 Alternatively, copy the staged UEFI bundle onto an existing `/boot` (ESP),
-install `/usr/lib/modules/<release>/`, and run `make install-device DEVICE=ux3607oa DESTDIR=/`.
+install `/usr/lib/modules/<release>/` with `boot/tail/phone.conf` in it, run
+`make install-device DEVICE=ux3607oa DESTDIR=/`, and install the `a16-ctl`
+package. Every kernel release needs its own copy of `phone.conf`: it is what
+starts the services of `a16-ctl`.
 
 ## Display
 
@@ -88,8 +91,8 @@ brightness.
 
 ## USB4
 
-Glymur USB4 host routers — legacy Port 0 (`15600000.usb4` + `pcie0`) and
-USB4v2 80Gbps Port 1 (`15800000.usb4` + `pcie1`) — via `qcom-usb4-host` with
+Glymur USB4 host routers, legacy Port 0 (`15600000.usb4` + `pcie0`) and
+USB4v2 80Gbps Port 1 (`15800000.usb4` + `pcie1`), via `qcom-usb4-host` with
 Type-C DP, USB3, and PCIe/Thunderbolt tunnelling (`CONFIG_USB4=m`,
 `CONFIG_USB4_QCOM=y`).
 
