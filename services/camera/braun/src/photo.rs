@@ -17,6 +17,15 @@ const MAX_SHIFT: i32 = 64;
 /// no shift.
 const SHIFT_WORTH: f32 = 0.9;
 const QUALITY: u8 = 92;
+/// A sample is a defect (a hot or stuck pixel) when it stands this far over
+/// black above every one of its eight neighbours of its colour, times that
+/// brightest neighbour's level over black, plus `DEFECT_FLOOR` codes.
+const DEFECT_RATIO: f32 = 3.0;
+const DEFECT_FLOOR: f32 = 48.0;
+/// Colour noise reduction: the colour (red and blue against green) is
+/// smoothed by two box filters of this radius in pixels; the brightness is
+/// left as it is.
+const CHROMA_RADIUS: usize = 6;
 
 /// Frames taken at one exposure.
 pub struct Group {
@@ -265,6 +274,109 @@ fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
     rgb
 }
 
+/// The sensor's defects in `frame`: samples far brighter than all eight
+/// neighbours of their colour, as a hot pixel is in every frame and real
+/// detail, which the lens spreads over more than one sample, is not.
+fn defects(frame: &[u8], stride: usize, camera: &Camera) -> Vec<bool> {
+    let (width, height) = (camera.width as usize, camera.height as usize);
+    let mut map = vec![false; width * height];
+    let black = camera.black;
+    for y in 2..height.saturating_sub(2) {
+        let rows = [
+            &frame[(y - 2) * stride..][..stride],
+            &frame[y * stride..][..stride],
+            &frame[(y + 2) * stride..][..stride],
+        ];
+        for x in 2..width - 2 {
+            let value = camera.sample(rows[1], x) - black;
+            if value < DEFECT_FLOOR {
+                continue;
+            }
+            let mut brightest = f32::MIN;
+            for (r, row) in rows.iter().enumerate() {
+                for sx in [x - 2, x, x + 2] {
+                    if r == 1 && sx == x {
+                        continue;
+                    }
+                    brightest = brightest.max(camera.sample(row, sx) - black);
+                }
+            }
+            if value > DEFECT_RATIO * brightest.max(0.0) + DEFECT_FLOOR {
+                map[y * width + x] = true;
+            }
+        }
+    }
+    map
+}
+
+/// The mean over black of the four nearest samples of the colour of the
+/// one at (`x`, `y`), in its row and column, standing in for a defect.
+fn mend(frame: &[u8], stride: usize, camera: &Camera, x: usize, y: usize) -> f32 {
+    let (width, height) = (camera.width as usize, camera.height as usize);
+    let at = |sx: usize, sy: usize| camera.sample(&frame[sy * stride..][..stride], sx);
+    let left = at(fold(x as isize - 2, width), y);
+    let right = at(fold(x as isize + 2, width), y);
+    let up = at(x, fold(y as isize - 2, height));
+    let down = at(x, fold(y as isize + 2, height));
+    (left + right + up + down) / 4.0 - camera.black
+}
+
+/// `plane` through a box filter of `radius` across and then down, with the
+/// edges held.
+fn box_blur(plane: &mut Plane, radius: usize) {
+    let (width, height) = (plane.width, plane.height);
+    let span = (2 * radius + 1) as f32;
+    let mut line = vec![0f32; width.max(height)];
+    let pass = |data: &mut [f32], len: usize, step: usize, line: &mut [f32]| {
+        let mut sum = 0f32;
+        for i in 0..=2 * radius {
+            sum += data[i.saturating_sub(radius).min(len - 1) * step];
+        }
+        for (i, slot) in line.iter_mut().enumerate().take(len) {
+            *slot = sum / span;
+            let out = i.saturating_sub(radius).min(len - 1);
+            let into = (i + radius + 1).min(len - 1);
+            sum += data[into * step] - data[out * step];
+        }
+        for i in 0..len {
+            data[i * step] = line[i];
+        }
+    };
+    for y in 0..height {
+        pass(&mut plane.data[y * width..][..width], width, 1, &mut line);
+    }
+    for x in 0..width {
+        pass(&mut plane.data[x..], height, width, &mut line);
+    }
+}
+
+/// Colour noise reduction on white-balanced linear RGB: the colour, red
+/// and blue against green, is smoothed and the brightness kept. Left as it
+/// is, noise in the dark comes out purple, as red and blue are lifted more
+/// than green and what goes under black is cut off.
+fn smooth_colour(rgb: &mut Rgb, radius: usize) {
+    let (width, height) = (rgb[1].width, rgb[1].height);
+    let mut u = Plane::new(width, height);
+    let mut v = Plane::new(width, height);
+    for at in 0..width * height {
+        u.data[at] = rgb[0].data[at] - rgb[1].data[at];
+        v.data[at] = rgb[2].data[at] - rgb[1].data[at];
+    }
+    for plane in [&mut u, &mut v] {
+        box_blur(plane, radius);
+        box_blur(plane, radius);
+    }
+    for at in 0..width * height {
+        let (r, g, b) = (rgb[0].data[at], rgb[1].data[at], rgb[2].data[at]);
+        let luma = (r + 2.0 * g + b) / 4.0;
+        let (du, dv) = (u.data[at], v.data[at]);
+        let green = luma - (du + dv) / 4.0;
+        rgb[0].data[at] = green + du;
+        rgb[1].data[at] = green;
+        rgb[2].data[at] = green + dv;
+    }
+}
+
 /// Develops the burst into a JPEG written to `out`. `rendering` is the white
 /// balance and matrix of the preview when the shutter was pressed, `base`
 /// its exposure on the sensor (microseconds x analogue gain) and `digital`
@@ -302,6 +414,13 @@ pub fn develop(
         .iter()
         .map(|group| group.exposure)
         .fold(f32::MAX, f32::min);
+    // Defects from the longest exposure, where hot pixels stand out most;
+    // they are mended in every frame before it is laid on the reference.
+    let longest = groups
+        .iter()
+        .max_by(|a, b| a.exposure.total_cmp(&b.exposure))
+        .expect("a burst has frames");
+    let defect = defects(&longest.frames[0], stride, camera);
     for group in groups {
         let mut sum = Plane::new(width, height);
         let mut clipped = vec![false; cells_x * cells_y];
@@ -316,8 +435,12 @@ pub fn develop(
                 let row = &frame[sy * stride..][..stride];
                 let out = &mut sum.data[y * width..][..width];
                 for (x, value) in out.iter_mut().enumerate() {
-                    *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
-                        - camera.black;
+                    let sx = fold(x as isize + 2 * dx as isize, width);
+                    *value += if defect[sy * width + sx] {
+                        mend(frame, stride, camera, sx, sy)
+                    } else {
+                        camera.sample(row, sx) - camera.black
+                    };
                 }
             }
             for y in 0..cells_y {
@@ -372,15 +495,20 @@ pub fn develop(
             };
         }
     }
-    let rgb = demosaic(&numerator, camera.bayer.cell());
+    let mut rgb = demosaic(&numerator, camera.bayer.cell());
     drop(numerator);
+    for (plane, gain) in rgb.iter_mut().zip(rendering.wb) {
+        for value in &mut plane.data {
+            *value *= gain;
+        }
+    }
+    smooth_colour(&mut rgb, CHROMA_RADIUS);
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
     // preview shows, and light sources held white. Radiance is raw codes
     // per exposure; the tone takes light relative to clipping at the
     // preview's exposure `base`.
-    let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
     let scale = base / (1023.0 - camera.black);
     let tone = Tone::new();
@@ -389,12 +517,8 @@ pub fn develop(
     for y in 0..height {
         for x in 0..width {
             let at = y * width + x;
-            let [r, g, b] = [
-                rgb[0].data[at] * wr,
-                rgb[1].data[at] * wg,
-                rgb[2].data[at] * wb,
-            ]
-            .map(|value| lift(value * scale, digital));
+            let [r, g, b] = [rgb[0].data[at], rgb[1].data[at], rgb[2].data[at]]
+                .map(|value| lift(value * scale, digital));
             let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
                 [TONE_RANGE; 3]
             } else {
@@ -566,5 +690,35 @@ mod tests {
         // Scaled down.
         let (pixels, width, height) = fit(ramp(40, 30), 40, 30, (20, 15));
         assert_eq!((width, height, pixels.len()), (20, 15, 20 * 15 * 3));
+    }
+    #[test]
+    fn box_blur_keeps_a_flat_plane_and_its_mean() {
+        let mut flat = plane(30, 20, |_, _| 0.25);
+        box_blur(&mut flat, 4);
+        assert!(flat.data.iter().all(|value| (value - 0.25).abs() < 1e-5));
+        let mut ramp = plane(30, 20, |x, _| x as f32);
+        box_blur(&mut ramp, 3);
+        assert!((ramp.at(15, 10) - 15.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn smooth_colour_keeps_brightness_and_evens_out_colour_noise() {
+        let (w, h) = (40, 30);
+        let mut rgb = [
+            plane(w, h, |x, y| 0.5 + if (x + y) % 2 == 0 { 0.1 } else { -0.1 }),
+            plane(w, h, |_, _| 0.5),
+            plane(w, h, |x, y| 0.5 + if (x + y) % 2 == 0 { -0.1 } else { 0.1 }),
+        ];
+        let luma = |rgb: &Rgb, at: usize| {
+            (rgb[0].data[at] + 2.0 * rgb[1].data[at] + rgb[2].data[at]) / 4.0
+        };
+        let before: Vec<f32> = (0..w * h).map(|at| luma(&rgb, at)).collect();
+        smooth_colour(&mut rgb, 3);
+        for (at, value) in before.iter().enumerate() {
+            assert!((luma(&rgb, at) - value).abs() < 1e-5);
+        }
+        let middle = 15 * w + 20;
+        assert!((rgb[0].data[middle] - rgb[1].data[middle]).abs() < 0.02);
+        assert!((rgb[2].data[middle] - rgb[1].data[middle]).abs() < 0.02);
     }
 }
