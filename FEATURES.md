@@ -240,7 +240,7 @@ last.
 | Cooling | works | 2026-12-12, devices-158, probe | MT6897 firmware-initialized LVTS (`lvts_mcu` + `lvts_ap`, 14 calibrated CPU/DSU/SoC thermal zones reading `30.5-33.7 C` idle) bound to `cpufreq-cpu0/4/7` and `devfreq-13000000.gpu` cooling devices (80-85 C passive, 95 C hot, 105 C critical); verified active throttling (`cdev3=4` at 89.6 C peak) and clean recovery under CPU7 load |
 | Denial | works | user | |
 | Native apps | works | | Settings, through panvk |
-| Android apps | ? | | |
+| Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
 | Pen | works | 2026-12-12, devices-145, user, probe | Novatek NT36532 (`NVTCapacitivePen`) with Lenovo Tab Pen Plus: hover, contact, transformed coordinates across all corners, 4096-level pressure (0-4095), transformed 2-axis tilt, and screen-off/wake resume verified live (`novatek,pen-enable-cmd = [7b 01]`, 120 Hz panel timing); pen's BLE shortcut button is separate from the digitizer |
 | CPU frequency | works | 2026-12-11, devices-140, probe | mediatek-cpufreq-hw; scales down to 480-600 / 400 / 400 MHz at idle (~0.2% total CPU, ~0.77 W system draw screen off) after fixing MT6363 SPMI 1,750 Hz IRQ storm, `steinerd` 468/s socket loop, and disabling unused `vaud18`/`mt6368_vaux18` rails; PSCI deep CPUidle remains unconfigured (TF-A requires vendor MCUPM/SPM LPM) |
 | Cover sensor | not started | | |
@@ -249,7 +249,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-11-01, devices-198 | `boot_b` and `init_boot_b`; Arch on its own partition beside Android on slot A |
+| Boot | works | 2026-12-27, devices-659, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-659-vfat.img` with erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` kept `ro,noload` |
 | Display | works | 2026-11-01, devices-191, user | Xiaomi P3 OLED, our panel driver, 120 Hz, DSC |
 | Brightness | works | 2026-11-02, devices-217, user | |
 | Wake from screen off | works | 2026-11-01, devices-210, user | Power key; also double tap. The touch controller stays in gesture mode with the screen off |
@@ -272,7 +272,7 @@ last.
 | SMS | works | 2026-11-02, devices-217, user | dmail |
 | Calls | ? | | |
 | Call audio | ? | | |
-| VoLTE | ? | | |
+| VoLTE | works | 2026-12-27, devices-659, probe | dmail IMS bearer up and VoLTE registered on Iliad (`222 50`) |
 | GNSS | ? | | |
 | NFC | works | 2026-12-27, devices-658, probe | ST54J on `i2c21` (`3-0008`) with IRQ (gpio75), CLKREQ (gpio35) and reset (gpio34); `NFC_CMD_DEV_UP`/`DEV_DOWN` completes NCI reset/init with live hardware interrupts |
 | Camera | not started | | |
@@ -287,7 +287,7 @@ last.
 | IR blaster | works | 2026-12-27, devices-658, probe | `ir-spi` on `spi0` (`/dev/lirc0`, gpio83 MOSI + gpio159 level shifter); `ir-ctl` raw/NEC TX succeeds |
 | Denial | works | 2026-11-01, user | |
 | Native apps | works | 2026-11-01, user | Settings joins Wi-Fi |
-| Android apps | ? | | |
+| Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
 
 ## erhai: OnePlus Pad 3 (SM8750)
 
@@ -376,7 +376,7 @@ last.
 | Cooling | works | 2026-11-16, oriole branch, probe | TMU zones for the CPU clusters and the GPU; throttling tried with emulated temperatures |
 | Denial | works | 2026-11-18, perpetua 54b11399ccc0, user | The image's setup, then the home screen; the CPUs at full speed with linux-perpetua#43 |
 | Native apps | partial | 2026-11-16, oriole branch, user | Settings and Welcome open; laggy |
-| Android apps | ? | | |
+| Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
 | CPU frequency | works | 2026-11-15, oriole branch, probe | cpufreq-dt, schedutil |
 
 ## barbet: Google Pixel 5a (SM7250)
@@ -506,7 +506,7 @@ last.
 | Cooling | ? | | |
 | Denial | works | 2026-12-02, 7.3.0+, user | |
 | Native apps | ? | | |
-| Android apps | ? | | |
+| Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
 
 ## ivan: OnePlus Nord CE 2 5G (MT6877)
 
