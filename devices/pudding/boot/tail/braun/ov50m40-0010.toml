@@ -1,0 +1,5 @@
+# Xiaomi 17 front camera: Sunny OV50M40 (21 mm eq) with AW86016CSR focus motor.
+# Stock factory AF calibration: 200 cm = 383, 37 cm = 444, 15 cm = 533.
+[focus]
+travel = [320, 620]
+start = 420
