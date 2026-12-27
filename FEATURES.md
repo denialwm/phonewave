@@ -812,3 +812,46 @@ last.
 | Flashlight | works | 2026-12-20, 7.3.7+, probe | PM8350C LED controller exposes `white:flash` (`leds-qcom-flash`) |
 | Pen | works | 2026-12-20, 7.3.7+, user | Novatek NT36532 pen input (`NVTCapacitivePen`) works with a stylus |
 | Keyboard cover | untested | 2026-12-20, 7.3.7+, probe | Nanosic WN8030 keyboard bridge enumerates Keyboard, Consumer, Mouse and Touch input devices; key and touchpad use has not been verified (no keyboard to test with) |
+
+## bixi: Xiaomi MIX Flip 2 (SM8750)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-27, devices-19, user, probe | Denial Mobile on slot A; stock HyperOS `OS4.0.4.0.XOHCNXM` stays untouched on slot B. `android-gki` boot header v4 with `ARM64_FDT_HANDOFF` |
+| Display | works | 2026-12-27, devices-19, user | Dual DSC command-mode AMOLED panels: inner `xiaomi,bixi-prim-42-02-0a` (1224x2912, 24–120 Hz) and cover `xiaomi,bixi-sec-42-02-0a` (1208x1392, 60/120 Hz) |
+| Brightness | works | 2026-12-27, devices-19, user | DCS backlight on both inner and cover panels |
+| Wake from screen off | works | 2026-12-27, devices-19, user | Power key and hinge open/close |
+| GPU | works | 2026-12-27, devices-19, user | Adreno 830 (freedreno / Turnip) |
+| Touch | works | 2026-12-27, devices-19, user | Inner Synaptics S3910P (`synaptics_tcm_spi`) bound to `DSI-1`; cover Goodix Berlin D (`goodix_berlin_spi`) bound to `DSI-2` |
+| Keys | works | 2026-12-27, devices-19, user | Power and volume keys |
+| Haptics | works | 2026-12-27, devices-19, user | PMIH0108 LRA (`qcom-spmi-haptics`) via `hapticd` |
+| Storage | works | 2026-12-27, devices-19, user | UFS 4.0 (`ufs-qcom`) |
+| USB device | works | 2026-12-27, devices-19, probe | USB 2.0 High-Speed only (`dwc3`), SSH over USB gadget |
+| USB host | untested | | |
+| Video out (USB-C) | none | | Hardware USB-C port is USB 2.0 only without DisplayPort alt mode |
+| Charging | partial | 2026-12-27, devices-19, user, probe | Bootloader/firmware basic charging and dual `ti,bq27z561` telemetry; dedicated SM8750 MCA and Southchip fast-charging drivers are pending in `linux-perpetua` PR #395 |
+| Battery | works | 2026-12-27, devices-19, user, probe | Dual `bq27z561` fuel gauges (3900 mAh base + 1265 mAh flip) |
+| Wi-Fi | works | 2026-12-27, devices-19, user | WCN7860 (`pci17cb,110e`), `ath12k` with `qcom,disable-aspm` |
+| Bluetooth | works | 2026-12-27, devices-19, user | WCN7860, `hci_qca` |
+| Speakers | works | 2026-12-29, devices-904, user | Three cs35l43 amplifiers (B, TF, TB) over SECONDARY_TDM_RX_0 (TDM slots TF=0, TB=0, B=1, stereo on,on, and Amp Gain 18 verified against stock odm/etc/audio/sku_sun/mixer_paths_overlay_static.xml, gpio120 speaker switch high); bixi-speakers.service loads stock protection firmware and crus_calr.bin (TF, TB, B) fail-closed |
+| Microphones | works | 2026-12-27, devices-19, probe | LPASS VA DMIC0..5 on `VA_CODEC_DMA_TX_0` |
+| Headphone jack | none | | No 3.5 mm jack (`wcd939x` disabled in stock) |
+| Mobile data | works | 2026-12-27, devices-19, user | SM8750 MPSS + IPA v5.5 (`rmnet_ipa0`, QMAPv5) via `dmail`; 5G NR data works |
+| SMS | works | 2026-12-27, devices-19, user | Works over `dmail` |
+| Calls | partial | 2026-12-27, devices-19, user | Incoming IMS call signaling verified via `dmail`; full voice call connect and media path still under investigation |
+| Call audio | untested | | Voice DSP DAI links not yet configured |
+| VoLTE | partial | 2026-12-27, devices-19, user, probe | IMS bearer and registration succeed via `dmail` (`[ims]` props from `OS4.0.4.0.XOHCNXM`); full voice media path pending |
+| GNSS | works | 2026-12-27, devices-19, probe | QMI LOC / NMEA via `dmail` |
+| NFC | untested | | NXP NFC controller present in DT |
+| Camera | not started | | Camera sensors (main, ultrawide, front) not yet wired; capture/streaming not supported yet |
+| Video decode | works | 2026-12-27, devices-19, probe | Iris (`vpu35_4v.mbn`) |
+| Rotation | works | 2026-12-27, devices-19, user | ADSP Sensor Core (`lsm6dsv` + `lsm6dso`) via `hexagonrpcd@adsp` and `steinerd` |
+| Light and proximity | partial | 2026-12-27, devices-19, user | ADSP TCS3720 ALS/proximity exposed; dual-sensor `steinerd/light` config shipped in boot tail (consumes PR #183) |
+| Compass and gyroscope | works | 2026-12-27, devices-19, probe | ADSP Sensor Core (`lsm6dsv`, `ak0991x`) via `steinerd` |
+| Fingerprint | not started | | Goodix GF3626 side capacitive sensor; `gfbixi` TA and stock `libgf_hal.so` are bound via `stock-firmware.conf`, waiting for unified `gf3626-qtee` worker support in PR #115 |
+| Suspend | works | 2026-12-27, devices-19, user | `s2idle` suspend and wake verified |
+| Cooling | works | 2026-12-27, devices-19, probe | User-space thermal governor |
+| Denial | works | 2026-12-27, devices-19, user | Denial shell with inner/cover panel switching |
+| Native apps | works | 2026-12-27, devices-19, user | |
+| Android apps | works | 2026-12-27, devices-19, user | Droidloom |
+| Hinge / lid switch | works | 2026-12-27, devices-19, user | ADSP `hinge_angle`/`flip_status` bridged to uinput `SW_LID` in `steinerd` (5° close / 90° open hysteresis) |
