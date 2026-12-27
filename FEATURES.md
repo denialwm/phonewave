@@ -249,7 +249,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-27, devices-661, user, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-661-fp.img`, `hardening=yes`, erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` mounted `rw` for canonical `persist/data/` (`goodix-secure-storage`) while `persist/fingerprint/` calibration stays read-only |
+| Boot | works | 2026-12-27, devices-661, user, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-661-enc.img`, `hardening=yes`, erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` mounted `rw` for canonical `persist/data/` (`goodix-secure-storage`) while `persist/fingerprint/` calibration stays read-only |
 | Display | works | 2026-11-01, devices-191, user; 2026-12-27, devices-660, probe | Xiaomi P3 OLED, our panel driver, 120 Hz, DSC; `front-camera.json` (610, 75) and `screen-corners.json` (radius 190) in tail from stock overlay |
 | Brightness | works | 2026-11-02, devices-217, user | |
 | Wake from screen off | works | 2026-11-01, devices-210, user | Power key; also double tap. The touch controller stays in gesture mode with the screen off |
@@ -257,7 +257,7 @@ last.
 | Touch | works | 2026-11-01, devices-196, user | Synaptics S3910 with Xiaomi's THP firmware: the driver finds the fingers in raw frames; 265 Hz |
 | Keys | works | 2026-11-01, devices-203, user | Power and volume down (PMIC), volume up (gpio-keys) |
 | Haptics | works | 2026-11-01, devices-203, user | PMIH0108 HAP530, qcom-spmi-haptics, hapticd |
-| Storage | works | | UFS |
+| Storage | works | 2026-12-27, devices-661, user, probe | UFS (`sda36`, 295 GB). Home (`/home/logix`) and Droidloom (`/var/lib/droidloom/users`, 37 GB) are encrypted with fscrypt (`phonewave-encryption`, `migrate`, every entry checked), sealed under TrustZone KeyMint (`qcom-onekm-keymint-disk`, SM8850 `keymaster64` OneKeyMint in kmr-wire, `keymint=qcom`; no `keymint.conf`: OS levels stay Android's; `qcom-onekm-keymint-selftest` passes) and the lock PIN in TrustZone Gatekeeper (`goodix-gatekeeper`, isolated UID `941003` beside Android's `uid 0`), plus a 48-digit recovery key. File contents go through the UFS ICE (64 keyslots) with the root mounted `inlinecrypt`: `fscrypt: AES-256-XTS using blk-crypto (native)`. Journal, NetworkManager, Bluetooth, fprintd and dmail stores are under the same key (`protect`) and held until PIN unlock on cold boot |
 | USB device | works | probe | SSH over USB |
 | USB host | ? | | |
 | Video out (USB-C) | ? | | |

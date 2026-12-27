@@ -158,10 +158,17 @@ SPI bus stays owned by QTEE (`fp_qcom_v1`).
 - Linux templates are stored separately under user `"941003"` in
   `/var/lib/phonewave-fingerprint/templates` (`contents.dat` and
   `941003_<id>_0.QFS`), isolated from Android's enrollments on slot A.
-- `boot/tail/phone.conf` enables `secure-storage=goodix` and
-  `gatekeeper=goodix` for the TrustZone OneKeyMint Gatekeeper PIN and
-  canonical `persist/data/` + authenticated RPMB commits (RPMB key programming
+- `boot/tail/phone.conf` enables `secure-storage=goodix`,
+  `gatekeeper=goodix` and `keymint=qcom` for the TrustZone OneKeyMint
+  Gatekeeper PIN, disk-key KeyMint (`qcom-onekm-keymint-disk`; needs no
+  `keymint.conf` so Android's OS/patch levels stay untouched) and canonical
+  `persist/data/` + authenticated RPMB commits (RPMB key programming
   permanently denied).
+- With ext4 `encrypt,stable_inodes` and `inlinecrypt` on `sda36`,
+  `phonewave-encryption` seals the fscrypt key for home, Droidloom and system
+  stores under TrustZone KeyMint + Gatekeeper (`fscrypt: AES-256-XTS using
+  blk-crypto (native)` via the UFS ICE, 64 keyslots) with an optional
+  48-digit recovery key.
 - After a rejected finger, `qfp-worker` stays warm for 5 s on
   `/run/phonewave-fingerprint/verify.sock` so retries skip the ~1.2 s BGE
   calibration reload.
