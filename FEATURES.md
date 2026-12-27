@@ -273,7 +273,7 @@ last.
 | Calls | ? | | |
 | Call audio | ? | | |
 | VoLTE | works | 2026-12-27, devices-659, probe | dmail IMS bearer up and VoLTE registered on Iliad (`222 50`) |
-| GNSS | ? | | |
+| GNSS | ? | 2026-12-27, devices-659, probe | dmail `Location1` downloads XTRA predicted orbits and starts the QMI LOC engine (`searching`, stops cleanly); no indoor satellites heard, outdoor sky fix not yet tried |
 | NFC | works | 2026-12-27, devices-658, probe | ST54J on `i2c21` (`3-0008`) with IRQ (gpio75), CLKREQ (gpio35) and reset (gpio34); `NFC_CMD_DEV_UP`/`DEV_DOWN` completes NCI reset/init with live hardware interrupts |
 | Camera | not started | | |
 | Video decode | works | 2026-12-27, devices-658, probe | Iris VPU 4.0 (`vpu40_2v.mbn` from `odm_a`, `/dev/video0` + `/dev/video1`); decoded 90 frames of 720p H.264 to NV12 via `h264_v4l2m2m` and autosuspended cleanly |

@@ -32,6 +32,8 @@ RX, TX = 0, 1
 MODULES_LIST, MODULE_PROP, MODULE_CONN, CTRL_LINK = 0x08001002, 0x08001003, 0x08001004, 0x08001061
 HW_EP_MF_CFG = 0x08001017
 I2S_INTF_CFG = 0x08001019
+TDM_INTF_CFG, TDM_LANE_CFG, HW_INTF_CLK_CFG = 0x0800101B, 0x0800106A, 0x0800113C
+I2S_SINK, TDM_SINK = 0x0700100A, 0x0700100E
 MFC = 0x07001015
 MFC_OUTPUT_MEDIA_FORMAT = 0x08001024
 CODEC_DMA_INTF_CFG = 0x08001063
@@ -153,6 +155,31 @@ def without_modules(payload, drop, join):
     return out
 
 
+def rewrite_endpoint(payload, endpoint, old_mid, new_mid):
+    """Rewrites one endpoint's module ID in a GRAPH_OPEN payload (for example
+    from TDM_SINK to I2S_SINK when Linux drives the interface as I2S)."""
+    out, changed = b'', False
+    for miid, pid, v in params(payload):
+        if pid == MODULES_LIST:
+            n, = struct.unpack_from('<I', v)
+            o, groups = 4, []
+            for _ in range(n):
+                sg, container, count = struct.unpack_from('<3I', v, o)
+                o += 12
+                mods = []
+                for i in range(count):
+                    mid, iid = struct.unpack_from('<2I', v, o + 8 * i)
+                    if iid == endpoint and mid == old_mid:
+                        mid = new_mid
+                        changed = True
+                    mods.append((mid, iid))
+                o += 8 * count
+                groups.append(u32s(sg, container, len(mods)) + b''.join(u32s(*m) for m in mods))
+            v = u32s(len(groups)) + b''.join(groups)
+        out += param(miid, pid, v)
+    return out, changed
+
+
 def calibrated_widths(recording, converters):
     """The sample widths the call calibration gives `converters`. VCPM
     applies it when the call starts, over what the host set before. Its
@@ -213,17 +240,27 @@ def build(voice, recording, channels, levels):
         commands.append((kind, graph, destination, data))
 
     graph = None
+    rewritten_tdm = [False, False]
     for op, dst, src, tok, inband, oob in records(recording):
         data = body(inband, oob)
         if op == GRAPH_OPEN:
             graph = len(graphs)
             side = (rx, tx)[graph]
-            graphs.append(without_modules(data, drops[graph], side.get('join'))
-                          if drops[graph] else data)
+            if drops[graph]:
+                data = without_modules(data, drops[graph], side.get('join'))
+            if 'i2s' in side:
+                data, rewritten_tdm[graph] = rewrite_endpoint(
+                    data, side['endpoint'], TDM_SINK, I2S_SINK)
+            graphs.append(data)
             command(OPEN, graph)
         elif op == SET_CFG and dst == APM and graph is not None:
-            command(SET, graph, APM, b''.join(param(m, p, v) for m, p, v in params(data)
-                                               if m not in drops[graph]))
+            side = (rx, tx)[graph]
+            skip_ep = (TDM_INTF_CFG, TDM_LANE_CFG, HW_INTF_CLK_CFG) if rewritten_tdm[graph] else ()
+            filtered = b''.join(
+                param(m, p, v) for m, p, v in params(data)
+                if m not in drops[graph] and not (m == side['endpoint'] and p in skip_ep))
+            if filtered:
+                command(SET, graph, APM, filtered)
         elif op == REGISTER_CFG:
             command(REGISTER, graph, APM, data)
 

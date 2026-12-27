@@ -1,0 +1,46 @@
+# The Xiaomi 17's voice call profile, qcom/kaanapali/Xiaomi-17-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side
+# settings it adds. The kernel's q6apm voice session runs the result.
+
+# In the vault: the stock odm_a partition's calibration (OS3.0.335.0.XPCEUXM)
+acdb = "pudding/firmware/odm-audio/Mi_acdb_cal.acdb"
+firmware = "qcom/kaanapali/Xiaomi-17-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "PRIMARY_MI2S_RX"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET, the earpiece
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# Stock runs the two CS35L43 amplifiers on Primary TDM (MODULE_ID_TDM_SINK
+# at 0x437f), while Linux drives them as Primary MI2S (S16_LE, 48 kHz, stereo).
+# voiceprofile.py rewrites 0x437f to MODULE_ID_I2S_SINK and strips TDM-only
+# endpoint settings. The RX graph's vendor module 0x1000a661 (0x4315) is built
+# into the stock ADSP firmware (adsp.b39).
+# Media format converters set to what the endpoint plays: 48 kHz, 16 bit,
+# stereo (CS35L43 accepts S16_LE and S24_LE, not S32_LE).
+converters = [0x465b, 0x41dd, 0x4675]
+# Primary MI2S: LPAIF, primary interface, data line SD1, word select from DSP.
+endpoint = 0x437f
+format = [48000, 16, 2]
+i2s = [0, 0, 2, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD00000F],  # DEVICEPP_TX: VOICE_FLUENCE_NN, single-mic neural ECNS
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# adsprpcd_audiopd serves fluence_nn_module_fvxiv.so.1 (0x070010a3) from the
+# stock DSP partition. TX_CODEC_DMA_TX_3, the WCD9395 microphones (AMIC1):
+# LPAIF_RXTX, TX3. Rate and width as the backend link; channels as the ACDB
+# gives the endpoint (1 channel, decimator 0).
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]

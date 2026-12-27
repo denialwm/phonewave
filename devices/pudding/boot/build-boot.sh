@@ -120,6 +120,12 @@ SUMS
 m4 -I ${HERE:h:h:h}/services/audio/topology $HERE/../audio/Xiaomi-17.m4 > $T/Xiaomi-17.conf
 alsatplg -c $T/Xiaomi-17.conf -o $T/device/firmware/qcom/kaanapali/Xiaomi-17-tplg.bin 2>/dev/null
 
+# Build the voice call profile from the stock odm_a ACDB; the sound card loads
+# it beside the topology at probe.
+echo "edcb7e226a94e00411bcc2716f23e8b4c074df6817021ed4ed7a4457453ad844  $V/firmware/odm-audio/Mi_acdb_cal.acdb" | sha256sum -c --quiet
+python3 ${HERE:h:h:h}/services/audio/voicegen/voiceprofile.py $HERE/../audio/voice.toml \
+	$T/device/firmware/qcom/kaanapali/Xiaomi-17-voice.bin
+
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 cd $V/boot
