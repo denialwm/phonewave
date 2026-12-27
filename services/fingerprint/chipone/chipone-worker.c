@@ -47,6 +47,7 @@ static volatile sig_atomic_t worker_stopping;
 #define CHIPONE_FP_DEVICE	"/dev/tee_fp"
 #define CHIPONE_QSEECOM_DEVICE	"/dev/qseecom_app"
 #define CHIPONE_FIRMWARE	"/run/stock-firmware/image/fngap64.mdt"
+#define CHIPONE_MAX_APP		(8 * 1024 * 1024)
 #define CHIPONE_KEYMASTER_APP	"keymaster64"
 #define CHIPONE_FILE_LISTENER	0xau
 #define KM_GET_AUTH_KEY		0x205u
@@ -329,7 +330,7 @@ static int chipone_load(struct chipone_ctx *f, const char *mdt)
 
 	if (stem < 5 || stem >= sizeof(path) || strcmp(mdt + stem - 4, ".mdt"))
 		return -EINVAL;
-	img = malloc(QCOM_QSEECOM_MAX_APP_IMG);
+	img = malloc(CHIPONE_MAX_APP);
 	if (!img)
 		return -ENOMEM;
 	for (unsigned i = 0; !rc && i <= segments; i++) {
@@ -344,7 +345,7 @@ static int chipone_load(struct chipone_ctx *f, const char *mdt)
 			break;
 		}
 		for (;;) {
-			size_t room = QCOM_QSEECOM_MAX_APP_IMG - l.img_len;
+			size_t room = CHIPONE_MAX_APP - l.img_len;
 			ssize_t n = read(fd, img + l.img_len, room);
 			if (n < 0 && errno == EINTR)
 				continue;
@@ -368,7 +369,7 @@ static int chipone_load(struct chipone_ctx *f, const char *mdt)
 	}
 	if (!rc) {
 		l.img_ptr = (uintptr_t)img;
-		if (ioctl(f->qfd, QCOM_QSEECOM_IOC_LOAD_APP, &l) < 0) {
+		if (ioctl(f->qfd, QCOM_QSEECOM_IOC_LOAD, &l) < 0) {
 			rc = -errno;
 			fprintf(stderr, "chipone-worker: TrustZone refused the app: %s\n",
 				strerror(-rc));
