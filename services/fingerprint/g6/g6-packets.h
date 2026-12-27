@@ -32,7 +32,12 @@
 #define G6_SESSION_SIZE 56u
 #define G6_CAPTURE_SIZE 96u
 #define G6_READ_SIZE 88u
+#define G6_INIT_SIZE 584u
+#define G7_INIT_SIZE 648u
 #define G6_ADD_SIZE 176u
+#define G7_ADD_SIZE 184u
+#define G7_ADD_COMPLETE 0x88u
+#define G6_END_SIZE 44u
 #define G6_STATE_SIZE 3288u
 #define G6_COMPARE_SIZE 240u
 #define G6_COMPARE_ID 0x34u
@@ -91,27 +96,32 @@ static inline void g6_capture_packet(uint8_t *p, uint32_t op, uint32_t index)
     if (op == 1) g6_put32(p + 0x4c, index);
 }
 
-/* DelmarSensor::readImage: the touch at the sensor's centre, the sensor's
- * centre (540, 1769), where the panel lights its circle, radius 5.5, 113,
- * and the stock HAL's ellipse 164 x 148 for a fingertip (stmfts reports
- * 0-11). */
-static inline void g6_read_packet(uint8_t *p)
+/* DelmarSensor::readImage: the touch at (tx, ty), the sensor's centre
+ * (cx, cy), where the panel lights its circle, radius in mm and pixels,
+ * and fingertip ellipse (major x minor). */
+static inline void g6_read_packet_geom(uint8_t *p, uint32_t tx, uint32_t ty,
+                                       uint32_t cx, uint32_t cy, float radius_mm,
+                                       uint32_t radius_px, uint32_t major, uint32_t minor)
 {
-    float radius = 5.5f;
     uint32_t r;
-    memcpy(&r, &radius, 4);
+    memcpy(&r, &radius_mm, 4);
     memset(p, 0, G6_READ_SIZE);
     g6_header(p, 1002, 101);
     g6_put64(p + 0x20, 1);
     p[0x2a] = 1;
-    g6_put32(p + 0x2c, 546);
-    g6_put32(p + 0x30, 1783);
-    g6_put32(p + 0x34, 540);
-    g6_put32(p + 0x38, 1769);
+    g6_put32(p + 0x2c, tx);
+    g6_put32(p + 0x30, ty);
+    g6_put32(p + 0x34, cx);
+    g6_put32(p + 0x38, cy);
     g6_put32(p + 0x3c, r);
-    g6_put32(p + 0x40, 113);
-    g6_put32(p + 0x44, 164);
-    g6_put32(p + 0x48, 148);
+    g6_put32(p + 0x40, radius_px);
+    g6_put32(p + 0x44, major);
+    g6_put32(p + 0x48, minor);
+}
+
+static inline void g6_read_packet(uint8_t *p)
+{
+    g6_read_packet_geom(p, 546, 1783, 540, 1769, 5.5f, 113, 164, 148);
 }
 
 /* 1001/1, enroll the image. */
@@ -133,6 +143,16 @@ static inline int g6_added(const uint8_t *p, uint32_t *remaining, uint32_t *id)
     *remaining = left;
     *id = g6_get32(p + 0x24);
     return 0;
+}
+
+/* G7 ends enrollment via 1001/24 right after 1001/1 sets byte 0x88, passing
+ * the reply id words and pre-zero remaining count before zeroing remaining. */
+static inline void g6_add_finish_packet(uint8_t *p, const uint8_t *reply, uint32_t remaining)
+{
+    memset(p, 0, G6_END_SIZE);
+    g6_header(p, 1001, 24);
+    memcpy(p + 0x20, reply + 0x20, 8);
+    g6_put32(p + 0x28, remaining);
 }
 
 /* 1001/2, compare: without the words past 0x80 the app skips its matcher. */

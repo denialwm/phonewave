@@ -68,6 +68,8 @@ if [ -f "$device/stock-firmware.conf" ]; then
     fi
   done <<<"$points"
 fi
+# Staged files must remain protected even when the checkout uses umask 002.
+chmod -R go-w "$stage"
 # Compressed with LZ4: the firmware and System.map shrink by about half,
 # which a boot partition with little room left needs (the RedMagic's, once
 # its kernel carries BTF). Every perpetua kernel reads it (EROFS_FS_ZIP);
