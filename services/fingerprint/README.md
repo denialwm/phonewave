@@ -109,6 +109,53 @@ overrides the mount in `/etc/systemd/system/run-persist.mount.d/`
 with `Options=ro,noload,nosuid,nodev,noexec`: secure storage then writes
 only under `/var/lib/goodix-secure-storage`, and the phone can set no PIN.
 
+### Dual-booting Gatekeeper with Android (Qualcomm OneKeyMint)
+
+On Qualcomm OneKeyMint phones, `keymaster64` stores every Gatekeeper user
+record in a single encrypted QTEE SFS file (`gk_sfs_file` under
+`persist/data/`) as sequential 256-byte slots keyed by
+`(android_uid, secure_user_id)` (`secure_user_id == 0` marks a free slot),
+rollback-protected by the UFS RPMB monotonic write counter.
+
+- **Separate UIDs, not shared `uid 0`:** Android uses `android_uid = 0`, and
+  its Gatekeeper secret is not the user's raw PIN; it is a secret derived from
+  Android's Synthetic Password (unwrapped through Weaver and KeyMint). Linux
+  cannot reuse Android's `uid 0` record directly, so `goodix-gatekeeper-worker`
+  enrolls under its own isolated UID (`GATEKEEPER_NATIVE_UID`, `941003`) and
+  refuses `uid 0`. Both OSes keep independent hardware-throttled PIN records
+  side-by-side in `gk_sfs_file` (you can still choose the same digits on both
+  sides), and the fingerprint workers similarly isolate Linux templates under
+  user `"941003"`.
+- **Canonical writes from boot:** Mount `/run/persist` read-write from boot so
+  `goodix-secure-storage` commits canonical `persist/data/` files (preserving
+  owner, mode and `security.selinux` labels for Android's `libdrmfs`) together
+  with their authenticated RPMB updates.
+- **Never flip `persist` from read-only to read-write in the same boot:** If
+  any Gatekeeper or SFS write is attempted while `persist` is in read-only
+  overlay mode (GPFS writes redirected to RAM/overlay while RPMB commits are
+  blocked), the resident `keymaster64` trusted app retains dirty in-memory SFS
+  state. Remounting `persist` read-write and calling Gatekeeper without
+  rebooting first causes `keymaster64` to detect a mismatch against disk,
+  unlink `gk_sfs_file` and its `.bak`, and commit that deletion to RPMB,
+  wiping Android's `uid 0` slot. Always reboot before switching `persist`
+  between read-only and read-write.
+- **Backup nuance:** Always back up `persist` before bring-up so factory
+  calibration and non-RPMB files are recoverable, but note that restoring an
+  older `persist` image cannot roll back an RPMB-protected SFS file once the
+  hardware RPMB counter has advanced.
+- **Android recovery if `uid 0` is ever lost:** Android's User 0 CE storage
+  key and Keystore superkey derive from the Weaver + KeyMint Synthetic
+  Password, not Gatekeeper. When `uid 0` is missing from `gk_sfs_file`,
+  Android's `SyntheticPasswordManager.verifyChallengeInternal` fails right
+  before `unlockCeStorage`, even though the real Synthetic Password was
+  unwrapped in RAM. Using a temporary RAM-only `gatekeeperd` bind-mount that
+  returns `RESPONSE_OK` with `shouldReEnroll = true` on a failed hardware
+  `verify` and omits the missing old handle/password on the follow-up `enroll`
+  lets Android itself re-enroll `uid 0` in hardware `keymaster64` with its
+  real Synthetic Password and unlock User 0 CE storage with zero data loss
+  (fingerprint `authenticator_id`-bound Keystore keys keep working; only old
+  Gatekeeper-`SID`-bound Keystore keys need re-enrolling).
+
 ## Adding a phone
 
 A sensor family already here needs only the kernel side, the tail's
