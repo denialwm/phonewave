@@ -144,6 +144,12 @@ VFE0. `boot/tail/braun/` names the IMX363 `main`, the IMX481 `ultrawide`
 at 0.6x and limits the IMX363 focus sweep to 0..1023. The front camera has
 no role.
 
+The front camera hole is described in `boot/tail/denial/front-camera.json`
+(`panel_width`, `panel_height`, `center_x`, `center_y`, `radius`). Denial
+uses the hole to keep the status bar and shade clock clear, place the Mix
+island around the corner camera, and derive the mobile app top inset
+(60 logical px on redfin; 48 default).
+
 The stock vendor tuning supplies colour matrices and 17 x 13 lens-shading
 maps for all three sensors. The IMX363 main camera also carries its factory
 calibration from the module's OTP in persist: the A/TL84/D65 white-balance
@@ -165,9 +171,12 @@ brightness from it. See `devices/redfin/sensors/README.md`.
 
 ## Bluetooth
 
-The controller is the WCN3990 behind the modem. The ROM answers the version
-request with the WCN3991 form, so the device tree uses that protocol and the
-WCN3990 patch/NVM (`qca/crbtfw32.tlv`, `qca/crnv32.bin`, `qca/crnv32u.bin`).
+The controller is the WCN3990 behind the modem. HFP runs as audio gateway
+with CVSD SCO over BTFM SLIMbus; the WirePlumber drop-in exposes only the
+AG role, and wideband mSBC/LC3 is not tested. The ROM
+answers the version request with the WCN3991 form, so the device tree uses
+that protocol and the WCN3990 patch/NVM (`qca/crbtfw32.tlv`,
+`qca/crnv32.bin`, `qca/crnv32u.bin`).
 Those three files are the phone's own copies from `vendor_a/firmware/`, not
 linux-firmware's; the controller needs the set that matches this ROM.
 
@@ -205,11 +214,23 @@ To test: boot with the tail and the `fingerprint-phonewave` package, then
 `fprintd-list <user>` (discovery), enroll a finger from Denial's settings
 (`dmesg | grep fpc` shows the application start), reboot, and unlock with it.
 
+## Denial
+
+The image installs Denial 0.7.12 and its apps. On redfin it runs the Impeller
+GLES path (`DENIAL_NO_VULKAN=1` in
+`rootfs/etc/systemd/system/denial.service.d/50-redfin.conf`): the 0.7.12
+Vulkan stagecraft path still faults on the Adreno 620. The shell runs at
+90 Hz, uses `front-camera.json` for the corner hole and derived top inset,
+and was verified with speakers, camera cutout, quick settings blur and
+wake/unlock on boot-41g. The fingerprint success ring can briefly flash red
+while the ring is leaving.
+
 ## Notes
 
 - The battery is the Pixel 5 pack on the PM7250B charger, ADC5 thermistors
-  and pack EEPROM (COS profile from EEPROM, R3 OCV tables); the USB-C port is
-  dual-role.
+  and pack EEPROM (COS profile from EEPROM, R3 OCV tables); the USB port is
+  dual-role. The gauge uses QG learned health (69% on this pack), the R3
+  170 mOhm internal resistance and a 1%/10 s capacity limit.
 - The DRV2624 haptic actuator registers as `drv2624:haptics`.
 - Suspend is s2idle (RTC and Bluetooth RX wake); the tail enables it for
   systemd (`systemd/sleep.conf.d/70-phone-sleep.conf`).
