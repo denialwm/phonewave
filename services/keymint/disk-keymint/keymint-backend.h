@@ -52,6 +52,7 @@ struct keymint_boot_config {
 	uint32_t os_patchlevel;
 	uint32_t vendor_patchlevel;
 	uint32_t boot_patchlevel;
+	bool os_patchlevel_yyyymm;	/* never sent as YYYYMMDD */
 	char brand[KEYMINT_PROP_MAX + 1];
 	char manufacturer[KEYMINT_PROP_MAX + 1];
 	char model[KEYMINT_PROP_MAX + 1];

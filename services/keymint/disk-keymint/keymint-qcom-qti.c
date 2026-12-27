@@ -256,7 +256,7 @@ int keymint_backend_setup(struct keymint_backend *backend,
 	uint32_t os_pl = config->os_patchlevel;
 	uint32_t vendor_pl = config->vendor_patchlevel;
 	if (date_support) {
-		if (os_pl < 1000000u)
+		if (os_pl < 1000000u && !config->os_patchlevel_yyyymm)
 			os_pl = config->boot_patchlevel ?
 				config->boot_patchlevel :
 				(os_pl * 100u + 1u);
