@@ -322,55 +322,88 @@ fn mend(frame: &[u8], stride: usize, camera: &Camera, x: usize, y: usize) -> f32
 }
 
 /// `plane` through a box filter of `radius` across and then down, with the
-/// edges held.
+/// edges held. The pass down runs along rows, keeping column sums and the
+/// last rows it read, so it streams through memory as the pass across does.
 fn box_blur(plane: &mut Plane, radius: usize) {
     let (width, height) = (plane.width, plane.height);
     let span = (2 * radius + 1) as f32;
-    let mut line = vec![0f32; width.max(height)];
-    let pass = |data: &mut [f32], len: usize, step: usize, line: &mut [f32]| {
+    let mut line = vec![0f32; width];
+    for row in plane.data.chunks_exact_mut(width) {
         let mut sum = 0f32;
         for i in 0..=2 * radius {
-            sum += data[i.saturating_sub(radius).min(len - 1) * step];
+            sum += row[i.saturating_sub(radius).min(width - 1)];
         }
-        for (i, slot) in line.iter_mut().enumerate().take(len) {
+        for (i, slot) in line.iter_mut().enumerate() {
             *slot = sum / span;
-            let out = i.saturating_sub(radius).min(len - 1);
-            let into = (i + radius + 1).min(len - 1);
-            sum += data[into * step] - data[out * step];
+            sum += row[(i + radius + 1).min(width - 1)] - row[i.saturating_sub(radius)];
         }
-        for i in 0..len {
-            data[i * step] = line[i];
-        }
-    };
-    for y in 0..height {
-        pass(&mut plane.data[y * width..][..width], width, 1, &mut line);
+        row.copy_from_slice(&line);
     }
-    for x in 0..width {
-        pass(&mut plane.data[x..], height, width, &mut line);
+    // The rows the window has passed, as they were before they were
+    // overwritten: row y is kept at slot y % kept.
+    let kept = 2 * radius + 2;
+    let mut old = vec![0f32; kept * width];
+    let mut sums = vec![0f32; width];
+    for i in 0..=2 * radius {
+        let y = i.saturating_sub(radius).min(height - 1);
+        for (sum, value) in sums.iter_mut().zip(&plane.data[y * width..][..width]) {
+            *sum += value;
+        }
+    }
+    for y in 0..height {
+        for (slot, sum) in line.iter_mut().zip(&sums) {
+            *slot = sum / span;
+        }
+        let at = y * width;
+        old[y % kept * width..][..width].copy_from_slice(&plane.data[at..][..width]);
+        let into = (y + radius + 1).min(height - 1) * width;
+        let out = y.saturating_sub(radius) % kept * width;
+        for x in 0..width {
+            sums[x] += plane.data[into + x] - old[out + x];
+        }
+        plane.data[at..][..width].copy_from_slice(&line);
     }
 }
 
 /// Colour noise reduction on white-balanced linear RGB: the colour, red
 /// and blue against green, is smoothed and the brightness kept. Left as it
 /// is, noise in the dark comes out purple, as red and blue are lifted more
-/// than green and what goes under black is cut off.
-fn smooth_colour(rgb: &mut Rgb, radius: usize) {
+/// than green and what goes under black is cut off. `clipped` marks the
+/// cells (2x2 pixels, `cells_x` across) with no measured colour; they are
+/// left out of the smoothing, so their false colour does not spread.
+fn smooth_colour(rgb: &mut Rgb, radius: usize, clipped: &[bool], cells_x: usize) {
     let (width, height) = (rgb[1].width, rgb[1].height);
-    let mut u = Plane::new(width, height);
-    let mut v = Plane::new(width, height);
-    for at in 0..width * height {
-        u.data[at] = rgb[0].data[at] - rgb[1].data[at];
-        v.data[at] = rgb[2].data[at] - rgb[1].data[at];
+    let mut weight = Plane::new(width, height);
+    // Red becomes the colour against green and blue the other one, each
+    // weighted; green becomes the brightness.
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x;
+            let (r, g, b) = (rgb[0].data[at], rgb[1].data[at], rgb[2].data[at]);
+            let w = if clipped[y / 2 * cells_x + x / 2] {
+                0.0
+            } else {
+                1.0
+            };
+            rgb[0].data[at] = (r - g) * w;
+            rgb[1].data[at] = (r + 2.0 * g + b) / 4.0;
+            rgb[2].data[at] = (b - g) * w;
+            weight.data[at] = w;
+        }
     }
-    for plane in [&mut u, &mut v] {
+    let [u, _, v] = rgb;
+    for plane in [u, v, &mut weight] {
         box_blur(plane, radius);
         box_blur(plane, radius);
     }
     for at in 0..width * height {
-        let (r, g, b) = (rgb[0].data[at], rgb[1].data[at], rgb[2].data[at]);
-        let luma = (r + 2.0 * g + b) / 4.0;
-        let (du, dv) = (u.data[at], v.data[at]);
-        let green = luma - (du + dv) / 4.0;
+        let w = weight.data[at];
+        let (du, dv) = if w > 1e-3 {
+            (rgb[0].data[at] / w, rgb[2].data[at] / w)
+        } else {
+            (0.0, 0.0)
+        };
+        let green = rgb[1].data[at] - (du + dv) / 4.0;
         rgb[0].data[at] = green + du;
         rgb[1].data[at] = green;
         rgb[2].data[at] = green + dv;
@@ -502,7 +535,7 @@ pub fn develop(
             *value *= gain;
         }
     }
-    smooth_colour(&mut rgb, CHROMA_RADIUS);
+    smooth_colour(&mut rgb, CHROMA_RADIUS, &shortest_clipped, cells_x);
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
@@ -713,12 +746,56 @@ mod tests {
             (rgb[0].data[at] + 2.0 * rgb[1].data[at] + rgb[2].data[at]) / 4.0
         };
         let before: Vec<f32> = (0..w * h).map(|at| luma(&rgb, at)).collect();
-        smooth_colour(&mut rgb, 3);
+        smooth_colour(&mut rgb, 3, &vec![false; (w / 2) * (h / 2)], w / 2);
         for (at, value) in before.iter().enumerate() {
             assert!((luma(&rgb, at) - value).abs() < 1e-5);
         }
         let middle = 15 * w + 20;
         assert!((rgb[0].data[middle] - rgb[1].data[middle]).abs() < 0.02);
         assert!((rgb[2].data[middle] - rgb[1].data[middle]).abs() < 0.02);
+    }
+    #[test]
+    fn box_blur_matches_a_plain_box_filter() {
+        let (w, h, r) = (23, 17, 3);
+        let mut fast = plane(w, h, |x, y| ((x * 7 + y * 13) % 11) as f32);
+        let source = fast.clone();
+        box_blur(&mut fast, r);
+        let clampx = |i: isize| i.clamp(0, w as isize - 1) as usize;
+        let clampy = |i: isize| i.clamp(0, h as isize - 1) as usize;
+        let mut across = source.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let sum: f32 = (-(r as isize)..=r as isize)
+                    .map(|d| source.at(clampx(x as isize + d), y))
+                    .sum();
+                across.data[y * w + x] = sum / (2 * r + 1) as f32;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let sum: f32 = (-(r as isize)..=r as isize)
+                    .map(|d| across.at(x, clampy(y as isize + d)))
+                    .sum();
+                assert!((fast.at(x, y) - sum / (2 * r + 1) as f32).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_colour_keeps_clipped_colour_from_spreading() {
+        let (w, h) = (40, 30);
+        // Left half clipped, with a false magenta; right half grey.
+        let clipped: Vec<bool> = (0..(w / 2) * (h / 2))
+            .map(|c| c % (w / 2) < w / 4)
+            .collect();
+        let mut rgb = [
+            plane(w, h, |x, _| if x < w / 2 { 4.0 } else { 0.5 }),
+            plane(w, h, |x, _| if x < w / 2 { 1.0 } else { 0.5 }),
+            plane(w, h, |x, _| if x < w / 2 { 4.0 } else { 0.5 }),
+        ];
+        smooth_colour(&mut rgb, 4, &clipped, w / 2);
+        let at = 15 * w + w / 2 + 1;
+        assert!((rgb[0].data[at] - rgb[1].data[at]).abs() < 1e-4);
+        assert!((rgb[2].data[at] - rgb[1].data[at]).abs() < 1e-4);
     }
 }
