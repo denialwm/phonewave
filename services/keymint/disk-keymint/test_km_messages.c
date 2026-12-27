@@ -367,6 +367,10 @@ static void test_config_parsers(void)
 
 	/* Unknown key in keymint.conf must fail. */
 	assert(keymint_config_parse_conf("bogus=1\n", &cfg2) == -EINVAL);
+	assert(!cfg2.os_patchlevel_yyyymm);
+	assert(keymint_config_parse_conf("os_patchlevel_yyyymm=1\n", &cfg2) == 0);
+	assert(cfg2.os_patchlevel_yyyymm);
+	assert(keymint_config_parse_conf("os_patchlevel_yyyymm=2\n", &cfg2) == -EINVAL);
 }
 
 int main(void)
