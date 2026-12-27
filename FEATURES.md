@@ -249,7 +249,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-27, devices-660, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-660.img`, `hardening=yes`, erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` kept `ro,noload` |
+| Boot | works | 2026-12-27, devices-661, user, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-661-fp.img`, `hardening=yes`, erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` mounted `rw` for canonical `persist/data/` (`goodix-secure-storage`) while `persist/fingerprint/` calibration stays read-only |
 | Display | works | 2026-11-01, devices-191, user; 2026-12-27, devices-660, probe | Xiaomi P3 OLED, our panel driver, 120 Hz, DSC; `front-camera.json` (610, 75) and `screen-corners.json` (radius 190) in tail from stock overlay |
 | Brightness | works | 2026-11-02, devices-217, user | |
 | Wake from screen off | works | 2026-11-01, devices-210, user | Power key; also double tap. The touch controller stays in gesture mode with the screen off |
@@ -280,7 +280,7 @@ last.
 | Rotation | works | 2026-11-02, devices-217, user | steinerd |
 | Light and proximity | works | 2026-11-01, devices-211, user | Goodix glsx light, proximity; steinerd; Sensors app |
 | Compass and gyroscope | works | 2026-11-01, devices-211, user | steinerd: lsm6dsv accelerometer and gyroscope, qmc6309h magnetometer; Sensors app |
-| Fingerprint | ? | | |
+| Fingerprint | works | 2026-12-27, devices-661, user | Qualcomm 3D Sonic QFS4008 ultrasonic (`qcom,qfs4008` on `tee-fp`, `qfp-worker` + `fp_qcom_v1.elf` assembled from `modem_a.img`, `Contact=touch`, `Warm=true`, isolated user `941003` templates in `/var/lib/phonewave-fingerprint/templates`, read-only BGE calibration copy); TrustZone Gatekeeper PIN (`goodix-gatekeeper` + `goodix-secure-storage` canonical `persist/data/` + RPMB); Settings PIN setup, full enrollment, 74 ms touch-to-unlock, miss rejection and 15 ms warm retry verified with `persist/fingerprint/` untouched |
 | Suspend | works | 2026-12-27, devices-658, probe | `s2idle` (`rtcwake -m mem -s 5` rc=0, `cxsd` collapsed for the full 5 s, USB ECM and Wi-Fi 7 reconnected cleanly on wake); PMK8850 RTC + SDAM `rtc-offset@7c` preserves wall-clock time across resets |
 | Cooling | works | 2026-12-27, devices-658, probe | PMK8850 VADC board/USB/charger/display/flash/Wi-Fi/wireless/XO thermistors and thermal zones; `xo-thermal` throttles CPUs and GPU at 78 C |
 | Flashlight | works | 2026-12-27, devices-658, probe | PMH0101 dual LEDs (`white:flash-1`, `yellow:flash-0`) |

@@ -28,7 +28,7 @@ REL=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"
 
 T=$(mktemp -d)
 trap 'rm -rf $T' EXIT
-mkdir -p $T/device $T/device/firmware/qcom/kaanapali $T/device/firmware/ath12k/WCN7860/hw2.0 $T/device/firmware/qca
+mkdir -p $T/device $T/device/firmware/qcom/kaanapali $T/device/firmware/ath12k/WCN7860/hw2.0 $T/device/firmware/qca $T/device/firmware/qfp
 cp -a $HERE/tail/. $T/device/
 
 # Verify and stage GPU microcode and WCN7860 Wi-Fi firmware/board data from the vault.
@@ -115,6 +115,86 @@ PY
 39be94062b4264585d66800df10716176d621f223ab90f0b1256b6415222c497  brhbtnv20.b3e
 SUMS
 )
+
+# Extract Qualcomm's QFS4008 fingerprint trusted app segments from stock
+# modem_a.img (FAT16) and assemble them into one ELF, verifying its hash.
+python3 - $V/backups/slot-a-20261101/modem_a.img $T/device/firmware/qfp/fp_qcom_v1.elf <<'PY'
+import struct, sys
+
+img_path, out_elf = sys.argv[1], sys.argv[2]
+with open(img_path, "rb") as f:
+    bs = f.read(512)
+    bps, spc, rsv, nfats, root_ent = struct.unpack_from("<HBHBH", bs, 11)
+    spf = struct.unpack_from("<H", bs, 22)[0]
+    root_off = (rsv + nfats * spf) * bps
+    data_off = root_off + root_ent * 32
+    f.seek(rsv * bps)
+    fat = f.read(spf * bps)
+
+    def read_chain(clu, sz=None):
+        buf, seen = bytearray(), set()
+        while 2 <= clu < 0xfff8 and clu not in seen:
+            seen.add(clu)
+            f.seek(data_off + (clu - 2) * spc * bps)
+            buf += f.read(spc * bps)
+            clu = struct.unpack_from("<H", fat, clu * 2)[0]
+        return bytes(buf[:sz]) if sz is not None else bytes(buf)
+
+    def parse_entries(raw):
+        out, lfn = {}, []
+        for i in range(0, len(raw), 32):
+            e = raw[i:i+32]
+            if len(e) < 32 or e[0] == 0:
+                break
+            if e[0] == 0xe5:
+                lfn = []
+                continue
+            attr = e[11]
+            if attr == 0x0f:
+                chars = e[1:11] + e[14:26] + e[28:32]
+                lfn.insert(0, chars.decode("utf-16-le", errors="ignore").split("\x00")[0].rstrip("\uffff"))
+                continue
+            if attr & 0x08:
+                lfn = []
+                continue
+            if lfn:
+                name = "".join(lfn)
+                lfn = []
+            else:
+                n = e[0:8].decode("ascii", errors="ignore").strip()
+                ext = e[8:11].decode("ascii", errors="ignore").strip()
+                name = f"{n}.{ext}" if ext else n
+            clu = struct.unpack_from("<H", e, 26)[0]
+            sz = struct.unpack_from("<I", e, 28)[0]
+            out[name.lower()] = (name, clu, sz)
+        return out
+
+    f.seek(root_off)
+    root = parse_entries(f.read(root_ent * 32))
+    img = parse_entries(read_chain(root["image"][1]))
+    segs = {}
+    for k, (_, clu, sz) in img.items():
+        if k.startswith("fp_qcom_v1.b"):
+            segs[k] = read_chain(clu, sz)
+
+header = segs["fp_qcom_v1.b00"]
+assert header[:6] == b"\x7fELF\x02\x01"
+phoff, = struct.unpack_from("<Q", header, 32)
+phsize, phnum = struct.unpack_from("<HH", header, 54)
+phdrs = [struct.unpack_from("<IIQQQQQQ", header, phoff + i * phsize) for i in range(phnum)]
+extent = max([len(header)] + [p[2] + p[5] for p in phdrs if p[5]])
+elf = bytearray(extent)
+elf[:len(header)] = header
+for i, (_, _, off, _, _, filesz, _, _) in enumerate(phdrs):
+    if filesz == 0:
+        continue
+    seg = segs[f"fp_qcom_v1.b{i:02d}"]
+    assert len(seg) == filesz
+    elf[off:off + filesz] = seg
+with open(out_elf, "wb") as out:
+    out.write(elf)
+PY
+echo "716a3974a6d84fd7f6720068bff47bc92d004bb3b1f285cd011d162159eb68a7  $T/device/firmware/qfp/fp_qcom_v1.elf" | sha256sum -c --quiet
 
 # Compile the AudioReach topology using Phonewave's shared macros.
 m4 -I ${HERE:h:h:h}/services/audio/topology $HERE/../audio/Xiaomi-17.m4 > $T/Xiaomi-17.conf

@@ -30,9 +30,11 @@ retries.
 
 Denial runs on `sda36` (GPT label `denial`), created beside Android's
 `userdata` (`sda35`) using the F2FS shrink tools in `tools/repartition/`.
-`boot/tail/systemd/system/run-persist.mount.d/ro.conf` keeps `/run/persist`
-mounted `ro,noload` so Android's persist partition is never modified from
-Linux.
+`/run/persist` mounts `rw,nosuid,nodev,noexec` so `goodix-secure-storage`
+keeps TrustZone's `persist/data/` files canonical (preserving owner, mode and
+SELinux labels for slot A Android) and commits authenticated RPMB writes for
+the native Gatekeeper PIN; `persist/fingerprint/` factory calibration is
+imported once read-only and never modified.
 
 ## Boot slot
 
@@ -59,10 +61,12 @@ the user's go-ahead.
 `linux-perpetua-build` unless it already exists, compiles the AudioReach
 topology (`audio/Xiaomi-17.m4`) and voice call profile (`audio/voice.toml`),
 packs the modules, GPU microcode, WCN7860 Wi-Fi firmware, Brahma Bluetooth
-firmware (`brhbtfw20.tlv`, `brhbtnv20.b3e`) and `boot/tail/` into an erofs
-tail (`image/boot-tail`), and writes `boot-NAME.img` into the vault's `boot/`
-directory on the stock `boot_a.img` template. The boot userspace is the
-shared `init_boot.img` (`image/init-boot`).
+firmware (`brhbtfw20.tlv`, `brhbtnv20.b3e`), the assembled Qualcomm QFS4008
+fingerprint trusted app (`firmware/qfp/fp_qcom_v1.elf`, extracted from stock
+`modem_a.img`) and `boot/tail/` into an erofs tail (`image/boot-tail`), and
+writes `boot-NAME.img` into the vault's `boot/` directory on the stock
+`boot_a.img` template. The boot userspace is the shared `init_boot.img`
+(`image/init-boot`).
 
 The ADSP, CDSP, IPA, modem, GPU zap shader, Iris video firmware
 (`vpu40_2v.mbn`) and CS35L43 speaker protection firmware are not copied into
@@ -71,9 +75,11 @@ the tail: `boot/tail/stock-firmware.conf` mounts the phone's own `modem`,
 boot (falling back to `_b` if `_a` is absent) and checks the tested
 `OS3.0.335.0.XPCEUXM` hashes in `boot/tail/stock-firmware.sha256`.
 
-`boot/tail/denial/front-camera.json` and `screen-corners.json` carry the
-1220x2656 panel's punch-hole camera position and corner radius (from stock
-`DevicesAndroidOverlay.apk`) for Denial's status bar and island.
+`boot/tail/denial/front-camera.json`, `screen-corners.json` and
+`fingerprint.json` carry the 1220x2656 panel's punch-hole camera position,
+corner radius and under-display ultrasonic sensor circle (centre 610, 1970,
+radius 110 px, from stock overlays) for Denial's status bar, island and lock
+screen.
 
 ## Wi-Fi and Bluetooth
 
@@ -130,3 +136,32 @@ Leave a running modem alone: stopping it and restarting it on SM8850 resets
 the phone, as on the RedMagic 11 Pro. After a forced reset, empty files in
 `/var/lib/tqftpserv` can stall modem start; moving empty files aside lets it
 finish.
+
+## Fingerprint
+
+The under-display ultrasonic sensor is Qualcomm's 3D Sonic QFS4008
+(`qcom,qfs4008` in `kaanapali-xiaomi-pudding.dts`, powered by `vreg_l9b_3p3`
+and `vreg_l10b_1p8` with IRQ on `gpio99` behind `drivers/misc/tee-fp.c`); its
+SPI bus stays owned by QTEE (`fp_qcom_v1`).
+
+`fprintd` runs on `fingerprint-phonewave` (`services/fingerprint/qfp`):
+
+- `boot/tail/fingerprint/sensor.conf` selects `Worker=qfp`, `Contact=touch`,
+  `Warm=true`, `Templates=5`, `Firmware=firmware/qfp/fp_qcom_v1.elf` and
+  `[Calibration]` `Partition=persist` `Files=fingerprint/`.
+- `phonewave-fingerprint-calibration.service` imports the 80 BGE calibration
+  files from `persist`'s `fingerprint/` once into
+  `/var/lib/phonewave-fingerprint/calibration` read-only; `qfp-worker`'s
+  confined Legacy FS (`0x0a`) listener rejects every write, unlink, rename or
+  mkdir against calibration with `EROFS`, leaving `persist/fingerprint/`
+  untouched.
+- Linux templates are stored separately under user `"941003"` in
+  `/var/lib/phonewave-fingerprint/templates` (`contents.dat` and
+  `941003_<id>_0.QFS`), isolated from Android's enrollments on slot A.
+- `boot/tail/phone.conf` enables `secure-storage=goodix` and
+  `gatekeeper=goodix` for the TrustZone OneKeyMint Gatekeeper PIN and
+  canonical `persist/data/` + authenticated RPMB commits (RPMB key programming
+  permanently denied).
+- After a rejected finger, `qfp-worker` stays warm for 5 s on
+  `/run/phonewave-fingerprint/verify.sock` so retries skip the ~1.2 s BGE
+  calibration reload.
