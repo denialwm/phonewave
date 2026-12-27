@@ -266,7 +266,7 @@ last.
 | Wi-Fi | works | 2026-11-01, devices-202, probe | WCN7860, ath12k; country from `/etc/conf.d/wireless-regdom` (IT: 2.4, 5 and 6 GHz). Joined a 5 GHz network on devices-198 (user) |
 | Bluetooth | works | 2026-11-02, devices-220, probe | WCN7860 with Xiaomi's Brahma firmware; finds 15-17 devices nearby; this computer's adapter heard at -33 dBm and hears the phone at -24 dBm; radio-addr gives the address |
 | Speakers | works | 2026-11-02, devices-217, user | Two CS35L43, top left and bottom right; stock speaker protection with the factory calibration; PipeWire |
-| Microphones | not started | | |
+| Microphones | works | 2026-12-27, devices-658, probe | WCD9395 over SoundWire (`swr1`/`swr2`) + `TX_CODEC_DMA_TX_3` (`Xiaomi-17.m4` + UCM `HiFi.conf`); AMIC1 (`Mic1`), AMIC4 (`Mic2`) and AMIC3 (`Mic3`) all capture live audio via PipeWire and ALSA |
 | Headphone jack | ? | | |
 | Mobile data | works | 2026-11-01, devices-203, probe | dmail at boot, IPA; Iliad 5G NSA (LTE B3 + NR leg during transfers), shown as 5G as on Android; 20 MB at 1.0 MB/s, stock Android 1.46 MB/s at the same spot |
 | SMS | works | 2026-11-02, devices-217, user | dmail |
@@ -274,15 +274,17 @@ last.
 | Call audio | ? | | |
 | VoLTE | ? | | |
 | GNSS | ? | | |
-| NFC | ? | | |
+| NFC | works | 2026-12-27, devices-658, probe | ST54J on `i2c21` (`3-0008`) with IRQ (gpio75), CLKREQ (gpio35) and reset (gpio34); `NFC_CMD_DEV_UP`/`DEV_DOWN` completes NCI reset/init with live hardware interrupts |
 | Camera | not started | | |
-| Video decode | not started | | No Iris for Kaanapali |
+| Video decode | works | 2026-12-27, devices-658, probe | Iris VPU 4.0 (`vpu40_2v.mbn` from `odm_a`, `/dev/video0` + `/dev/video1`); decoded 90 frames of 720p H.264 to NV12 via `h264_v4l2m2m` and autosuspended cleanly |
 | Rotation | works | 2026-11-02, devices-217, user | steinerd |
 | Light and proximity | works | 2026-11-01, devices-211, user | Goodix glsx light, proximity; steinerd; Sensors app |
 | Compass and gyroscope | works | 2026-11-01, devices-211, user | steinerd: lsm6dsv accelerometer and gyroscope, qmc6309h magnetometer; Sensors app |
 | Fingerprint | ? | | |
-| Suspend | ? | | |
-| Cooling | ? | | |
+| Suspend | works | 2026-12-27, devices-658, probe | `s2idle` (`rtcwake -m mem -s 5` rc=0, `cxsd` collapsed for the full 5 s, USB ECM and Wi-Fi 7 reconnected cleanly on wake); PMK8850 RTC + SDAM `rtc-offset@7c` preserves wall-clock time across resets |
+| Cooling | works | 2026-12-27, devices-658, probe | PMK8850 VADC board/USB/charger/display/flash/Wi-Fi/wireless/XO thermistors and thermal zones; `xo-thermal` throttles CPUs and GPU at 78 C |
+| Flashlight | works | 2026-12-27, devices-658, probe | PMH0101 dual LEDs (`white:flash-1`, `yellow:flash-0`) |
+| IR blaster | works | 2026-12-27, devices-658, probe | `ir-spi` on `spi0` (`/dev/lirc0`, gpio83 MOSI + gpio159 level shifter); `ir-ctl` raw/NEC TX succeeds |
 | Denial | works | 2026-11-01, user | |
 | Native apps | works | 2026-11-01, user | Settings joins Wi-Fi |
 | Android apps | ? | | |
@@ -456,8 +458,10 @@ last.
 | Light and proximity | works | 2026-11-17, pong build 49, probe | steinerd reports both |
 | Compass and gyroscope | works | 2026-11-17, pong build 49, probe | steinerd reports both |
 | Fingerprint | not started | | Goodix, not in the device tree |
-| Suspend | ? | | |
-| Cooling | ? | | |
+| Suspend | works | 2026-12-27, devices-658, probe | `s2idle` (`rtcwake -m mem -s 5` rc=0, `cxsd` collapsed for the full 5 s, USB ECM and Wi-Fi 7 reconnected cleanly on wake); PMK8850 RTC + SDAM `rtc-offset@7c` preserves wall-clock time across resets |
+| Cooling | works | 2026-12-27, devices-658, probe | PMK8850 VADC board/USB/charger/display/flash/Wi-Fi/wireless/XO thermistors and thermal zones; `xo-thermal` throttles CPUs and GPU at 78 C |
+| Flashlight | works | 2026-12-27, devices-658, probe | PMH0101 dual LEDs (`white:flash-1`, `yellow:flash-0`) |
+| IR blaster | works | 2026-12-27, devices-658, probe | `ir-spi` on `spi0` (`/dev/lirc0`, gpio83 MOSI + gpio159 level shifter); `ir-ctl` raw/NEC TX succeeds |
 | Denial | works | 2026-11-17, pong build 49, user | |
 | Native apps | works | 2026-11-17, pong build 49, user | |
 | Android apps | works | 2026-11-17, pong build 49, user | Droidloom |
