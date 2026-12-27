@@ -1,0 +1,33 @@
+# Resident FPC fingerprint session on /dev/fpc_qsee. The kernel already
+# loaded the TA; this process holds the listener so QSEE never wedges.
+[Unit]
+Description=FPC QSEE fingerprint session
+After=systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/fpc_qsee
+ConditionPathExists=/dev/fpc_qsee_listener
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/fpc-qsee-worker serve
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=8
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+RuntimeDirectory=phonewave-fingerprint
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll /var/lib/phonewave-fingerprint
+DevicePolicy=closed
+DeviceAllow=/dev/fpc_qsee rw
+DeviceAllow=/dev/fpc_qsee_listener rw
+DeviceAllow=/dev/qseecom_app rw
+
+[Install]
+WantedBy=multi-user.target
