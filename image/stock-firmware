@@ -129,6 +129,32 @@ logical_dev() {
 	return 1
 }
 
+# Overlayfs rejects vfat lowerdirs (case-insensitive dentry ops). Fall back to
+# a directory of symlinks under /run/stock-firmware/merged/ (which survives
+# switch_root via mount --move /run), with the first listed layer winning.
+merge_dir() {
+	local dst=$1 src=$2 e base prev
+	mkdir -p "$dst"
+	for e in "$src"/*; do
+		[ -e "$e" ] || [ -L "$e" ] || continue
+		base=${e##*/}
+		if [ -d "$e" ] && [ ! -L "$e" ]; then
+			if [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+				ln -s "$e" "$dst/$base"
+			elif [ -L "$dst/$base" ] && [ -d "$dst/$base" ]; then
+				prev=$(readlink "$dst/$base")
+				rm -f "$dst/$base"
+				merge_dir "$dst/$base" "$prev"
+				merge_dir "$dst/$base" "$e"
+			elif [ -d "$dst/$base" ]; then
+				merge_dir "$dst/$base" "$e"
+			fi
+		elif [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+			ln -s "$e" "$dst/$base"
+		fi
+	done
+}
+
 if [ "${1-}" = --lp-table ]; then
 	[ $# = 4 ] || { echo "usage: stock-firmware --lp-table SUPER LOGICAL SLOT" >&2; exit 2; }
 	slot=$4 mnt=$(mktemp -d)
@@ -173,14 +199,24 @@ else
 			chmod 644 "$mnt/copies/${c#*=}"
 	done
 	for f in $firmware; do
+		dest=${f%%=*}
 		lower=
 		for l in $(echo "${f#*=}" | tr : ' '); do
 			[ -d "$mnt/$l" ] && lower="$lower${lower:+:}$mnt/$l"
 		done
 		case $lower in
 		'') ;;
-		*:*) mount -t overlay overlay -o "ro,lowerdir=$lower" "$where/${f%%=*}" ;;
-		*) mount --bind "$lower" "$where/${f%%=*}" ;;
+		*:*)
+			if ! mount -t overlay overlay -o "ro,lowerdir=$lower" "$where/$dest" 2>/dev/null; then
+				merged=$mnt/merged/$dest
+				rm -rf "$merged"
+				for l in $(echo "${f#*=}" | tr : ' '); do
+					[ -d "$mnt/$l" ] && merge_dir "$merged" "$mnt/$l"
+				done
+				mount --bind "$merged" "$where/$dest"
+			fi
+			;;
+		*) mount --bind "$lower" "$where/$dest" ;;
 		esac
 	done
 	for f in $files; do
