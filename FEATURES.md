@@ -681,44 +681,44 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-07, 7.3.7+, probe | The shared image on `userdata`, from slot A: boot_a holds the kernel and the tail, vendor_boot_a the early userspace (`devices/hawao`) |
-| Display | works | 2026-12-07, 7.3.7+, user | Visionox VTDR6110C over DSI |
-| Brightness | ? |  | DSI backlight (0 to 2047) |
+| Boot | works | 2026-12-28, 7.4.0-devices1-hawao, user | The shared image on `userdata`, from slot A: boot_a holds the kernel, the early userspace and the tail, vendor_boot_a stays as the factory package ships it (`devices/hawao`) |
+| Display | works | 2026-12-28, 7.4.0-devices1-hawao, user | Visionox VTDR6110C over DSI |
+| Brightness | works | 2026-12-28, 7.4.0-devices1-hawao, user | DSI backlight (0 to 2047) |
 | Wake from screen off | ? |  |  |
-| GPU | works | 2026-12-07, 7.3.7+, probe | Adreno 610: freedreno, turnip. The GPU levels vote DDR as stock's bus-max. Denial's composer is register-bound here (half the bigger Adrenos' register file): 43.6 ms a frame scrolling Settings on denial main, 17.0 ms with its shaders specialized for the A610 (denial `stagecraft-a610`) |
-| Touch | works | 2026-12-07, 7.3.7+, user | FT5x06-compatible |
-| Keys | ? |  | Power (pm8941_pwrkey), volume down (pm8941_resin), volume up (gpio-keys) register |
+| GPU | works | 2026-12-28, 7.4.0-devices1-hawao, user | Adreno 610: freedreno, turnip. The GPU levels vote DDR as stock's bus-max. Denial's composer is register-bound here (half the bigger Adrenos' register file): 43.6 ms a frame scrolling Settings on denial main, 17.0 ms with its shaders specialized for the A610 (denial `stagecraft-a610`) |
+| Touch | works | 2026-12-28, 7.4.0-devices1-hawao, user | FT5x06-compatible |
+| Keys | works | 2026-12-28, 7.4.0-devices1-hawao, user | Power (pm8941_pwrkey), volume down (pm8941_resin), volume up (gpio-keys) |
 | Haptics | works | 2026-12-18, 7.3.7+, user | gpio-vibrator (gpio25); a force-feedback rumble buzzes. Taps last at least 38 ms (hapticd `min_duration_ms`): shorter ones barely move the motor (stock plays 50 ms or more) |
-| Storage | works | 2026-12-27, 7.4.0-devices59-hawao, user | UFS; powered down in suspend as stock (spm level 5). The home and the phone's own folders (`folders.d`) are encrypted with fscrypt (`phonewave-encryption`), sealed under TrustZone's Keymaster 4.1 (`keymint=qcom-qseecom`, `keymaster64` over `/dev/qseecom_app`) and Argon2id of the lock PIN (`qseecom-gatekeeper`, 30 s from the fifth wrong PIN in the selftest); set up on an installed phone, opened with the PIN after a restart, also after changing the PIN. Contents go through the UFS ICE: `fscrypt: AES-256-XTS using blk-crypto (native)`. Not checked: unlocking with the recovery key, Droidloom's data (none on this phone) |
+| Storage | works | 2026-12-28, 7.4.0-devices1-hawao, user | UFS; powered down in suspend as stock (spm level 5). The home and the phone's own folders (`folders.d`) are encrypted with fscrypt (`phonewave-encryption`), sealed under TrustZone's Keymaster 4.1 (`keymint=qcom-qseecom`, `keymaster64` over `/dev/qseecom_app`) and Argon2id of the lock PIN (`qseecom-gatekeeper`, 30 s from the fifth wrong PIN in the selftest); set up on an installed phone, opened with the PIN after a restart, also after changing the PIN. Contents go through the UFS ICE: `fscrypt: AES-256-XTS using blk-crypto (native)`. Not checked: unlocking with the recovery key, Droidloom's data |
 | USB device | works | 2026-12-07, 7.3.7+, probe | SSH over USB |
 | USB host | not started |  | dwc3 is peripheral-only in the device tree and nothing switches VBUS on (the SGM41542's boost); the TUSB320-compatible SGM7220 reports a host cable |
 | Video out (USB-C) | none |  |  |
 | Charging | partial | 2026-12-05, 7.3.7+, user | Motorola's policy on the SGM41542 (kernel): 4.45 V, steps at 85 %, sleep while charging with a 70 s heartbeat. At most 1 A, 5 V only: no fast charging yet |
 | Battery | works | 2026-12-07, 7.3.7+, probe | SM5602 fuel gauge |
-| Wi-Fi | works | 2026-12-18, 7.3.7+, probe | WCN3988, ath10k; its firmware runs on the modem, which dmail's `modem-setup` starts (associated about 23 s after boot) |
-| Bluetooth | works | 2026-12-05, 7.3.7+, probe |  |
+| Wi-Fi | works | 2026-12-28, 7.4.0-devices1-hawao, user | WCN3988, ath10k; its firmware runs on the modem, which dmail's `modem-setup` starts (associated about 23 s after boot) |
+| Bluetooth | works | 2026-12-28, 7.4.0-devices1-hawao, user |  |
 | Speakers | works | 2026-12-06, 7.3.7+, user | AW88261, through the Moto G42 UCM profile, S16LE |
 | Microphones | works | 2026-12-05, 7.3.7+, probe | Bottom and top microphones (loopback tone test) |
 | Headphone jack | partial | 2026-12-06, 7.3.7+, user | Playback and plug detection, switching both ways; the headset microphone records only noise |
-| Mobile data | works | 2026-12-18, 7.3.7+, probe | dmail with `qmap = "v4"` (IPA v4.2): Movistar 4G, DNS through the carrier, 5 MB down at 1.2 MB/s, 1 MB up at 72 kB/s |
-| SMS | not started |  | dmail. Received on postmarketOS with ModemManager |
-| Calls | works | 2026-12-18, 7.3.7+, user | dmail, started at boot from the tail's `dmail/device.toml`: the SIM unlocks, the phone registers, and outgoing and incoming calls connect, with sound both ways (5 minute call on 3G) |
+| Mobile data | works | 2026-12-28, 7.4.0-devices1-hawao, user | dmail with `qmap = "v4"` (IPA v4.2): Movistar 4G, DNS through the carrier, 5 MB down at 1.2 MB/s, 1 MB up at 72 kB/s |
+| SMS | works | 2026-12-28, 7.4.0-devices1-hawao, user | dmail |
+| Calls | works | 2026-12-28, 7.4.0-devices1-hawao, user | dmail, started at boot from the tail's `dmail/device.toml`: the SIM unlocks, the phone registers, and outgoing and incoming calls connect, with sound both ways (5 minute call on 3G) |
 | Call audio | works | 2026-12-18, 7.3.7+, user | callaudio switches to the VoiceCall profile and holds its `CallPCM` (VoiceMMode1, `hw:0,3`), which starts the kernel's q6voice path. Earpiece with the bottom microphone, loudspeaker with the top one; needs the kernel's aw88261 start at unmute and the mono-only TX channel info, and callaudio skipping unavailable profiles. Mute (`VoiceMMode1 Capture Switch`) and volume not confirmed yet |
 | VoLTE | not started |  |  |
 | GNSS | not started |  |  |
 | NFC | not started |  | Stock has it (khaje-hawao-nfc-overlay); no NFC device on perpetua |
-| Camera | partial | 2026-12-24, 7.3.10-devices54-hawao, user, probe | Main S5KJN1 4080x3072 and front Hi-1634Q 2320x1740 in the Camera app through braun, both untuned. The front sensor is Quad Bayer: its 4640x3480 mode would need a remosaic. The main camera focuses through its DW9800V, silently, between the factory's points (devices57-hawao, user; older kernels click when the camera opens); over the motor's whole travel the lens knocks on its stops. The other two rear cameras not yet |
-| Video decode | works | 2026-12-24, 7.3.10-devices52-hawao, user, probe | Venus (`qcom,sm6225-venus`, AR50_LITE) with the phone's own signed `venus.mdt` in the tail: H.264, HEVC and VP9 at 1080p decode bit-exact against software through FFmpeg's v4l2m2m decoders, looped too, H.264 at about 70 fps. Vector5 plays YouTube on it without settings. mpv needs `hwdec=v4l2m2m` (`auto-safe` stays on software): 3.2 s of CPU time instead of 7.5 s for a 4 s H.264 clip. Up to 1920x1088, no AV1. Idle, the codec suspends. No encoder: this firmware (VIDEO.VE.6.0-00051) encodes only with secure buffers. Not checked: sleep with a video open, long playback |
+| Camera | partial | 2026-12-28, 7.4.0-devices1-hawao, user | Main S5KJN1 4080x3072 and front Hi-1634Q 2320x1740 in the Camera app through braun, both untuned. The front sensor is Quad Bayer: its 4640x3480 mode would need a remosaic. The main camera focuses through its DW9800V, silently, between the factory's points (devices57-hawao, user; older kernels click when the camera opens); over the motor's whole travel the lens knocks on its stops. The other two rear cameras not yet |
+| Video decode | works | 2026-12-28, 7.4.0-devices1-hawao, user | Venus (`qcom,sm6225-venus`, AR50_LITE) with the phone's own signed `venus.mdt` in the tail: H.264, HEVC and VP9 at 1080p decode bit-exact against software through FFmpeg's v4l2m2m decoders, looped too, H.264 at about 70 fps. Vector5 plays YouTube on it without settings. mpv needs `hwdec=v4l2m2m` (`auto-safe` stays on software): 3.2 s of CPU time instead of 7.5 s for a 4 s H.264 clip. Up to 1920x1088, no AV1. Idle, the codec suspends. No encoder: this firmware (VIDEO.VE.6.0-00051) encodes only with secure buffers. Not checked: sleep with a video open, long playback |
 | Rotation | works | 2026-11-29, user | ADSP sensors through hexagonrpcd and libssc; steinerd rotates |
 | Light and proximity | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
 | Compass and gyroscope | works | 2026-11-29, probe | Come up through hexagonrpcd and libssc |
-| Fingerprint | works | 2026-12-23, 7.3.7-devices50-hawao, user | Chipone side sensor through TrustZone's `fngap64` and `chipone-worker`: a finger added in Settings, matches in about 0.2 s. The PIN is in TrustZone's Gatekeeper (`gatekeeper=qseecom`), which adding a finger needs. Another touch is refused, and the finger stays after a restart, where it waits for the first PIN with the encrypted folders. Deleting and suspend not checked yet |
-| Suspend | partial | 2026-12-24, 7.3.10-devices51-hawao, user | Deep sleep, the kernel's default. Denial suspends the phone when idle ("Sleep when idle", with `suspendMode` `deep`), now that the boot tail allows it (`systemd/sleep.conf.d/70-phone-sleep.conf`): 2 of 2 unplugged, 101 s and 16 min, `vmin` for about 97% of the time asleep, woken by the power key; Wi-Fi is back within a second. Not checked: calls and SMS (no SIM), alarms, a whole night, s2idle |
+| Fingerprint | works | 2026-12-28, 7.4.0-devices1-hawao, user | The Chipone side sensor; the Egistec one some units have does not work yet. Through TrustZone's `fngap64` and `chipone-worker`: a finger added in Settings, matches in about 0.2 s. The PIN is in TrustZone's Gatekeeper (`gatekeeper=qseecom`), which adding a finger needs. Another touch is refused, and the finger stays after a restart, where it waits for the first PIN with the encrypted folders. Deleting and suspend not checked yet |
+| Suspend | partial | 2026-12-28, 7.4.0-devices1-hawao, user | Deep sleep, the kernel's default. Denial suspends the phone when idle ("Sleep when idle", with `suspendMode` `deep`), now that the boot tail allows it (`systemd/sleep.conf.d/70-phone-sleep.conf`): 2 of 2 unplugged on 7.3.10-devices51-hawao, 101 s and 16 min, `vmin` for about 97% of the time asleep, woken by the power key; Wi-Fi is back within a second. An incoming call wakes it. Not checked: an SMS while it sleeps, alarms, a whole night, s2idle |
 | Cooling | works | 2026-12-07, 7.3.7+, probe | No fan: the CPU clusters, GPU and Wi-Fi throttle at their trips (90 and 95 C for the CPUs) |
-| Denial | works | 2026-12-07, 7.3.7+, user |  |
+| Denial | works | 2026-12-28, 7.4.0-devices1-hawao, user |  |
 | Native apps | works | 2026-12-07, 7.3.7+, user | Settings |
-| Android apps | ? |  | droidloomd runs |
-| Torch | works | 2026-12-24, 7.3.10-devices54-hawao, user | OCP81373 on the camera control bus, which it shares with the front camera; needs the cameras' LDO7 |
+| Android apps | works | 2026-12-28, 7.4.0-devices1-hawao, user | Droidloom |
+| Torch | works | 2026-12-28, 7.4.0-devices1-hawao, user | OCP81373 on the camera control bus, which it shares with the front camera; needs the cameras' LDO7 |
 
 ## ai2202: ASUS Zenfone 9 (SM8475)
 
