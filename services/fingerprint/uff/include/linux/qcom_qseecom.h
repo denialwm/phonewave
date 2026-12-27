@@ -6,15 +6,13 @@
 #include <linux/types.h>
 
 /*
- * /dev/qseecom_app: root-only userspace bridge to Qualcomm QSEECOM trusted
- * applications, preloaded or loaded through it, and QSEECOM listener
- * callbacks (e.g. RPMB / GPFS).
+ * /dev/qseecom_app: root-only userspace bridge to preloaded Qualcomm QSEECOM
+ * trusted applications and QSEECOM listener callbacks (e.g. RPMB / GPFS).
  */
 #define QCOM_QSEECOM_IOC_MAGIC		0x97
 #define QCOM_QSEECOM_APP_NAME_MAX	64
 #define QCOM_QSEECOM_MAX_SEND_BUF	(1024 * 1024)
 #define QCOM_QSEECOM_MAX_LISTENER_BUF	(1024 * 1024)
-#define QCOM_QSEECOM_MAX_APP_IMG	(8 * 1024 * 1024)
 
 struct qcom_qseecom_lookup {
 	char name[QCOM_QSEECOM_APP_NAME_MAX];
@@ -42,19 +40,6 @@ struct qcom_qseecom_listener_buf {
 	__s32 status;
 };
 
-/*
- * A signed app image: its .mdt, then its .b00, .b01, ... segments in order,
- * as one buffer. TZ authenticates it; app_id returns the loaded app's ID.
- * The app stays loaded until it is unloaded or the file is closed.
- */
-struct qcom_qseecom_load {
-	__u64 img_ptr;
-	__u32 mdt_len;
-	__u32 img_len;
-	__u32 app_id;
-	__u32 reserved;
-};
-
 #define QCOM_QSEECOM_IOC_LOOKUP \
 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 1, struct qcom_qseecom_lookup)
 #define QCOM_QSEECOM_IOC_SEND \
@@ -65,10 +50,46 @@ struct qcom_qseecom_load {
 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 4, struct qcom_qseecom_listener_buf)
 #define QCOM_QSEECOM_IOC_LISTENER_REPLY \
 	_IOW(QCOM_QSEECOM_IOC_MAGIC, 5, struct qcom_qseecom_listener_buf)
-#define QCOM_QSEECOM_IOC_LOAD_APP \
+
+/**
+ * struct qcom_qseecom_load - load a trusted application image
+ * @img_ptr:	user pointer to the image: an ELF, or an .mdt followed by its
+ *		.bNN segment files
+ * @img_len:	length of the image in bytes
+ * @mdt_len:	length of the .mdt part, or 0 for a plain ELF
+ * @app_id:	out: the application's id
+ * @reserved:	must be 0
+ *
+ * The application stays loaded until the file that loaded it is closed.
+ */
+struct qcom_qseecom_load {
+	__u64 img_ptr;
+	__u32 img_len;
+	__u32 mdt_len;
+	__u32 app_id;
+	__u32 reserved;
+};
+
+/**
+ * struct qcom_qseecom_send_data - send with a side buffer
+ * @send:	as for %QCOM_QSEECOM_IOC_SEND
+ * @data_ptr:	user pointer to the side buffer; it is copied in before the
+ *		call and back out after it
+ * @data_len:	length of the side buffer, at most %QCOM_QSEECOM_MAX_SEND_BUF
+ * @data_offset: offset in the request where the side buffer's 32-bit
+ *		physical address is written (the legacy QSEECom
+ *		"modified command" convention)
+ */
+struct qcom_qseecom_send_data {
+	struct qcom_qseecom_send send;
+	__u64 data_ptr;
+	__u32 data_len;
+	__u32 data_offset;
+};
+
+#define QCOM_QSEECOM_IOC_LOAD \
 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 6, struct qcom_qseecom_load)
-/* Unloads an app this file loaded with QCOM_QSEECOM_IOC_LOAD_APP, by its ID */
-#define QCOM_QSEECOM_IOC_UNLOAD_APP \
-	_IOW(QCOM_QSEECOM_IOC_MAGIC, 7, __u32)
+#define QCOM_QSEECOM_IOC_SEND_DATA \
+	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 7, struct qcom_qseecom_send_data)
 
 #endif /* _UAPI_LINUX_QCOM_QSEECOM_H */
