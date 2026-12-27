@@ -249,8 +249,8 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-27, devices-659, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-659-vfat.img` with erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` kept `ro,noload` |
-| Display | works | 2026-11-01, devices-191, user | Xiaomi P3 OLED, our panel driver, 120 Hz, DSC |
+| Boot | works | 2026-12-27, devices-660, probe | Shared Phonewave image on `denial` (`sda36`) beside Android (`userdata` `sda35`, slot A); `boot_b` (`boot-660.img`, `hardening=yes`, erofs tail + `stock-firmware` `OS3.0.335.0.XPCEUXM` verified) and shared `init_boot_b`; `persist` kept `ro,noload` |
+| Display | works | 2026-11-01, devices-191, user; 2026-12-27, devices-660, probe | Xiaomi P3 OLED, our panel driver, 120 Hz, DSC; `front-camera.json` (610, 75) and `screen-corners.json` (radius 190) in tail from stock overlay |
 | Brightness | works | 2026-11-02, devices-217, user | |
 | Wake from screen off | works | 2026-11-01, devices-210, user | Power key; also double tap. The touch controller stays in gesture mode with the screen off |
 | GPU | works | 2026-11-01, devices-181, user | Adreno 840: freedreno GLES 3.2, desktop GL 4.6 |
@@ -271,7 +271,7 @@ last.
 | Mobile data | works | 2026-11-01, devices-203, probe | dmail at boot, IPA; Iliad 5G NSA (LTE B3 + NR leg during transfers), shown as 5G as on Android; 20 MB at 1.0 MB/s, stock Android 1.46 MB/s at the same spot |
 | SMS | works | 2026-11-02, devices-217, user | dmail |
 | Calls | ? | | |
-| Call audio | ? | | |
+| Call audio | partial | 2026-12-27, devices-660, probe | `Xiaomi-17-voice.bin` (from `odm_a` `Mi_acdb_cal.acdb`, `TDM_SINK` rewritten to `I2S_SINK` on `PRIMARY_MI2S_RX` 48 kHz 16-bit stereo + `TX_CODEC_DMA_TX_3` AMIC1) and UCM `Voice Call` (`Earpiece` top CS35L43 at gain 13 with bottom muted, `Speaker` speakerphone, `Mic`); `callaudio.service` active; two `Voice Call` <-> `HiFi` cycles and mid-call `Earpiece` -> `Speaker` switch started both ADSP graphs and loaded stock Fluence NN (`fluence_nn_module_fvxiv.so.1` via `adsprpcd_audiopd`) cleanly with HiFi capture working afterward; live phone call audio awaits a user listening test |
 | VoLTE | works | 2026-12-27, devices-659, probe | dmail IMS bearer up and VoLTE registered on Iliad (`222 50`) |
 | GNSS | ? | 2026-12-27, devices-659, probe | dmail `Location1` downloads XTRA predicted orbits and starts the QMI LOC engine (`searching`, stops cleanly); no indoor satellites heard, outdoor sky fix not yet tried |
 | NFC | works | 2026-12-27, devices-658, probe | ST54J on `i2c21` (`3-0008`) with IRQ (gpio75), CLKREQ (gpio35) and reset (gpio34); `NFC_CMD_DEV_UP`/`DEV_DOWN` completes NCI reset/init with live hardware interrupts |
