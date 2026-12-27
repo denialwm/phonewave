@@ -140,7 +140,9 @@ Server = file://$out/repo"
     # calls the old copy in its cache corrupted: this repository's packages
     # are local, so none stays there.
     local file
-    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+    for file in "$out/repo/"*.pkg.tar.zst; do
+      rm -f "$shared/pkg/${file##*/}" "$shared/pkg/${file##*/}.sig"
+    done
   fi
 
   cat > "$out/pacman.conf" <<EOF
@@ -183,7 +185,9 @@ EOF
   # --published build would meet them under the published files' names and
   # call them corrupted.
   if [ -z "$published" ]; then
-    for file in "$out/repo/"*.pkg.tar.zst; do rm -f "$shared/pkg/${file##*/}"; done
+    for file in "$out/repo/"*.pkg.tar.zst; do
+      rm -f "$shared/pkg/${file##*/}" "$shared/pkg/${file##*/}.sig"
+    done
   fi
   [ "$status" = 0 ] || exit "$status"
 
