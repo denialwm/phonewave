@@ -53,6 +53,10 @@ rc=0
 alsatplg -c $T/OnePlus-13.conf -o $T/device/firmware/qcom/sm8750/OnePlus-13-tplg.bin 2>$T/alsatplg.err || rc=$?
 grep -vE "undefined (sink|source) widget/stream '(Secondary MI2S Playback|TX_CODEC_DMA_TX_3 Capture|RX_CODEC_DMA_RX_0 Playback|DISPLAY_PORT_RX_0 Playback)'" $T/alsatplg.err >&2 || true
 (( rc == 0 )) || exit $rc
+# The voice call profile, made from the stock ACDB as audio/voice.toml says;
+# the card reads it when it probes, beside the topology.
+python3 ${HERE:h:h:h}/services/audio/voicegen/voiceprofile.py $HERE/../audio/voice.toml \
+	$T/device/firmware/qcom/sm8750/OnePlus-13-voice.bin
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot
