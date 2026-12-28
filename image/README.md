@@ -363,8 +363,9 @@ its setup instead of the lock screen. No "configured" flag.
   screen. Droidloom, where installed, is set up for it. An account left
   without `--start` (setup stopped halfway) starts the same way when setup
   runs again.
-- The account joins `wheel`, `audio`, `input`, `render`, `video`, `dmail`
-  and `gatekeeper`, as `--dev-access` does for `logix`.
+- The account joins `wheel`, `audio`, `input`, `render`, `video`, `dmail`,
+  `gatekeeper` and (when `fastrpc` is installed) `fastrpc`, as `--dev-access`
+  does for `logix`.
 - `47-phone-setup.rules` lets `denial-setup`, at the phone, run the helper
   and change NetworkManager's connections; nothing else.
 - `denial.service` is the phone session, the same on every device. It starts

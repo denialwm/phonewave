@@ -11,12 +11,13 @@ Installing fastrpc adds the CDSP libraries, listener and udev rule.
 - The shells the CDSP runs a user process in (fastrpc_shell_3,
   fastrpc_shell_unsigned_3) are Qualcomm-signed images of each phone's stock
   firmware. They are not shipped: fastrpc-dsp-partition.service mounts the
-  booted slot's dsp partition at /run/dsp, read-only (block device set
-  read-only, journal never replayed). /usr/share/qcom/phonewave/dsp points
-  there. /usr/lib/rfsa/adsp, the first of the library's default search
-  paths, points to its cdsp/, so every phone finds its files with no
-  per-model entry in /usr/share/qcom/conf.d. /usr/lib/dsp, the second, is
-  for skeletons other packages install.
+  booted slot's dsp partition (falling back to the alternate slot on dual-boot
+  phones when the booted slot's partition is blank) at /run/dsp, read-only
+  (block device set read-only, journal never replayed).
+  /usr/share/qcom/phonewave/dsp points there. /usr/lib/rfsa/adsp, the first of
+  the library's default search paths, points to its cdsp/, so every phone finds
+  its files with no per-model entry in /usr/share/qcom/conf.d. /usr/lib/dsp,
+  the second, is for skeletons other packages install.
 - Programs that use FastRPC run as a member of the fastrpc group.
 
 Smoke test, with the test program and skeletons of the upstream source tree

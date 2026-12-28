@@ -339,8 +339,13 @@ inside() {
     install -Dm644 -t "$root/etc/skel/.cache/denial/wallpaper-depth" "$wallpaper"/wallpaper-depth/*
   fi
   if [ -n "$dev_access" ] && [ -z "$setup" ]; then
-    chroot "$root" useradd -m -u 1000 -U \
-      -G "$(grep -v '^#' "$root/usr/lib/phonewave-system/user-groups" | paste -sd,)" logix
+    local groups= g
+    for g in $(grep -v '^#' "$root/usr/lib/phonewave-system/user-groups"); do
+      if grep -q "^$g:" "$root/etc/group"; then
+        groups+=${groups:+,}$g
+      fi
+    done
+    chroot "$root" useradd -m -u 1000 -U -G "$groups" logix
     # What first-user writes for the account it makes.
     install -Dm644 /dev/stdin "$root/etc/systemd/system/denial.service.d/user.conf" <<'EOF'
 [Service]
