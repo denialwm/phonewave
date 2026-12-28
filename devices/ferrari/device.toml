@@ -1,0 +1,22 @@
+# Realme GT2 Pro, model RMX3301 (OPLUS prjname 21631).
+codename = "ferrari"
+model = "Realme GT2 Pro"
+chassis = "handset"
+soc = "sm8450"
+dtb = "qcom/sm8450-realme-ferrari.dtb"
+
+[display]
+panel = "samsung,s6e3hc3"
+resolution = [1440, 3216]
+refresh_hz = [60, 90, 120]
+
+[touch]
+controller = "syna,s3908"
+
+[haptics]
+actuator = "SLA0815 LRA"
+input_name = "qcom-hv-haptics"
+
+[fingerprint]
+sensor = "goodix,g7-optical"
+worker = "goodix-g7"

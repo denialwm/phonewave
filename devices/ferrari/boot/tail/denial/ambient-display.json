@@ -1,0 +1,5 @@
+{
+  "output": "DSI-1",
+  "switch": "/sys/bus/mipi-dsi/devices/ae94000.dsi.0/ambient",
+  "brightness": 60
+}
