@@ -20,6 +20,10 @@
 #   copies    MOUNT/PATH=FILE ...: a file copied into
 #             /run/stock-firmware/copies, for one the kernel wants by
 #             another name.
+#   joins     MOUNT/PATH.mdt=FILE ...: a split Qualcomm image (PATH.mdt,
+#             PATH.b00...) joined into /run/stock-firmware/copies/FILE as one
+#             ELF, each segment at its program header's offset (berlna: the
+#             fingerprint's trusted app, which its worker loads whole).
 #   firmware  DIR=FOLDER[:FOLDER...] ...: RELEASE_DIR/firmware/DIR shows
 #             the folders, relative to /run/stock-firmware, the first on top.
 #   files     FILE=PATH ...: RELEASE_DIR/firmware/FILE shows the file PATH,
@@ -45,6 +49,7 @@ part_dev() {
 }
 
 u32() { dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu4 | tr -d ' \n'; }
+u16() { dd if="$1" bs=1 skip="$2" count=2 2>/dev/null | od -An -tu2 | tr -d ' \n'; }
 u64() { echo $(($(u32 "$1" $(($2 + 4))) * 4294967296 + $(u32 "$1" "$2"))); }
 
 # The device-mapper table of logical partition $2 in the LP metadata $1 of
@@ -99,6 +104,42 @@ lp_slot_table() {
 	done
 	rm -f "$meta"
 	return 1
+}
+
+# Join the split ELF32 image $1 (.mdt, .bNN beside it) into $2: each
+# segment file at its program header's offset, zeros between; a segment at
+# an offset already written (one that extends the one before) replaces it.
+# Every segment with file contents must be there, at its header's size, and
+# the result as long as the furthest segment's end; else nothing is written.
+join_mdt() {
+	mdt=$1 out=$2 base=${1%.mdt}
+	rm -f "$out" "$out.part" "$out.cut"
+	[ "$(dd if="$mdt" bs=1 skip=4 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')" = 1 ] || return 1
+	phoff=$(u32 "$mdt" 28) phentsize=$(u16 "$mdt" 42) phnum=$(u16 "$mdt" 44)
+	[ -n "$phoff" ] && [ -n "$phentsize" ] && [ -n "$phnum" ] && [ "$phnum" -gt 0 ] || return 1
+	: > "$out.part" || return 1
+	len=0 end=0 i=0
+	while [ "$i" -lt "$phnum" ]; do
+		seg=$(printf '%s.b%02d' "$base" "$i")
+		off=$(u32 "$mdt" $((phoff + i * phentsize + 4)))
+		size=$(u32 "$mdt" $((phoff + i * phentsize + 16)))
+		[ -n "$off" ] && [ -n "$size" ] || { rm -f "$out.part"; return 1; }
+		if [ "$size" -gt 0 ]; then
+			[ -f "$seg" ] && [ "$(wc -c < "$seg")" = "$size" ] || { rm -f "$out.part"; return 1; }
+			if [ "$off" -gt "$len" ]; then
+				head -c $((off - len)) /dev/zero >> "$out.part" || { rm -f "$out.part"; return 1; }
+			elif [ "$off" -lt "$len" ]; then
+				{ head -c "$off" "$out.part" > "$out.cut" && mv "$out.cut" "$out.part"; } ||
+					{ rm -f "$out.part" "$out.cut"; return 1; }
+			fi
+			cat "$seg" >> "$out.part" || { rm -f "$out.part"; return 1; }
+			len=$(wc -c < "$out.part")
+			[ $((off + size)) -le "$end" ] || end=$((off + size))
+		fi
+		i=$((i + 1))
+	done
+	[ "$len" = "$end" ] || { rm -f "$out.part"; return 1; }
+	mv "$out.part" "$out"
 }
 
 # A block device for logical partition $1 of super, read-only. If a slotted
@@ -166,7 +207,7 @@ fi
 dir=${1:?usage: stock-firmware RELEASE_DIR SLOT}
 slot=$2
 [ -f "$dir/stock-firmware.conf" ] || exit 0
-partition= mounts= copies= firmware= files= required=
+partition= mounts= copies= joins= firmware= files= required=
 . "$dir/stock-firmware.conf"
 mkdir -p $mnt
 
@@ -197,6 +238,10 @@ else
 	for c in $copies; do
 		cp "$mnt/${c%%=*}" "$mnt/copies/${c#*=}" 2>/dev/null &&
 			chmod 644 "$mnt/copies/${c#*=}"
+	done
+	for j in $joins; do
+		join_mdt "$mnt/${j%%=*}" "$mnt/copies/${j#*=}" 2>/dev/null &&
+			chmod 644 "$mnt/copies/${j#*=}" || say "cannot join ${j%%=*}"
 	done
 	for f in $firmware; do
 		dest=${f%%=*}
