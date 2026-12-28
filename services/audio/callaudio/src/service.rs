@@ -68,7 +68,7 @@ fn save_volume(level: u32) {
 
 impl CallAudio {
     pub fn new(card: Card) -> Self {
-        let call_audio = CallAudio {
+        let mut call_audio = CallAudio {
             card,
             previous: None,
             speaker: false,
@@ -80,8 +80,13 @@ impl CallAudio {
         call_audio
     }
 
-    /// Sets the kept call volume on the card, if one is kept.
-    fn apply_volume(&self) {
+    /// Sets the kept call volume on the card, if one is kept. The file is
+    /// looked for again until it is found: callaudio starts before the PIN
+    /// opens the user's files.
+    fn apply_volume(&mut self) {
+        if self.volume.is_none() {
+            self.volume = load_volume();
+        }
         let Some(level) = self.volume else {
             return;
         };

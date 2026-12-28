@@ -394,7 +394,8 @@ step waits on the one before it, never on a timer.
    them. Then the two probes Android sends, to ports 9099 and 9098. On Iliad
    the modem registered without answering the hello (nx809j, 2026-11-02).
 4. The IMS bearer. The modem asks to activate one for APN `ims` (0x20). dmail
-   starts it on WDS: mux 3, the SIM's subscription, modem profile 2; IPv6
+   starts it on WDS: mux 3, the SIM's subscription, the modem profile whose
+   APN is `ims`, else profile 2; IPv6
    first, IPv4 if the network refuses that. Iliad's profile is IPv4v6 but the
    network refuses IPv4 (call end reason 208).
    Once it runs, dmail replies with success, then an indication with its
