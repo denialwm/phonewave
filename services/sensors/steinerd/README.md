@@ -36,6 +36,14 @@ sensor hub and nothing more.
   its top edge to magnetic north: in `steinerctl raw mag 25`, less the bias
   steinerd logs, whichever of x and y reads the larger size is the axis,
   with the sign it reads (x at -40 µT is `-x`).
+- Where the core's `ambient_light` cannot be used directly (for example an
+  under-display raw CRGB sensor or a foldable's paired inner and cover light
+  sensors), the boot image's tail may provide `steinerd/light` with the raw
+  `front_data_type`, CRGB-to-lux coefficients, optional rear sensor matching
+  (`back_data_type`, `back_vendor`, `back_name`, `back_offset`, `back_lo_ir`, `back_hi_ir`,
+  `open_back_scale`), optional OLED `backlight` / `leakage` subtraction, and
+  an optional `curve` response table. Without that file, steinerd stays on
+  the standard `ambient_light` path and does not query raw or rear sensors.
 
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
