@@ -1,0 +1,31 @@
+# Xiaomi MIX Flip 2 (2505APX7BC), SoC SM8750 ("sun").
+codename = "bixi"
+model = "Xiaomi MIX Flip 2"
+chassis = "handset"
+soc = "sm8750"
+dtb = "qcom/sm8750-xiaomi-bixi.dtb"
+
+[display]
+panel = "xiaomi,bixi-prim-42-02-0a"
+resolution = [1224, 2912]
+refresh_hz = [24, 30, 40, 60, 90, 120]
+
+[cover_display]
+panel = "xiaomi,bixi-sec-42-02-0a"
+resolution = [1208, 1392]
+refresh_hz = [60, 120]
+
+[touch]
+controller = "syna,s3910"
+cover_controller = "goodix,gt9916"
+
+[haptics]
+actuator = "PMIH0108 LRA"
+input_name = "qcom-spmi-haptics"
+
+# The bootloader is unlocked and accepts fastboot flash for boot and init_boot;
+# running writes them from Linux as well.
+[boot]
+partitions = ["boot", "init_boot"]
+running = true
+bootloader = true

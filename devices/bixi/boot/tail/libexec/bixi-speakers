@@ -1,0 +1,120 @@
+#!/bin/bash
+# Run all three CS35L43 amplifiers (B, TF, TB) with Cirrus speaker protection
+# on each amplifier's DSP using the unit's factory calibration from persist.
+# The speakers stay muted unless all three amplifiers read their calibration
+# back (fail-closed).
+#
+# Verified against stock /mnt/vendor/persist/audio/crus_calr.txt on bixi:
+#   CH[0] TF (offset 0), CH[1] TB (offset 4), CH[2] B (offset 8).
+# TDM slot positions (TF=0, TB=0, B=1), DSP RX routing (ASPRX1), and Amp Gain
+# (18) verified against stock odm/etc/audio/sku_sun/mixer_paths_overlay_static.xml.
+set -Eeuo pipefail
+
+card=XiaomiMIXFlip2
+
+for _ in $(seq 60); do
+    [[ -e /proc/asound/$card ]] && break
+    sleep 0.5
+done
+[[ -e /proc/asound/$card ]] || { echo "$card sound card did not appear" >&2; exit 1; }
+
+systemctl start run-persist.mount 2>/dev/null || true
+cal=/run/persist/audio/crus_calr.bin
+[[ -r $cal ]] || cal=/var/lib/bixi-speakers/crus_calr.bin
+
+c() { amixer -q -c "$card" cset name="$1" "$2"; }
+parse_byte() {
+    local tok=$1 val
+    if [[ $tok =~ ^0[xX]([0-9a-fA-F]{1,2})$ ]]; then
+        val=$((16#${BASH_REMATCH[1]}))
+    elif [[ $tok =~ ^[0-9]{1,3}$ ]]; then
+        val=$((10#$tok))
+    else
+        return 1
+    fi
+    (( val >= 0 && val <= 255 )) || return 1
+    printf '%u\n' "$val"
+}
+
+# A firmware control's four bytes, big-endian, as an unsigned 32-bit integer.
+r() {
+    local out b b0 b1 b2 b3
+    local -a parts
+    out=$(amixer -c "$card" cget name="$1") || return 1
+    b=$(printf '%s\n' "$out" | sed -n 's/^  : values=//p')
+    IFS=, read -r -a parts <<< "$b"
+    if (( ${#parts[@]} != 4 )) || [[ $b == *, ]]; then
+        echo "unexpected control output for $1: ${b:-<empty>}" >&2
+        return 1
+    fi
+    b0=$(parse_byte "${parts[0]}") &&
+    b1=$(parse_byte "${parts[1]}") &&
+    b2=$(parse_byte "${parts[2]}") &&
+    b3=$(parse_byte "${parts[3]}") || {
+        echo "invalid byte in $1: $b" >&2
+        return 1
+    }
+    echo $(( (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 ))
+}
+mute() {
+    for a in B TF TB; do
+        c "$a AMP Enable Switch" off 2>/dev/null || true
+        c "$a PCM Source" Zero 2>/dev/null || true
+    done
+}
+
+trap 'mute' ERR
+
+mute
+[[ -r $cal ]] || { echo "no factory calibration at $cal" >&2; exit 1; }
+cal_size=$(stat -Lc%s "$cal")
+(( cal_size >= 12 )) || { echo "truncated factory calibration at $cal ($cal_size bytes)" >&2; exit 1; }
+
+for a in B TF TB; do
+    c "$a DSP1 Firmware" Protection
+    c "$a DSP1 Preload Switch" on
+done
+c "SECONDARY_TDM_RX_0 Audio Mixer MultiMedia1" on,on
+c "TF ASPRX1 Slot Position" 0
+c "TB ASPRX1 Slot Position" 0
+c "B ASPRX1 Slot Position" 1
+
+# crus_calr.bin holds three little-endian u32 resistances: TF, TB, then B.
+i=0
+for a in TF TB B; do
+    calr=$(od -An -tu4 -j $((i * 4)) -N4 "$cal" | tr -d '[:space:]')
+    i=$((i + 1))
+    if [[ ! $calr =~ ^[0-9]+$ ]] || (( calr <= 0 || calr >= 65536 )); then
+        mute
+        echo "$a amplifier has invalid calibration value: $calr" >&2
+        exit 1
+    fi
+    ambient=$(r "$a DSP1 Protection 5f210 CAL_AMBIENT")
+    signed_ambient=$ambient
+    if (( signed_ambient >= 2147483648 )); then
+        signed_ambient=$((signed_ambient - 4294967296))
+    fi
+    if (( signed_ambient < -40 || signed_ambient > 100 )); then
+        mute
+        echo "$a amplifier reported out-of-range ambient temperature: $signed_ambient" >&2
+        exit 1
+    fi
+    ambient_byte=$((ambient & 255))
+    # struct cirrus_amp_cal_data: targets and times unused, ambient (s8), status 1, R.
+    c "$a CAL_DATA" "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,$ambient_byte,1,$((calr & 255)),$((calr >> 8))"
+    if [[ $(r "$a DSP1 Protection 5f210 CAL_R") != "$calr" ||
+          $(r "$a DSP1 Protection 5f210 CAL_STATUS") != 1 ]]; then
+        mute
+        echo "$a amplifier did not take its calibration" >&2
+        exit 1
+    fi
+done
+
+for a in B TF TB; do
+    c "$a DSP RX1 Source" ASPRX1
+    c "$a DSP RX2 Source" ASPRX1
+    c "$a Amp Gain" 18
+    c "$a Digital PCM Volume" 409
+    c "$a PCM Source" DSP
+    c "$a AMP Enable Switch" on
+done

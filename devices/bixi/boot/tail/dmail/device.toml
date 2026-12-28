@@ -1,0 +1,19 @@
+# The data path, as dmail names it: the SM8750's IPA, embedded endpoint 1,
+# AP to modem 2 and modem to AP 24 (the IPA v5.5 endpoints, as on SM8550 and
+# Kaanapali), QMAPv5 both ways. The [ims] properties match stock HyperOS
+# OS4.0.4.0.XOHCNXM.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 24 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+[ims]
+manufacturer = "Xiaomi"
+model = "2505APX7BC"
+build = "CP2A.260605.016"
+release = "17"
+sdk = "37"
+device = "bixi"

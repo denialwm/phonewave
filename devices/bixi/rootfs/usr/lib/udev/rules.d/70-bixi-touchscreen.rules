@@ -1,0 +1,6 @@
+# Bind Xiaomi MIX Flip 2 (bixi) touchscreens to their Wayland outputs (Denial / wlroots).
+# Inner display (DSI-1, 1224x2912): mainline synaptics_tcm_spi.c registers "synaptics_tcm_touch".
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="synaptics_tcm_touch", ENV{WL_OUTPUT}="DSI-1"
+# Cover display (DSI-2, 1208x1392): mainline goodix_berlin_core.c registers "Goodix Berlin Capacitive TouchScreen"
+# (stock Android reports "goodix_ts"; legacy goodix.c registers "Goodix Capacitive TouchScreen").
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Goodix Berlin Capacitive TouchScreen", ENV{WL_OUTPUT}="DSI-2"
