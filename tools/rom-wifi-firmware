@@ -15,6 +15,17 @@ files are read, a few MB of a ROM of several GB. The server must answer range
 requests. An incremental OTA holds only differences and is refused; so is a
 fastboot .tgz, which cannot be read in pieces: take the recovery (OTA) zip.
 
+Compare the whole version, not only its first number: the same 01536 shipped
+as builds 1.149956.22, .29 and .31, months apart.
+
+Where the ROMs are:
+  Xiaomi    xiaomirom.com names the recovery zip; Xiaomi serves it at
+            https://cdnorg.d.miui.com/VERSION/NAME.zip
+  OnePlus   https://roms.danielspringer.at/api/ota.php?model=MODEL&latest=1
+            names the newest build; "Copy OTA link" on that site gives a link
+            that works for some minutes
+  RedMagic  help.redmagic.gg, Global ROMs and Updates
+
 ath12k's names for the three files: amss.bin, aux_ucode.bin and m3.bin
 (phy_ucode20.elf). Board data (bdwlan*, regdb) is each phone's own and is
 left alone. Every piece read is checked against the payload's SHA-256.
