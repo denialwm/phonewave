@@ -853,14 +853,16 @@ pub struct GpuSession {
 impl GpuSession {
     /// Renders `raw_data` (or its imported DMA-BUF at `frame_index`) to the
     /// persistent BGRA output buffer and gathers AE/AWB statistics.
+    #[allow(clippy::too_many_arguments)]
     pub fn preview(
         &mut self,
         frame_index: usize,
         raw_data: &[u8],
         camera: &Camera,
         rendering: &Rendering,
-        digital: f32,
+        exposure: isp::Exposure,
         zoom: f32,
+        focusing: bool,
     ) -> Result<(&[u8], usize, usize, Stats), String> {
         let cells_x = camera.width as usize / 2;
         let cells_y = camera.height as usize / 2;
@@ -894,6 +896,14 @@ impl GpuSession {
             }
         }
         let m = rendering.ccm;
+        let strength =
+            crate::denoise::preview_strength(rendering.processing.denoise, focusing, exposure);
+        // One halo pixel on each side when the shader needs neighbours.
+        let tile = if strength > 0. {
+            WORKGROUP_SIZE - 2
+        } else {
+            WORKGROUP_SIZE
+        };
         let params = Params {
             dims0: [
                 width as u32,
@@ -921,8 +931,13 @@ impl GpuSession {
                 cell[3].1 as u32,
             ],
             levels: [black, scale, clip, knee],
-            wb_dig: [rendering.wb[0], rendering.wb[1], rendering.wb[2], digital],
-            ccm0: [m[0], m[1], m[2], 0.0],
+            wb_dig: [
+                rendering.wb[0],
+                rendering.wb[1],
+                rendering.wb[2],
+                exposure.digital,
+            ],
+            ccm0: [m[0], m[1], m[2], strength],
             ccm1: [m[3], m[4], m[5], 0.0],
             ccm2: [m[6], m[7], m[8], 0.0],
             shading,
@@ -1003,8 +1018,8 @@ impl GpuSession {
             );
             device.cmd_dispatch(
                 cb,
-                (width as u32).div_ceil(WORKGROUP_SIZE),
-                (height as u32).div_ceil(WORKGROUP_SIZE),
+                (width as u32).div_ceil(tile),
+                (height as u32).div_ceil(tile),
                 1,
             );
 

@@ -124,6 +124,12 @@ with the look, and the tone. The same pass gathers the statistics:
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
   travel, then fine around the best position. It runs when the camera opens
   and on every focus request.
+- **Noise reduction** is opt-in with `denoise = true` in the camera's
+  `<id>.isp` file. The Vulkan shader smooths colour more than luminance
+  and skips filtering during focus sweeps. Metering uses the original
+  samples. Preview strength is 4–13 after source-cell averaging. CPU previews
+  stay unfiltered. The JPEG path filters the merged burst on the CPU with its
+  own gain-dependent strength. Neither path stores a frame history.
 - **Zoom:** crops the middle `1 / zoom` of the frame, in the preview, its
   metering and the photo.
 

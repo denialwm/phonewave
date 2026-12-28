@@ -19,7 +19,7 @@ struct Params {
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
-    // 3x3 colour correction matrix (rows)
+    // 3x3 colour correction matrix (rows), ccm0.w = denoise strength or zero
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
     ccm2: vec4<f32>,
@@ -134,6 +134,33 @@ fn read_cell(cell_x: u32, cell_y: u32, stride: u32, is_mtk: bool) -> vec4<f32> {
     );
 }
 
+fn bgr(value: u32) -> vec3<i32> {
+    return vec3<i32>((vec3<u32>(value) >> vec3<u32>(0u, 8u, 16u)) & vec3<u32>(255u));
+}
+
+// Edge-aware cross on the tone-mapped tile. As for a photo, use the
+// strongest difference in any channel to protect thin coloured lines.
+fn smooth_pixel(i: u32, strength: i32) -> u32 {
+    let p = bgr(tile[i]);
+    let a = bgr(tile[i - 17u]);
+    let b = bgr(tile[i + 17u]);
+    let l = bgr(tile[i - 1u]);
+    let r = bgr(tile[i + 1u]);
+    let largest = max(max(abs(p - a), abs(p - b)), max(abs(p - l), abs(p - r)));
+    let span = max(largest.x, max(largest.y, largest.z));
+    let delta = a + b + l + r - 4 * p;
+    let y = (delta.x + 2 * delta.y + delta.z + 2) >> 2u;
+    let shadow = (255 - p.y) >> 5u;
+    let edge = max(span - strength, 0) >> 2u;
+    let weight = clamp(strength + shadow - edge, 0, 24);
+    let luma = max(weight / 2 - (abs(y) >> 4u), 0);
+    let extra = min(strength / 2, 12);
+    let chroma = min(weight + min(extra, max(96 - span, 0) >> 2u), 28);
+    let change = (delta * chroma + vec3<i32>(y * (luma - chroma) + 64)) >> vec3<u32>(7u);
+    let result = vec3<u32>(clamp(p + change, vec3<i32>(0), vec3<i32>(255)));
+    return 0xff000000u | (result.z << 16u) | (result.y << 8u) | result.x;
+}
+
 // Dispatched in input (x, y) 16x16 tiles so raw reads are always coalesced
 // along sensor rows; 90/270-degree rotations transpose through shared memory
 // so output BGRA writes are also contiguous cache lines.
@@ -151,8 +178,15 @@ fn main(
     let is_mtk = (flags & 2u) != 0u;
     let has_shading = (flags & 4u) != 0u;
 
-    let x = wid.x * 16u + lid.x;
-    let y = wid.y * 16u + lid.y;
+    // When filtering, only the inner 14x14 cells write output and stats.
+    // The outer ring supplies neighbours across workgroup boundaries.
+    let filter_on = params.ccm0.w > 0.0;
+    let halo = select(0u, 1u, filter_on);
+    let side = 16u - 2u * halo;
+    let inner = all(lid.xy >= vec2<u32>(halo)) && all(lid.xy < vec2<u32>(16u - halo));
+    // A halo before the image wraps to UINT_MAX and fails the bounds test.
+    let x = wid.x * side + lid.x - halo;
+    let y = wid.y * side + lid.y - halo;
     var pixel: u32 = 0xff000000u;
 
     if x < width && y < height {
@@ -205,7 +239,7 @@ fn main(
         var rgb = lift_rgb(vec3<f32>(r, g, b) * wb, digital);
 
         // Sample AE/AWB statistics on a 4x4 grid (~15k-32k cells per frame).
-        if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
+        if inner && ((x & 3u) == 0u) && ((y & 3u) == 0u) {
             let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
             if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {
@@ -254,25 +288,31 @@ fn main(
         pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
     }
 
-    if rotation == 90u || rotation == 270u {
+    let transpose = rotation == 90u || rotation == 270u;
+    if transpose || filter_on {
         tile[lid.y * 17u + lid.x] = pixel;
         workgroupBarrier();
-        let tx = wid.x * 16u + lid.y;
-        let ty = wid.y * 16u + lid.x;
-        if tx < width && ty < height {
-            var ox = select(ty, height - 1u - ty, rotation == 90u);
-            let oy = select(width - 1u - tx, tx, rotation == 90u);
-            if mirror {
-                ox = out_width - 1u - ox;
-            }
-            out_bgra[oy * out_width + ox] = tile[lid.x * 17u + lid.y];
-        }
-    } else if x < width && y < height {
-        var ox = select(x, width - 1u - x, rotation == 180u);
-        let oy = select(y, height - 1u - y, rotation == 180u);
-        if mirror {
-            ox = out_width - 1u - ox;
-        }
-        out_bgra[oy * out_width + ox] = pixel;
     }
+    if !inner { return; }
+
+    // Transpose the read from shared memory for quarter turns. All four
+    // neighbours are now available, including on partial edge tiles.
+    let local = select(lid.xy, lid.yx, transpose);
+    let tx = wid.x * side + local.x - halo;
+    let ty = wid.y * side + local.y - halo;
+    if tx >= width || ty >= height { return; }
+    let i = local.y * 17u + local.x;
+    if filter_on && tx > 0u && ty > 0u && tx + 1u < width && ty + 1u < height {
+        pixel = smooth_pixel(i, i32(params.ccm0.w));
+    } else if transpose {
+        pixel = tile[i];
+    }
+    var ox = select(tx, width - 1u - tx, rotation == 180u);
+    var oy = select(ty, height - 1u - ty, rotation == 180u);
+    if transpose {
+        ox = select(ty, height - 1u - ty, rotation == 90u);
+        oy = select(width - 1u - tx, tx, rotation == 90u);
+    }
+    if mirror { ox = out_width - 1u - ox; }
+    out_bgra[oy * out_width + ox] = pixel;
 }
