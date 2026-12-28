@@ -599,6 +599,20 @@ finalize (GObject *object)
   g_free (self->sensor_name);
   G_OBJECT_CLASS (fpi_device_uff_parent_class)->finalize (object);
 }
+/* The tail's HeatModel=false: libfprint's heat model turns a reader off after
+ * minutes of use, and counts all the time a sensor waits for a finger in its
+ * trusted app, which is as long as the phone is locked. libfprint keeps this
+ * per driver, and a phone has one sensor. */
+static gboolean
+heat_model (void)
+{
+  g_autoptr(GKeyFile) file = g_key_file_new ();
+  g_autoptr(GError) error = NULL;
+  if (!g_key_file_load_from_file (file, UFF_SENSOR, G_KEY_FILE_NONE, NULL))
+    return TRUE;
+  gboolean on = g_key_file_get_boolean (file, "Sensor", "HeatModel", &error);
+  return error ? TRUE : on;
+}
 static void
 fpi_device_uff_class_init (FpiDeviceUffClass *klass)
 {
@@ -609,6 +623,8 @@ fpi_device_uff_class_init (FpiDeviceUffClass *klass)
   klass->id_table = id_table;
   klass->nr_enroll_stages = 20;
   klass->scan_type = FP_SCAN_TYPE_PRESS;
+  if (!heat_model ())
+    klass->temp_hot_seconds = -1;
   klass->probe = klass->open = klass->enroll = klass->verify = klass->identify = klass->list =
     klass->delete = start;
   klass->close = close_device;

@@ -46,7 +46,9 @@ calibration import and fprintd's drop-in.
 A phone's boot image tail says what is its own: `fingerprint/sensor.conf`
 (the sensor's id and name, worker, signed app, contact and calibration
 files, and `Project=` where the trusted app wants the phone's project
-name, passed to the worker as `--project=`), the signed app under `firmware/`, and Denial's
+name, passed to the worker as `--project=`, and `HeatModel=false` where
+libfprint's heat model would turn off a sensor that waits for a finger as long
+as the phone is locked), the signed app under `firmware/`, and Denial's
 `denial/fingerprint.json` (the mark, and for an optical sensor the panel and
 its lighting). On a phone whose tail names no sensor the driver finds no
 device and nothing of this runs.
