@@ -90,6 +90,43 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+/// Decodes QMI NAS PLMN description bytes. Most modems return UTF-8/ASCII,
+/// while Chinese and other non-Latin carriers often arrive as raw UTF-16LE
+/// (UCS-2) bytes in `SERVING_SYSTEM` TLV `0x12`.
+fn decode_plmn_name(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let trimmed = s.trim_end_matches('\0');
+        if !trimmed.chars().any(|c| c.is_control()) {
+            return trimmed.to_owned();
+        }
+    }
+    if bytes.len().is_multiple_of(2) && !bytes.is_empty() {
+        let try_utf16 = |units: Vec<u16>| -> Option<String> {
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let decoded: Result<String, _> =
+                char::decode_utf16(units[..end].iter().copied()).collect();
+            decoded
+                .ok()
+                .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        };
+        let le: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if let Some(s) = try_utf16(le) {
+            return s;
+        }
+        let be: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        if let Some(s) = try_utf16(be) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).trim_end_matches('\0').into()
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -107,7 +144,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = decode_plmn_name(p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -739,5 +776,33 @@ mod tests {
             PreferredMode::Auto5g.apply_to_mask(Some(fast)),
             MODE_PREF_AUTO_4G | MODE_PREF_5GNR
         );
+    }
+
+    #[test]
+    fn decodes_utf16le_chinese_operator_names() {
+        let cases = [
+            (460u16, 1u16, "中国联通"),
+            (460u16, 0u16, "中国移动"),
+            (460u16, 11u16, "中国电信"),
+        ];
+        for (mcc, mnc, expected) in cases {
+            let mut raw = Vec::new();
+            for u in expected.encode_utf16() {
+                raw.extend(u.to_le_bytes());
+            }
+            let mut plmn = Vec::new();
+            plmn.extend(mcc.to_le_bytes());
+            plmn.extend(mnc.to_le_bytes());
+            plmn.push(raw.len() as u8);
+            plmn.extend_from_slice(&raw);
+            let msg = indication(&[
+                (0x01, &[1, 1, 1, 1, 1, RADIO_5GNR]),
+                (0x10, &[1]),
+                (0x12, &plmn),
+            ]);
+            let s = parse_serving(&msg).unwrap();
+            assert_eq!(s.plmn, Some((mcc, mnc, expected.into())));
+        }
+        assert_eq!(decode_plmn_name(b"China Unicom\0"), "China Unicom");
     }
 }
