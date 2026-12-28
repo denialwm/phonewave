@@ -99,6 +99,8 @@ pub enum Command {
     Suspend(Sender<()>),
     /// The system woke from sleep; resume claimed sensor streams.
     Resume,
+    /// logind reported a change in the chassis/clamshell lid state.
+    LidClosed(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -389,7 +391,9 @@ impl Bus {
         ex.spawn(publish(conn.clone(), changes)).detach();
         ex.spawn(follow_clients(conn.clone(), commands.clone()))
             .detach();
-        ex.spawn(follow_sleep(conn, commands)).detach();
+        ex.spawn(follow_sleep(conn.clone(), commands.clone()))
+            .detach();
+        ex.spawn(follow_lid(conn, commands)).detach();
         Ok(Self { out })
     }
 
@@ -442,6 +446,9 @@ trait LoginManager {
 
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn lid_closed(&self) -> zbus::Result<bool>;
 }
 
 async fn inhibit_sleep(manager: &LoginManagerProxy<'_>) -> Option<zbus::zvariant::OwnedFd> {
@@ -483,6 +490,29 @@ async fn follow_sleep(conn: Connection, commands: Sender<Command>) {
         } else {
             lock = inhibit_sleep(&manager).await;
             let _ = commands.send(Command::Resume).await;
+        }
+    }
+}
+
+/// Tracks logind's `LidClosed` property so dual-ALS fusion switches cleanly
+/// between inner and cover sensors without needing `/dev/input` access.
+async fn follow_lid(conn: Connection, commands: Sender<Command>) {
+    let Ok(manager) = LoginManagerProxy::new(&conn).await else {
+        return;
+    };
+    // Subscribe before reading the initial state so a transition in between
+    // is never missed.
+    let mut changes = manager.receive_lid_closed_changed().await;
+    if let Ok(closed) = manager.lid_closed().await
+        && commands.send(Command::LidClosed(closed)).await.is_err()
+    {
+        return;
+    }
+    while let Some(change) = changes.next().await {
+        if let Ok(closed) = change.get().await
+            && commands.send(Command::LidClosed(closed)).await.is_err()
+        {
+            break;
         }
     }
 }

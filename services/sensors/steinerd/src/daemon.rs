@@ -325,6 +325,8 @@ struct State {
     rotation_rate_at: Option<u64>,
     /// True between logind PrepareForSleep(true) and PrepareForSleep(false).
     suspended: bool,
+    /// True while logind reports `LidClosed` (clamshell closed).
+    lid_closed: bool,
     /// The step counter's last count since it started; `None` until its
     /// first report, which is the count it starts from.
     step_count: Option<u64>,
@@ -762,6 +764,10 @@ impl State {
             }
             Command::Resume => {
                 self.suspended = false;
+                None
+            }
+            Command::LidClosed(closed) => {
+                self.lid_closed = closed;
                 None
             }
         }
