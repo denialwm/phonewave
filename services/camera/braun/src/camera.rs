@@ -35,11 +35,23 @@ pub enum Pipeline {
     MtkSeninf { camsv: String, video: String },
 }
 
-/// SM7150 / CAMSS 6350 dual-ISP wiring (four PHYs, three VFEs).
-/// PHY1 and PHY3 share CSID2/VFE2; PHY2 uses CSID1/VFE1; others CSID0/VFE0.
-/// CAMSS does not expose CSIPHY→CSID links until userspace enables them,
-/// so this is a table rather than a walk of the media graph.
-pub fn qcom_camss_for_phy(phy: &str) -> Pipeline {
+fn qcom_camss_csid0_vfe0() -> Pipeline {
+    Pipeline::QcomCamss {
+        csid: "msm_csid0".into(),
+        rdi: "msm_vfe0_rdi0".into(),
+        video: "msm_vfe0_video0".into(),
+    }
+}
+
+/// Qualcomm phones keep CSID0/VFE0. SM7150 (`qcom,sm7150-camss`) is a
+/// dual-ISP CAMSS 6350 with four PHYs and three VFEs: PHY1 and PHY3 share
+/// CSID2/VFE2, PHY2 uses CSID1/VFE1. CAMSS does not expose CSIPHY→CSID
+/// links until userspace enables them, so this is a table rather than a
+/// walk of the media graph.
+pub fn qcom_camss_for_phy(phy: &str, sm7150: bool) -> Pipeline {
+    if !sm7150 {
+        return qcom_camss_csid0_vfe0();
+    }
     match phy {
         "msm_csiphy1" | "msm_csiphy3" => Pipeline::QcomCamss {
             csid: "msm_csid2".into(),
@@ -51,11 +63,7 @@ pub fn qcom_camss_for_phy(phy: &str) -> Pipeline {
             rdi: "msm_vfe1_rdi0".into(),
             video: "msm_vfe1_video0".into(),
         },
-        _ => Pipeline::QcomCamss {
-            csid: "msm_csid0".into(),
-            rdi: "msm_vfe0_rdi0".into(),
-            video: "msm_vfe0_video0".into(),
-        },
+        _ => qcom_camss_csid0_vfe0(),
     }
 }
 
@@ -531,7 +539,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         )
     } else {
         let (phy, mux) = qcom_phy_of(graph, entity)?;
-        let pipeline = qcom_camss_for_phy(&phy);
+        let pipeline = qcom_camss_for_phy(&phy, graph.sm7150_camss);
         (phy, mux, pipeline)
     };
 
@@ -705,9 +713,32 @@ mod tests {
         assert_eq!(clockwise(180), 180);
     }
 
+    fn assert_csid0_vfe0(pipeline: Pipeline, phy: &str) {
+        match pipeline {
+            Pipeline::QcomCamss { csid, rdi, video } => {
+                assert_eq!(csid, "msm_csid0", "{phy}");
+                assert_eq!(rdi, "msm_vfe0_rdi0", "{phy}");
+                assert_eq!(video, "msm_vfe0_video0", "{phy}");
+            }
+            other => panic!("{phy}: {other:?}"),
+        }
+    }
+
     #[test]
-    fn qcom_camss_for_phy1_is_csid2_vfe2() {
-        match qcom_camss_for_phy("msm_csiphy1") {
+    fn non_sm7150_keeps_csid0_vfe0_for_every_phy() {
+        for phy in ["msm_csiphy0", "msm_csiphy1", "msm_csiphy2", "msm_csiphy3"] {
+            assert_csid0_vfe0(qcom_camss_for_phy(phy, false), phy);
+        }
+    }
+
+    #[test]
+    fn sm7150_phy0_is_csid0_vfe0() {
+        assert_csid0_vfe0(qcom_camss_for_phy("msm_csiphy0", true), "msm_csiphy0");
+    }
+
+    #[test]
+    fn sm7150_phy1_is_csid2_vfe2() {
+        match qcom_camss_for_phy("msm_csiphy1", true) {
             Pipeline::QcomCamss { csid, rdi, video } => {
                 assert_eq!(csid, "msm_csid2");
                 assert_eq!(rdi, "msm_vfe2_rdi0");
@@ -718,8 +749,8 @@ mod tests {
     }
 
     #[test]
-    fn qcom_camss_for_phy2_is_csid1_vfe1() {
-        match qcom_camss_for_phy("msm_csiphy2") {
+    fn sm7150_phy2_is_csid1_vfe1() {
+        match qcom_camss_for_phy("msm_csiphy2", true) {
             Pipeline::QcomCamss { csid, rdi, video } => {
                 assert_eq!(csid, "msm_csid1");
                 assert_eq!(rdi, "msm_vfe1_rdi0");
@@ -730,24 +761,12 @@ mod tests {
     }
 
     #[test]
-    fn qcom_camss_for_phy3_is_csid2_vfe2() {
-        match qcom_camss_for_phy("msm_csiphy3") {
+    fn sm7150_phy3_is_csid2_vfe2() {
+        match qcom_camss_for_phy("msm_csiphy3", true) {
             Pipeline::QcomCamss { csid, rdi, video } => {
                 assert_eq!(csid, "msm_csid2");
                 assert_eq!(rdi, "msm_vfe2_rdi0");
                 assert_eq!(video, "msm_vfe2_video0");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn qcom_camss_for_other_phy_is_csid0_vfe0() {
-        match qcom_camss_for_phy("msm_csiphy0") {
-            Pipeline::QcomCamss { csid, rdi, video } => {
-                assert_eq!(csid, "msm_csid0");
-                assert_eq!(rdi, "msm_vfe0_rdi0");
-                assert_eq!(video, "msm_vfe0_video0");
             }
             other => panic!("{other:?}"),
         }

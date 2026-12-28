@@ -140,9 +140,44 @@ pub struct Graph {
     media: File,
     /// The driver that made the graph: which pipeline it is.
     pub driver: String,
+    /// The CAMSS platform node is `qcom,sm7150-camss` (sysfs of_node).
+    pub sm7150_camss: bool,
     pub entities: Vec<Entity>,
     pads: Vec<Pad>,
     links: Vec<Link>,
+}
+
+/// `compatible` from an OF node: NUL- or newline-separated strings.
+pub fn parse_of_compatibles(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == 0 || b == b'\n' || b == b'\r')
+        .filter_map(|chunk| {
+            let text = std::str::from_utf8(chunk).ok()?.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        })
+        .collect()
+}
+
+/// Linux `camss.c` matches SM7150 on this compatible alone; `MediaDeviceInfo`
+/// model is the generic "Qualcomm Camera Subsystem".
+pub fn camss_is_sm7150(compatibles: &[String]) -> bool {
+    compatibles.iter().any(|c| c == "qcom,sm7150-camss")
+}
+
+/// The media node's platform parent: `media_devnode.parent = mdev->dev`
+/// (`mc-device.c`), which CAMSS sets to the platform device whose of_node
+/// holds `qcom,sm7150-camss` (`camss.c` of_device_id).
+fn media_of_compatibles(media: &Path) -> Vec<String> {
+    let Some(name) = media.file_name() else {
+        return Vec::new();
+    };
+    let class = Path::new("/sys/class/media").join(name);
+    for rel in ["device/of_node/compatible", "../of_node/compatible"] {
+        if let Ok(bytes) = std::fs::read(class.join(rel)) {
+            return parse_of_compatibles(&bytes);
+        }
+    }
+    Vec::new()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -232,6 +267,7 @@ impl Graph {
         };
         Ok(Self {
             driver: text(&info.driver),
+            sm7150_camss: camss_is_sm7150(&media_of_compatibles(path)),
             entities: entities
                 .iter()
                 .map(|entity| Entity {
@@ -401,6 +437,35 @@ impl Graph {
             )
         })?;
         open(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{camss_is_sm7150, parse_of_compatibles};
+
+    #[test]
+    fn of_compatibles_split_nul_and_newlines() {
+        assert_eq!(
+            parse_of_compatibles(b"qcom,sm7150-camss\0"),
+            ["qcom,sm7150-camss"]
+        );
+        assert_eq!(
+            parse_of_compatibles(b"qcom,sm8250-camss\nqcom,camss\n"),
+            ["qcom,sm8250-camss", "qcom,camss"]
+        );
+    }
+
+    #[test]
+    fn sm7150_is_the_camss_compatible_only() {
+        assert!(camss_is_sm7150(&parse_of_compatibles(b"qcom,sm7150-camss")));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(
+            b"qcom,sm6350-camss"
+        )));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(
+            b"qcom,sm8250-camss"
+        )));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(b"qcom-camss")));
     }
 }
 
