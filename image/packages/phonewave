@@ -78,3 +78,5 @@ bluez-denial
 # NetworkManager that keeps WoWLAN-enabled Wi-Fi associated across s2idle wake
 # instead of tearing down and re-scanning, in place of Arch's.
 networkmanager-denial
+# DHCP only on the USB gadget.
+dnsmasq

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Only the manual USB profile needs a separate DHCP server.
+[ "${1:-}" = usb0 ] || exit 0
+[ "${CONNECTION_UUID:-}" = 6a182cfa-12c9-4580-b872-f5a7af93d829 ] || exit 0
+case ${2:-} in
+    up) exec systemctl start phone-usb-dhcp.service ;;
+    down) exec systemctl stop phone-usb-dhcp.service ;;
+esac

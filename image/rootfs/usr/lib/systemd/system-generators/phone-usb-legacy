@@ -1,0 +1,9 @@
+#!/bin/sh
+# New images can still receive a legacy profile from the development vault.
+# Ask for networkd only where it still owns the USB gadget.
+set -eu
+if [ -f /etc/systemd/network/10-phone-usb.network ] ||
+   [ -f /usr/lib/systemd/network/10-pudding-usb.network ]; then
+    mkdir -p "$1/multi-user.target.wants"
+    ln -s /usr/lib/systemd/system/systemd-networkd.service "$1/multi-user.target.wants/"
+fi

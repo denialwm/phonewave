@@ -1,0 +1,16 @@
+[connection]
+id=phonewave-usb
+uuid=6a182cfa-12c9-4580-b872-f5a7af93d829
+type=ethernet
+interface-name=usb0
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=10.77.71.2/30
+route1=0.0.0.0/0,10.77.71.1,15000
+forwarding=0
+
+[ipv6]
+method=link-local

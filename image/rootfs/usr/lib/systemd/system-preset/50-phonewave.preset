@@ -5,7 +5,6 @@
 enable denial.service
 enable sshd.service
 enable NetworkManager.service
-enable systemd-networkd.service
 enable systemd-resolved.service
 enable bluetooth.service
 enable upower.service
