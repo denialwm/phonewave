@@ -35,6 +35,15 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
   in Mesa 26.3.1 but not yet in 98a55f45. With the old value even simple
   Vulkan content hangs the Adreno 740 at random (droidloom#195). Droidloom's
   Android Mesa carries the same change. Drop it when `_commit` moves past it.
+- `turnip-wide-fragment-waves-and-sysmem-on-the-Adreno-610.patch`: fragment
+  shaders on the A610 run at THREAD128, and the autotuner prefers sysmem.
+  GPU time a frame while scrolling, at 1115 MHz on the Moto G42: Settings
+  4.9 to 3.2 ms, Files 4.1 to 3.3, Packages 15.6 to 12.5, with the same
+  pixels in 14 test shaders. Compute stays at THREAD64: with
+  `FD_DEV_FEATURES=supports_double_threadsize=1`, which looks like the same
+  change without a build, subgroup ballots miss half of the threads.
+  `TU_AUTOTUNE_ALGO=bandwidth` and `IR3_SHADER_DEBUG=thread64` undo the two
+  parts (2026-12-28).
 - `panfrost-add-the-Mali-G78.patch`: the Pixel 6's GPU (product ID 0x9202)
   is not in panfrost's model table at 98a55f45, which has its smaller
   sibling, the G68. One entry with the G68's values.
