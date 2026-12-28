@@ -1,5 +1,7 @@
 //! The `org.callaudio.CallAudio1` interface and the profile switching.
 
+use std::path::PathBuf;
+
 use zbus::fdo;
 
 use crate::native::{self, Card};
@@ -33,6 +35,46 @@ pub struct CallAudio {
     hold: Option<native::Hold>,
     /// The verb's `CallPCM`, while call audio runs.
     call: Option<native::CallHold>,
+    /// Last call volume, restored whenever a new call starts.
+    call_volume: Option<i64>,
+}
+
+fn volume_state_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_STATE_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("callaudio").join("volume"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".local/state/callaudio")
+                .join("volume"),
+        );
+    }
+    None
+}
+
+fn load_volume() -> Option<i64> {
+    let path = volume_state_path()?;
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn store_volume(value: i64) {
+    let Some(path) = volume_state_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("cannot create {}: {e}", parent.display());
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, format!("{value}\n")) {
+        eprintln!("cannot save call volume to {}: {e}", path.display());
+    }
 }
 
 impl CallAudio {
@@ -43,6 +85,30 @@ impl CallAudio {
             speaker: false,
             hold: None,
             call: None,
+            call_volume: load_volume(),
+        }
+    }
+
+    fn save_volume(&mut self, value: i64) {
+        self.call_volume = Some(value);
+        store_volume(value);
+    }
+
+    fn restore_volume(&self) {
+        let Some(vol) = self.call_volume else {
+            return;
+        };
+        if self.card.volume.is_empty() {
+            return;
+        }
+        match native::get(self.card.index, &self.card.volume) {
+            Ok(ctrl) => {
+                let clamped = vol.clamp(ctrl.min, ctrl.max);
+                if let Err(e) = native::set(self.card.index, &self.card.volume, clamped) {
+                    eprintln!("cannot restore call volume: {e}");
+                }
+            }
+            Err(e) => eprintln!("cannot read call volume range: {e}"),
         }
     }
 
@@ -60,6 +126,7 @@ impl CallAudio {
                         self.card.index
                     );
                     self.previous = Some(previous);
+                    self.restore_volume();
                     self.call = self.hold_call();
                     true
                 }
@@ -69,6 +136,12 @@ impl CallAudio {
                 }
             },
             (false, Some(previous)) => {
+                // Save the call volume before switching back to the idle profile.
+                if !self.card.volume.is_empty()
+                    && let Ok(ctrl) = native::get(self.card.index, &self.card.volume)
+                {
+                    self.save_volume(ctrl.value);
+                }
                 // The next call starts on the earpiece.
                 self.speaker = false;
                 self.hold = None;
@@ -173,7 +246,12 @@ impl CallAudio {
     #[zbus(property)]
     fn volume(&self) -> fdo::Result<u32> {
         let control = self.control(&self.card.volume)?;
-        Ok((control.value - control.min) as u32)
+        let value = if !self.active() {
+            self.call_volume.unwrap_or(control.value).clamp(control.min, control.max)
+        } else {
+            control.value
+        };
+        Ok((value - control.min) as u32)
     }
 
     #[zbus(property)]
@@ -186,8 +264,12 @@ impl CallAudio {
                 control.max - control.min
             )));
         }
-        native::set(self.card.index, &self.card.volume, value)
-            .map_err(|e| fdo::Error::IOError(e.to_string()))
+        if self.active() {
+            native::set(self.card.index, &self.card.volume, value)
+                .map_err(|e| fdo::Error::IOError(e.to_string()))?;
+        }
+        self.save_volume(value);
+        Ok(())
     }
 
     #[zbus(property)]
@@ -242,6 +324,7 @@ impl CallAudio {
                     if speaker { "loudspeaker" } else { "earpiece" }
                 );
                 self.speaker = speaker;
+                self.restore_volume();
                 self.hold = if speaker { self.hold_speaker() } else { None };
                 Ok(())
             }

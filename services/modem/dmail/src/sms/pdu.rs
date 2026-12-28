@@ -387,8 +387,9 @@ pub fn encode_submit(
 ) -> Result<Vec<Vec<u8>>, Error> {
     let address = encode_address(number)?;
     let tpdu = |dcs: u8, header: Option<[u8; 6]>, udl: usize, ud: Vec<u8>| {
-        // TP-MTI SUBMIT, then TP-SRR and TP-UDHI.
-        let mut first = 0x01;
+        // TP-MTI SUBMIT (0x01) + relative TP-VP (0x10), then TP-SRR and TP-UDHI.
+        // Many SMSCs drop or immediately expire SMS-SUBMIT without a validity period.
+        let mut first = 0x11;
         if report {
             first |= 0x20;
         }
@@ -397,7 +398,8 @@ pub fn encode_submit(
         }
         let mut out = vec![0x00, first, 0x00];
         out.extend_from_slice(&address);
-        out.extend_from_slice(&[0x00, dcs, udl as u8]);
+        // TP-PID=0, TP-DCS, TP-VP=0xAD (7 days relative, 3GPP TS 23.040 9.2.3.12.1), TP-UDL.
+        out.extend_from_slice(&[0x00, dcs, 0xad, udl as u8]);
         out.extend(ud);
         out
     };
@@ -473,7 +475,12 @@ mod tests {
         let address_len = 2 + (submit[3] as usize).div_ceil(2);
         let address = &submit[3..3 + address_len];
         let rest = &submit[3 + address_len..];
-        let (pid, dcs, user_data) = (rest[0], rest[1], &rest[2..]);
+        let vp_len = match first & 0x18 {
+            0x10 => 1,
+            0x08 | 0x18 => 7,
+            _ => 0,
+        };
+        let (pid, dcs, user_data) = (rest[0], rest[1], &rest[2 + vp_len..]);
         let mut out = vec![first & 0x40];
         out.extend_from_slice(address);
         out.extend_from_slice(&[pid, dcs]);
@@ -704,10 +711,10 @@ mod tests {
                 .map(|p| (p[1], p[2]))
                 .collect::<Vec<_>>()
         };
-        // TP-SRR on top of SUBMIT and the user data header; reference 0.
-        assert_eq!(first_octets(true), [(0x61, 0), (0x61, 0)]);
-        assert_eq!(first_octets(false), [(0x41, 0), (0x41, 0)]);
-        assert_eq!(encode_submit("123", "x", 7, true).unwrap()[0][1], 0x21);
+        // TP-SRR on top of SUBMIT, relative TP-VP, and the user data header; reference 0.
+        assert_eq!(first_octets(true), [(0x71, 0), (0x71, 0)]);
+        assert_eq!(first_octets(false), [(0x51, 0), (0x51, 0)]);
+        assert_eq!(encode_submit("123", "x", 7, true).unwrap()[0][1], 0x31);
     }
 
     #[test]

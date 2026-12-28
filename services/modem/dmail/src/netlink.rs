@@ -79,6 +79,7 @@ pub const RMNET_EGRESS_MAP_CKSUMV5: u32 = 1 << 5;
 pub fn rmnet_flags(qmap: Qmap) -> u32 {
     RMNET_INGRESS_DEAGGREGATION
         | match qmap {
+            Qmap::V1 => 0,
             Qmap::V4 => RMNET_INGRESS_MAP_CKSUMV4 | RMNET_EGRESS_MAP_CKSUMV4,
             Qmap::V5 => RMNET_INGRESS_MAP_CKSUMV5 | RMNET_EGRESS_MAP_CKSUMV5,
         }

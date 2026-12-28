@@ -93,6 +93,8 @@ pub struct Engine {
     stored: BTreeMap<String, String>,
     /// `Config::min_duration_ms`, for devices that appear later.
     min_durations: BTreeMap<String, u32>,
+    /// `Config::min_intensity`, for devices that appear later.
+    min_intensities: BTreeMap<String, f64>,
 }
 
 impl Engine {
@@ -104,6 +106,7 @@ impl Engine {
             next_id: 1,
             stored: BTreeMap::new(),
             min_durations: BTreeMap::new(),
+            min_intensities: BTreeMap::new(),
         }
     }
     fn play(
@@ -119,10 +122,15 @@ impl Engine {
             .devices
             .get_mut(&selected)
             .ok_or("haptic device is unavailable")?;
-        if device.min_duration_ms > 0 {
+        if device.min_duration_ms > 0 || device.min_intensity > 0.0 {
             for step in &mut steps {
-                if step.1 > 0.0 && step.0 < device.min_duration_ms {
-                    step.0 = device.min_duration_ms;
+                if step.1 > 0.0 {
+                    if step.0 < device.min_duration_ms {
+                        step.0 = device.min_duration_ms;
+                    }
+                    if device.min_intensity > 0.0 {
+                        step.1 = crate::scale_intensity(step.1, device.min_intensity);
+                    }
                 }
             }
         }
@@ -252,6 +260,7 @@ impl Engine {
             &found,
             self.stored.get(&found.id),
             self.min_durations.get(&found.id).copied().unwrap_or(0),
+            self.min_intensities.get(&found.id).copied().unwrap_or(0.0),
         ) {
             Ok(device) => {
                 eprintln!("hapticd: {} added", found.id);
@@ -356,6 +365,7 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
     let mut engine = Engine::new(devices, config.default_device.clone());
     engine.stored = config.effects.clone();
     engine.min_durations = config.min_duration_ms.clone();
+    engine.min_intensities = config.min_intensity.clone();
     let worker = thread::Builder::new()
         .name("haptic-output".into())
         .spawn(move || {
@@ -512,6 +522,7 @@ mod tests {
             tagged: true,
             effects: crate::parse_effects("click=2@0.5 tick=9").unwrap(),
             min_duration_ms: 0,
+            min_intensity: 0.0,
         };
         (
             Engine::new(BTreeMap::from([("builtin".into(), device)]), String::new()),
@@ -625,5 +636,32 @@ mod tests {
             .unwrap();
         engine.tick(now + Duration::from_millis(10));
         assert_eq!(log.lock().unwrap()[1..], [(10, 1.0), (0, 0.0)]);
+    }
+    #[test]
+    fn min_duration_and_min_intensity_floor_nonzero_steps_only() {
+        let (mut engine, log) = fixture();
+        let device = engine.devices.get_mut("builtin").unwrap();
+        device.min_duration_ms = 40;
+        device.min_intensity = 0.5;
+        let now = Instant::now();
+        engine
+            .play(
+                ":1.1".into(),
+                "".into(),
+                vec![(15, 0.2), (10, 0.0), (60, 1.0)],
+                now,
+            )
+            .unwrap();
+        engine.tick(now + Duration::from_millis(40));
+        engine.tick(now + Duration::from_millis(50));
+        engine.tick(now + Duration::from_millis(110));
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, 40);
+        assert!((recorded[0].1 - 0.6).abs() < 1e-9);
+        assert_eq!(recorded[1], (10, 0.0));
+        assert_eq!(recorded[2].0, 60);
+        assert!((recorded[2].1 - 1.0).abs() < 1e-9);
+        assert_eq!(recorded[3], (0, 0.0));
     }
 }

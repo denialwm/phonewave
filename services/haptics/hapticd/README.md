@@ -27,7 +27,7 @@ For systems without logind, configure the permitted UIDs explicitly.
 Choose devices in `/etc/hapticd/config.json`. hapticd first reads
 `/usr/lib/modules/<release>/hapticd/config.json`, where a phone's boot image
 describes its own actuator; each setting `/etc` sets wins over it, and
-`effects` merge per device ID. `--config PATH` reads only that file. Paths are
+`effects`, `min_duration_ms` and `min_intensity` merge per device ID. `--config PATH` reads only that file. Paths are
 administrator-controlled; clients only see IDs. The standard backend is Linux evdev force feedback:
 
 ```json
@@ -72,6 +72,22 @@ is the share of the requested intensity the waveform plays at:
 Use the names `tick`, `click`, `heavy-click` and `texture-tick` for those
 roles, so one client call fits every phone that has them. A device without
 an effect rejects it, and its clients play their own pattern instead.
+
+### Spin-up floors
+
+Eccentric rotating mass (ERM) motors need a minimum pulse duration and drive
+level to overcome mechanical stiction, so short low-intensity UI taps can be
+unfelt without a per-device floor. `min_duration_ms` (in milliseconds) and
+`min_intensity` (`0.0..=1.0`, default `0.0`) can be set per device ID for
+tagged devices or as fields of a configured device:
+
+```json
+{"min_duration_ms": {"builtin": 40}, "min_intensity": {"builtin": 0.55}}
+```
+
+For nonzero pattern steps, durations shorter than `min_duration_ms` are raised
+to it and intensities remap linearly into `min_intensity..=1.0`, preserving
+relative strength scaling while leaving zero-intensity pauses untouched.
 
 Restart after configuration changes. Tagged devices that appear or go away
 while hapticd runs (a driver that probes late, a reconnected device) are

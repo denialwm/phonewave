@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::qmi::{Client, Error, INFORMATION_UNAVAILABLE, Message};
+use crate::sms::gsm7;
 
 const REGISTER_INDICATIONS: u16 = 0x03;
 pub const SERVING_SYSTEM: u16 = 0x24;
@@ -88,6 +89,20 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+/// Decodes QMI NAS Current PLMN description bytes.
+/// Modems return either plain ASCII/UTF-8 or 3GPP GSM 7-bit packed septets.
+fn decode_plmn_name(raw: &[u8]) -> String {
+    if raw.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    let count = (raw.len() * 8) / 7;
+    let mut septets = gsm7::unpack(raw, count, 0);
+    if (raw.len() * 8).is_multiple_of(7) && septets.last() == Some(&0) {
+        septets.pop();
+    }
+    gsm7::decode(&septets)
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -105,7 +120,8 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let raw = p.get(5..5 + len)?;
+        let name = decode_plmn_name(raw);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -334,6 +350,15 @@ mod tests {
         assert_eq!(s.technology(), Technology::G4);
         assert_eq!(s.roaming, Some(false));
         assert_eq!(s.plmn, Some((222, 50, "iliad".into())));
+    }
+
+    #[test]
+    fn decodes_gsm7_packed_plmn_name() {
+        // GSM 7-bit packed PLMN description in QMI NAS SERVING_SYSTEM TLV 0x12.
+        let plmn = [0x9a, 0x01, 0x04, 0x00, 0x04, 0xda, 0xb7, 0xfb, 0x0c];
+        let msg = indication(&[(0x01, &[1, 1, 1, 1, 1, RADIO_LTE]), (0x12, &plmn)]);
+        let s = parse_serving(&msg).unwrap();
+        assert_eq!(s.plmn, Some((410, 4, "Zong".into())));
     }
 
     #[test]

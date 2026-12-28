@@ -12,7 +12,9 @@ set -euo pipefail
 # for a Shannon control on SPI or a Qualcomm modem remoteproc.
 modem_named() {
 	for p in /sys/class/remoteproc/remoteproc*; do
-		[[ -e $p/name && $(<"$p/name") == modem ]] && return 0
+		[[ -e $p/name ]] || continue
+		[[ $(<"$p/name") == modem ]] && return 0
+		grep -q "mss-pil" "$p/device/of_node/compatible" 2>/dev/null && return 0
 	done
 	return 1
 }
@@ -45,7 +47,11 @@ fi
 
 mss=
 for p in /sys/class/remoteproc/remoteproc*; do
-	[[ -e $p/name && $(<"$p/name") == modem ]] && mss=$p
+	[[ -e $p/name ]] || continue
+	if [[ $(<"$p/name") == modem ]] || grep -q "mss-pil" "$p/device/of_node/compatible" 2>/dev/null; then
+		mss=$p
+		break
+	fi
 done
 if [[ -z $mss ]]; then
 	echo "modem-setup: no modem remoteproc" >&2

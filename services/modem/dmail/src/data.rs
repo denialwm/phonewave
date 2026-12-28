@@ -20,6 +20,8 @@ const WDS_BIND_SUBSCRIPTION: u16 = 0xaf;
 /// The QMI error for a request that changes nothing.
 const NO_EFFECT: u16 = 0x1a;
 const LINK_LAYER_RAW_IP: u32 = 2;
+/// Plain QMAPv1 (no checksum offload, e.g. IPA v2.x on SDM630).
+const AGGREGATION_QMAP_V1: u32 = 5;
 /// QMAP with the MAPv4 checksum header and trailer.
 const AGGREGATION_QMAP_V4: u32 = 8;
 const AGGREGATION_QMAP_V5: u32 = 9;
@@ -67,6 +69,7 @@ pub async fn set_format(
     dl_size: u32,
 ) -> Result<(), Error> {
     let aggregation = match qmap {
+        Qmap::V1 => AGGREGATION_QMAP_V1,
         Qmap::V4 => AGGREGATION_QMAP_V4,
         Qmap::V5 => AGGREGATION_QMAP_V5,
     };
