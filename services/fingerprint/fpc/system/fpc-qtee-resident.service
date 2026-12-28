@@ -10,12 +10,15 @@ ConditionPathExists=/dev/tee0
 ConditionPathExists=/dev/tee_fp
 ConditionPathExists=/dev/qseecom_app
 ConditionPathExists=/usr/lib/modules/%v/firmware/fpc/fpccet.elf
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=notify
 ExecStart=/usr/lib/phonewave-fingerprint/fpc-qtee-worker serve /usr/lib/modules/%v/firmware/fpc/fpccet.elf
 WatchdogSec=30
 Restart=on-failure
+RestartPreventExitStatus=65
 RestartSec=5
 TimeoutStopSec=5
 StateDirectory=phonewave-fingerprint

@@ -64,6 +64,7 @@ struct fpc_ctx {
 	size_t shm_size;
 	uint8_t *shm_buf;
 	bool powered;
+	bool sensor_ready;
 	bool bio_ready;
 	bool db_loaded;
 	bool db_dirty;
@@ -203,6 +204,7 @@ static void fpc_close_session(struct fpc_ctx *f)
 		ioctl(f->tee_fd, TEE_IOC_CLOSE_SESSION, &cs);
 		f->session_open = false;
 	}
+	f->sensor_ready = false;
 }
 
 static int fpc_transfer(struct fpc_ctx *f, void *inner, uint32_t inner_len)
@@ -284,23 +286,30 @@ static void fpc_power_off(struct fpc_ctx *f)
 {
 	if (!f->powered)
 		return;
-	(void)fpc_sensor_cmd(f, 5); /* deep sleep */
+	if (f->sensor_ready && !f->broken)
+		(void)fpc_sensor_cmd(f, 5); /* deep sleep */
 	ioctl(f->fp_fd, TEE_FP_IOC_DISABLE_POWER);
 	f->powered = false;
+	f->sensor_ready = false;
 }
 
 static int fpc_power_on(struct fpc_ctx *f)
 {
-	if (f->powered)
+	if (f->powered && f->sensor_ready)
 		return 0;
-	if (ioctl(f->fp_fd, TEE_FP_IOC_ENABLE_POWER) < 0)
-		return -errno;
-	f->powered = true;
+	if (!f->powered) {
+		if (ioctl(f->fp_fd, TEE_FP_IOC_ENABLE_POWER) < 0)
+			return -errno;
+		f->powered = true;
+	}
+	f->sensor_ready = false;
 	int rc = fpc_sensor_cmd(f, 0); /* sensor_init */
 	if (rc) {
+		/* Skip deep_sleep when sensor_init fails. */
 		fpc_power_off(f);
 		return -EIO;
 	}
+	f->sensor_ready = true;
 	rc = fpc_sensor_cmd(f, 5); /* sensor_init2 / deep sleep */
 	if (rc) {
 		fpc_power_off(f);
@@ -425,7 +434,14 @@ static int fpc_wait_finger_down(struct fpc_ctx *f, bool allow_suspend)
 				if (cr < 0)
 					return -ECANCELED;
 				if (allow_suspend && !strcmp(cmd, "suspend")) {
-					fpc_power_off(f);
+					/* Keep the sensor powered and initialized across suspend:
+					 * tee-fp retains fpc,fpc1542, avoiding repeated sensor_init
+					 * allocations inside the FPC TA on every resume. */
+					if (f->sensor_ready && !f->broken) {
+						(void)fpc_sensor_cmd(f, 5); /* deep sleep */
+						if (f->broken)
+							return -EIO;
+					}
 					if (emit_line(f, "UFW1 suspended") < 0)
 						return -EPIPE;
 					/* Wait for resume or EOF/SIGTERM. */
@@ -434,7 +450,8 @@ static int fpc_wait_finger_down(struct fpc_ctx *f, bool allow_suspend)
 						if (cr < 0)
 							return -ECANCELED;
 						if (!strcmp(cmd, "resume")) {
-							if (fpc_power_on(f) < 0)
+							if ((!f->powered || !f->sensor_ready) &&
+							    fpc_power_on(f) < 0)
 								return -EIO;
 							if (emit_line(f, "UFW1 resumed") < 0)
 								return -EPIPE;
