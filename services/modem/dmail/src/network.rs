@@ -177,8 +177,101 @@ pub const VOICE_CENTRIC: u32 = 1;
 pub const DATA_CENTRIC: u32 = 2;
 pub const VOICE_CS_PREFERRED: u32 = 2;
 pub const VOICE_PS_PREFERRED: u32 = 3;
+/// QMI NAS `QmiNasRatModePreference` bitmask flags (TLV `0x11`).
+pub const MODE_PREF_GSM: u16 = 1 << 2;
+pub const MODE_PREF_UMTS: u16 = 1 << 3;
+pub const MODE_PREF_LTE: u16 = 1 << 4;
+pub const MODE_PREF_5GNR: u16 = 1 << 6;
+pub const MODE_PREF_AUTO_4G: u16 = MODE_PREF_GSM | MODE_PREF_UMTS | MODE_PREF_LTE;
+pub const MODE_PREF_AUTO_5G: u16 = MODE_PREF_AUTO_4G | MODE_PREF_5GNR;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
+
+/// User-selectable cellular RAT preference for QMI NAS System Selection Preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferredMode {
+    /// 5G NR + LTE + 3G/2G automatic.
+    Auto5g,
+    /// 4G LTE + 3G/2G automatic (5G NR disabled).
+    Lte,
+    /// 4G LTE only.
+    LteOnly,
+}
+
+impl PreferredMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "5g" | "auto" => Some(Self::Auto5g),
+            "4g" => Some(Self::Lte),
+            "4g-only" | "lte-only" => Some(Self::LteOnly),
+            _ => None,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Lte,
+            2 => Self::LteOnly,
+            _ => Self::Auto5g,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Auto5g => 0,
+            Self::Lte => 1,
+            Self::LteOnly => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto5g => "5g",
+            Self::Lte => "4g",
+            Self::LteOnly => "4g-only",
+        }
+    }
+
+    pub fn from_mask(mask: u16) -> Self {
+        if mask & MODE_PREF_5GNR != 0 {
+            Self::Auto5g
+        } else if mask == MODE_PREF_LTE {
+            Self::LteOnly
+        } else {
+            Self::Lte
+        }
+    }
+
+    pub fn apply_to_mask(self, current: Option<u16>) -> u16 {
+        match self {
+            Self::Auto5g => current.unwrap_or(MODE_PREF_AUTO_5G) | MODE_PREF_5GNR | MODE_PREF_LTE,
+            Self::Lte => (current.unwrap_or(MODE_PREF_AUTO_4G) & !MODE_PREF_5GNR) | MODE_PREF_LTE,
+            Self::LteOnly => MODE_PREF_LTE,
+        }
+    }
+}
+
+/// Current RAT mode preference bitmask (TLV `0x11`).
+pub async fn mode_preference(nas: &Client) -> Result<Option<u16>, Error> {
+    let reply = nas
+        .call(Message::request(SELECTION_PREFERENCE), TIMEOUT)
+        .await?;
+    Ok(match reply.tlv(0x11) {
+        Some(&[a, b]) => Some(u16::from_le_bytes([a, b])),
+        _ => None,
+    })
+}
+
+/// Sets RAT mode preference (4G/5G) via QMI NAS `SET_SYSTEM_SELECTION_PREFERENCE`.
+pub async fn set_mode_preference(nas: &Client, mode: PreferredMode) -> Result<u16, Error> {
+    let current = mode_preference(nas).await.ok().flatten();
+    let mask = mode.apply_to_mask(current);
+    let msg = Message::request(SET_SELECTION_PREFERENCE)
+        .with(0x11, mask.to_le_bytes())
+        .with(0x17, [UNTIL_POWER_CYCLE]);
+    nas.call(msg, TIMEOUT).await?;
+    Ok(mask)
+}
 
 /// Usage (voice or data centric) and voice domain preference.
 pub async fn voice_preference(nas: &Client) -> Result<(Option<u32>, Option<u32>), Error> {
@@ -427,5 +520,31 @@ mod tests {
         let r = parse_reject(&msg).unwrap();
         assert_eq!((r.domain, r.cause_name()), (2, "PS services not allowed"));
         assert_eq!(r.to_string(), "4G data: PS services not allowed (cause 7)");
+    }
+
+    #[test]
+    fn preferred_mode_masks_toggle_5gnr_cleanly() {
+        assert_eq!(PreferredMode::parse("5g"), Some(PreferredMode::Auto5g));
+        assert_eq!(PreferredMode::parse("auto"), Some(PreferredMode::Auto5g));
+        assert_eq!(PreferredMode::parse("4g"), Some(PreferredMode::Lte));
+        assert_eq!(
+            PreferredMode::parse("4g-only"),
+            Some(PreferredMode::LteOnly)
+        );
+        assert_eq!(PreferredMode::parse("invalid"), None);
+
+        let full = MODE_PREF_AUTO_5G | 0x0003;
+        let lte = PreferredMode::Lte.apply_to_mask(Some(full));
+        assert_eq!(lte & MODE_PREF_5GNR, 0);
+        assert_ne!(lte & MODE_PREF_LTE, 0);
+        assert_eq!(PreferredMode::from_mask(lte), PreferredMode::Lte);
+
+        let back_5g = PreferredMode::Auto5g.apply_to_mask(Some(lte));
+        assert_eq!(back_5g, full);
+        assert_eq!(PreferredMode::from_mask(back_5g), PreferredMode::Auto5g);
+
+        let only = PreferredMode::LteOnly.apply_to_mask(Some(full));
+        assert_eq!(only, MODE_PREF_LTE);
+        assert_eq!(PreferredMode::from_mask(only), PreferredMode::LteOnly);
     }
 }

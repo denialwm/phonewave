@@ -31,6 +31,7 @@ const USAGE: &str = "usage: dmailctl services
        dmailctl data up APN
        dmailctl watch
        dmailctl radio cycle
+       dmailctl mode [5g|4g|4g-only]
        dmailctl volte on|off
        dmailctl location [raw]
        dmailctl xtra [FILE]";
@@ -49,6 +50,8 @@ fn main() -> ExitCode {
         ["unlock"] => future::block_on(unlock()),
         ["watch"] => future::block_on(watch()),
         ["radio", "cycle"] => future::block_on(radio_cycle()),
+        ["mode"] => future::block_on(mode(None)),
+        ["mode", value] => future::block_on(mode(Some(value))),
         ["volte", "on"] => future::block_on(volte(true)),
         ["volte", "off"] => future::block_on(volte(false)),
         ["sms", "routes"] => future::block_on(routes()),
@@ -199,6 +202,12 @@ async fn status() -> Result {
     println!(
         "usage {usage:?} (1 voice, 2 data centric), voice domain {voice:?} (2 cs, 3 ps preferred)"
     );
+    if let Some(mask) = network::mode_preference(&nas).await? {
+        println!(
+            "mode: {} (0x{mask:04x})",
+            network::PreferredMode::from_mask(mask).as_str()
+        );
+    }
     if let Some((mcc, mnc, name)) = &s.plmn {
         println!("operator: {name} ({mcc}-{mnc:02})");
     }
@@ -257,6 +266,25 @@ async fn watch() -> Result {
             );
         }
     }
+}
+
+/// Gets or sets the RAT mode preference (5g, 4g, or 4g-only).
+async fn mode(value: Option<&str>) -> Result {
+    let nas = client(service::NAS).await?;
+    if let Some(v) = value {
+        let parsed = network::PreferredMode::parse(v)
+            .ok_or("mode must be \"5g\", \"4g\", or \"4g-only\"")?;
+        let mask = network::set_mode_preference(&nas, parsed).await?;
+        println!("mode: {} (0x{mask:04x})", parsed.as_str());
+    } else if let Some(mask) = network::mode_preference(&nas).await? {
+        println!(
+            "mode: {} (0x{mask:04x})",
+            network::PreferredMode::from_mask(mask).as_str()
+        );
+    } else {
+        println!("mode: unknown");
+    }
+    Ok(())
 }
 
 /// VoLTE on: voice centric, voice over LTE preferred. Off: data centric,

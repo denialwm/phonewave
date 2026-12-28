@@ -1434,6 +1434,11 @@ impl Life {
                 });
                 up?;
             }
+            Command::SetPreferredMode(_, reply) => {
+                let _ = reply.try_send(Err(Error::NotSupported(
+                    "preferred network mode is not implemented on SIT modems".into(),
+                )));
+            }
             // The life loop ends the life for it.
             Command::Restart(reply) => {
                 let _ = reply.try_send(Err(Error::Failed("not here".into())));
