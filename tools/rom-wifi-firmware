@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Print the WCN7860 ("peach") Wi-Fi firmware version inside a stock ROM.
+
+    rom-wifi-firmware ROM               the versions in it
+    rom-wifi-firmware --index ROM       the ROM's version and what reading it
+                                        would fetch; fetches only the index
+    rom-wifi-firmware --save DIR ROM    also write amss20.bin, aux_ucode20.elf
+                                        and phy_ucode20.elf with SHA256SUMS
+                                        into DIR, which must not exist yet
+
+ROM is a full OTA zip, its payload.bin, or a modem partition image: a file
+or an http(s) URL. A URL is never downloaded whole: only the zip's index, the
+payload's manifest and the pieces of the modem partition that hold the Wi-Fi
+files are read, a few MB of a ROM of several GB. The server must answer range
+requests. An incremental OTA holds only differences and is refused; so is a
+fastboot .tgz, which cannot be read in pieces: take the recovery (OTA) zip.
+
+ath12k's names for the three files: amss.bin, aux_ucode.bin and m3.bin
+(phy_ucode20.elf). Board data (bdwlan*, regdb) is each phone's own and is
+left alone. Every piece read is checked against the payload's SHA-256.
+"""
+import argparse
+import bz2
+import hashlib
+import io
+import lzma
+import os
+import re
+import struct
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+FIRMWARE_DIR = ("image", "peach")
+SAVED = ("amss20.bin", "aux_ucode20.elf", "phy_ucode20.elf")
+VERSION = re.compile(rb"QC_IMAGE_VERSION_STRING=([\x21-\x7e]+)")
+BUILT = re.compile(rb"OEM_IMAGE_UUID_STRING=[\x21-\x7e]*_(\d{4})(\d\d)(\d\d)_\d{4}")
+MAX_MANIFEST = 64 << 20
+
+# update_metadata.proto, InstallOperation.Type
+REPLACE, REPLACE_BZ, ZERO, DISCARD, REPLACE_XZ = 0, 1, 6, 7, 8
+
+
+class RomError(Exception):
+    pass
+
+
+class LocalFile:
+    def __init__(self, path):
+        self.file = open(path, "rb")
+        self.size = os.fstat(self.file.fileno()).st_size
+        self.fetched = 0
+
+    def read_at(self, offset, length):
+        self.file.seek(offset)
+        data = self.file.read(length)
+        self.fetched += len(data)
+        return data
+
+
+class RemoteFile:
+    def __init__(self, url):
+        self.url = url
+        self.fetched = 0
+        self.size = None
+        self.read_at(0, 1)
+
+    def read_at(self, offset, length):
+        if self.size is not None:
+            length = min(length, self.size - offset)
+        if length <= 0:
+            return b""
+        request = urllib.request.Request(self.url, headers={
+            "Range": f"bytes={offset}-{offset + length - 1}",
+            "User-Agent": "rom-wifi-firmware",
+        })
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",
+                                reply.headers.get("Content-Range", ""))
+            if reply.status != 206 or not span or int(span[1]) != offset:
+                raise RomError("the server does not answer range requests")
+            data = reply.read(length)
+        if len(data) != length:
+            raise RomError("the server sent less than asked")
+        self.size = int(span[3])
+        self.fetched += length
+        return data
+
+
+class Window:
+    """A part of a source, such as a stored zip member."""
+
+    def __init__(self, source, start, size):
+        self.source, self.start, self.size = source, start, size
+
+    def read_at(self, offset, length):
+        length = min(length, self.size - offset)
+        return self.source.read_at(self.start + offset, length) if length > 0 else b""
+
+
+class Raw(io.RawIOBase):
+    """A source as the seekable file zipfile wants."""
+
+    def __init__(self, source):
+        self.source, self.position = source, 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self.position, io.SEEK_END: self.source.size}
+        self.position = base[whence] + offset
+        return self.position
+
+    def tell(self):
+        return self.position
+
+    def readinto(self, buffer):
+        data = self.source.read_at(self.position, len(buffer))
+        buffer[:len(data)] = data
+        self.position += len(data)
+        return len(data)
+
+
+def fields(message):
+    """The (number, value) pairs of a protobuf message."""
+    at, end = 0, len(message)
+
+    def varint():
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = message[at]
+            at += 1
+            value |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return value
+            shift += 7
+
+    while at < end:
+        key = varint()
+        kind = key & 7
+        if kind == 0:
+            value = varint()
+        elif kind in (1, 5):
+            size = 8 if kind == 1 else 4
+            value, at = message[at:at + size], at + size
+        elif kind == 2:
+            size = varint()
+            value, at = message[at:at + size], at + size
+        else:
+            raise RomError("the payload's manifest is damaged")
+        yield key >> 3, value
+
+
+class Operation:
+    def __init__(self, message, block_size):
+        self.kind = self.offset = self.length = 0
+        self.sha256 = None
+        self.extents = []  # (byte offset, byte length) in the partition
+        for number, value in fields(message):
+            if number == 1:
+                self.kind = value
+            elif number == 2:
+                self.offset = value
+            elif number == 3:
+                self.length = value
+            elif number == 6:
+                extent = dict(fields(value))
+                self.extents.append((extent.get(1, 0) * block_size,
+                                     extent.get(2, 0) * block_size))
+            elif number == 8:
+                self.sha256 = bytes(value)
+        self.size = sum(length for _, length in self.extents)
+
+
+class PayloadPartition:
+    """A partition in a full payload; reads only the pieces asked for."""
+
+    def __init__(self, blobs, message, block_size):
+        self.blobs, self.name, self.size = blobs, "", 0
+        self.operations, self.pieces = [], {}
+        for number, value in fields(message):
+            if number == 1:
+                self.name = bytes(value).decode()
+            elif number == 7:
+                self.size = dict(fields(value)).get(1, 0)
+            elif number == 8:
+                self.operations.append(Operation(value, block_size))
+        self.packed = sum(operation.length for operation in self.operations)
+
+    def piece(self, index):
+        if index in self.pieces:
+            return self.pieces[index]
+        operation = self.operations[index]
+        if operation.kind in (ZERO, DISCARD):
+            data = bytes(operation.size)
+        elif operation.kind in (REPLACE, REPLACE_BZ, REPLACE_XZ):
+            data = self.blobs.read_at(operation.offset, operation.length)
+            if operation.sha256 and hashlib.sha256(data).digest() != operation.sha256:
+                raise RomError(f"{self.name}: a piece does not match its SHA-256")
+            if operation.kind == REPLACE_BZ:
+                data = bz2.BZ2Decompressor().decompress(data, operation.size)
+            elif operation.kind == REPLACE_XZ:
+                data = lzma.LZMADecompressor().decompress(data, operation.size)
+        else:
+            raise RomError(f"{self.name}: operation type {operation.kind}, not a full "
+                           "OTA (an incremental one holds only differences)")
+        self.pieces[index] = data
+        return data
+
+    def read_at(self, offset, length):
+        result = bytearray(max(0, min(length, self.size - offset)))
+        end = offset + len(result)
+        for index, operation in enumerate(self.operations):
+            inside = 0
+            for start, size in operation.extents:
+                low, high = max(offset, start), min(end, start + size)
+                if low < high:
+                    part = self.piece(index)[inside + low - start:inside + high - start]
+                    result[low - offset:low - offset + len(part)] = part
+                inside += size
+        return bytes(result)
+
+
+def payload_partitions(payload):
+    magic, version, manifest_size, signature_size = struct.unpack(
+        ">4sQQI", payload.read_at(0, 24))
+    if magic != b"CrAU" or version != 2 or manifest_size > MAX_MANIFEST:
+        raise RomError("not a payload this tool reads")
+    manifest = memoryview(payload.read_at(24, manifest_size))
+    start = 24 + manifest_size + signature_size
+    blobs = Window(payload, start, payload.size - start)
+    block_size, messages = 4096, []
+    for number, value in fields(manifest):
+        if number == 3:
+            block_size = value
+        elif number == 13:
+            messages.append(value)
+    return [PayloadPartition(blobs, message, block_size) for message in messages]
+
+
+class Fat:
+    """Read-only FAT12/16/32, enough to find and read files."""
+
+    def __init__(self, image):
+        self.image = image
+        boot = image.read_at(0, 512)
+        if len(boot) < 512 or boot[510:512] != b"\x55\xaa":
+            raise RomError("the modem partition is not FAT")
+        self.sector, self.per_cluster, reserved, copies, self.root_entries, sectors = \
+            struct.unpack_from("<HBHBHH", boot, 11)
+        fat_sectors, = struct.unpack_from("<H", boot, 22)
+        if self.sector not in (512, 1024, 2048, 4096) or not self.per_cluster:
+            raise RomError("the modem partition is not FAT")
+        sectors = sectors or struct.unpack_from("<I", boot, 32)[0]
+        self.root_cluster = 0
+        if not fat_sectors:
+            fat_sectors, = struct.unpack_from("<I", boot, 36)
+            self.root_cluster, = struct.unpack_from("<I", boot, 44)
+        self.root = (reserved + copies * fat_sectors) * self.sector
+        self.data = self.root + -(-self.root_entries * 32 // self.sector) * self.sector
+        self.cluster = self.sector * self.per_cluster
+        self.clusters = (sectors - self.data // self.sector) // self.per_cluster
+        self.bits = 12 if self.clusters < 4085 else 16 if self.clusters < 65525 else 32
+        self.table = image.read_at(reserved * self.sector, fat_sectors * self.sector)
+
+    def following(self, cluster):
+        if self.bits == 12:
+            value, = struct.unpack_from("<H", self.table, cluster * 3 // 2)
+            return value >> 4 if cluster & 1 else value & 0xFFF
+        if self.bits == 16:
+            return struct.unpack_from("<H", self.table, cluster * 2)[0]
+        return struct.unpack_from("<I", self.table, cluster * 4)[0] & 0x0FFFFFFF
+
+    def read_chain(self, cluster, size=None):
+        chain, data = [], []
+        while 2 <= cluster < self.clusters + 2:
+            chain.append(cluster)
+            if len(chain) > self.clusters:
+                raise RomError("the modem partition's FAT loops")
+            cluster = self.following(cluster)
+        for number in chain:
+            data.append(self.image.read_at(
+                self.data + (number - 2) * self.cluster, self.cluster))
+        return b"".join(data)[:size]
+
+    def entries(self, cluster):
+        """name in lower case -> (first cluster, size, is a folder)"""
+        if cluster:
+            table = self.read_chain(cluster)
+        elif self.bits == 32:
+            table = self.read_chain(self.root_cluster)
+        else:
+            table = self.image.read_at(self.root, self.root_entries * 32)
+        found, long_name = {}, {}
+        for at in range(0, len(table) - 31, 32):
+            entry = table[at:at + 32]
+            if entry[0] == 0:
+                break
+            if entry[0] == 0xE5:
+                long_name = {}
+            elif entry[11] == 0x0F:
+                long_name[entry[0] & 0x1F] = entry[1:11] + entry[14:26] + entry[28:32]
+            else:
+                if long_name:
+                    name = b"".join(long_name[key] for key in sorted(long_name))
+                    name = name.decode("utf-16-le", "replace").split("\0")[0]
+                else:
+                    name = entry[:8].decode("latin-1").rstrip()
+                    if entry[8:11].strip():
+                        name += "." + entry[8:11].decode("latin-1").rstrip()
+                long_name = {}
+                if not entry[11] & 0x08:
+                    high, low = struct.unpack_from("<H4xH", entry, 20)
+                    first = low | (high << 16 if self.bits == 32 else 0)
+                    size, = struct.unpack_from("<I", entry, 28)
+                    found[name.lower()] = (first, size, bool(entry[11] & 0x10))
+        return found
+
+    def folder(self, path):
+        cluster = 0
+        for name in path:
+            entry = self.entries(cluster).get(name)
+            if not entry or not entry[2]:
+                return {}
+            cluster = entry[0]
+        return self.entries(cluster)
+
+
+def open_rom(source):
+    """(lines about the ROM, its modem partitions)"""
+    start = source.read_at(0, 4)
+    if start == b"CrAU":
+        return [], modem_partitions(source)
+    if start[:2] != b"PK":
+        if start[:2] == b"\x1f\x8b":
+            raise RomError("a .tgz cannot be read in pieces: take the OTA zip")
+        source.name, source.packed = "modem image", source.size
+        return [], [source]
+    with zipfile.ZipFile(io.BufferedReader(Raw(source), 1 << 16)) as archive:
+        names = archive.namelist()
+        if "payload.bin" not in names:
+            raise RomError("no payload.bin in the zip: not a full A/B OTA")
+        about = []
+        if "META-INF/com/android/metadata" in names:
+            metadata = archive.read("META-INF/com/android/metadata").decode("utf-8", "replace")
+            values = dict(line.split("=", 1) for line in metadata.splitlines() if "=" in line)
+            for key in ("version_name", "ota-id", "post-build", "post-security-patch-level"):
+                if values.get(key):
+                    about.append(f"{key}: {values[key]}")
+        member = archive.getinfo("payload.bin")
+        if member.compress_type != zipfile.ZIP_STORED:
+            raise RomError("payload.bin is compressed in the zip")
+        name_size, extra_size = struct.unpack("<HH", source.read_at(member.header_offset + 26, 4))
+        payload = Window(source, member.header_offset + 30 + name_size + extra_size,
+                         member.file_size)
+    return about, modem_partitions(payload)
+
+
+def modem_partitions(payload):
+    partitions = payload_partitions(payload)
+    modems = [part for part in partitions if part.name.startswith("modem")]
+    if not modems:
+        raise RomError("no modem partition; it has " +
+                       " ".join(sorted(part.name for part in partitions)))
+    return modems
+
+
+def printable(text):
+    return "".join(letter if letter.isprintable() else "?" for letter in text)
+
+
+def report(partition, save):
+    fat = Fat(partition)
+    folder = fat.folder(FIRMWARE_DIR)
+    programs = sorted(name for name in folder if re.fullmatch(r"amss\d*\.bin", name))
+    for name in programs:
+        cluster, size, _ = folder[name]
+        data = fat.read_chain(cluster, size)
+        version, built = VERSION.search(data), BUILT.search(data)
+        print(f"{partition.name}:/{'/'.join(FIRMWARE_DIR)}/{name}:",
+              version[1].decode() if version else "no version string",
+              "built " + b"-".join(built.groups()).decode() if built else "")
+    if programs and save:
+        missing = [name for name in SAVED if name not in folder]
+        if missing:
+            raise RomError("not saved, the ROM lacks " + " ".join(missing))
+        os.makedirs(save)
+        sums = []
+        for name in SAVED:
+            cluster, size, _ = folder[name]
+            data = fat.read_chain(cluster, size)
+            with open(os.path.join(save, name), "xb") as file:
+                file.write(data)
+            sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+        with open(os.path.join(save, "SHA256SUMS"), "x") as file:
+            file.writelines(sums)
+        print("saved in", save)
+    return bool(programs)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--index", action="store_true")
+    parser.add_argument("--save", metavar="DIR")
+    parser.add_argument("rom", metavar="ROM")
+    options = parser.parse_args()
+    if options.save and os.path.lexists(options.save):
+        parser.error(f"{options.save} exists already")
+
+    remote = urllib.parse.urlsplit(options.rom).scheme in ("http", "https")
+    source = RemoteFile(options.rom) if remote else LocalFile(options.rom)
+    about, modems = open_rom(source)
+    for line in about:
+        print(printable(line))
+    if options.index:
+        for part in modems:
+            print(f"{part.name}: at most {part.packed / 1e6:.0f} MB to fetch, "
+                  "usually far less")
+    elif not any([report(part, options.save) for part in modems]):
+        raise RomError("no WCN7860 firmware (image/peach) in it")
+    if remote:
+        print(f"fetched {source.fetched / 1e6:.1f} MB of {source.size / 1e6:.0f}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.URLError as error:
+        sys.exit(f"rom-wifi-firmware: {error}")
+    except (RomError, OSError, struct.error, IndexError,
+            lzma.LZMAError, zipfile.BadZipFile) as error:
+        sys.exit(f"rom-wifi-firmware: {error}")
