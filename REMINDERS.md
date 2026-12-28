@@ -3,6 +3,11 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
+- **No new boot image for the 12R or the Xiaomi 17 before the next Denial
+  release.** Their `ambient-display.json` now has `brightness_range`. Denial
+  0.7.12 rejects a profile with a field it does not know, so the always-on
+  display would stop working; Denial `dev` 719c8827 reads it. Building from
+  this tree and running Denial `dev` is fine.
 - **Publish the 11T Pro's encryption.** Encrypted on the 11T Pro (vili) on
   2026-12-25. Its owners need, together: Phonewave pushed
   (`phonewave-keymint` with the QSEECOM backend, `fingerprint-phonewave`
