@@ -1,0 +1,46 @@
+# OnePlus 13's (dodge / PJZ110) voice call profile, qcom/sm8750/OnePlus-13-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side settings
+# it adds. The kernel's q6apm voice session runs the result.
+
+# In the vault: the stock odm_b partition's calibration (/odm/etc/acdbdata/acdb_cal.acdb)
+acdb = "dodge/reference/stock-audio-b/odm_b/etc/acdbdata/acdb_cal.acdb"
+firmware = "qcom/sm8750/OnePlus-13-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "SECONDARY_MI2S_RX"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET, the earpiece
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# Nonlinear compensation (nlc_bgth_v1_5.so, 0x10001132 -> 0x43f6) and Oplus
+# post-processing (capi_v3_oprec.so, 0x10210b0b -> 0x43f9) are dynamic modules
+# the stock ADSP loads from odm. Linux serves no such files: bypass them.
+drop = [0x43f6, 0x43f9]
+join = [0x41b8, 1, 0x42fd, 2]
+# Media format converters set to what the endpoint plays
+converters = [0x465b, 0x41dd]
+# Secondary MI2S, AW88461 amplifiers: 48 kHz, 16 bit, two channels, matching
+# OnePlus-13.m4 (LPAIF, secondary interface, data line SD1, word select from DSP).
+endpoint = 0x42f2
+format = [48000, 16, 2]
+i2s = [0, 1, 2, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD00000F],  # DEVICEPP_TX: VOICE_FLUENCE_SMECNS (stock single-mic NN)
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# adsprpcd_audiopd (audio-pd=adsp in phone.conf) loads capi_fluence_nn (0x070010a3)
+# from the booted slot's read-only dsp partition. Keep both ACDB inputs:
+# microphone and echo reference.
+# TX_CODEC_DMA_TX_3, the WCD9395 microphones (AMIC1): LPAIF_RXTX, TX3.
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]
