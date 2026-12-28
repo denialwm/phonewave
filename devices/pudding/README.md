@@ -93,8 +93,10 @@ is streaming and waits `idle_settle_ms` (default 150 ms) so the panel
 latches the lock screen's always-on picture into GRAM and keeps refreshing
 it (stepping down via its init tables to 1 Hz) while the DSI link and
 display hardware power down. The panel uses normal `0x51` brightness in
-self-refresh, so Denial's backlight fade to `brightness` (412 / `0x019c`,
-stock `mi,doze-hbm-dbv-level`, ~31 nit) stays undisturbed across the blank.
+self-refresh, so Denial's backlight fade to `brightness` (default 35 /
+`0x0023`, stock `mi,doze-lbm-dbv-level`, adjustable across
+`brightness_range` `[15, 412]` up to stock `mi,doze-hbm-dbv-level` ~31 nit)
+stays undisturbed across the blank.
 On each minute redraw, the driver exits `sticky_still` in `prepare` before
 video starts while keeping touch followers suppressed in their screen-off
 state, then latches the updated frame back into GRAM on blank; clearing
