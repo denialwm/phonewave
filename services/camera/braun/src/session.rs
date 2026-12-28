@@ -85,7 +85,7 @@ pub fn cameras(refresh: bool) -> Arc<Vec<Arc<Camera>>> {
     let discovery = camera::discover();
     for camera in &discovery.cameras {
         eprintln!(
-            "braun: {} ({}, {}): {}x{} {:?}, {:.3} us lines, {}..{} lines, gain to {}x{}{}",
+            "braun: {} ({}, {}): {}x{} {:?}, {:.3} us lines, {}..{} lines, gain to {}x{}{}{}",
             camera.id,
             camera.facing.name(),
             camera.role.map_or("no role", |role| role.name()),
@@ -97,6 +97,7 @@ pub fn cameras(refresh: bool) -> Arc<Vec<Arc<Camera>>> {
             camera.max_lines,
             camera.max_gain,
             if camera.lens.is_some() { ", focus" } else { "" },
+            if camera.ois.is_some() { ", ois" } else { "" },
             if camera.tuned { ", tuned" } else { "" },
         );
         for note in &camera.notes {

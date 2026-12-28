@@ -16,6 +16,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::camera::{Ccm, Colour, LocusPoint, Role, SHADING_NODES, Shading};
+use crate::ois::qsh::Suid;
 
 pub const SENSORS: &str = "/usr/share/braun/sensors";
 pub const CALIBRATION: &str = "/etc/braun";
@@ -54,6 +55,7 @@ pub struct Calibration {
     /// correction, as the kernel states it) where the device tree is wrong.
     pub rotation: Option<u32>,
     pub focus: Option<Focus>,
+    pub ois: Option<OisProfile>,
     #[serde(default)]
     pub locus: Vec<LocusPoint>,
     #[serde(default)]
@@ -69,6 +71,74 @@ pub struct Focus {
     pub travel: [u32; 2],
     /// Where the lens starts, before the first sweep ends.
     pub start: Option<u32>,
+}
+
+/// Which backend controls optical image stabilization for a camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OisBackendKind {
+    V4l2,
+    Qsh,
+}
+
+/// Requested optical image stabilization mode while a camera is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OisMode {
+    Off,
+    Centering,
+    Still,
+    Video,
+}
+
+impl OisMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            OisMode::Off => "off",
+            OisMode::Centering => "centering",
+            OisMode::Still => "still",
+            OisMode::Video => "video",
+        }
+    }
+}
+
+/// Device-specific OIS configuration (for ADSP QSH OIS or V4L2 mode overrides).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OisProfile {
+    pub backend: Option<OisBackendKind>,
+    /// QSH sensor data_type (defaults to "ois_manager").
+    pub sensor_type: Option<String>,
+    /// QSH 128-bit SUID hex string (32 hex chars, high64 then low64).
+    pub suid: Option<String>,
+    /// Active OIS mode while streaming (defaults to "still").
+    pub mode: Option<OisMode>,
+    pub xgain: Option<i32>,
+    pub ygain: Option<i32>,
+    pub xdelay: Option<i32>,
+    pub ydelay: Option<i32>,
+    pub xoffset: Option<i32>,
+    pub yoffset: Option<i32>,
+    pub macro_dac: Option<i32>,
+    pub infinity_dac: Option<i32>,
+    pub focal_length_mm: Option<f32>,
+    pub lens_id: Option<i32>,
+    pub stroke: Option<i32>,
+}
+
+impl OisProfile {
+    /// Validates optional QSH SUID and numeric parameters.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(suid) = &self.suid {
+            Suid::parse_hex(suid)?;
+        }
+        if let Some(focal) = self.focal_length_mm
+            && (!focal.is_finite() || focal < 0.0)
+        {
+            return Err("focal_length_mm must be finite and non-negative".into());
+        }
+        Ok(())
+    }
 }
 
 /// Lens shading gains under a light of `ct` kelvin, row by row over the
@@ -206,6 +276,10 @@ mod tests {
                 calibration
                     .colour()
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                if let Some(ois) = &calibration.ois {
+                    ois.validate()
+                        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                }
                 seen += 1;
             }
         }

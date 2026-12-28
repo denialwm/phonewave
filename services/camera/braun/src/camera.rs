@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::media::{self, ENT_F_CAM_SENSOR, ENT_F_LENS, Entity, Graph};
-use crate::profile::{self, Calibration, GainModel};
+use crate::ois::{OisBackend, QshOisConfig};
+use crate::profile::{self, Calibration, GainModel, OisBackendKind, OisMode};
 use crate::v4l2::{self, cid};
 
 /// Without a sensor profile: the usual 10-bit black level, and clipping a
@@ -258,6 +259,7 @@ pub struct Camera {
     /// as the scene is.
     pub mirror: bool,
     pub lens: Option<Lens>,
+    pub ois: Option<OisBackend>,
     pub colour: Colour,
     /// The calibration has its colour.
     pub tuned: bool,
@@ -453,20 +455,37 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         None => 1.0,
     };
 
-    let lens = graph
+    let mut lens = None;
+    let mut ois = None;
+    for ancillary in graph
         .ancillaries_of(entity)
         .into_iter()
-        .find(|ancillary| ancillary.function == ENT_F_LENS)
-        .and_then(|lens| {
-            let file = graph.node(&lens.name).ok()?;
-            let range = v4l2::range(&file, cid::FOCUS_ABSOLUTE).ok()?;
+        .filter(|ancillary| ancillary.function == ENT_F_LENS)
+    {
+        let file = match graph.node(&ancillary.name) {
+            Ok(file) => file,
+            Err(error) => {
+                notes.push(format!("ancillary {}: {error}", ancillary.name));
+                continue;
+            }
+        };
+        if lens.is_none()
+            && let Ok(range) = v4l2::range(&file, cid::FOCUS_ABSOLUTE)
+        {
             let (min, max) = (range.min.max(0) as u32, range.max.max(0) as u32);
-            Some(Lens {
-                entity: lens.name.clone(),
+            lens = Some(Lens {
+                entity: ancillary.name.clone(),
                 travel: min..=max,
                 start: min + (max - min) / 2,
-            })
-        });
+            });
+        }
+        if ois.is_none() && v4l2::range(&file, cid::IMAGE_STABILIZATION).is_ok() {
+            ois = Some(OisBackend::V4l2 {
+                entity: ancillary.name.clone(),
+                mode: OisMode::Still,
+            });
+        }
+    }
     let phy_entity = graph
         .sinks_of(entity)
         .into_iter()
@@ -518,6 +537,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         rotation: clockwise(rotation as u32),
         mirror: facing == Facing::Front,
         lens,
+        ois,
         colour: Colour::untuned(),
         tuned: false,
         notes,
@@ -550,6 +570,31 @@ fn calibrate(camera: &mut Camera, calibration: &Calibration) {
             camera
                 .notes
                 .push("focus travel empty: the whole travel used".into());
+        }
+    }
+    if let Some(ois_cfg) = &calibration.ois {
+        if let Err(error) = ois_cfg.validate() {
+            camera.notes.push(format!("ois calibration ignored: {error}"));
+        } else if ois_cfg.mode == Some(OisMode::Off) {
+            camera.ois = None;
+        } else {
+            let is_qsh = ois_cfg.backend == Some(OisBackendKind::Qsh)
+                || (ois_cfg.backend.is_none()
+                    && (ois_cfg.suid.is_some() || ois_cfg.sensor_type.is_some()));
+            if is_qsh {
+                match QshOisConfig::from_profile(ois_cfg) {
+                    Ok(cfg) => camera.ois = Some(OisBackend::Qsh(cfg)),
+                    Err(error) => camera.notes.push(format!("ois calibration ignored: {error}")),
+                }
+            } else if let Some(OisBackend::V4l2 { mode, .. }) = &mut camera.ois {
+                if let Some(requested) = ois_cfg.mode {
+                    *mode = requested;
+                }
+            } else if ois_cfg.backend == Some(OisBackendKind::V4l2) {
+                camera
+                    .notes
+                    .push("ois configured as v4l2 but no V4L2 OIS subdev found".into());
+            }
         }
     }
     if calibration.has_colour() {

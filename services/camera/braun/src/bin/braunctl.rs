@@ -89,6 +89,9 @@ fn list() {
             ),
             None => println!("  fixed focus"),
         }
+        if let Some(ois) = &camera.ois {
+            println!("  ois {ois}");
+        }
         println!(
             "  {}",
             if camera.tuned {
