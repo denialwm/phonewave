@@ -1,2 +1,11 @@
-# Xiaomi 17 main camera: Sunny OVX9500 (23 mm eq) with AK7316 focus motor.
+# Xiaomi 17 main camera: Sunny OVX9500 (23 mm eq) with AK7316 focus motor
+# and ADSP QSH AK7323 OIS (Xiaomi ois_manager, AKMOISMANAGER001).
 role = "main"
+
+[ois]
+backend = "qsh"
+sensor_type = "ois_manager"
+suid = "313030524547414e414d53494f4d4b41"
+mode = "still"
+xgain = 11259
+ygain = 13718
