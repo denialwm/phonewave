@@ -504,6 +504,11 @@ impl Session {
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
+        match crate::profile::processing(&camera.id) {
+            Ok(Some(processing)) => rendering.processing = processing,
+            Ok(None) => {}
+            Err(error) => eprintln!("braun: {error}: ignoring processing settings"),
+        }
         if let Some(ct) = self.wb_mode.kelvin() {
             isp::balance_manual(ct, &mut rendering, &camera.colour, exposure.digital);
         }
