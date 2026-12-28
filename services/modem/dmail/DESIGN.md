@@ -466,8 +466,24 @@ instead (Broadcom receiver, below).
   parts each acknowledged: 49 KB in 0.3 s, covering 168 h. With all other
   assistance data wiped (DELETE_ASSIST_DATA, all), the first fix came after
   191 s at ±10 m on 11 satellites; with stale data on 2026-11-16 it took
-  4.7 min at ±535 m. Nothing gives the engine a coarse position, which is
-  what still costs the minutes.
+  4.7 min at ±535 m. Both without a coarse position.
+- Coarse position: orbits and time only help an engine that knows roughly
+  where it is, so dmail gives it a place (INJECT_POSITION, 0x39), always as
+  good to 50 km. First the area of the last fix, which dmail keeps rounded to
+  a tenth of a degree in `/var/lib/dmail/store/place` (closed until the PIN,
+  like the messages). When 90 s bring no fix, a city of the country whose
+  network the phone is on (mobile-broadband-provider-info names the country,
+  tzdata's `zone1970.tab` the city), or of the time zone without a network;
+  then the first again, in turns. Without a kept place it starts with the
+  city. An engine that had a fix in the session, or says it knows its place to
+  40 km, is left alone.
+  Xiaomi 17 (SM8850) by a window, 2026-12-28, all assistance data but time
+  and orbits wiped: no fix in 137 s without a place; with the right one 8 to
+  15 s; with one 555 km off 14 s, as long as it is given as good to 50 km (as
+  good to 300 km the right place gave none in 60 s). With one on another
+  continent none in 4.5 minutes: the engine then listens only for the
+  satellites up there and never doubts the place. A new place replaces the old
+  at once; deleting the position (0x44, mask 0x400) in a session does nothing.
 - The session asks for low accuracy: every position the engine computes is
   final and improves report by report. Asking for high accuracy kept every
   report "in progress" for 8 minutes by a window (12R, 2026-11-18: 4
@@ -937,8 +953,8 @@ removed on 2026-10-25.
    until then dmail asks every 3 s while it waits. The Pixel 6's firmware
    (`modem.bin` and NV) comes from the phone's own partitions: packaging
    still to do.
-4. Location: no coarse position for the engine (the serving cell could give
-   one), so a cold first fix still takes minutes. `Location1` has no per-app
-   permission: anyone in group `dmail` can start the engine; GeoClue's apps
-   go through Denial's agent. Not started: the Android GNSS HAL in Droidloom
-   and app pages that read Location1.
+4. Location: in a country larger than about 1000 km the city may be too far
+   off for a phone's very first fix (the serving cell could give a nearer
+   place). `Location1` has no per-app permission: anyone in group `dmail` can
+   start the engine; GeoClue's apps go through Denial's agent, and Android's
+   ask inside Android.

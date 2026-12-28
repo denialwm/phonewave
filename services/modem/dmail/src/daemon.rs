@@ -22,12 +22,13 @@ use crate::config::{self, Device, Qmap, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::phonebook::Phonebook;
+use crate::place::{self, Place};
 use crate::qmi::{self, Client, Message, service};
 use crate::qrtr::{Addr, Event as QrtrEvent, Lookup, Service};
 use crate::sim::{self, Pin};
 use crate::sms::store::Store;
 use crate::sms::{pdu, wms};
-use crate::{apn, data, location, modem, network, nmea, resolved, voice, xtra};
+use crate::{apn, data, location, locked, modem, network, nmea, resolved, voice, xtra};
 
 const SETUP: &str = "/usr/lib/dmail/modem-setup";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -67,6 +68,9 @@ const PS_REFUSED: [u8; 3] = [7, 8, 14];
 const GNSS_SESSION: u8 = 1;
 /// After a failed XTRA download or injection, the next try waits this long.
 const XTRA_RETRY: Duration = Duration::from_secs(600);
+/// How long a GNSS engine looks for satellites by one place before it is told
+/// another. With a good signal the right place brings a fix within 20 s.
+const HINT_TIME: Duration = Duration::from_secs(90);
 
 pub(crate) fn log(what: impl std::fmt::Display) {
     eprintln!("dmail: {what}");
@@ -397,6 +401,7 @@ impl Daemon<'_> {
             qmap: self.device.data.qmap().ok_or("qmap is \"v4\" or \"v5\"")?,
             sim: Sim::Missing,
             attached: false,
+            mcc: None,
             port_ready: false,
             apn: None,
             session: None,
@@ -972,6 +977,8 @@ struct Life {
     sim: Sim,
     /// Registered with packet service attached.
     attached: bool,
+    /// The country code of the network the phone is on.
+    mcc: Option<u16>,
     /// The data port is open and framed; once per modem life.
     port_ready: bool,
     apn: Option<String>,
@@ -996,6 +1003,17 @@ struct Life {
     _tasks: Vec<Task<()>>,
 }
 
+/// The place a GNSS engine goes by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    /// Its own, from a fix.
+    Own,
+    /// Where the phone last was.
+    Last,
+    /// A city of the country it is in.
+    Country,
+}
+
 /// The modem's GNSS engine, and dmail's session on it while anyone wants
 /// location.
 struct Gnss {
@@ -1010,6 +1028,11 @@ struct Gnss {
     /// The running XTRA refresh, and when the last one failed.
     xtra: Option<Task<()>>,
     xtra_failed: Rc<Cell<Option<Instant>>>,
+    /// The place the session's engine goes by, and since when; None before
+    /// its first report.
+    hint: Option<(Hint, Instant)>,
+    /// The place kept on disk, as far as this modem life knows.
+    place: Option<Place>,
 }
 
 impl Gnss {
@@ -1037,6 +1060,69 @@ impl Gnss {
                 }
             }
         }));
+    }
+
+    /// Tells an engine that does not know its place where the phone last was;
+    /// then, each time a place brought no fix within `HINT_TIME`, the other
+    /// one: a city of the country whose network (`mcc`) the phone is on, and
+    /// back. An engine with a place of its own, from a fix in this session or
+    /// shortly before it, is left alone: a tunnel is no reason to doubt it.
+    fn guide(&mut self, d: &Daemon<'_>, r: &location::Report, mcc: Option<u16>) {
+        let wanted = match self.hint {
+            Some((Hint::Own, _)) => return,
+            _ if r.is_fix() => Hint::Own,
+            None if r.accuracy.is_some_and(|a| a < place::OWN) => Hint::Own,
+            None => Hint::Last,
+            Some((_, since)) if since.elapsed() < HINT_TIME => return,
+            Some((Hint::Last, _)) => Hint::Country,
+            Some((Hint::Country, _)) => Hint::Last,
+        };
+        let last = || place::load(&d.state_dir).map(|p| (Hint::Last, p));
+        let country = || place::of_country(mcc).map(|p| (Hint::Country, p));
+        let found = match wanted {
+            Hint::Own => None,
+            Hint::Last => last().or_else(country),
+            Hint::Country => country().or_else(last),
+        };
+        self.hint = Some((found.map_or(wanted, |(hint, _)| hint), Instant::now()));
+        let Some((hint, place)) = found else {
+            return;
+        };
+        if hint == Hint::Last {
+            self.place = Some(place);
+        }
+        let addr = self.addr;
+        d.ex.spawn(async move {
+            let told = async {
+                let ctl = Client::new(addr)?;
+                location::inject_position(&ctl, place.latitude(), place.longitude(), place::RADIUS)
+                    .await
+            };
+            let what = match hint {
+                Hint::Country => "a city of the country",
+                _ => "where the phone last was",
+            };
+            match told.await {
+                Ok(()) => log(format!("location: told the engine {what}")),
+                Err(e) => log(format!("location: telling the engine {what}: {e}")),
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps the area of a fix once it is another than the kept one.
+    fn keep_place(&mut self, d: &Daemon<'_>, fix: &bus::Fix) {
+        let place = Place::of(fix.latitude, fix.longitude, fix.accuracy);
+        if place.is_none() || place == self.place || locked::is_locked() {
+            return;
+        }
+        // Remembered even when the disk refuses, not to try each second.
+        self.place = place;
+        if let Some(place) = place
+            && let Err(e) = place::save(&d.state_dir, place)
+        {
+            log(format!("location: keeping the place: {e}"));
+        }
     }
 }
 
@@ -1214,6 +1300,7 @@ impl Life {
             props.operator.clear();
             props.roaming = false;
             props.attached = false;
+            self.mcc = None;
             self.attached = false;
             d.publish_modem(props);
             return;
@@ -1235,6 +1322,7 @@ impl Life {
                     Some((_, _, name)) if s.registered() => name.clone(),
                     _ => String::new(),
                 };
+                self.mcc = s.plmn.as_ref().filter(|_| s.registered()).map(|p| p.0);
                 props.roaming = s.registered() && s.roaming.unwrap_or(false);
                 props.state = match self.sim {
                     Sim::Missing => "no-sim",
@@ -2182,6 +2270,8 @@ impl Life {
             used: Vec::new(),
             xtra: None,
             xtra_failed: Rc::default(),
+            hint: None,
+            place: None,
         });
         d.bus
             .update_location(|p| *p = LocationProps::with_state("off"));
@@ -2213,6 +2303,7 @@ impl Life {
                 g.status = None;
                 g.satellites.clear();
                 g.used.clear();
+                g.hint = None;
                 log("location: engine on");
                 g.refresh_xtra(d);
                 d.bus
@@ -2247,6 +2338,7 @@ impl Life {
     }
 
     async fn on_gnss(&mut self, d: &Daemon<'_>, msg: Message) {
+        let mcc = self.mcc;
         let Some(g) = &mut self.gnss else {
             return;
         };
@@ -2260,7 +2352,9 @@ impl Life {
                     g.status = Some(r.status);
                 }
                 d.nmea.send(&r);
+                g.guide(d, &r, mcc);
                 if let Some(fix) = bus_fix(&r) {
+                    g.keep_place(d, &fix);
                     g.used = r.used_signals;
                     let satellites = bus_satellites(&g.satellites, &g.used);
                     d.bus.update_location(|p| {

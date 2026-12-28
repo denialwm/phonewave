@@ -29,6 +29,7 @@ const INJECT_XTRA: u16 = 0xa7;
 const NOT_SUPPORTED: u16 = 0x5e;
 const GET_XTRA_VALIDITY: u16 = 0x37;
 const INJECT_UTC_TIME: u16 = 0x38;
+const INJECT_POSITION: u16 = 0x39;
 const SET_ENGINE_LOCK: u16 = 0x3a;
 const GET_ENGINE_LOCK: u16 = 0x3b;
 const SET_OPERATION_MODE: u16 = 0x4a;
@@ -273,6 +274,26 @@ pub(crate) fn synced_time() -> Option<(u64, u32)> {
     // maxerror is in microseconds; never claim better than 10 ms.
     let uncertainty = (tx.maxerror.max(0) as u64 / 1000).clamp(10, u32::MAX.into()) as u32;
     Some((now.as_millis() as u64, uncertainty))
+}
+
+/// Where a position came from, for one that is none of LOC's named sources.
+const SOURCE_OTHER: u32 = 6;
+
+/// Tells the engine where the phone is, to within `radius` metres (68%), so
+/// that it knows which satellites to look for.
+pub async fn inject_position(
+    loc: &Client,
+    latitude: f64,
+    longitude: f64,
+    radius: f32,
+) -> Result<(), Error> {
+    let msg = Message::request(INJECT_POSITION)
+        .with(0x10, latitude.to_le_bytes())
+        .with(0x11, longitude.to_le_bytes())
+        .with(0x12, radius.to_le_bytes())
+        .with(0x13, [68u8])
+        .with(0x1d, SOURCE_OTHER.to_le_bytes());
+    ask(loc, msg).await.map(drop)
 }
 
 /// The largest XTRA part the modem takes.
