@@ -69,11 +69,12 @@ writes `boot-NAME.img` into the vault's `boot/` directory on the stock
 (`image/init-boot`).
 
 The ADSP, CDSP, IPA, modem, GPU zap shader, Iris video firmware
-(`vpu40_2v.mbn`) and CS35L43 speaker protection firmware are not copied into
-the tail: `boot/tail/stock-firmware.conf` mounts the phone's own `modem`,
-`modemfirmware`, `super/vendor_a` and `super/odm_a` partitions read-only at
-boot (falling back to `_b` if `_a` is absent) and checks the tested
-`OS3.0.335.0.XPCEUXM` hashes in `boot/tail/stock-firmware.sha256`.
+(`vpu40_2v.mbn`), CS35L43 speaker protection firmware and BU24619 telephoto
+OIS firmware are not copied into the tail: `boot/tail/stock-firmware.conf`
+mounts the phone's own `modem`, `modemfirmware`, `super/vendor_a` and
+`super/odm_a` partitions read-only at boot (falling back to `_b` if `_a` is
+absent) and checks the tested `OS3.0.335.0.XPCEUXM` hashes in
+`boot/tail/stock-firmware.sha256`.
 
 `boot/tail/denial/front-camera.json`, `screen-corners.json`,
 `fingerprint.json` and `ambient-display.json` carry the 1220x2656 panel's
@@ -81,10 +82,11 @@ punch-hole camera position, corner radius, under-display ultrasonic sensor
 circle (centre 610, 1970, radius 110 px, from stock overlays) and always-on
 display profile for Denial's status bar, island and lock screen.
 
-## Always-on display
+## Display, touch and always-on display
 
 The Xiaomi P3 42 02 0a OLED (`panel-xiaomi-pudding-p3`) is a Video Hybrid
-Mode (VHM) panel with full-frame DDIC GRAM. When `ambient` is set on
+Mode (VHM) panel with full-frame DDIC GRAM, DSC 1.2, VRR EDID and seamless
+120/60/48/30 Hz refresh-rate switching. When `ambient` is set on
 `/sys/module/panel_xiaomi_pudding_p3/parameters/ambient`, blanking sends
 the stock `sticky_still_en` (`0xa9` batch setting `0x18=0x01`) while video
 is streaming and waits `idle_settle_ms` (default 150 ms) so the panel
@@ -99,6 +101,51 @@ state, then latches the updated frame back into GRAM on blank; clearing
 `ambient` wakes touch and resumes normal display. The shared image copies
 `boot/tail/denial/ambient-display.json` to `/etc/denial` and lets the
 `video` group write the `ambient` parameter.
+
+The Synaptics S3910 touch controller (`synaptics-tcm-spi`) runs Xiaomi's THP
+firmware at 265 Hz, reconstructing touches from raw capacitive frames with
+stabilized tap/swipe discrimination and lift-off release. While the screen is
+off or in AOD, the driver enters TouchComm low-power gesture mode (`DC
+0xfe=1, 0xd4=1, 0x09=1`) and decodes 48-bit `GESTURE_DATA` reports for double
+tap and under-display fingerprint touch (FOD `0x80`/`0x83` down, `0x81` up),
+handing off cleanly to active THP touch on wake.
+
+## Charging
+
+`xiaomi_mca_charger` (over ADSP PMIC GLINK) and `sc8585_charger` drive Phase
+2A fast charging: 9 V USB-PD negotiation (~14.1 W input / ~13 W into the
+battery on a 45 W PD brick) and USB-A DCP/HVDCP fallback (~7.8 W on a
+OnePlus adapter) with the SC8585 in passive OVP pass-through (`OVPGATE=1`,
+`CHG_EN=0`, 14 V `VUSB_OVP`) and hard 4.50 V FV / thermal caps. Setting
+`xiaomi_mca_charger.read_only=1` keeps the charger driver in read-only
+dry-run mode for diagnostics. Phase 2B (40-100 W SC8585 PPS direct charge
+pump) is not implemented yet.
+
+## Cameras and OIS
+
+All four sensors run upright (`rotation = <270>` rear, `<90>` front) through
+SM8850 CAMSS/CCI and `braun` (`boot/tail/braun/`):
+
+- Main 1x: Sunny `ovx9500` (4096x3072 RAW10 @ 30 fps over 3-trio C-PHY with
+  MIPI EPD disabled `0x4840=0x10`), `ak7316` focus motor, and AKM AK7323 OIS.
+- Telephoto 2.61x (60 mm eq): Sunny `s5kjn5` (`xiaomi,pudding-s5kjn5`, Sunny
+  `0x2006`/`0x2003` tables, 4096x3072 @ 30 fps), `gt9764v` focus motor, and
+  ROHM BU24619 OIS.
+- Ultrawide 0.74x: Sunny `ov50m40`, fixed focus.
+- Front: Sunny `ov50m40`, `aw86016csr` focus motor.
+
+Wide OIS (`ak7323`) is controlled strictly through the ADSP QSH sensor hub
+(`Xiaomi ois_manager`, SUID `AKMOISMANAGER001`) over QRTR/QMI from `braun`
+(`boot/tail/braun/ovx9500.toml`). Never enable `&i2c12` in Linux DT or touch
+the AK7323 over raw I2C: the ADSP owns that bus and raw writes can corrupt
+the AK7323's internal NVM.
+
+Telephoto OIS (`rohm,bu24619` on `&cci0_i2c0 @0x3c`) uses volatile SRAM only
+(zero NVM), loading Sunny or Ofilm firmware bind-mounted from `odm_a` (pinned
+in `stock-firmware.sha256`), reading factory calibration read-only from the
+`at24` EEPROM at `0x54`, and soft-parking over 80 ms before power-off. Both
+OIS modules share the `LSM6DSV` OIS gyro SPI bus, so `braun`'s `OisArbiter`
+enforces mutual exclusion across lens switches.
 
 ## Wi-Fi and Bluetooth
 
@@ -211,3 +258,6 @@ SPI bus stays owned by QTEE (`fp_qcom_v1`).
 - After a rejected finger, `qfp-worker` stays warm for 5 s on
   `/run/phonewave-fingerprint/verify.sock` so retries skip the ~1.2 s BGE
   calibration reload.
+- Screen-off and AOD fingerprint unlock uses the S3910 TouchComm FOD gesture
+  wake path (`synaptics-tcm-spi`) so touching the sensor circle wakes the
+  sensor and unlocks directly without pressing the power key first.
