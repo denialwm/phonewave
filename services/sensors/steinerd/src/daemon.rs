@@ -682,7 +682,7 @@ impl Daemon {
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
-            state.sync(Hubs::Ssc(core)).await;
+            let _ = state.sync(Hubs::Ssc(core)).await;
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
@@ -702,6 +702,7 @@ impl Daemon {
             .await
             .map_err(|e| format!("loading the registry: {e}"))?;
         state.discover(hub).await?;
+        state.sync(Hubs::Usf(hub)).await?;
         self.publish(state);
         loop {
             let mut sleep_ack = None;
@@ -718,7 +719,7 @@ impl Daemon {
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
-            state.sync(Hubs::Usf(hub)).await;
+            state.sync(Hubs::Usf(hub)).await?;
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
@@ -829,7 +830,7 @@ impl State {
     }
 
     /// Starts the claimed sensors that are ready and stops the rest.
-    async fn sync(&mut self, hub: Hubs<'_>) {
+    async fn sync(&mut self, hub: Hubs<'_>) -> Result<(), String> {
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
                 self.sources(kind).contains(&source)
@@ -883,9 +884,21 @@ impl State {
                 Ok(()) => sensor.on = want,
                 Err(e) => {
                     let verb = if want { "starting" } else { "stopping" };
-                    eprintln!("steinerd: {verb} {}: {e}", source.data_type());
+                    let error = format!("{verb} {}: {e}", source.data_type());
+                    eprintln!("steinerd: {error}");
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
+                    match source {
+                        Source::Proximity if !sensor.on => self.props.near = false,
+                        Source::Light if !sensor.on => self.props.light = -1.0,
+                        _ => {}
+                    }
+                    // A timed-out USF request leaves the AoC channel out of
+                    // step; the caller drops and reopens it.
+                    if matches!(hub, Hubs::Usf(_)) {
+                        return Err(error);
+                    }
+                    continue;
                 }
             }
             // Nothing reads a stopped sensor: the next claim starts without
@@ -921,11 +934,12 @@ impl State {
             }
             _ => {}
         }
+        Ok(())
     }
 
     async fn stop(&mut self, hub: Hubs<'_>) {
         self.claims.clear();
-        self.sync(hub).await;
+        let _ = self.sync(hub).await;
     }
 
     /// Finds the sensors USF offers, the first of each type.
