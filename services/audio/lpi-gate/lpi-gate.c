@@ -214,6 +214,7 @@ static int start_lpi_session(const struct lpi_config *cfg, int *out_fd)
 
 	if (ioctl(fd, Q6APM_LPI_IOC_OPEN, &open_req) < 0) {
 		ret = -errno;
+		fprintf(stderr, "lpi-gate: IOC_OPEN failed: %s\n", strerror(-ret));
 		goto err;
 	}
 
@@ -224,8 +225,11 @@ static int start_lpi_session(const struct lpi_config *cfg, int *out_fd)
 		goto err;
 	ret = lpi_send_blob(fd, Q6APM_LPI_IOC_SET_CFG, AR_APM_MODULE_IID,
 			    gcfg.data, gcfg.len);
-	if (ret)
+	if (ret) {
+		fprintf(stderr, "lpi-gate: IOC_SET_CFG (graph_cfg) failed: %s\n",
+			strerror(-ret));
 		goto err;
+	}
 
 	ret = lpi_build_acd_model_param(&mparam, cfg->acd_miid,
 					cfg->model_id, raw_model,
@@ -238,25 +242,61 @@ static int start_lpi_session(const struct lpi_config *cfg, int *out_fd)
 		ret = lpi_send_blob(fd, Q6APM_LPI_IOC_SET_CFG,
 				    AR_APM_MODULE_IID, mparam.data,
 				    mparam.len);
-		if (ret)
+		if (ret) {
+			fprintf(stderr, "lpi-gate: model REGISTER/SET_CFG failed: %s\n",
+				strerror(-ret));
 			goto err;
+		}
 	}
 
-	ret = lpi_build_acd_event_cfg(&evcfg, cfg->context_id,
-				      cfg->confidence, cfg->step);
-	if (ret)
-		goto err;
-	ret = lpi_reg_event(fd, cfg->acd_miid, AR_EID_ACD_DETECTION,
-			    evcfg.data, evcfg.len);
-	if (ret)
-		goto err;
+	if (cfg->engine == LPI_ENGINE_PDK) {
+		struct lpi_buf pdk_cfg = {0};
+
+		ret = lpi_build_pdk_params(&pdk_cfg, cfg->acd_miid,
+					   cfg->model_id, cfg->confidence);
+		if (!ret) {
+			int pret = lpi_send_blob(fd, Q6APM_LPI_IOC_SET_CFG,
+						 AR_APM_MODULE_IID,
+						 pdk_cfg.data, pdk_cfg.len);
+			if (pret)
+				fprintf(stderr,
+					"lpi-gate: warning: PDK params SET_CFG returned %s\n",
+					strerror(-pret));
+		}
+		lpi_buf_free(&pdk_cfg);
+
+		ret = lpi_build_pdk_event_cfg(&evcfg, 0);
+		if (ret)
+			goto err;
+		ret = lpi_reg_event(fd, cfg->acd_miid, AR_EID_DE_GENERIC_INFO,
+				    evcfg.data, evcfg.len);
+		if (ret) {
+			fprintf(stderr, "lpi-gate: PDK REGISTER_EVENT failed: %s\n",
+				strerror(-ret));
+			goto err;
+		}
+	} else {
+		ret = lpi_build_acd_event_cfg(&evcfg, cfg->context_id,
+					      cfg->confidence, cfg->step);
+		if (ret)
+			goto err;
+		ret = lpi_reg_event(fd, cfg->acd_miid, AR_EID_ACD_DETECTION,
+				    evcfg.data, evcfg.len);
+		if (ret) {
+			fprintf(stderr, "lpi-gate: ACD REGISTER_EVENT failed: %s\n",
+				strerror(-ret));
+			goto err;
+		}
+	}
 
 	if (ioctl(fd, Q6APM_LPI_IOC_PREPARE) < 0) {
 		ret = -errno;
+		fprintf(stderr, "lpi-gate: IOC_PREPARE failed: %s\n", strerror(-ret));
 		goto err;
 	}
 	if (ioctl(fd, Q6APM_LPI_IOC_START) < 0) {
 		ret = -errno;
+		fprintf(stderr, "lpi-gate: IOC_START failed: %s\n", strerror(-ret));
 		goto err;
 	}
 
@@ -495,6 +535,16 @@ static void handle_lpi_event(struct daemon_state *st,
 				trigger = true;
 				trig_conf = c->confidence;
 			}
+		}
+	} else if (ev.is_pdk) {
+		snprintf(line, sizeof(line),
+			 "{\"type\":\"pdk\",\"status\":%u,\"module_iid\":\"0x%x\",\"event_id\":\"0x%x\",\"payload_size\":%u,\"timestamp_ns\":%llu}\n",
+			 ev.pdk_status, ev.module_iid, ev.event_id,
+			 raw->payload_size, (unsigned long long)ev.timestamp_ns);
+		broadcast_line(st, line);
+		if (ev.pdk_status == 0) {
+			trigger = true;
+			trig_conf = 100;
 		}
 	} else {
 		snprintf(line, sizeof(line),

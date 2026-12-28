@@ -1,0 +1,5 @@
+# Hynix Hi-1634Q. Gain is 1 + code / 16, from 0 to 240 (16x); the black level
+# is 64, as the vendor states it.
+black = 64
+analogue_gain = { m0 = 1, c0 = 16, m1 = 0, c1 = 16 }
+max_gain = 16

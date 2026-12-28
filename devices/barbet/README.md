@@ -68,6 +68,7 @@ calibration.
 | `adsp.mdt`, `adsp.b00`–`adsp.b33` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/adsp/` |
 | `cdsp.mdt`, `cdsp.b00`–`cdsp.b12` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/cdsp/`, started by `remoteproc-start` |
 | `wlanmdsp.mbn`, `wlanmdsp.otaupdate`, `bdwlan.bin` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/adsp/`, where tqftpserv finds them beside the ADSP's files |
+| `mbn/` (`mcfg_hw/`, `mcfg_sw/` and their `.dig` digests, 126 files) | `vendor_a/rfs/msm/mpss/readonly/vendor/mbn/`, through the vault | `firmware/qcom/sm7250/google/barbet/adsp/mbn/`, where tqftpserv serves the modem's `/readonly/vendor/mbn/` requests |
 | `bdwlan-barbet.bin` | `vendor_a/firmware/`, through the vault | ath10k's `board.bin` and the generated `board-2.bin`, under `ath10k/WCN3990/hw1.0/barbet/` |
 | `rt5514p_dsp_fw{1..4}.bin` | `vendor_a/firmware/`, through the vault | the tail root, because the codec requests them by bare name |
 | `crbtfw32.tlv`, `crnv32.bin`, `crnv32u.bin` | `vendor_a/firmware/`, through the vault | `firmware/qca/` |
@@ -82,7 +83,8 @@ and falls back to `hw1.0/<file>` (`ath10k_fetch_fw_file()`), so the board
 data sits under `barbet/` and `firmware-5.bin` beside it.
 
 The modem's `image/` folder is 99,411,980 bytes; the vendor set the tail
-carries is about 31.9 MiB in 61 files. The modules and the tail
+carries is about 39.8 MiB in 187 files (7.9 MiB, 126 of them, the carrier
+configurations). The modules and the tail
 units are added to that. The `boot_b` partition is 96 MiB (100,663,296
 bytes); `android-v2` refuses an image that does not fit.
 

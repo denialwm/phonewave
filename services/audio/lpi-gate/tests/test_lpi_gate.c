@@ -143,7 +143,38 @@ static void test_config_parser(void)
 	assert(strcmp(cfg.mixers[1].value, "10") == 0);
 	assert(lpi_config_parse_line(&cfg, "strip_hwaad = false") == 0);
 	assert(!cfg.strip_hwaad);
+	assert(lpi_config_parse_line(&cfg, "engine = pdk") == 0);
+	assert(cfg.engine == LPI_ENGINE_PDK);
+	assert(lpi_config_parse_line(&cfg, "pdk_miid = 0x4b26") == 0);
+	assert(cfg.acd_miid == 0x4b26u);
+	assert(lpi_config_parse_line(&cfg, "engine = invalid") < 0);
 	assert(lpi_config_parse_line(&cfg, "unknown_key = 1") < 0);
+}
+
+static void test_pdk_mode(void)
+{
+	struct lpi_buf p = {0}, evcfg = {0};
+	struct q6apm_lpi_event raw;
+	struct lpi_parsed_event ev;
+
+	assert(lpi_build_pdk_params(&p, 0x4b26, 1, 50) == 0);
+	assert((p.len % 8) == 0);
+	assert(get_le32(p.data + 0) == 0x4b26u);
+	assert(get_le32(p.data + 4) == AR_PID_DE_MULTI_MODEL_BUF_CFG);
+
+	assert(lpi_build_pdk_event_cfg(&evcfg, 0) == 0);
+	assert(evcfg.len == 4);
+
+	memset(&raw, 0, sizeof(raw));
+	raw.module_iid = 0x4b26;
+	raw.event_id = AR_EID_DE_GENERIC_INFO;
+	raw.payload_size = 8;
+	raw.timestamp_ns = 12345ULL;
+	lpi_parse_event(&raw, &ev);
+	assert(ev.is_pdk && ev.pdk_status == 0);
+
+	lpi_buf_free(&p);
+	lpi_buf_free(&evcfg);
 }
 
 int main(void)
@@ -152,6 +183,7 @@ int main(void)
 	test_model_and_event_cfg();
 	test_parse_acd_events();
 	test_config_parser();
+	test_pdk_mode();
 	puts("test_lpi_gate: all tests passed");
 	return 0;
 }

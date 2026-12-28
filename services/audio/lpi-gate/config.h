@@ -14,7 +14,13 @@ struct lpi_mixer_kv {
 	char value[64];
 };
 
+enum lpi_engine_mode {
+	LPI_ENGINE_ACD = 0,
+	LPI_ENGINE_PDK = 1,
+};
+
 struct lpi_config {
+	enum lpi_engine_mode engine;
 	char device[128];
 	char card[64];
 	char capture_pcm[64];

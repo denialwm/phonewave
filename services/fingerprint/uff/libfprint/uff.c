@@ -132,6 +132,10 @@ static const FpIdEntry id_table[] = {
     .platform_driver = "tee-fp", .platform_compatible = "goodix,gf3626" },
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
     .platform_driver = "tee-fp", .platform_compatible = "qcom,qfs4008" },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
+    .platform_driver = "tee-fp", .platform_compatible = "egistec,et528" },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_PLATFORM,
+    .platform_driver = "tee-fp", .platform_compatible = "chipone,fpsensor" },
   { .udev_types = 0 }
 };
 

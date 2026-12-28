@@ -52,12 +52,13 @@ treat this narrow disk-key subset as a full Android KeyMint service.
 - **Qualcomm QTI over QSEECOM (`keymint=qcom-qseecom` in `phone.conf`)**: the
   same `keymint-qcom-qti.c`, with `/dev/qseecom_app` in place of `/dev/tee0`
   (`qti-transport.h`: `qti-transport-qcomtee.c` or `qti-transport-qseecom.c`),
-  for SM8350. Its `keymaster64` is Keymaster 4, which the backend tells by the
+  for SM8350 and SM6225. Its `keymaster64` is Keymaster 4, which the backend tells by the
   missing timestamp tokens: four commands have their older numbers, the
   associated data travels with UPDATE or FINISH, and a new key comes back as
   the bare blob. It asks `qseecom-secure-storage.service` for the time (listener
   0x0b) to make a key, and a key made for a PIN not verified since it was
-  enrolled can never be used. Units: `qcom-qseecom-keymint-setup.service` and
+  enrolled can never be used. `os_patchlevel_yyyymm=1` in `keymint.conf` sends
+  the OS patch level as YYYYMM to a TA that takes days too (hawao). Units: `qcom-qseecom-keymint-setup.service` and
   `qcom-qseecom-keymint-disk.socket`.
 - **Qualcomm OneKeyMint (`keymint=qcom` in `phone.conf`)**:
   `keymint-qcom-onekm.c` talks to the already-loaded `keymaster64` TA on

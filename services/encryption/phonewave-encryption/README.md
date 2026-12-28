@@ -207,7 +207,7 @@ The device needs:
 |---|---|---|---|
 | QTEE, SM8550, SM8750, Eliza (`keymaster64`, numbered CBOR) | `goodix`, with `secure-storage=goodix` | `qcom-qti` | yes |
 | QTEE, SM8850 (`keymaster64`, OneKeyMint) | `goodix`, with `secure-storage=goodix` | `qcom` | no |
-| QSEECOM, SM8350 (`keymaster64`, Keymaster 4) | `qseecom`, with `secure-storage=qseecom` | `qcom-qseecom` | yes |
+| QSEECOM, SM8350, SM6225 (`keymaster64`, Keymaster 4) | `qseecom`, with `secure-storage=qseecom` | `qcom-qseecom` | yes |
 | Beanpod iSEE (`tee=beanpod`) | `beanpod` | `beanpod` | yes |
 
 A TEE with a Gatekeeper here but no disk KeyMint backend (Trusty, Trustonic)

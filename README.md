@@ -23,7 +23,7 @@ Named after Future Gadget #8 from Steins;Gate, a microwave wired to a phone.
 | `devices/<codename>/boot/` | Packs a linux-perpetua release into the device's boot images, and the init_boot sources. |
 | `devices/<codename>/packaging/` | Pacman packages for the device, where it has them. |
 | `tools/` | Host scripts for any phone: `phone-reboot`, `phone-shot`, `phone-notifications`, `phone-backup` (Android storage to and from this computer), `phone-install` (build recipes here and install them, no publish), `phone-setup-again` (install builds, then back to first-start setup without writing the image), `phone-gpu-memory` (what uses the GPU's memory, each buffer counted once). Each takes the phone's SSH host. |
-| `image/` | The device image builder: one userdata image, per-device boot images. |
+| `image/` | The image builder: one phone userdata image, per-device boot/UEFI images, and generic `x86_64`/`aarch64` UEFI DenialOS images. |
 | `REMINDERS.md` | Open work, until it is done. |
 | `services/<capability>/<name>/` | Daemons and drivers for one hardware capability: haptics, fingerprint, clock. Each is a self-contained project. |
 
@@ -52,6 +52,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | `infiniti` | OnePlus 15 | Kaanapali (SM8850) |
 | `pong` | Nothing Phone (2) | SM8475 |
 | `rtwo` | Motorola Edge 40 Pro | SM8550 |
+| `ux3607oa` | ASUS Zenbook A16 | Glymur (Snapdragon X2 Elite) |
 
 ## Services
 

@@ -146,6 +146,11 @@ int keymint_config_parse_conf(const char *text, struct keymint_boot_config *cfg)
 		} else if (!strcmp(k, "boot_patchlevel")) {
 			if (parse_u32(v, &cfg->boot_patchlevel))
 				return -EINVAL;
+		} else if (!strcmp(k, "os_patchlevel_yyyymm")) {
+			uint32_t on = 0;
+			if (parse_u32(v, &on) || on > 1u)
+				return -EINVAL;
+			cfg->os_patchlevel_yyyymm = on;
 		} else if (!strcmp(k, "brand")) {
 			copy_prop(cfg->brand, v);
 		} else if (!strcmp(k, "manufacturer")) {

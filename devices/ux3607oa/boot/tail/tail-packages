@@ -1,0 +1,4 @@
+# ASUS Zenbook A16 hardware control utility and daemons:
+# image/build-uefi puts it in /usr/lib/modules/<release>/packages/, and
+# phonewave-tail-packages.service installs it on first boot.
+a16-ctl

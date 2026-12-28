@@ -1,0 +1,18 @@
+# ASUS Zenbook A16 (ux3607oa) hardware control utility. Build: image/pack a16-ctl
+pkgname=a16-ctl
+pkgdesc='ASUS Zenbook A16 (UX3607OA) hardware control, telemetry, and daemon utility'
+license=(MIT)
+_src=$startdir/../../../devices/ux3607oa/a16-ctl
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs)
+optdepends=('v4l-utils: the infrared camera for face unlock')
+
+_cc="aarch64-linux-gnu-gcc --sysroot=$sysroot -B$sysroot/usr/lib"
+
+build() {
+  make -C "$_src" TARGET=$TARGET HELPER_CC="$_cc"
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}

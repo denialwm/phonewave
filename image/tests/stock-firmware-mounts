@@ -1,0 +1,48 @@
+#!/bin/sh
+# Test a layout with a directory and a file bind without mounting devices.
+set -eu
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+cat >stock-firmware.conf <<'CONF'
+release=test
+mounts="modem=modem$slot"
+firmware="dsp=modem/image"
+files="sensor/app.mdt=modem/image/app.mdt"
+required="dsp/adsp.mdt sensor/app.mdt"
+mnt=$PWD/run
+part_dev() { [ "$1" = modem_b ] && echo fake; }
+mount() {
+	if [ "$1" = --bind ]; then
+		cp -R "$2" "$3"
+		return
+	fi
+	echo "$2 $4" >>attempts
+	[ "$5" = fake ] && [ "$2" = "$fs" ] || return 1
+	mkdir "$6/image"
+	echo header >"$6/image/adsp.mdt"
+	echo segment >"$6/image/adsp.b00"
+	if [ "$app" = yes ]; then echo app >"$6/image/app.mdt"; fi
+}
+CONF
+run() {
+	mkdir -p firmware/sensor
+	: >firmware/sensor/app.mdt
+	fs=$1 app=$2 sh "$here/../stock-firmware" "$PWD" _b
+}
+for type in erofs ext4 vfat; do
+	mkdir "$type"
+	cp stock-firmware.conf "$type/"
+	(
+		cd "$type"
+		run "$type" yes
+		[ "$(cat firmware/dsp/adsp.b00)" = segment ]
+		[ "$(cat firmware/sensor/app.mdt)" = app ]
+		printf '%s\n' 'erofs ro' 'ext4 ro,noload' 'vfat ro' | sed "/^$type /q" | cmp - attempts
+	)
+done
+# boot-tail leaves an empty file for the bind on the read-only filesystem.
+if run vfat no >result; then exit 1; fi
+grep -q 'lacks sensor/app.mdt' result
+echo 'ok   layout mounts and empty file detection'

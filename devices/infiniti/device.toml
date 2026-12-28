@@ -8,7 +8,7 @@ dtb = "qcom/kaanapali-oneplus-infiniti.dtb"
 [display]
 panel = "oneplus,infiniti-panel"
 resolution = [1272, 2772]
-refresh_hz = [60]
+refresh_hz = [60, 90, 120, 144, 165]
 
 [touch]
 controller = "syna,s3910"

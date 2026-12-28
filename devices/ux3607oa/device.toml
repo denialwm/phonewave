@@ -1,0 +1,22 @@
+# ASUS Zenbook A16 (UX3607OA), SoC Qualcomm Glymur (Snapdragon X2 Elite).
+codename = "ux3607oa"
+model = "ASUS Zenbook A16"
+chassis = "laptop"
+soc = "glymur"
+dtb = "qcom/glymur-asus-zenbook-a16-ux3607oa.dtb"
+
+[display]
+panel = "samsung,atna60yv04"
+resolution = [2880, 1800]
+refresh_hz = [60, 120]
+
+[boot]
+# UEFI laptop booted via systemd-boot with an EFI zboot kernel (vmlinuz.efi)
+# and external DTB on the EFI System Partition, mounting Btrfs root on NVMe
+# directly without an initramfs. phonewave-boot / image/publish currently
+# target Android boot/init_boot partitions; UEFI updates stage through
+# devices/ux3607oa/boot/build-boot.sh and image/build-uefi.
+type = "uefi"
+partitions = ["esp"]
+running = false
+bootloader = false
