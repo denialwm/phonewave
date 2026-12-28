@@ -1,0 +1,44 @@
+# The Edge 40 Pro's voice call profile, qcom/sm8550/Motorola-Edge40Pro-voice.bin:
+# what services/audio/voicegen asks of the stock ACDB, and the host-side
+# settings it adds. The kernel's q6apm voice session runs the result.
+
+# In the vault: the stock vendor_b partition's calibration (kalama_mtp)
+acdb = "rtwo/reference/stock-audio-b/vendor/etc/acdbdata/kalama_mtp/MTP_acdb_cal.acdb"
+firmware = "qcom/sm8550/Motorola-Edge40Pro-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "WSA_CODEC_DMA_RX_0"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET, the earpiece
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# Stock's handset graph has no speaker protection modules. It plays the
+# earpiece in mono; here the call is copied to both channels of the port the
+# amplifiers share, and UCM picks which of them plays: the top one alone is
+# the earpiece, both are the speakerphone.
+# Media format converters set to what the endpoint plays
+converters = [0x465b, 0x41dd]
+# WSA_CODEC_DMA_RX_0, the WSA8835 amplifiers: LPAIF_WSA, RX0. 48 kHz and
+# 16 bit, as stock plays calls.
+endpoint = 0x4615
+format = [48000, 16, 2]
+codec_dma = [2, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD000009],  # DEVICEPP_TX: VOICE_FLUENCE_ENDFIRE, stock's dual-mic choice
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# TX_CODEC_DMA_TX_3, the WCD9385 microphones: LPAIF_RXTX, TX3. Rate and
+# width as the backend link; channels as the ACDB gives the endpoint, read
+# from decimator 0 upwards.
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]

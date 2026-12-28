@@ -13,6 +13,7 @@ its own.
 | `sm7250/barbet` | Google Pixel 5a |
 | `gs101/Pixel 6` | Google Pixel 6 |
 | `sm8550/astonsnd` | OnePlus 12R |
+| `sm8550/Motorola-Edge40Pro` | Motorola Edge 40 Pro |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
 | `sm8450/Xiaomi-Pad-6-Pro` | Xiaomi Pad 6 Pro |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
