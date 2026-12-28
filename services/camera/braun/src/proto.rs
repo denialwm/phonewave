@@ -7,6 +7,117 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
+/// White balance mode requested by a client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WbMode {
+    #[default]
+    Auto,
+    Daylight,
+    Cloudy,
+    Shade,
+    Tungsten,
+    Fluorescent,
+    Kelvin(u32),
+}
+
+impl WbMode {
+    /// Target colour temperature in kelvin for manual modes, or `None` for auto.
+    pub fn kelvin(self) -> Option<f32> {
+        match self {
+            WbMode::Auto => None,
+            WbMode::Daylight => Some(5500.0),
+            WbMode::Cloudy => Some(6500.0),
+            WbMode::Shade => Some(7500.0),
+            WbMode::Tungsten => Some(3000.0),
+            WbMode::Fluorescent => Some(4200.0),
+            WbMode::Kelvin(k) => Some(k.clamp(2000, 10_000) as f32),
+        }
+    }
+}
+
+/// Focus control mode requested by a client.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FocusMode {
+    #[default]
+    Auto,
+    Continuous,
+    Macro,
+    Infinity,
+    /// Manual lens position normalized to 0.0 (far) ..= 1.0 (near).
+    Manual(f32),
+}
+
+/// Still-photo capture pipeline mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureMode {
+    #[default]
+    Hdr,
+    Fast,
+    Night,
+    Dro,
+}
+
+/// Hardware LED flash / torch mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlashMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+    Torch,
+}
+
+/// Geographic coordinates embedded in photo EXIF metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpsTag {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude: Option<f64>,
+    pub timestamp: i64,
+}
+
+/// Per-capture still photo configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptureConfig {
+    pub mode: CaptureMode,
+    pub jpeg_quality: u8,
+    pub mirror_photo: bool,
+    pub flash: FlashMode,
+    pub gps: Option<GpsTag>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::Hdr,
+            jpeg_quality: 92,
+            mirror_photo: false,
+            flash: FlashMode::Off,
+            gps: None,
+        }
+    }
+}
+
+/// Live camera state sent periodically and after control changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Telemetry {
+    pub exposure_us: u32,
+    pub gain: f32,
+    pub digital_gain: f32,
+    pub wb_kelvin: u32,
+    pub focus_pos: f32,
+    pub focusing: bool,
+    pub ae_locked: bool,
+    pub af_locked: bool,
+    pub awb_locked: bool,
+    pub ev: f32,
+    pub min_exposure_us: u32,
+    pub max_exposure_us: u32,
+    pub max_gain: f32,
+    pub has_flash: bool,
+    pub low_light: bool,
+}
+
 /// What a client asks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -18,14 +129,38 @@ pub enum Request {
     /// Crop the middle `1 / zoom` of the frame, in the preview, its
     /// metering and the photos.
     Zoom(f32),
-    /// Take photo `shot`. The JPEG goes to the first descriptor; with three,
-    /// the raw frame the preview showed goes to the second and its notes to
-    /// the third. With a size, the photo is the middle of the frame at its
-    /// aspect ratio, scaled to it; it follows the shot, so a braun that
-    /// knows no size takes the full photo.
+    /// Take photo `shot`. Descriptors beside this message:
+    /// 1 fd: `[jpeg]`
+    /// 2 fds: `[jpeg, dng]`
+    /// 3 fds: `[jpeg, raw, notes]`
+    /// 4 fds: `[jpeg, dng, raw, notes]`
+    /// With a size, the photo is the middle of the frame at its aspect ratio,
+    /// scaled to it; it follows the shot, so a braun that knows no size takes
+    /// the full photo.
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
+    /// Exposure compensation in EV stops (clamped to -3.0..=3.0).
+    SetEv(f32),
+    /// Spot metering point in preview 0..1 space, or `None` for matrix metering.
+    Meter(Option<(f32, f32)>),
+    /// Lock auto exposure, auto focus, and/or auto white balance.
+    SetLocks {
+        ae: bool,
+        af: bool,
+        awb: bool,
+    },
+    /// Override exposure time and/or analogue gain (`None` leaves that axis on auto).
+    SetManualExposure {
+        exposure_us: Option<u32>,
+        gain: Option<f32>,
+    },
+    /// White balance mode.
+    SetWhiteBalance(WbMode),
+    /// Focus control mode.
+    SetFocusMode(FocusMode),
+    /// Still photo capture settings.
+    SetCapture(CaptureConfig),
 }
 
 /// What braun says.
@@ -55,10 +190,12 @@ pub enum Reply {
     Saved(u32),
     /// Photo `shot` failed, or, for 0, the camera did: it is closed.
     Failed(u32, String),
+    /// Live exposure, white balance, focus, lock, and flash telemetry.
+    Telemetry(Telemetry),
 }
 
 /// The most descriptors beside one message.
-pub const MAX_FDS: usize = 3;
+pub const MAX_FDS: usize = 4;
 const MAX_MESSAGE: usize = 4096;
 
 struct Reader<'a>(&'a [u8]);
@@ -69,14 +206,26 @@ impl Reader<'_> {
         self.0 = rest;
         head.try_into().ok()
     }
+    fn u8(&mut self) -> Option<u8> {
+        self.take::<1>().map(|b| b[0])
+    }
+    fn bool(&mut self) -> Option<bool> {
+        self.u8().map(|b| b != 0)
+    }
     fn u32(&mut self) -> Option<u32> {
         self.take().map(u32::from_le_bytes)
     }
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
     }
+    fn i64(&mut self) -> Option<i64> {
+        self.take().map(i64::from_le_bytes)
+    }
     fn f32(&mut self) -> Option<f32> {
         self.take().map(f32::from_le_bytes)
+    }
+    fn f64(&mut self) -> Option<f64> {
+        self.take().map(f64::from_le_bytes)
     }
     fn rest(&mut self) -> String {
         String::from_utf8_lossy(std::mem::take(&mut self.0)).into_owned()
@@ -113,6 +262,105 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
+            Request::SetEv(ev) => {
+                out.push(7);
+                out.extend_from_slice(&ev.to_le_bytes());
+            }
+            Request::Meter(point) => {
+                out.push(8);
+                match point {
+                    None => out.push(0),
+                    Some((x, y)) => {
+                        out.push(1);
+                        out.extend_from_slice(&x.to_le_bytes());
+                        out.extend_from_slice(&y.to_le_bytes());
+                    }
+                }
+            }
+            Request::SetLocks { ae, af, awb } => {
+                out.push(9);
+                out.push(*ae as u8);
+                out.push(*af as u8);
+                out.push(*awb as u8);
+            }
+            Request::SetManualExposure { exposure_us, gain } => {
+                out.push(10);
+                match exposure_us {
+                    None => out.push(0),
+                    Some(us) => {
+                        out.push(1);
+                        out.extend_from_slice(&us.to_le_bytes());
+                    }
+                }
+                match gain {
+                    None => out.push(0),
+                    Some(g) => {
+                        out.push(1);
+                        out.extend_from_slice(&g.to_le_bytes());
+                    }
+                }
+            }
+            Request::SetWhiteBalance(mode) => {
+                out.push(11);
+                match mode {
+                    WbMode::Auto => out.push(0),
+                    WbMode::Daylight => out.push(1),
+                    WbMode::Cloudy => out.push(2),
+                    WbMode::Shade => out.push(3),
+                    WbMode::Tungsten => out.push(4),
+                    WbMode::Fluorescent => out.push(5),
+                    WbMode::Kelvin(k) => {
+                        out.push(6);
+                        out.extend_from_slice(&k.to_le_bytes());
+                    }
+                }
+            }
+            Request::SetFocusMode(mode) => {
+                out.push(12);
+                match mode {
+                    FocusMode::Auto => out.push(0),
+                    FocusMode::Continuous => out.push(1),
+                    FocusMode::Macro => out.push(2),
+                    FocusMode::Infinity => out.push(3),
+                    FocusMode::Manual(pos) => {
+                        out.push(4);
+                        out.extend_from_slice(&pos.to_le_bytes());
+                    }
+                }
+            }
+            Request::SetCapture(config) => {
+                out.push(13);
+                out.push(match config.mode {
+                    CaptureMode::Hdr => 0,
+                    CaptureMode::Fast => 1,
+                    CaptureMode::Night => 2,
+                    CaptureMode::Dro => 3,
+                });
+                out.push(config.jpeg_quality);
+                out.push(config.mirror_photo as u8);
+                out.push(match config.flash {
+                    FlashMode::Off => 0,
+                    FlashMode::Auto => 1,
+                    FlashMode::On => 2,
+                    FlashMode::Torch => 3,
+                });
+                match config.gps {
+                    None => out.push(0),
+                    Some(gps) => {
+                        out.push(1);
+                        out.extend_from_slice(&gps.latitude.to_le_bytes());
+                        out.extend_from_slice(&gps.longitude.to_le_bytes());
+                        match gps.altitude {
+                            None => out.push(0),
+                            Some(alt) => {
+                                out.push(1);
+                                out.extend_from_slice(&alt.to_le_bytes());
+                            }
+                        }
+                        out.extend_from_slice(&gps.timestamp.to_le_bytes());
+                    }
+                }
+            }
         }
         out
     }
@@ -134,6 +382,103 @@ impl Request {
                 )
             }
             6 => Request::Release(reader.u32()?),
+            7 => Request::SetEv(reader.f32()?),
+            8 => {
+                let present = reader.u8()?;
+                let point = match present {
+                    0 => None,
+                    1 => Some((reader.f32()?, reader.f32()?)),
+                    _ => return None,
+                };
+                Request::Meter(point)
+            }
+            9 => Request::SetLocks {
+                ae: reader.bool()?,
+                af: reader.bool()?,
+                awb: reader.bool()?,
+            },
+            10 => {
+                let exposure_us = match reader.u8()? {
+                    0 => None,
+                    1 => Some(reader.u32()?),
+                    _ => return None,
+                };
+                let gain = match reader.u8()? {
+                    0 => None,
+                    1 => Some(reader.f32()?),
+                    _ => return None,
+                };
+                Request::SetManualExposure { exposure_us, gain }
+            }
+            11 => {
+                let mode = match reader.u8()? {
+                    0 => WbMode::Auto,
+                    1 => WbMode::Daylight,
+                    2 => WbMode::Cloudy,
+                    3 => WbMode::Shade,
+                    4 => WbMode::Tungsten,
+                    5 => WbMode::Fluorescent,
+                    6 => WbMode::Kelvin(reader.u32()?),
+                    _ => return None,
+                };
+                Request::SetWhiteBalance(mode)
+            }
+            12 => {
+                let mode = match reader.u8()? {
+                    0 => FocusMode::Auto,
+                    1 => FocusMode::Continuous,
+                    2 => FocusMode::Macro,
+                    3 => FocusMode::Infinity,
+                    4 => FocusMode::Manual(reader.f32()?),
+                    _ => return None,
+                };
+                Request::SetFocusMode(mode)
+            }
+            13 => {
+                let mode = match reader.u8()? {
+                    0 => CaptureMode::Hdr,
+                    1 => CaptureMode::Fast,
+                    2 => CaptureMode::Night,
+                    3 => CaptureMode::Dro,
+                    _ => return None,
+                };
+                let jpeg_quality = reader.u8()?;
+                let mirror_photo = reader.bool()?;
+                let flash = match reader.u8()? {
+                    0 => FlashMode::Off,
+                    1 => FlashMode::Auto,
+                    2 => FlashMode::On,
+                    3 => FlashMode::Torch,
+                    _ => return None,
+                };
+                let gps = match reader.u8()? {
+                    0 => None,
+                    1 => {
+                        let latitude = reader.f64()?;
+                        let longitude = reader.f64()?;
+                        let altitude = match reader.u8()? {
+                            0 => None,
+                            1 => Some(reader.f64()?),
+                            _ => return None,
+                        };
+                        let timestamp = reader.i64()?;
+                        Some(GpsTag {
+                            latitude,
+                            longitude,
+                            altitude,
+                            timestamp,
+                        })
+                    }
+                    _ => return None,
+                };
+                Request::SetCapture(CaptureConfig {
+                    mode,
+                    jpeg_quality,
+                    mirror_photo,
+                    flash,
+                    gps,
+                })
+            }
             _ => return None,
         })
     }
@@ -187,6 +532,24 @@ impl Reply {
                 }
                 out.extend_from_slice(&text.as_bytes()[..end]);
             }
+            Reply::Telemetry(t) => {
+                out.push(6);
+                out.extend_from_slice(&t.exposure_us.to_le_bytes());
+                out.extend_from_slice(&t.gain.to_le_bytes());
+                out.extend_from_slice(&t.digital_gain.to_le_bytes());
+                out.extend_from_slice(&t.wb_kelvin.to_le_bytes());
+                out.extend_from_slice(&t.focus_pos.to_le_bytes());
+                out.push(t.focusing as u8);
+                out.push(t.ae_locked as u8);
+                out.push(t.af_locked as u8);
+                out.push(t.awb_locked as u8);
+                out.extend_from_slice(&t.ev.to_le_bytes());
+                out.extend_from_slice(&t.min_exposure_us.to_le_bytes());
+                out.extend_from_slice(&t.max_exposure_us.to_le_bytes());
+                out.extend_from_slice(&t.max_gain.to_le_bytes());
+                out.push(t.has_flash as u8);
+                out.push(t.low_light as u8);
+            }
         }
         out
     }
@@ -198,7 +561,7 @@ impl Reply {
             1 => Reply::Opened {
                 width: reader.u32()?,
                 height: reader.u32()?,
-                lens: reader.take::<1>()?[0] != 0,
+                lens: reader.bool()?,
                 slots: reader.u32()?,
                 slot_bytes: reader.u32()?,
             },
@@ -211,6 +574,23 @@ impl Reply {
             3 => Reply::Captured(reader.u32()?),
             4 => Reply::Saved(reader.u32()?),
             5 => Reply::Failed(reader.u32()?, reader.rest()),
+            6 => Reply::Telemetry(Telemetry {
+                exposure_us: reader.u32()?,
+                gain: reader.f32()?,
+                digital_gain: reader.f32()?,
+                wb_kelvin: reader.u32()?,
+                focus_pos: reader.f32()?,
+                focusing: reader.bool()?,
+                ae_locked: reader.bool()?,
+                af_locked: reader.bool()?,
+                awb_locked: reader.bool()?,
+                ev: reader.f32()?,
+                min_exposure_us: reader.u32()?,
+                max_exposure_us: reader.u32()?,
+                max_gain: reader.f32()?,
+                has_flash: reader.bool()?,
+                low_light: reader.bool()?,
+            }),
             _ => return None,
         })
     }
@@ -443,7 +823,10 @@ impl Drop for Shared {
 mod tests {
     use std::os::fd::AsFd;
 
-    use super::{Reply, Request, Shared, pair, recv, send};
+    use super::{
+        CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, Reply, Request, Shared,
+        Telemetry, WbMode, pair, recv, send,
+    };
 
     #[test]
     fn messages_round_trip() {
@@ -455,6 +838,80 @@ mod tests {
             Request::Shoot(7, None),
             Request::Shoot(8, Some((1440, 1080))),
             Request::Release(2),
+            Request::SetEv(-2.5),
+            Request::SetEv(1.75),
+            Request::Meter(None),
+            Request::Meter(Some((0.35, 0.65))),
+            Request::SetLocks {
+                ae: true,
+                af: false,
+                awb: true,
+            },
+            Request::SetLocks {
+                ae: false,
+                af: true,
+                awb: false,
+            },
+            Request::SetManualExposure {
+                exposure_us: None,
+                gain: None,
+            },
+            Request::SetManualExposure {
+                exposure_us: Some(8333),
+                gain: None,
+            },
+            Request::SetManualExposure {
+                exposure_us: None,
+                gain: Some(4.5),
+            },
+            Request::SetManualExposure {
+                exposure_us: Some(16_666),
+                gain: Some(2.0),
+            },
+            Request::SetWhiteBalance(WbMode::Auto),
+            Request::SetWhiteBalance(WbMode::Daylight),
+            Request::SetWhiteBalance(WbMode::Cloudy),
+            Request::SetWhiteBalance(WbMode::Shade),
+            Request::SetWhiteBalance(WbMode::Tungsten),
+            Request::SetWhiteBalance(WbMode::Fluorescent),
+            Request::SetWhiteBalance(WbMode::Kelvin(4800)),
+            Request::SetFocusMode(FocusMode::Auto),
+            Request::SetFocusMode(FocusMode::Continuous),
+            Request::SetFocusMode(FocusMode::Macro),
+            Request::SetFocusMode(FocusMode::Infinity),
+            Request::SetFocusMode(FocusMode::Manual(0.42)),
+            Request::SetCapture(CaptureConfig::default()),
+            Request::SetCapture(CaptureConfig {
+                mode: CaptureMode::Fast,
+                jpeg_quality: 85,
+                mirror_photo: true,
+                flash: FlashMode::Auto,
+                gps: Some(GpsTag {
+                    latitude: 37.7749,
+                    longitude: -122.4194,
+                    altitude: None,
+                    timestamp: 1_760_000_000,
+                }),
+            }),
+            Request::SetCapture(CaptureConfig {
+                mode: CaptureMode::Night,
+                jpeg_quality: 98,
+                mirror_photo: false,
+                flash: FlashMode::On,
+                gps: Some(GpsTag {
+                    latitude: -33.8688,
+                    longitude: 151.2093,
+                    altitude: Some(42.5),
+                    timestamp: 1_760_000_123,
+                }),
+            }),
+            Request::SetCapture(CaptureConfig {
+                mode: CaptureMode::Dro,
+                jpeg_quality: 75,
+                mirror_photo: false,
+                flash: FlashMode::Torch,
+                gps: None,
+            }),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -475,9 +932,33 @@ mod tests {
             Reply::Captured(3),
             Reply::Saved(3),
             Reply::Failed(0, "OV50E40: no frame from the sensor".into()),
+            Reply::Telemetry(Telemetry {
+                exposure_us: 12_500,
+                gain: 2.25,
+                digital_gain: 1.0,
+                wb_kelvin: 5200,
+                focus_pos: 0.35,
+                focusing: true,
+                ae_locked: true,
+                af_locked: false,
+                awb_locked: true,
+                ev: -0.5,
+                min_exposure_us: 100,
+                max_exposure_us: 100_000,
+                max_gain: 16.0,
+                has_flash: true,
+                low_light: false,
+            }),
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }
+        // Reject truncated / invalid enum discriminants.
+        assert_eq!(Request::decode(&[7]), None);
+        assert_eq!(Request::decode(&[8, 2]), None);
+        assert_eq!(Request::decode(&[11, 9]), None);
+        assert_eq!(Request::decode(&[12, 9]), None);
+        assert_eq!(Request::decode(&[13, 9, 92, 0, 0, 0]), None);
+        assert_eq!(Reply::decode(&[6, 0, 0]), None);
     }
 
     #[test]
@@ -491,6 +972,19 @@ mod tests {
         assert_eq!(Request::decode(&bytes), Some(Request::Shoot(1, None)));
         let view = Shared::open(fds.into_iter().next().unwrap(), 4096).unwrap();
         assert_eq!(view.read(10, 5), Some(&b"frame"[..]));
+        // Verify MAX_FDS (4) descriptors travel in a single packet.
+        let s2 = Shared::create(64).unwrap();
+        let s3 = Shared::create(64).unwrap();
+        let s4 = Shared::create(64).unwrap();
+        send(
+            a.as_fd(),
+            &Request::Shoot(2, None).encode(),
+            &[shared.fd(), s2.fd(), s3.fd(), s4.fd()],
+        )
+        .unwrap();
+        let (bytes, fds) = recv(b.as_fd(), true).unwrap().unwrap();
+        assert_eq!(Request::decode(&bytes), Some(Request::Shoot(2, None)));
+        assert_eq!(fds.len(), 4);
         assert!(recv(b.as_fd(), false).unwrap().is_none());
         drop(a);
         assert!(recv(b.as_fd(), true).is_err());

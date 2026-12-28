@@ -786,8 +786,32 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32; 
 
 /// The exposure the meter asks for after `stats` were taken at `current`.
 pub fn meter(stats: &Stats, current: Exposure, camera: &Camera) -> Option<Exposure> {
-    let by_mean = TARGET_MEAN / stats.mean.max(1e-4);
-    let by_highlights = HIGHLIGHT / stats.high.max(1e-4);
+    meter_with_ev(stats, current, camera, 0.0, None)
+}
+
+/// The exposure the meter asks for with EV compensation (`-3.0..=3.0` stops)
+/// and an optional spot luminance reading in linear scene space.
+pub fn meter_with_ev(
+    stats: &Stats,
+    current: Exposure,
+    camera: &Camera,
+    ev: f32,
+    spot_luma: Option<f32>,
+) -> Option<Exposure> {
+    let ev_clamped = if ev.is_finite() {
+        ev.clamp(-3.0, 3.0)
+    } else {
+        0.0
+    };
+    let ev_scale = 2f32.powf(ev_clamped);
+    let target_mean = TARGET_MEAN * ev_scale;
+    let target_highlight = HIGHLIGHT * ev_scale;
+    let measured_mean = match spot_luma {
+        Some(luma) if luma.is_finite() && luma >= 0.0 => 0.7 * luma + 0.3 * stats.mean,
+        _ => stats.mean,
+    };
+    let by_mean = target_mean / measured_mean.max(1e-4);
+    let by_highlights = target_highlight / stats.high.max(1e-4);
     let wanted = by_mean.min(by_highlights);
     if wanted < AE_DEAD_BAND && wanted > 1.0 / AE_DEAD_BAND {
         return None;
@@ -798,6 +822,166 @@ pub fn meter(stats: &Stats, current: Exposure, camera: &Camera) -> Option<Exposu
         || (next.gain - current.gain).abs() > 0.01
         || (next.digital - current.digital).abs() > 0.01;
     changed.then_some(next)
+}
+
+/// Computes an exposure applying optional manual shutter time (`exposure_us`)
+/// and/or manual gain (`gain`), keeping any `None` axis driven by `auto`
+/// (enabling shutter priority, ISO priority, and full manual control).
+pub fn manual_exposure(
+    exposure_us: Option<u32>,
+    gain: Option<f32>,
+    auto: Exposure,
+    camera: &Camera,
+) -> Exposure {
+    let snap_lines = |us: f32| -> u32 {
+        let step = camera.line_step.max(1);
+        let raw = (us / camera.line_us.max(1e-6)).round().max(1.0) as u32;
+        let snapped = ((raw + step / 2) / step).max(1) * step;
+        snapped.clamp(camera.min_lines, camera.max_lines)
+    };
+    let apply_gain = |requested: f32| -> (f32, f32) {
+        let req = if requested.is_finite() {
+            requested.max(1.0)
+        } else {
+            1.0
+        };
+        let analogue = camera.applied_gain(req.clamp(1.0, camera.max_gain));
+        let digital = (req / analogue.max(1e-6)).clamp(1.0, MAX_DIGITAL);
+        (analogue, digital)
+    };
+
+    match (exposure_us, gain) {
+        (None, None) => auto,
+        (Some(us), Some(req_gain)) => {
+            let lines = snap_lines(us as f32);
+            let (analogue, digital) = apply_gain(req_gain);
+            Exposure {
+                lines,
+                gain: analogue,
+                digital,
+            }
+        }
+        (Some(us), None) => {
+            let lines = snap_lines(us as f32);
+            let total = auto.total(camera);
+            let time_us = (lines as f32 * camera.line_us).max(1e-6);
+            let (analogue, digital) = apply_gain(total / time_us);
+            Exposure {
+                lines,
+                gain: analogue,
+                digital,
+            }
+        }
+        (None, Some(req_gain)) => {
+            let (analogue, digital) = apply_gain(req_gain);
+            let total = auto.total(camera);
+            let wanted_us = total / (analogue * digital).max(1e-6);
+            let lines = snap_lines(wanted_us);
+            Exposure {
+                lines,
+                gain: analogue,
+                digital,
+            }
+        }
+    }
+}
+
+/// Applies manual white balance at `ct` kelvin to `rendering`, updating lens
+/// shading for `digital` gain. Uses the calibrated illuminant locus when
+/// available, or a smooth Planckian approximation relative to 5500 K on
+/// untuned cameras.
+pub fn balance_manual(ct: f32, rendering: &mut Rendering, colour: &Colour, digital: f32) {
+    let ct = if ct.is_finite() {
+        ct.clamp(2000.0, 10_000.0)
+    } else {
+        SHOWN_CT
+    };
+    rendering.light = ct;
+    rendering.ct = ct;
+    rendering.shading = shading_at(colour, ct, digital);
+    if !colour.locus.is_empty() {
+        let (rg, bg) = locus_at(colour, ct);
+        rendering.wb = [1.0 / rg.max(1e-4), 1.0, 1.0 / bg.max(1e-4)];
+        rendering.ccm = look(ccm_at(colour, ct));
+    } else {
+        // Planckian mired shift relative to 5500 K around untuned neutral gains
+        // [2.0, 1.0, 1.6]. Higher kelvin compensates cooler light (more red,
+        // less blue); lower kelvin compensates warmer light (less red, more blue).
+        let dm = 1e6 / ct - 1e6 / SHOWN_CT;
+        let wr = (2.0 * (-0.00306 * dm).exp()).clamp(0.4, 8.0);
+        let wb = (1.6 * (0.00463 * dm).exp()).clamp(0.4, 8.0);
+        rendering.wb = [wr, 1.0, wb];
+        rendering.ccm = look(ccm_at(colour, ct));
+    }
+}
+
+/// Inverse sRGB transfer function: display sRGB (0..=1) to display linear (0..=1).
+fn srgb_to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Approximate inverse of `tone_curve`: display linear (0..=1) back to
+/// scene-linear light (0..=`TONE_RANGE`).
+fn inv_tone_curve(shown: f32) -> f32 {
+    if shown <= 0.0 {
+        return 0.0;
+    }
+    let (first_light, first_shown) = TONE_POINTS[0];
+    if shown <= first_shown {
+        return shown * first_light / first_shown;
+    }
+    for pair in TONE_POINTS.windows(2) {
+        let ((l0, s0), (l1, s1)) = (pair[0], pair[1]);
+        if shown <= s1 {
+            let t = ((shown - s0) / (s1 - s0).max(1e-6)).clamp(0.0, 1.0);
+            return l0 + (l1 - l0) * t;
+        }
+    }
+    TONE_RANGE
+}
+
+/// Measures mean scene-linear luminance around (`x`, `y`) in preview 0..1
+/// coordinates from a BGRA preview buffer. Works identically for GPU and CPU
+/// preview paths.
+pub fn spot_luminance(bgra: &[u8], width: usize, height: usize, x: f32, y: f32) -> Option<f32> {
+    if width == 0 || height == 0 || bgra.len() < width.checked_mul(height)?.checked_mul(4)? {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        std::array::from_fn(|code| inv_tone_curve(srgb_to_linear(code as f32 / 255.0)))
+    });
+
+    let half = (width.min(height) / 10).max(1);
+    let cx = ((x.clamp(0.0, 1.0) * width as f32) as usize).min(width - 1);
+    let cy = ((y.clamp(0.0, 1.0) * height as f32) as usize).min(height - 1);
+    let x0 = cx.saturating_sub(half);
+    let x1 = (cx + half + 1).min(width);
+    let y0 = cy.saturating_sub(half);
+    let y1 = (cy + half + 1).min(height);
+    let step = if (x1 - x0) * (y1 - y0) > 4096 { 2 } else { 1 };
+    let mut sum = 0f64;
+    let mut count = 0u64;
+    for py in (y0..y1).step_by(step) {
+        let row = py * width * 4;
+        for px in (x0..x1).step_by(step) {
+            let off = row + px * 4;
+            let b = lut[bgra[off] as usize];
+            let g = lut[bgra[off + 1] as usize];
+            let r = lut[bgra[off + 2] as usize];
+            sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) as f64;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| (sum / count as f64) as f32)
 }
 
 /// Moves `rendering` toward the white balance `stats` show.
@@ -867,6 +1051,9 @@ fn shown_ct(light: f32) -> f32 {
 /// The grey of the locus at `ct` kelvin, interpolated in mired.
 fn locus_at(colour: &Colour, ct: f32) -> (f32, f32) {
     let locus = &colour.locus;
+    if locus.len() == 1 {
+        return (locus[0].rg, locus[0].bg);
+    }
     let mired = 1e6 / ct;
     let upper = locus
         .iter()
@@ -902,6 +1089,9 @@ fn project(colour: &Colour, rg: &mut f32, bg: &mut f32) -> (f32, f32) {
 /// tuned ones.
 pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
     let ccms = &colour.ccms;
+    if ccms.is_empty() {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
     let Some(upper) = ccms.iter().position(|ccm| ccm.ct >= ct) else {
         return ccms[ccms.len() - 1].m;
     };
@@ -940,7 +1130,63 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
 
 #[cfg(test)]
 mod tests {
-    use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+    use std::path::PathBuf;
+
+    use crate::camera::{Bayer, Camera, Ccm, Colour, Facing, LocusPoint, Pipeline};
+    use crate::profile::GainModel;
+
+    use super::{
+        Exposure, Rendering, Stats, TARGET_MEAN, TONE_POINTS, TONE_RANGE, Tone, balance_manual,
+        clipped_light, lift, manual_exposure, meter, meter_with_ev, spot_luminance, tone_curve,
+    };
+
+    fn test_camera() -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: "test".into(),
+            media: PathBuf::new(),
+            phy: "phy0".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: Some(1.0),
+            width: 4000,
+            height: 3000,
+            bayer: Bayer::Rggb,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 5000,
+            line_step: 2,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 100.0,
+            }),
+            gain_codes: 100..=1600,
+            max_gain: 16.0,
+            rotation: 0,
+            mirror: false,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    fn test_stats(mean: f32, high: f32) -> Stats {
+        Stats {
+            mean,
+            high,
+            zones: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
 
     #[test]
     fn curve_goes_through_its_points() {
@@ -999,5 +1245,117 @@ mod tests {
         assert!((lift(0.01, 6.0) / 0.06 - 1.0).abs() < 0.06);
         assert!((lift(1.0, 6.0) - 1.0).abs() < 1e-6);
         assert_eq!(lift(0.3, 1.0), 0.3);
+    }
+
+    #[test]
+    fn ev_compensation_scales_exposure_up_and_down() {
+        let camera = test_camera();
+        let current = Exposure::of(10_000.0, &camera);
+        let stats = test_stats(TARGET_MEAN, 0.6);
+        // Zero EV on a properly exposed scene is inside the dead band.
+        assert!(meter(&stats, current, &camera).is_none());
+        // Positive EV raises exposure.
+        let brighter = meter_with_ev(&stats, current, &camera, 1.5, None).unwrap();
+        assert!(brighter.total(&camera) > current.total(&camera));
+        // Negative EV lowers exposure.
+        let darker = meter_with_ev(&stats, current, &camera, -1.5, None).unwrap();
+        assert!(darker.total(&camera) < current.total(&camera));
+        // Extreme EV is clamped to +/-3 stops.
+        let clamped_hi = meter_with_ev(&stats, current, &camera, 10.0, None).unwrap();
+        let at_max = meter_with_ev(&stats, current, &camera, 3.0, None).unwrap();
+        assert_eq!(clamped_hi.lines, at_max.lines);
+        assert!((clamped_hi.gain - at_max.gain).abs() < 1e-4);
+        // Spot metering overrides toward a dark tapped subject.
+        let spot_bright = meter_with_ev(&stats, current, &camera, 0.0, Some(0.04)).unwrap();
+        assert!(spot_bright.total(&camera) > current.total(&camera));
+    }
+
+    #[test]
+    fn manual_exposure_clamps_and_supports_priority_modes() {
+        let camera = test_camera();
+        let auto = Exposure::of(20_000.0, &camera);
+        // Full manual: clamps to min/max lines, snaps to line_step, and spills gain past max_gain to digital.
+        let low = manual_exposure(Some(1), Some(0.2), auto, &camera);
+        assert_eq!(low.lines, camera.min_lines);
+        assert_eq!(low.gain, 1.0);
+        assert_eq!(low.digital, 1.0);
+
+        let high = manual_exposure(Some(999_999), Some(32.0), auto, &camera);
+        assert_eq!(high.lines, camera.max_lines);
+        assert_eq!(high.gain, 16.0);
+        assert!((high.digital - 2.0).abs() < 0.05);
+
+        let snapped = manual_exposure(Some(1015), Some(2.0), auto, &camera);
+        assert_eq!(snapped.lines % camera.line_step, 0);
+        assert!((snapped.gain - 2.0).abs() < 0.02);
+
+        // Shutter priority: fixes lines, adjusts gain to match auto total (20000 us -> 2000 us * 10x).
+        let shutter_prio = manual_exposure(Some(2000), None, auto, &camera);
+        assert_eq!(shutter_prio.lines, 200);
+        assert!((shutter_prio.gain - 10.0).abs() < 0.1);
+
+        // ISO priority: fixes gain (4x), adjusts lines to match auto total (20000 / 4 = 5000 us = 500 lines).
+        let iso_prio = manual_exposure(None, Some(4.0), auto, &camera);
+        assert!((iso_prio.gain - 4.0).abs() < 0.05);
+        assert_eq!(iso_prio.lines, 500);
+    }
+
+    #[test]
+    fn manual_white_balance_works_tuned_and_untuned() {
+        // Untuned camera: higher kelvin raises red gain and lowers blue gain.
+        let untuned = Colour::untuned();
+        let mut warm = Rendering::neutral(&untuned);
+        let mut daylight = Rendering::neutral(&untuned);
+        let mut cool = Rendering::neutral(&untuned);
+        balance_manual(3000.0, &mut warm, &untuned, 1.0);
+        balance_manual(5500.0, &mut daylight, &untuned, 1.0);
+        balance_manual(7500.0, &mut cool, &untuned, 1.0);
+        assert!((daylight.wb[0] - 2.0).abs() < 1e-3);
+        assert!((daylight.wb[2] - 1.6).abs() < 1e-3);
+        assert!(warm.wb[0] < daylight.wb[0] && daylight.wb[0] < cool.wb[0]);
+        assert!(warm.wb[2] > daylight.wb[2] && daylight.wb[2] > cool.wb[2]);
+        assert_eq!(warm.ct, 3000.0);
+        assert_eq!(cool.light, 7500.0);
+
+        // Tuned camera: interpolates directly along its locus.
+        let tuned = Colour {
+            locus: vec![
+                LocusPoint {
+                    ct: 3000.0,
+                    rg: 0.9,
+                    bg: 0.35,
+                },
+                LocusPoint {
+                    ct: 6500.0,
+                    rg: 0.45,
+                    bg: 0.75,
+                },
+            ],
+            ccms: vec![Ccm {
+                ct: 5000.0,
+                m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }],
+            shading: Vec::new(),
+        };
+        let mut r = Rendering::neutral(&tuned);
+        balance_manual(3000.0, &mut r, &tuned, 1.0);
+        assert!((r.wb[0] - 1.0 / 0.9).abs() < 1e-3);
+        assert!((r.wb[2] - 1.0 / 0.35).abs() < 1e-3);
+        balance_manual(6500.0, &mut r, &tuned, 1.0);
+        assert!((r.wb[0] - 1.0 / 0.45).abs() < 1e-3);
+        assert!((r.wb[2] - 1.0 / 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn spot_luminance_inverts_preview_tone() {
+        let tone = Tone::new();
+        let [r, g, b] = tone.display([TARGET_MEAN, TARGET_MEAN, TARGET_MEAN]);
+        let mut bgra = Vec::with_capacity(40 * 40 * 4);
+        for _ in 0..40 * 40 {
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
+        let luma = spot_luminance(&bgra, 40, 40, 0.5, 0.5).unwrap();
+        assert!((luma - TARGET_MEAN).abs() < 0.02, "luma={luma}");
+        assert!(spot_luminance(&[], 0, 0, 0.5, 0.5).is_none());
     }
 }

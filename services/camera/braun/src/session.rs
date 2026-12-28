@@ -11,22 +11,39 @@ use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::camera::{self, Camera, Facing, Lens};
 use crate::device::Device;
+use crate::exif::{ExifMetadata, GpsData};
+use crate::flash::FlashLed;
 use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
-use crate::photo::{self, Group};
-use crate::proto::{self, Reply, Request, Shared};
+use crate::photo::{self, DevelopOptions, Group};
+use crate::proto::{
+    self, CaptureConfig, CaptureMode, FlashMode, FocusMode, Reply, Request, Shared, Telemetry,
+    WbMode,
+};
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
 /// Auto exposure looks again after this many frames, once the last change
 /// has landed.
 const AE_EVERY: usize = 3;
-/// The burst, relative to the exposure auto exposure chose: a group longer
-/// for the shadows, a shorter one, and a much shorter one for the lights.
-const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
+/// Emit live telemetry every N frames (and immediately on control changes).
+const TELEMETRY_EVERY: usize = 6;
+/// Continuous AF: check scene stability every N frames, with cooldown so it
+/// does not hunt.
+const CAF_CHECK_EVERY: u64 = 6;
+const CAF_COOLDOWN: Duration = Duration::from_secs(2);
+/// Default HDR burst relative to the preview exposure.
+const BRACKET_HDR: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
+/// Single-frame fast shutter.
+const BRACKET_FAST: [(f32, usize); 1] = [(1.0, 1)];
+/// Two-frame DRO burst at current exposure.
+const BRACKET_DRO: [(f32, usize); 1] = [(1.0, 2)];
+/// Extended low-light burst for Night mode.
+const BRACKET_NIGHT: [(f32, usize); 3] = [(3.0, 10), (1.0, 6), (0.25, 4)];
 /// The focus sweep: coarse over the whole travel, then fine around the
 /// best coarse position. The steps are for a travel of `TRAVEL` positions
 /// and scale with the lens's.
@@ -132,11 +149,82 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         id: SESSIONS.fetch_add(1, Ordering::Relaxed),
         socket: Arc::new(socket),
         zoom: 1.0,
+        ev: 0.0,
+        meter_point: None,
+        ae_lock: false,
+        af_lock: false,
+        awb_lock: false,
+        manual_exposure_us: None,
+        manual_gain: None,
+        wb_mode: WbMode::Auto,
+        focus_mode: FocusMode::Auto,
+        capture_config: CaptureConfig::default(),
     };
     std::thread::Builder::new()
         .name(format!("session {}", session.id))
         .spawn(move || session.run())
         .map(drop)
+}
+
+fn sanitize_ev(ev: f32) -> f32 {
+    if ev.is_finite() {
+        ev.clamp(-3.0, 3.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_point(point: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    point.and_then(|(x, y)| {
+        (x.is_finite() && y.is_finite()).then_some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+    })
+}
+
+fn turn_point(mut x: f32, mut y: f32, from: u32, to: u32, mirror: bool) -> (f32, f32) {
+    let turn = if mirror {
+        from + 360 - to
+    } else {
+        to + 360 - from
+    } % 360;
+    for _ in 0..turn / 90 {
+        (x, y) = (1.0 - y, x);
+    }
+    (x, y)
+}
+
+fn lens_position(lens: &Lens, normalized: f32) -> u32 {
+    let start = *lens.travel.start() as f32;
+    let end = *lens.travel.end() as f32;
+    let t = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (start + t * (end - start)).round().clamp(start, end) as u32
+}
+
+fn lens_normalized(lens: &Lens, position: u32) -> f32 {
+    let start = *lens.travel.start() as f32;
+    let end = *lens.travel.end() as f32;
+    let span = (end - start).max(1.0);
+    ((position as f32 - start) / span).clamp(0.0, 1.0)
+}
+
+fn exposure_changed(a: Exposure, b: Exposure) -> bool {
+    a.lines != b.lines || (a.gain - b.gain).abs() > 0.01 || (a.digital - b.digital).abs() > 0.01
+}
+
+fn is_low_light(exposure: Exposure) -> bool {
+    exposure.gain >= 4.0 || exposure.digital > 1.05
+}
+
+fn bracket_for(mode: CaptureMode) -> &'static [(f32, usize)] {
+    match mode {
+        CaptureMode::Hdr => &BRACKET_HDR,
+        CaptureMode::Fast => &BRACKET_FAST,
+        CaptureMode::Dro => &BRACKET_DRO,
+        CaptureMode::Night => &BRACKET_NIGHT,
+    }
 }
 
 /// Only the stream owns this connection. Closing it releases the orientation
@@ -203,6 +291,40 @@ fn portrait_and_both_landscapes() {
     assert_eq!(rotation(0, Facing::External, "left-up"), None);
 }
 
+#[test]
+fn lens_position_round_trip_and_modes() {
+    let lens = Lens {
+        entity: String::new(),
+        travel: 440..=820,
+        start: 489,
+    };
+    assert_eq!(lens_position(&lens, 0.0), 440);
+    assert_eq!(lens_position(&lens, 1.0), 820);
+    assert_eq!(lens_position(&lens, -0.5), 440);
+    assert_eq!(lens_position(&lens, 2.0), 820);
+    let mid = lens_position(&lens, 0.5);
+    assert!((lens_normalized(&lens, mid) - 0.5).abs() < 0.01);
+    assert_eq!(bracket_for(CaptureMode::Fast), &[(1.0, 1)]);
+    assert_eq!(bracket_for(CaptureMode::Dro), &[(1.0, 2)]);
+    assert_eq!(bracket_for(CaptureMode::Hdr).len(), 3);
+    assert_eq!(bracket_for(CaptureMode::Night).len(), 3);
+    assert!(!is_low_light(Exposure {
+        lines: 100,
+        gain: 2.0,
+        digital: 1.0,
+    }));
+    assert!(is_low_light(Exposure {
+        lines: 100,
+        gain: 4.0,
+        digital: 1.0,
+    }));
+    assert!(is_low_light(Exposure {
+        lines: 100,
+        gain: 1.0,
+        digital: 1.2,
+    }));
+}
+
 struct Sweep {
     x: f32,
     y: f32,
@@ -222,14 +344,7 @@ struct Sweep {
 impl Sweep {
     /// Keep a tap on the same part of the sensor during a turn.
     fn turn(&mut self, from: u32, to: u32, mirror: bool) {
-        let turn = if mirror {
-            from + 360 - to
-        } else {
-            to + 360 - from
-        } % 360;
-        for _ in 0..turn / 90 {
-            (self.x, self.y) = (1.0 - self.y, self.x);
-        }
+        (self.x, self.y) = turn_point(self.x, self.y, from, to, mirror);
     }
 
     fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
@@ -262,6 +377,16 @@ struct Session {
     id: u64,
     socket: Arc<OwnedFd>,
     zoom: f32,
+    ev: f32,
+    meter_point: Option<(f32, f32)>,
+    ae_lock: bool,
+    af_lock: bool,
+    awb_lock: bool,
+    manual_exposure_us: Option<u32>,
+    manual_gain: Option<f32>,
+    wb_mode: WbMode,
+    focus_mode: FocusMode,
+    capture_config: CaptureConfig,
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -307,6 +432,20 @@ impl Session {
                     }
                 },
                 Request::Zoom(zoom) => self.zoom = zoom,
+                Request::SetEv(ev) => self.ev = sanitize_ev(ev),
+                Request::Meter(point) => self.meter_point = sanitize_point(point),
+                Request::SetLocks { ae, af, awb } => {
+                    self.ae_lock = ae;
+                    self.af_lock = af;
+                    self.awb_lock = awb;
+                }
+                Request::SetManualExposure { exposure_us, gain } => {
+                    self.manual_exposure_us = exposure_us.filter(|&us| us > 0);
+                    self.manual_gain = gain.filter(|g| g.is_finite() && *g > 0.0);
+                }
+                Request::SetWhiteBalance(mode) => self.wb_mode = mode,
+                Request::SetFocusMode(mode) => self.focus_mode = mode,
+                Request::SetCapture(config) => self.capture_config = config,
                 Request::Shoot(shot, _) => tell(
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
@@ -345,16 +484,39 @@ impl Session {
                 }
             }
         });
+        // Hardware flash LED is only associated with rear-facing cameras.
+        // Dropping `flash_led` on stream exit always turns the LED off.
+        let mut flash_led = (camera.facing == Facing::Back)
+            .then(FlashLed::discover)
+            .flatten();
+        if self.capture_config.flash == FlashMode::Torch
+            && let Some(led) = &mut flash_led
+        {
+            let _ = led.set_torch(true);
+        }
+
         let mut exposure = Exposure::of(20_000.0, &camera);
+        if self.manual_exposure_us.is_some() || self.manual_gain.is_some() {
+            exposure =
+                isp::manual_exposure(self.manual_exposure_us, self.manual_gain, exposure, &camera);
+        }
         device
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
-        let mut sweep = camera
-            .lens
-            .as_ref()
-            .map(|lens| Sweep::coarse(0.5, 0.5, lens));
-        let mut focus = camera.lens.as_ref().map_or(0, |lens| lens.start);
+        if let Some(ct) = self.wb_mode.kelvin() {
+            isp::balance_manual(ct, &mut rendering, &camera.colour, exposure.digital);
+        }
+        let (mut focus, mut sweep) = match (&camera.lens, self.focus_mode) {
+            (Some(lens), FocusMode::Manual(t)) => (lens_position(lens, t), None),
+            (Some(lens), FocusMode::Infinity) => (*lens.travel.start(), None),
+            (Some(lens), FocusMode::Macro) => (*lens.travel.end(), None),
+            (Some(lens), FocusMode::Auto | FocusMode::Continuous) => (
+                lens.start,
+                (!self.af_lock).then(|| Sweep::coarse(0.5, 0.5, lens)),
+            ),
+            (None, _) => (0, None),
+        };
         device.focus(focus).map_err(failed)?;
 
         let slot_bytes = isp::largest_preview(&camera);
@@ -371,10 +533,15 @@ impl Session {
         let tone = Tone::new();
         let mut since_exposure = 0;
         // Auto exposure has had a look with nothing to change.
-        let mut settled = false;
+        let mut settled =
+            self.ae_lock || (self.manual_exposure_us.is_some() && self.manual_gain.is_some());
         // Photos asked for while the lens is still focusing.
         let mut shots = Vec::new();
         let mut sequence = 0u64;
+        let mut telemetry_frames = 0usize;
+        let mut telemetry_dirty = true;
+        let mut caf_baseline: Option<(f32, f32)> = None;
+        let mut caf_last_sweep = Instant::now();
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
@@ -391,6 +558,15 @@ impl Session {
                 // Keep the cached mount and any photo being developed immutable.
                 if let Some(active) = &mut sweep {
                     active.turn(device.camera.rotation, turn, camera.mirror);
+                }
+                if let Some((mx, my)) = self.meter_point {
+                    self.meter_point = Some(turn_point(
+                        mx,
+                        my,
+                        device.camera.rotation,
+                        turn,
+                        camera.mirror,
+                    ));
                 }
                 Arc::make_mut(&mut device.camera).rotation = turn;
             }
@@ -409,6 +585,7 @@ impl Session {
                     return Ok(Stop::Gone);
                 }
                 announced = Some((width, height));
+                telemetry_dirty = true;
             }
             loop {
                 let (request, fds) = match self.next(false) {
@@ -422,8 +599,23 @@ impl Session {
                     Request::Close => return Ok(Stop::Close),
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Focus(x, y) => {
-                        if let Some(lens) = &camera.lens {
+                        if !self.af_lock
+                            && matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
+                            && let Some(lens) = &camera.lens
+                        {
+                            let x = if x.is_finite() {
+                                x.clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let y = if y.is_finite() {
+                                y.clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
                             sweep = Some(Sweep::coarse(x, y, lens));
+                            caf_baseline = None;
+                            telemetry_dirty = true;
                         }
                     }
                     Request::Release(slot) => {
@@ -432,14 +624,126 @@ impl Session {
                         }
                     }
                     Request::Shoot(shot, size) => shots.push((shot, size, fds)),
+                    Request::SetEv(ev) => {
+                        self.ev = sanitize_ev(ev);
+                        since_exposure = AE_EVERY;
+                        telemetry_dirty = true;
+                    }
+                    Request::Meter(point) => {
+                        self.meter_point = sanitize_point(point);
+                        since_exposure = AE_EVERY;
+                        telemetry_dirty = true;
+                    }
+                    Request::SetLocks { ae, af, awb } => {
+                        self.ae_lock = ae;
+                        self.af_lock = af;
+                        self.awb_lock = awb;
+                        if af {
+                            sweep = None;
+                        }
+                        if ae {
+                            settled = true;
+                        } else {
+                            since_exposure = AE_EVERY;
+                        }
+                        telemetry_dirty = true;
+                    }
+                    Request::SetManualExposure { exposure_us, gain } => {
+                        self.manual_exposure_us = exposure_us.filter(|&us| us > 0);
+                        self.manual_gain = gain.filter(|g| g.is_finite() && *g > 0.0);
+                        if self.manual_exposure_us.is_some() || self.manual_gain.is_some() {
+                            let next = isp::manual_exposure(
+                                self.manual_exposure_us,
+                                self.manual_gain,
+                                exposure,
+                                &camera,
+                            );
+                            if exposure_changed(exposure, next) {
+                                exposure = next;
+                                device
+                                    .expose(exposure.lines, exposure.gain)
+                                    .map_err(failed)?;
+                                since_exposure = 0;
+                            }
+                            if self.manual_exposure_us.is_some() && self.manual_gain.is_some() {
+                                settled = true;
+                            }
+                        } else {
+                            since_exposure = AE_EVERY;
+                        }
+                        telemetry_dirty = true;
+                    }
+                    Request::SetWhiteBalance(mode) => {
+                        self.wb_mode = mode;
+                        if let Some(ct) = mode.kelvin() {
+                            isp::balance_manual(
+                                ct,
+                                &mut rendering,
+                                &camera.colour,
+                                exposure.digital,
+                            );
+                        }
+                        telemetry_dirty = true;
+                    }
+                    Request::SetFocusMode(mode) => {
+                        self.focus_mode = mode;
+                        if let Some(lens) = &camera.lens {
+                            match mode {
+                                FocusMode::Manual(t) => {
+                                    sweep = None;
+                                    focus = lens_position(lens, t);
+                                    device.focus(focus).map_err(failed)?;
+                                }
+                                FocusMode::Infinity => {
+                                    sweep = None;
+                                    focus = *lens.travel.start();
+                                    device.focus(focus).map_err(failed)?;
+                                }
+                                FocusMode::Macro => {
+                                    sweep = None;
+                                    focus = *lens.travel.end();
+                                    device.focus(focus).map_err(failed)?;
+                                }
+                                FocusMode::Auto | FocusMode::Continuous => {
+                                    if !self.af_lock {
+                                        sweep = Some(Sweep::coarse(0.5, 0.5, lens));
+                                        caf_baseline = None;
+                                    }
+                                }
+                            }
+                        }
+                        telemetry_dirty = true;
+                    }
+                    Request::SetCapture(config) => {
+                        let prev_flash = self.capture_config.flash;
+                        self.capture_config = config;
+                        if let Some(led) = &mut flash_led {
+                            if config.flash == FlashMode::Torch && prev_flash != FlashMode::Torch {
+                                let _ = led.set_torch(true);
+                            } else if config.flash != FlashMode::Torch
+                                && prev_flash == FlashMode::Torch
+                            {
+                                let _ = led.set_torch(false);
+                            }
+                        }
+                        telemetry_dirty = true;
+                    }
                 }
             }
             // A photo waits for the focus sweep: it is taken at the lens's
             // sharpest position.
             if sweep.is_none() {
                 for (shot, size, fds) in shots.drain(..) {
-                    self.shoot(shot, size, fds, &mut device, exposure, &rendering)
-                        .map_err(failed)?;
+                    self.shoot(
+                        shot,
+                        size,
+                        fds,
+                        &mut device,
+                        exposure,
+                        &rendering,
+                        &mut flash_led,
+                    )
+                    .map_err(failed)?;
                     // Back to the preview's exposure.
                     device
                         .expose(exposure.lines, exposure.gain)
@@ -494,26 +798,84 @@ impl Session {
                 let preview = cpu_preview.insert(preview);
                 (preview.bgra.as_slice(), w, h, stats)
             };
-            since_exposure += 1;
-            if since_exposure >= AE_EVERY {
-                match isp::meter(&stats, exposure, &camera) {
-                    Some(next) => {
-                        exposure = next;
-                        device
-                            .expose(exposure.lines, exposure.gain)
-                            .map_err(failed)?;
-                        since_exposure = 0;
-                        settled = false;
+
+            let full_manual = self.manual_exposure_us.is_some() && self.manual_gain.is_some();
+            if self.ae_lock || full_manual {
+                settled = true;
+            } else {
+                since_exposure += 1;
+                if since_exposure >= AE_EVERY {
+                    let spot_luma = self
+                        .meter_point
+                        .and_then(|(mx, my)| isp::spot_luminance(bgra, pw, ph, mx, my));
+                    match isp::meter_with_ev(&stats, exposure, &camera, self.ev, spot_luma) {
+                        Some(auto_next) => {
+                            let next = if self.manual_exposure_us.is_some()
+                                || self.manual_gain.is_some()
+                            {
+                                isp::manual_exposure(
+                                    self.manual_exposure_us,
+                                    self.manual_gain,
+                                    auto_next,
+                                    &camera,
+                                )
+                            } else {
+                                auto_next
+                            };
+                            if exposure_changed(exposure, next) {
+                                exposure = next;
+                                device
+                                    .expose(exposure.lines, exposure.gain)
+                                    .map_err(failed)?;
+                                since_exposure = 0;
+                                settled = false;
+                            } else {
+                                settled = true;
+                            }
+                        }
+                        None => settled = true,
                     }
-                    None => settled = true,
                 }
             }
-            isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+            if !self.awb_lock {
+                if let Some(ct) = self.wb_mode.kelvin() {
+                    isp::balance_manual(ct, &mut rendering, &camera.colour, exposure.digital);
+                } else {
+                    isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+                }
+            }
             if let Some(active) = &mut sweep {
                 if !settled && active.held < SWEEP_HOLD {
                     active.held += 1;
                 } else if step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)? {
                     sweep = None;
+                    caf_last_sweep = Instant::now();
+                    caf_baseline = None;
+                    telemetry_dirty = true;
+                }
+            } else if self.focus_mode == FocusMode::Continuous
+                && !self.af_lock
+                && settled
+                && shots.is_empty()
+                && sequence.is_multiple_of(CAF_CHECK_EVERY)
+                && let Some(lens) = &camera.lens
+            {
+                let sharp = isp::sharpness_slice(bgra, pw, ph, 0.5, 0.5);
+                let luma = stats.mean;
+                match caf_baseline {
+                    None => caf_baseline = Some((sharp, luma)),
+                    Some((base_sharp, base_luma)) => {
+                        let sharp_changed = sharp < base_sharp * 0.70 || sharp > base_sharp * 1.45;
+                        let luma_changed = (luma - base_luma).abs() > base_luma.max(0.02) * 0.25;
+                        if (sharp_changed || luma_changed)
+                            && caf_last_sweep.elapsed() >= CAF_COOLDOWN
+                        {
+                            sweep = Some(Sweep::coarse(0.5, 0.5, lens));
+                            caf_baseline = None;
+                            caf_last_sweep = Instant::now();
+                            telemetry_dirty = true;
+                        }
+                    }
                 }
             }
             // A client still reading every slot misses this frame.
@@ -532,11 +894,43 @@ impl Session {
                     return Ok(Stop::Gone);
                 }
             }
+            telemetry_frames += 1;
+            if telemetry_dirty || telemetry_frames >= TELEMETRY_EVERY {
+                let telemetry = Reply::Telemetry(Telemetry {
+                    exposure_us: (exposure.lines as f32 * camera.line_us).round().max(1.0) as u32,
+                    gain: exposure.gain,
+                    digital_gain: exposure.digital,
+                    wb_kelvin: rendering.ct.round().clamp(1000.0, 20_000.0) as u32,
+                    focus_pos: camera
+                        .lens
+                        .as_ref()
+                        .map_or(0.0, |lens| lens_normalized(lens, focus)),
+                    focusing: sweep.is_some(),
+                    ae_locked: self.ae_lock,
+                    af_locked: self.af_lock,
+                    awb_locked: self.awb_lock,
+                    ev: self.ev,
+                    min_exposure_us: (camera.min_lines as f32 * camera.line_us).round().max(1.0)
+                        as u32,
+                    max_exposure_us: (camera.max_lines as f32 * camera.line_us).round().max(1.0)
+                        as u32,
+                    max_gain: camera.max_gain,
+                    has_flash: flash_led.is_some(),
+                    low_light: is_low_light(exposure),
+                });
+                if proto::send(self.socket.as_fd(), &telemetry.encode(), &[]).is_err() {
+                    return Ok(Stop::Gone);
+                }
+                telemetry_dirty = false;
+                telemetry_frames = 0;
+            }
         }
     }
 
-    /// Takes photo `shot`: keeps the raw frame if asked, takes the burst,
-    /// and develops it on a thread of its own into the client's file.
+    /// Takes photo `shot`: handles hardware flash strobe, captures optional
+    /// DNG / raw dump frame and the exposure burst, and develops them on a
+    /// background thread into the client's files.
+    #[allow(clippy::too_many_arguments)]
     fn shoot(
         &self,
         shot: u32,
@@ -545,19 +939,83 @@ impl Session {
         device: &mut Device,
         exposure: Exposure,
         rendering: &Rendering,
+        flash_led: &mut Option<FlashLed>,
     ) -> std::io::Result<()> {
-        let mut files = fds.into_iter().map(File::from);
-        let Some(jpeg) = files.next() else {
-            tell(
-                &self.socket,
-                &Reply::Failed(shot, "no file for the photo".into()),
-            );
-            return Ok(());
+        let mut files: Vec<File> = fds.into_iter().map(File::from).collect();
+        let (jpeg, dng, raw_dump) = match files.len() {
+            0 => {
+                tell(
+                    &self.socket,
+                    &Reply::Failed(shot, "no file for the photo".into()),
+                );
+                return Ok(());
+            }
+            1 => (files.remove(0), None, None),
+            2 => {
+                let jpeg = files.remove(0);
+                let dng = files.remove(0);
+                (jpeg, Some(dng), None)
+            }
+            3 => {
+                let jpeg = files.remove(0);
+                let raw = files.remove(0);
+                let notes = files.remove(0);
+                (jpeg, None, Some((raw, notes)))
+            }
+            _ => {
+                let jpeg = files.remove(0);
+                let dng = files.remove(0);
+                let raw = files.remove(0);
+                let notes = files.remove(0);
+                (jpeg, Some(dng), Some((raw, notes)))
+            }
         };
-        if let (Some(raw), Some(notes)) = (files.next(), files.next()) {
-            keep_raw(device, raw, notes, exposure, rendering)?;
+
+        let has_flash = flash_led.is_some();
+        let want_strobe = has_flash
+            && match self.capture_config.flash {
+                FlashMode::On => true,
+                FlashMode::Auto => is_low_light(exposure),
+                FlashMode::Off | FlashMode::Torch => false,
+            };
+        let mut strobe_fired = false;
+        if want_strobe && let Some(led) = flash_led.as_mut() {
+            match led.strobe_on() {
+                Ok(()) => {
+                    strobe_fired = true;
+                    for _ in 0..2 {
+                        let _ = device.frame();
+                    }
+                }
+                Err(error) => eprintln!("braun: flash strobe failed: {error}"),
+            }
         }
-        let groups = burst(device, exposure)?;
+        let flash_fired =
+            strobe_fired || (has_flash && self.capture_config.flash == FlashMode::Torch);
+
+        let capture_result: std::io::Result<(Option<Vec<u8>>, Vec<Group>)> = (|| {
+            let raw_frame = if dng.is_some() || raw_dump.is_some() {
+                Some(device.frame()?.data.to_vec())
+            } else {
+                None
+            };
+            let groups = if self.capture_config.mode == CaptureMode::Fast
+                && let Some(ref rf) = raw_frame
+            {
+                vec![Group {
+                    exposure: exposure.on_sensor(&device.camera),
+                    frames: vec![rf.clone()],
+                }]
+            } else {
+                burst(device, exposure, self.capture_config.mode)?
+            };
+            Ok((raw_frame, groups))
+        })();
+        if strobe_fired && let Some(led) = flash_led.as_mut() {
+            let _ = led.strobe_off();
+        }
+        let (raw_frame, groups) = capture_result?;
+
         tell(&self.socket, &Reply::Captured(shot));
         let camera = device.camera.clone();
         let stride = device.stride();
@@ -565,20 +1023,75 @@ impl Session {
         let rendering = *rendering;
         let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
+        // SAFETY: libc::time with a null pointer returns the current Unix timestamp.
+        let now_secs = unsafe { libc::time(std::ptr::null_mut()) } as i64;
+        let (upright_w, upright_h) = camera.upright();
+        let meta = ExifMetadata {
+            make: "Denial OS".into(),
+            model: camera.name.clone(),
+            software: "Denial Camera (braun)".into(),
+            timestamp_secs: Some(now_secs),
+            exposure_us: exposure.lines as f32 * camera.line_us,
+            iso: (exposure.gain * exposure.digital * 100.0).round().max(1.0) as u32,
+            ev_bias: self.ev,
+            wb_auto: self.wb_mode == WbMode::Auto && !self.awb_lock,
+            wb_kelvin: Some(rendering.ct.round().clamp(1000.0, 20_000.0) as u32),
+            digital_zoom: zoom.max(1.0),
+            flash_fired,
+            width: upright_w,
+            height: upright_h,
+            gps: self.capture_config.gps.map(|g| GpsData {
+                latitude: g.latitude,
+                longitude: g.longitude,
+                altitude: g.altitude,
+                timestamp: g.timestamp,
+            }),
+        };
+        let options = DevelopOptions {
+            quality: self.capture_config.jpeg_quality,
+            mirror: camera.mirror && self.capture_config.mirror_photo,
+            dro: self.capture_config.mode == CaptureMode::Dro,
+            exif: Some(meta.clone()),
+        };
         std::thread::spawn(move || {
-            let reply = match photo::develop(
-                &groups,
-                &camera,
-                stride,
-                base,
-                exposure.digital,
-                zoom,
-                size,
-                &rendering,
-                jpeg,
-            ) {
+            let result: Result<(), String> = (|| {
+                if let (Some(raw_bytes), Some((raw_file, notes_file))) = (&raw_frame, raw_dump) {
+                    write_raw_dump(
+                        raw_bytes, stride, &camera, raw_file, notes_file, exposure, &rendering,
+                    )
+                    .map_err(|error| format!("writing raw dump: {error}"))?;
+                }
+                if let (Some(raw_bytes), Some(dng_file)) = (&raw_frame, dng) {
+                    let mut dng_out = std::io::BufWriter::new(dng_file);
+                    crate::dng::write_dng(
+                        raw_bytes,
+                        stride,
+                        &camera,
+                        exposure,
+                        &rendering,
+                        &meta,
+                        &mut dng_out,
+                    )
+                    .and_then(|()| dng_out.flush())
+                    .map_err(|error| format!("writing DNG: {error}"))?;
+                }
+                photo::develop_with_options(
+                    &groups,
+                    &camera,
+                    stride,
+                    base,
+                    exposure.digital,
+                    zoom,
+                    size,
+                    &rendering,
+                    &options,
+                    jpeg,
+                )
+                .map_err(|error| format!("developing the photo: {error}"))
+            })();
+            let reply = match result {
                 Ok(()) => Reply::Saved(shot),
-                Err(error) => Reply::Failed(shot, format!("developing the photo: {error}")),
+                Err(error) => Reply::Failed(shot, error),
             };
             tell(&socket, &reply);
         });
@@ -631,21 +1144,34 @@ fn step_sweep(
     }
     let at = sweep.positions[sweep.next];
     device.focus(at)?;
+    *focus = at;
     sweep.next += 1;
     // The frame being exposed while the lens moves is soft; measure the next.
     sweep.wait = 1;
     Ok(false)
 }
 
-/// Takes the bracketed burst around `exposure`.
-fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>> {
+/// Takes the bracketed burst around `exposure` for `mode`.
+fn burst(
+    device: &mut Device,
+    exposure: Exposure,
+    mode: CaptureMode,
+) -> std::io::Result<Vec<Group>> {
     let camera = device.camera.clone();
     let mut groups = Vec::new();
-    for (factor, count) in BRACKET {
-        let group_exposure = Exposure::of(exposure.on_sensor(&camera) * factor, &camera);
-        device.expose(group_exposure.lines, group_exposure.gain)?;
-        for _ in 0..SETTLE {
-            device.frame()?;
+    let mut applied = (exposure.lines, exposure.gain);
+    for &(factor, count) in bracket_for(mode) {
+        let group_exposure = if (factor - 1.0).abs() < 1e-4 {
+            exposure
+        } else {
+            Exposure::of(exposure.on_sensor(&camera) * factor, &camera)
+        };
+        if group_exposure.lines != applied.0 || (group_exposure.gain - applied.1).abs() > 0.01 {
+            device.expose(group_exposure.lines, group_exposure.gain)?;
+            applied = (group_exposure.lines, group_exposure.gain);
+            for _ in 0..SETTLE {
+                device.frame()?;
+            }
         }
         let mut frames = Vec::with_capacity(count);
         for _ in 0..count {
@@ -661,17 +1187,16 @@ fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>>
 
 /// Writes the raw frame the preview shows to `raw` (packed RAW10 as the
 /// sensor sends it) and how it was exposed and rendered to `notes`.
-fn keep_raw(
-    device: &mut Device,
+fn write_raw_dump(
+    frame_data: &[u8],
+    stride: usize,
+    camera: &Camera,
     mut raw: File,
     mut notes: File,
     exposure: Exposure,
     rendering: &Rendering,
 ) -> std::io::Result<()> {
-    let camera = device.camera.clone();
-    let stride = device.stride();
-    let frame = device.frame()?;
-    raw.write_all(frame.data)?;
+    raw.write_all(frame_data)?;
     let text = format!(
         "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
         camera.name,

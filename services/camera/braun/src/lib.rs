@@ -14,6 +14,12 @@ pub mod camera;
 #[cfg(feature = "service")]
 pub mod device;
 #[cfg(feature = "service")]
+pub mod dng;
+#[cfg(feature = "service")]
+pub mod exif;
+#[cfg(feature = "service")]
+pub mod flash;
+#[cfg(feature = "service")]
 pub mod gpu;
 #[cfg(feature = "service")]
 pub mod isp;

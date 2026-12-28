@@ -20,6 +20,7 @@ ProtectHome=yes
 ProtectControlGroups=yes
 # No ProtectKernelModules: it hides /usr/lib/modules, where the boot image's
 # tail keeps the phone's camera calibrations.
+# No ProtectKernelTunables: braun drives camera flash/torch LEDs under /sys/class/leds.
 ProtectKernelLogs=yes
 RestrictAddressFamilies=AF_UNIX AF_QIPCRTR
 RestrictSUIDSGID=yes

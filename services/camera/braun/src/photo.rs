@@ -18,6 +18,35 @@ const MAX_SHIFT: i32 = 64;
 const SHIFT_WORTH: f32 = 0.9;
 const QUALITY: u8 = 92;
 
+/// Options controlling still JPEG development.
+#[derive(Clone, Debug)]
+pub struct DevelopOptions {
+    pub quality: u8,
+    pub mirror: bool,
+    pub dro: bool,
+    pub exif: Option<crate::exif::ExifMetadata>,
+}
+
+impl Default for DevelopOptions {
+    fn default() -> Self {
+        Self {
+            quality: QUALITY,
+            mirror: false,
+            dro: false,
+            exif: None,
+        }
+    }
+}
+
+/// Dynamic range optimization gain on scene-linear luminance: gently lifts
+/// shadows while softly rolling off highlights.
+fn dro_scale(lum: f32) -> f32 {
+    let l = lum.max(0.0);
+    let shadow_lift = 1.0 + 0.75 / (1.0 + (l / 0.08).powf(1.3));
+    let highlight_roll = 1.0 / (1.0 + (l - 0.55).max(0.0) * 0.35);
+    shadow_lift * highlight_roll
+}
+
 /// Frames taken at one exposure.
 pub struct Group {
     /// Microseconds x gain.
@@ -282,104 +311,190 @@ pub fn develop(
     rendering: &Rendering,
     out: File,
 ) -> std::io::Result<()> {
+    develop_with_options(
+        groups,
+        camera,
+        stride,
+        base,
+        digital,
+        zoom,
+        size,
+        rendering,
+        &DevelopOptions::default(),
+        out,
+    )
+}
+
+/// Develops the burst into a JPEG written to `out` with configurable quality,
+/// selfie mirroring, dynamic range optimization, and EXIF metadata injection.
+#[allow(clippy::too_many_arguments)]
+pub fn develop_with_options(
+    groups: &[Group],
+    camera: &Camera,
+    stride: usize,
+    base: f32,
+    digital: f32,
+    zoom: f32,
+    size: Option<(u32, u32)>,
+    rendering: &Rendering,
+    options: &DevelopOptions,
+    out: File,
+) -> std::io::Result<()> {
+    let total_frames: usize = groups.iter().map(|group| group.frames.len()).sum();
+    if groups.is_empty() || total_frames == 0 {
+        return Err(std::io::Error::other("no frames to develop"));
+    }
     let started = std::time::Instant::now();
     let (width, height) = (camera.width as usize, camera.height as usize);
     let (cells_x, cells_y) = (width / 2, height / 2);
-    let levels = 5;
-    // The reference: the first frame of the middle group, taken in the
-    // middle of the burst.
-    let middle = &groups[groups.len() / 2];
-    let reference = pyramid(
-        guide(&green(&middle.frames[0], stride, camera).0, middle.exposure),
-        levels,
-    );
-
-    // Radiance on the mosaic, and the weight of each cell.
-    let mut numerator = Plane::new(width, height);
-    let mut weights = vec![0f32; cells_x * cells_y];
-    let mut shortest_clipped = vec![false; cells_x * cells_y];
-    let shortest = groups
-        .iter()
-        .map(|group| group.exposure)
-        .fold(f32::MAX, f32::min);
-    for group in groups {
-        let mut sum = Plane::new(width, height);
-        let mut clipped = vec![false; cells_x * cells_y];
-        for frame in &group.frames {
-            let (frame_green, clip) = green(frame, stride, camera);
-            let (dx, dy) = align(
-                &reference,
-                &pyramid(guide(&frame_green, group.exposure), levels),
-            );
-            for y in 0..height {
-                let sy = fold(y as isize + 2 * dy as isize, height);
-                let row = &frame[sy * stride..][..stride];
-                let out = &mut sum.data[y * width..][..width];
-                for (x, value) in out.iter_mut().enumerate() {
-                    *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
-                        - camera.black;
-                }
-            }
-            for y in 0..cells_y {
-                let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
-                for x in 0..cells_x {
-                    let sx = (x as i32 + dx).clamp(0, cells_x as i32 - 1) as usize;
-                    clipped[y * cells_x + x] |= clip[sy * cells_x + sx];
-                }
-            }
-        }
-        // Each group in the same radiance units; longer exposures count
-        // more where they hold (better signal to noise), none where clipped.
-        let count = group.frames.len() as f32;
-        let weight = group.exposure * count;
-        for y in 0..height {
-            for x in 0..width {
-                if clipped[y / 2 * cells_x + x / 2] {
-                    continue;
-                }
-                let at = y * width + x;
-                numerator.data[at] += sum.data[at] / (count * group.exposure) * weight;
-            }
-        }
-        for (cell, &clip) in weights.iter_mut().zip(&clipped) {
-            if !clip {
-                *cell += weight;
-            }
-        }
-        if group.exposure == shortest {
-            shortest_clipped = clipped;
-        }
-    }
-    // Clipped in every group: at least the shortest group's clip level.
-    // The rest is lifted by the lens shading of its colour.
-    let level = (camera.clip - camera.black) / shortest;
     let cell = camera.bayer.cell();
     let mut channel_of = [[1usize; 2]; 2];
     channel_of[cell[0].1][cell[0].0] = 0;
     channel_of[cell[3].1][cell[3].0] = 2;
-    let mut shader = Shader::new(cells_x);
-    for y in 0..height {
-        if y % 2 == 0 {
-            shader.row(&rendering.shading, y / 2, cells_y);
+
+    let (numerator, shortest_clipped) = if groups.len() == 1 && groups[0].frames.len() == 1 {
+        // Fast single-frame path: skips alignment pyramids and radiance merge.
+        let group = &groups[0];
+        let frame = &group.frames[0];
+        let exposure = group.exposure.max(1e-6);
+        let inv_exp = 1.0 / exposure;
+        let level = (camera.clip - camera.black) * inv_exp;
+        let mut numerator = Plane::new(width, height);
+        let mut shortest_clipped = vec![false; cells_x * cells_y];
+        let mut shader = Shader::new(cells_x);
+        for cy in 0..cells_y {
+            shader.row(&rendering.shading, cy, cells_y);
+            let r0 = &frame[2 * cy * stride..][..stride];
+            let r1 = &frame[(2 * cy + 1) * stride..][..stride];
+            let dst0 = (2 * cy) * width;
+            let dst1 = (2 * cy + 1) * width;
+            for cx in 0..cells_x {
+                let s00 = camera.sample(r0, 2 * cx);
+                let s10 = camera.sample(r0, 2 * cx + 1);
+                let s01 = camera.sample(r1, 2 * cx);
+                let s11 = camera.sample(r1, 2 * cx + 1);
+                let clipped = s00 >= camera.clip
+                    || s10 >= camera.clip
+                    || s01 >= camera.clip
+                    || s11 >= camera.clip;
+                shortest_clipped[cy * cells_x + cx] = clipped;
+                if clipped {
+                    numerator.data[dst0 + 2 * cx] = level;
+                    numerator.data[dst0 + 2 * cx + 1] = level;
+                    numerator.data[dst1 + 2 * cx] = level;
+                    numerator.data[dst1 + 2 * cx + 1] = level;
+                } else {
+                    let gains = shader.at(cx);
+                    numerator.data[dst0 + 2 * cx] =
+                        (s00 - camera.black) * inv_exp * gains[channel_of[0][0]];
+                    numerator.data[dst0 + 2 * cx + 1] =
+                        (s10 - camera.black) * inv_exp * gains[channel_of[0][1]];
+                    numerator.data[dst1 + 2 * cx] =
+                        (s01 - camera.black) * inv_exp * gains[channel_of[1][0]];
+                    numerator.data[dst1 + 2 * cx + 1] =
+                        (s11 - camera.black) * inv_exp * gains[channel_of[1][1]];
+                }
+            }
         }
-        for x in 0..width {
-            let weight = weights[y / 2 * cells_x + x / 2];
-            let value = &mut numerator.data[y * width + x];
-            *value = if weight > 0.0 {
-                *value / weight * shader.at(x / 2)[channel_of[y % 2][x % 2]]
-            } else {
-                level
-            };
+        (numerator, shortest_clipped)
+    } else {
+        let levels = 5;
+        // The reference: the first frame of the middle group, taken in the
+        // middle of the burst.
+        let middle = &groups[groups.len() / 2];
+        let reference = pyramid(
+            guide(&green(&middle.frames[0], stride, camera).0, middle.exposure),
+            levels,
+        );
+
+        // Radiance on the mosaic, and the weight of each cell.
+        let mut numerator = Plane::new(width, height);
+        let mut weights = vec![0f32; cells_x * cells_y];
+        let mut shortest_clipped = vec![false; cells_x * cells_y];
+        let shortest = groups
+            .iter()
+            .filter(|group| !group.frames.is_empty())
+            .map(|group| group.exposure)
+            .fold(f32::MAX, f32::min);
+        for group in groups {
+            if group.frames.is_empty() {
+                continue;
+            }
+            let mut sum = Plane::new(width, height);
+            let mut clipped = vec![false; cells_x * cells_y];
+            for frame in &group.frames {
+                let (frame_green, clip) = green(frame, stride, camera);
+                let (dx, dy) = align(
+                    &reference,
+                    &pyramid(guide(&frame_green, group.exposure), levels),
+                );
+                for y in 0..height {
+                    let sy = fold(y as isize + 2 * dy as isize, height);
+                    let row = &frame[sy * stride..][..stride];
+                    let out = &mut sum.data[y * width..][..width];
+                    for (x, value) in out.iter_mut().enumerate() {
+                        *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
+                            - camera.black;
+                    }
+                }
+                for y in 0..cells_y {
+                    let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
+                    for x in 0..cells_x {
+                        let sx = (x as i32 + dx).clamp(0, cells_x as i32 - 1) as usize;
+                        clipped[y * cells_x + x] |= clip[sy * cells_x + sx];
+                    }
+                }
+            }
+            // Each group in the same radiance units; longer exposures count
+            // more where they hold (better signal to noise), none where clipped.
+            let count = group.frames.len() as f32;
+            let weight = group.exposure * count;
+            for y in 0..height {
+                for x in 0..width {
+                    if clipped[y / 2 * cells_x + x / 2] {
+                        continue;
+                    }
+                    let at = y * width + x;
+                    numerator.data[at] += sum.data[at] / (count * group.exposure) * weight;
+                }
+            }
+            for (cell, &clip) in weights.iter_mut().zip(&clipped) {
+                if !clip {
+                    *cell += weight;
+                }
+            }
+            if group.exposure == shortest {
+                shortest_clipped = clipped;
+            }
         }
-    }
+        // Clipped in every group: at least the shortest group's clip level.
+        // The rest is lifted by the lens shading of its colour.
+        let level = (camera.clip - camera.black) / shortest;
+        let mut shader = Shader::new(cells_x);
+        for y in 0..height {
+            if y % 2 == 0 {
+                shader.row(&rendering.shading, y / 2, cells_y);
+            }
+            for x in 0..width {
+                let weight = weights[y / 2 * cells_x + x / 2];
+                let value = &mut numerator.data[y * width + x];
+                *value = if weight > 0.0 {
+                    *value / weight * shader.at(x / 2)[channel_of[y % 2][x % 2]]
+                } else {
+                    level
+                };
+            }
+        }
+        (numerator, shortest_clipped)
+    };
     let rgb = demosaic(&numerator, camera.bayer.cell());
     drop(numerator);
     let merged = started.elapsed();
 
-    // White balance, the preview's digital gain, the matrix, the tone the
-    // preview shows, and light sources held white. Radiance is raw codes
-    // per exposure; the tone takes light relative to clipping at the
-    // preview's exposure `base`.
+    // White balance, the preview's digital gain, optional DRO, the matrix,
+    // the tone the preview shows, and light sources held white. Radiance is
+    // raw codes per exposure; the tone takes light relative to clipping at
+    // the preview's exposure `base`.
     let [wr, wg, wb] = rendering.wb;
     let m = rendering.ccm;
     let scale = base / (1023.0 - camera.black);
@@ -389,12 +504,19 @@ pub fn develop(
     for y in 0..height {
         for x in 0..width {
             let at = y * width + x;
-            let [r, g, b] = [
+            let [mut r, mut g, mut b] = [
                 rgb[0].data[at] * wr,
                 rgb[1].data[at] * wg,
                 rgb[2].data[at] * wb,
             ]
             .map(|value| lift(value * scale, digital));
+            if options.dro {
+                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
+                let gain = dro_scale(lum);
+                r *= gain;
+                g *= gain;
+                b *= gain;
+            }
             let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
                 [TONE_RANGE; 3]
             } else {
@@ -404,9 +526,7 @@ pub fn develop(
                     m[6] * r + m[7] * g + m[8] * b,
                 ]
             };
-            // Never mirrored: the preview is, for framing, but a photo keeps
-            // the scene as it is, text readable.
-            let (ox, oy) = place(x, y, width, height, camera.rotation, false);
+            let (ox, oy) = place(x, y, width, height, camera.rotation, options.mirror);
             let pixel = (oy * out_width + ox) * 3;
             pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
         }
@@ -417,8 +537,9 @@ pub fn develop(
         Some(size) => fit(pixels, out_width, out_height, size),
         None => (pixels, out_width, out_height),
     };
-    let mut file = std::io::BufWriter::new(out);
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, QUALITY)
+    let quality = options.quality.clamp(50, 100);
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
         .encode(
             &pixels,
             out_width as u32,
@@ -426,11 +547,21 @@ pub fn develop(
             image::ExtendedColorType::Rgb8,
         )
         .map_err(std::io::Error::other)?;
+    let final_bytes = match &options.exif {
+        Some(meta) => {
+            let mut meta = meta.clone();
+            meta.width = out_width as u32;
+            meta.height = out_height as u32;
+            crate::exif::inject_exif(&encoded, &meta)
+        }
+        None => encoded,
+    };
+    let mut file = std::io::BufWriter::new(out);
+    file.write_all(&final_bytes)?;
     file.flush()?;
     eprintln!(
-        "braun: {} photo ({out_width}x{out_height}) from {} frames: merged {:.1} s, done {:.1} s",
+        "braun: {} photo ({out_width}x{out_height}) from {total_frames} frames: merged {:.1} s, done {:.1} s",
         camera.name,
-        groups.iter().map(|group| group.frames.len()).sum::<usize>(),
         merged.as_secs_f32(),
         started.elapsed().as_secs_f32()
     );
@@ -566,5 +697,141 @@ mod tests {
         // Scaled down.
         let (pixels, width, height) = fit(ramp(40, 30), 40, 30, (20, 15));
         assert_eq!((width, height, pixels.len()), (20, 15, 20 * 15 * 3));
+    }
+
+    #[test]
+    fn dro_lifts_shadows_and_compresses_highlights_monotonically() {
+        assert!(dro_scale(0.02) > 1.4);
+        assert!(dro_scale(1.5) < 0.85);
+        let mut prev = 0.0f32;
+        for step in 0..=400 {
+            let lum = step as f32 * 0.01;
+            let mapped = lum * dro_scale(lum);
+            assert!(mapped >= prev, "non-monotonic at {lum}: {mapped} < {prev}");
+            prev = mapped;
+        }
+    }
+
+    #[test]
+    fn single_frame_develop_supports_mirror_dro_and_exif() {
+        use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
+        use crate::exif::ExifMetadata;
+
+        let width = 16usize;
+        let height = 16usize;
+        let stride = width * 5 / 4;
+        // Pack MIPI RAW10 with a dark left half (code 120) and brighter right half (code 400).
+        let mut frame = vec![0u8; stride * height];
+        for y in 0..height {
+            let row = &mut frame[y * stride..][..stride];
+            for group in 0..width / 4 {
+                let val: u16 = if group * 4 < width / 2 { 120 } else { 400 };
+                let hi = (val >> 2) as u8;
+                let lo = (val & 3) as u8;
+                row[group * 5] = hi;
+                row[group * 5 + 1] = hi;
+                row[group * 5 + 2] = hi;
+                row[group * 5 + 3] = hi;
+                row[group * 5 + 4] = lo | (lo << 2) | (lo << 4) | (lo << 6);
+            }
+        }
+        let camera = Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: "test".into(),
+            media: std::path::PathBuf::new(),
+            phy: "phy0".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Front,
+            role: None,
+            zoom: None,
+            width: width as u32,
+            height: height as u32,
+            bayer: Bayer::Rggb,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 1000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 1.0,
+            rotation: 0,
+            mirror: true,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        };
+        let rendering = Rendering::neutral(&camera.colour);
+        let groups = vec![Group {
+            exposure: 10_000.0,
+            frames: vec![frame],
+        }];
+        let meta = ExifMetadata {
+            make: "Denial OS".into(),
+            model: "TEST".into(),
+            software: "Denial Camera (braun)".into(),
+            timestamp_secs: Some(1_760_000_000),
+            exposure_us: 10_000.0,
+            iso: 100,
+            ev_bias: 0.0,
+            wb_auto: true,
+            wb_kelvin: Some(5500),
+            digital_zoom: 1.0,
+            flash_fired: false,
+            width: 16,
+            height: 16,
+            gps: None,
+        };
+
+        let render_to_bytes = |options: &DevelopOptions| -> Vec<u8> {
+            let path = std::env::temp_dir().join(format!(
+                "braun_photo_test_{}_{}_{}.jpg",
+                std::process::id(),
+                options.mirror as u8,
+                options.dro as u8
+            ));
+            let file = File::create(&path).unwrap();
+            develop_with_options(
+                &groups, &camera, stride, 10_000.0, 1.0, 1.0, None, &rendering, options, file,
+            )
+            .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            bytes
+        };
+
+        let normal = render_to_bytes(&DevelopOptions {
+            quality: 92,
+            mirror: false,
+            dro: false,
+            exif: Some(meta.clone()),
+        });
+        assert_eq!(&normal[..4], &[0xFF, 0xD8, 0xFF, 0xE1]);
+
+        let mirrored = render_to_bytes(&DevelopOptions {
+            quality: 92,
+            mirror: true,
+            dro: false,
+            exif: Some(meta.clone()),
+        });
+        let img_normal = image::load_from_memory(&normal).unwrap().to_rgb8();
+        let img_mirrored = image::load_from_memory(&mirrored).unwrap().to_rgb8();
+        // Normal has darker left than right; mirrored has brighter left than right.
+        assert!(img_normal.get_pixel(2, 8)[1] < img_normal.get_pixel(13, 8)[1]);
+        assert!(img_mirrored.get_pixel(2, 8)[1] > img_mirrored.get_pixel(13, 8)[1]);
+
+        let dro_bytes = render_to_bytes(&DevelopOptions {
+            quality: 92,
+            mirror: false,
+            dro: true,
+            exif: None,
+        });
+        let img_dro = image::load_from_memory(&dro_bytes).unwrap().to_rgb8();
+        assert!(img_dro.get_pixel(2, 8)[1] > img_normal.get_pixel(2, 8)[1]);
     }
 }
