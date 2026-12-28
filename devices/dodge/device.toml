@@ -1,0 +1,19 @@
+# OnePlus 13 (PJZ110, project 23821), SoC SM8750 ("sun").
+codename = "dodge"
+model = "OnePlus 13"
+chassis = "handset"
+soc = "sm8750"
+dtb = "qcom/sm8750-oneplus-dodge.dtb"
+
+[display]
+panel = "oneplus,dodge-aa569-dsc"
+resolution = [1440, 3168]
+refresh_hz = [60, 90, 120]
+
+[touch]
+# Synaptics S3910 on SPI4 (QUPv3 SE4).
+controller = "syna,s3910"
+
+[haptics]
+actuator = "PMIH0108 LRA"
+input_name = "qcom-spmi-haptics"
