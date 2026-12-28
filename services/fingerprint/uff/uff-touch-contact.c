@@ -30,11 +30,12 @@ static struct uff_contact_area area;
 /* 0 to go on, 1 when the finger lifted early, -1 when the stream broke.
  * Everything queued is read before a finger counts as down: a short touch
  * that woke the phone arrives together with its lift, and the next touch is
- * the one to wait for. */
+ * the one to wait for. So is it after a lift before `present`: nobody has
+ * used the finger yet, and the worker may still be loading. */
 static int read_touch(int fd)
 {
     struct input_event events[64];
-    bool down = false;
+    bool down = active;
     for (;;) {
         ssize_t bytes = read(fd, events, sizeof(events));
         if (bytes < 0 && errno == EAGAIN) break;
@@ -42,16 +43,16 @@ static int read_touch(int fd)
         for (size_t i = 0; i < (size_t)bytes / sizeof(events[0]); i++) {
             int transition = uff_contact_event(&contact, &events[i]);
             if (transition < 0) return -1;
-            if (transition == 2 && active) {
+            if (transition == 2 && ready) {
                 puts("DFP1 lost 1");
                 return 1;
             }
             if (transition) down = transition == 1;
         }
     }
-    if (down && !active) {
-        active = true;
-        puts("DFP1 down 1");
+    if (down != active && !ready) {
+        active = down;
+        puts(down ? "DFP1 down 1" : "DFP1 up 1");
     }
     return 0;
 }

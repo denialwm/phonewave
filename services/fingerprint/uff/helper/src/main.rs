@@ -324,6 +324,9 @@ struct Contact {
      * contact as cleanly as a finish does. */
     released: bool,
     lifted: bool,
+    /* The sensor is reading the finger and needs nothing more from the
+     * contact: a lift now leaves the answer to the sensor. */
+    reading: bool,
     suspended: bool,
     pending: Option<bool>,
 }
@@ -334,6 +337,7 @@ impl Contact {
             stopped: false,
             released: false,
             lifted: false,
+            reading: false,
             suspended: false,
             pending: None,
         }
@@ -344,11 +348,19 @@ impl Contact {
             "DFP1 down 1" if self.state == CState::Waiting && !self.suspended => {
                 self.state = CState::Down
             }
+            // Lifted before the worker could use the finger, such as while
+            // it still loads: the child waits for the next one.
+            "DFP1 up 1" if self.state == CState::Down => self.state = CState::Waiting,
             "DFP1 ready 1" if self.state == CState::Presenting => self.state = CState::Ready,
             "DFP1 stopped 1 0" if self.state == CState::Finishing && !self.stopped => {
                 self.stopped = true
             }
             "DFP1 lost 1" if self.state == CState::Finishing && self.released && !self.stopped => {
+                self.stopped = true;
+                self.lifted = true;
+            }
+            "DFP1 lost 1" if self.state == CState::Ready && self.reading => {
+                self.state = CState::Finishing;
                 self.stopped = true;
                 self.lifted = true;
             }
@@ -1048,6 +1060,9 @@ impl Bridge {
             };
             self.n.state = NState::Capturing;
             self.n.captured = false;
+            // An optical sensor's light goes with the finger; a sensor that
+            // needs none may have read it before the lift.
+            self.c.reading = self.operation == "verify" && self.config.presentation.is_none();
             self.native.as_mut().unwrap().send("capture")?;
             let capture_timeout = if sensor_contact && self.operation == "enroll" {
                 120
@@ -1060,12 +1075,18 @@ impl Bridge {
             let captured = Instant::now();
             // The finger may lift once the image is taken; the comparison
             // goes on without it.
-            if !sensor_contact && self.n.captured {
+            if !sensor_contact && self.n.captured && self.c.state != CState::Finishing {
                 self.release_contact()?;
             }
             self.wait(25, |s| s.n.state == NState::Sample)?;
             let sample_at = Instant::now();
             let sample = self.n.sample.unwrap();
+            // Lifted during the reading: a match stands, anything else is
+            // no wrong finger, only a short touch.
+            require(
+                sample.code == 0 || !self.c.lifted || self.c.released,
+                "contact lost before the image",
+            )?;
             if !sensor_contact && self.c.state != CState::Finishing {
                 self.release_contact()?;
             }
@@ -1141,10 +1162,11 @@ impl Bridge {
         if self.operation != "verify"
             || !self.config.warm
             || STOP.load(Ordering::Relaxed)
-            || !matches!(
-                self.n.state,
-                NState::Activating | NState::Prepared | NState::Capturing
-            )
+            || !match self.n.state {
+                NState::Activating | NState::Prepared | NState::Capturing => true,
+                NState::Sample => self.n.sample.is_some_and(|s| s.code != 0),
+                _ => false,
+            }
         {
             return;
         }
@@ -1404,15 +1426,51 @@ mod tests {
     }
 
     #[test]
-    fn a_lift_after_the_capture_is_clean_and_before_it_fails() {
+    fn a_lift_ends_the_attempt_only_before_the_capture() {
         let lift = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\nread c; [ \"$c\" = finish ] || exit 2\necho 'DFP1 lost 1'\nexit 2\n";
         verify_with("lift", WORKER, lift).unwrap();
-        let early = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\necho 'DFP1 lost 1'\nexit 2\n";
+        let early = "#!/bin/sh\necho 'DFP1 waiting'\necho 'DFP1 down 1'\nread c; [ \"$c\" = present ] || exit 2\necho 'DFP1 ready 1'\nsleep 0.1\necho 'DFP1 lost 1'\nexit 2\n";
         let slow = WORKER.replace(
             "read c; [ \"$c\" = capture ] || exit 2\n",
             "read c; [ \"$c\" = capture ] || exit 2\nsleep 0.3\n",
         );
-        assert!(verify_with("early", &slow, early).is_err());
+        // No light: the sensor had the finger and its match stands.
+        verify_with("early", &slow, early).unwrap();
+        let miss = slow
+            .replace("sample 0 100 123 0", "sample 1 100 0 0")
+            .replace("= finish", "= rest");
+        assert!(verify_with("early-miss", &miss, early).is_err());
+        // Before the capture there is nothing the sensor could have read.
+        let unread = WORKER.replace("echo 'UFW1 prepared'", "sleep 0.3; echo 'UFW1 prepared'");
+        assert!(verify_with("unread", &unread, early).is_err());
+    }
+
+    #[test]
+    fn touches_while_the_worker_loads_do_not_end_it() {
+        let taps = HOLD.replace(
+            "echo 'DFP1 down 1'\n",
+            "for i in 1 2 3; do echo 'DFP1 down 1'; sleep 0.05; echo 'DFP1 up 1'; done\nsleep 0.4\necho 'DFP1 down 1'\n",
+        );
+        let loading = WORKER.replace("echo 'UFW1 standby'", "sleep 0.3; echo 'UFW1 standby'");
+        verify_with("taps", &loading, &taps).unwrap();
+        // A finger still held when the worker is up counts.
+        verify_with("held", &loading, HOLD).unwrap();
+        // Once asked for, a finger that lifts ends the attempt.
+        let mut c = Contact::new();
+        c.record("DFP1 waiting").unwrap();
+        c.record("DFP1 down 1").unwrap();
+        c.state = CState::Presenting;
+        assert!(c.record("DFP1 up 1").is_err());
+    }
+
+    #[test]
+    fn an_optical_sensor_needs_the_finger_for_its_image() {
+        let mut c = Contact::new();
+        c.state = CState::Ready;
+        assert!(c.record("DFP1 lost 1").is_err());
+        c.reading = true;
+        c.record("DFP1 lost 1").unwrap();
+        c.complete(false).unwrap();
     }
 
     #[test]
