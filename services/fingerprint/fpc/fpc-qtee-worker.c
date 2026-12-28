@@ -50,6 +50,9 @@ static volatile sig_atomic_t worker_stopping;
 #define FPC_DB_PATH		FPC_DB_DIR "/user_0.db"
 #define FPC_RUNTIME		"/run/phonewave-fingerprint"
 #define FPC_SOCKET		FPC_RUNTIME "/worker.sock"
+#define FPC_DEFUNCT_MARKER	FPC_RUNTIME "/fpc-ta-defunct"
+#define FPC_QTEE_ERROR_DEFUNCT	(-90)
+#define FPC_EXIT_DEFUNCT	65
 #define FPC_CMD_DEFAULT_LEN	0x70u
 #define FPC_DB_CHUNK_MAX	0x7ff50u
 #define FPC_SHM_SIZE		0x80000u
@@ -66,10 +69,12 @@ struct fpc_ctx {
 	int fp_fd;
 	int ctrl_fd;
 	bool powered;
+	bool sensor_ready;
 	bool bio_ready;
 	bool db_loaded;
 	bool db_dirty;
 	bool broken;
+	bool defunct;
 	bool resident;
 	FILE *records;
 };
@@ -153,15 +158,43 @@ static int emit_line(struct fpc_ctx *f, const char *line)
 	return fprintf(f->records, "%s\n", line) < 0 || fflush(f->records) ? -EPIPE : 0;
 }
 
+static bool runtime_private(void)
+{
+	struct stat d;
+	return !lstat(FPC_RUNTIME, &d) && S_ISDIR(d.st_mode) && !d.st_uid && !(d.st_mode & 077);
+}
+
+static bool fpc_ta_is_defunct(void)
+{
+	struct stat st;
+	return runtime_private() && !lstat(FPC_DEFUNCT_MARKER, &st) &&
+	       S_ISREG(st.st_mode) && !st.st_uid;
+}
+
+static void fpc_mark_ta_defunct(struct fpc_ctx *f)
+{
+	f->defunct = true;
+	f->broken = true;
+	f->sensor_ready = false;
+	if (!runtime_private())
+		return;
+	int fd = open(FPC_DEFUNCT_MARKER, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd >= 0)
+		close(fd);
+}
+
 static void fpc_close_session(struct fpc_ctx *f)
 {
 	if (f->app) {
-		struct qcomtee_param ul[1] = { 0 };
-		qcomtee_result_t res = UINT32_MAX;
-		(void)qcomtee_object_invoke(f->app, 1, ul, 0, &res);
+		if (!f->defunct) {
+			struct qcomtee_param ul[1] = { 0 };
+			qcomtee_result_t res = UINT32_MAX;
+			(void)qcomtee_object_invoke(f->app, 1, ul, 0, &res);
+		}
 		qcomtee_object_refs_dec(f->app);
 		f->app = NULL;
 	}
+	f->sensor_ready = false;
 	if (f->sbuf) {
 		explicit_bzero(qcomtee_memory_object_addr(f->sbuf), FPC_SHM_SIZE);
 		qcomtee_memory_object_release(f->sbuf);
@@ -187,6 +220,13 @@ static void fpc_close_session(struct fpc_ctx *f)
 
 static int fpc_open_session(struct fpc_ctx *f, const char *firmware_path)
 {
+	if (fpc_ta_is_defunct()) {
+		f->defunct = true;
+		fprintf(stderr,
+			"fpc-qtee-worker: %s TA is defunct for this boot; refusing to reopen QTEE session\n",
+			FPC_TA_NAME);
+		return -ESHUTDOWN;
+	}
 	if (!firmware_path || !*firmware_path || !strcmp(firmware_path, "-")) {
 		fprintf(stderr, "fpc-qtee-worker: firmware path is required\n");
 		return -EINVAL;
@@ -276,6 +316,8 @@ static int fpc_open_session(struct fpc_ctx *f, const char *firmware_path)
 	if (qcomtee_object_invoke(f->loader, 0, ld, 3, &res) || res || !ld[2].object) {
 		fprintf(stderr, "fpc-qtee-worker: load %s failed res=%d\n",
 			FPC_TA_NAME, (int32_t)res);
+		if ((int32_t)res == FPC_QTEE_ERROR_DEFUNCT)
+			fpc_mark_ta_defunct(f);
 		fpc_close_session(f);
 		return -EIO;
 	}
@@ -285,6 +327,8 @@ static int fpc_open_session(struct fpc_ctx *f, const char *firmware_path)
 
 static int fpc_transfer(struct fpc_ctx *f, void *inner, uint32_t inner_len)
 {
+	if (f->defunct)
+		return -ESHUTDOWN;
 	if (!f->app || !f->sbuf || !inner || !inner_len || inner_len > FPC_SHM_SIZE)
 		return -EINVAL;
 
@@ -315,7 +359,10 @@ static int fpc_transfer(struct fpc_ctx *f, void *inner, uint32_t inner_len)
 	int rc;
 	if (r || svc) {
 		fprintf(stderr, "fpc-qtee-worker: invoke failed r=%d svc=%d\n", r, (int32_t)svc);
-		f->broken = true;
+		if (!r && (int32_t)svc == FPC_QTEE_ERROR_DEFUNCT)
+			fpc_mark_ta_defunct(f);
+		else
+			f->broken = true;
 		rc = -EIO;
 	} else {
 		int32_t st = (int32_t)get32(rsp);
@@ -359,23 +406,33 @@ static void fpc_power_off(struct fpc_ctx *f)
 {
 	if (!f->powered)
 		return;
-	(void)fpc_sensor_cmd(f, 5); /* deep sleep */
+	if (f->sensor_ready && !f->defunct)
+		(void)fpc_sensor_cmd(f, 5); /* deep sleep */
 	ioctl(f->fp_fd, TEE_FP_IOC_DISABLE_POWER);
 	f->powered = false;
+	f->sensor_ready = false;
 }
 
 static int fpc_power_on(struct fpc_ctx *f)
 {
-	if (f->powered)
+	if (f->powered && f->sensor_ready)
 		return 0;
-	if (ioctl(f->fp_fd, TEE_FP_IOC_ENABLE_POWER) < 0)
-		return -errno;
-	f->powered = true;
+	if (f->defunct)
+		return -ESHUTDOWN;
+	if (!f->powered) {
+		if (ioctl(f->fp_fd, TEE_FP_IOC_ENABLE_POWER) < 0)
+			return -errno;
+		f->powered = true;
+	}
+	f->sensor_ready = false;
 	int rc = fpc_sensor_cmd(f, 0); /* sensor_init */
 	if (rc) {
+		/* Skip deep_sleep when sensor_init fails: fpccet zeroes its
+		 * device context on OOM/error and cmd 5 dereferences NULL. */
 		fpc_power_off(f);
 		return -EIO;
 	}
+	f->sensor_ready = true;
 	rc = fpc_sensor_cmd(f, 5); /* deep sleep */
 	if (rc) {
 		fpc_power_off(f);
@@ -499,7 +556,15 @@ static int fpc_wait_finger_down(struct fpc_ctx *f, bool allow_suspend)
 				if (cr < 0)
 					return -ECANCELED;
 				if (allow_suspend && !strcmp(cmd, "suspend")) {
-					fpc_power_off(f);
+					/* Keep the sensor powered and initialized across s2idle:
+					 * tee-fp retains fpc,fpc1542 through suspend, and
+					 * re-running sensor_init (cmd 0) on every resume leaks
+					 * fpccet's 8 MiB TA heap until it OOMs around resume #52. */
+					if (f->sensor_ready && !f->defunct) {
+						(void)fpc_sensor_cmd(f, 5); /* deep sleep */
+						if (f->broken || f->defunct)
+							return -EIO;
+					}
 					if (emit_line(f, "UFW1 suspended") < 0)
 						return -EPIPE;
 					while (!worker_stopping) {
@@ -507,7 +572,8 @@ static int fpc_wait_finger_down(struct fpc_ctx *f, bool allow_suspend)
 						if (cr < 0)
 							return -ECANCELED;
 						if (!strcmp(cmd, "resume")) {
-							if (fpc_power_on(f) < 0)
+							if ((!f->powered || !f->sensor_ready) &&
+							    fpc_power_on(f) < 0)
 								return -EIO;
 							if (emit_line(f, "UFW1 resumed") < 0)
 								return -EPIPE;
@@ -1353,12 +1419,6 @@ static int fpc_operate(struct fpc_ctx *f, const char *op, uint32_t id)
 	return rc;
 }
 
-static bool runtime_private(void)
-{
-	struct stat d;
-	return !lstat(FPC_RUNTIME, &d) && S_ISDIR(d.st_mode) && !d.st_uid && !(d.st_mode & 077);
-}
-
 static int resident_write(int fd, const void *data, size_t size)
 {
 	const uint8_t *p = data;
@@ -1421,7 +1481,7 @@ static int resident_serve(const char *firmware_path)
 	};
 
 	if (fpc_open_session(&f, firmware_path) < 0)
-		return 1;
+		return f.defunct ? FPC_EXIT_DEFUNCT : 1;
 	f.fp_fd = open(FPC_FP_DEVICE, O_RDWR | O_CLOEXEC);
 	if (f.fp_fd < 0) {
 		fprintf(stderr, "fpc-qtee-worker: open %s: %s\n", FPC_FP_DEVICE, strerror(errno));
@@ -1429,11 +1489,12 @@ static int resident_serve(const char *firmware_path)
 		return 1;
 	}
 	if (fpc_power_on(&f) || fpc_bio_init(&f) || fpc_load_db(&f)) {
+		int fail_ret = f.defunct ? FPC_EXIT_DEFUNCT : 1;
 		fprintf(stderr, "fpc-qtee-worker: resident session init failed\n");
 		fpc_power_off(&f);
 		close(f.fp_fd);
 		fpc_close_session(&f);
-		return 1;
+		return fail_ret;
 	}
 
 	int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1519,6 +1580,13 @@ static int resident_serve(const char *firmware_path)
 			f.db_dirty = false;
 			(void)fpc_store_db(&f);
 		}
+		if (f.defunct) {
+			fprintf(stderr,
+				"fpc-qtee-worker: %s TA is defunct; stopping resident session until reboot\n",
+				FPC_TA_NAME);
+			ret = FPC_EXIT_DEFUNCT;
+			goto done;
+		}
 		if (f.broken) {
 			fprintf(stderr, "fpc-qtee-worker: QTEE session broken, reopening\n");
 			fpc_power_off(&f);
@@ -1530,6 +1598,8 @@ static int resident_serve(const char *firmware_path)
 			if (fpc_open_session(&f, firmware_path) < 0 ||
 			    fpc_power_on(&f) || fpc_bio_init(&f) || fpc_load_db(&f)) {
 				fprintf(stderr, "fpc-qtee-worker: reopen failed, exiting\n");
+				if (f.defunct)
+					ret = FPC_EXIT_DEFUNCT;
 				goto done;
 			}
 		}
@@ -1720,5 +1790,5 @@ int main(int argc, char **argv)
 	if (fclose(records))
 		rc = -EPIPE;
 
-	return rc ? 1 : 0;
+	return f.defunct ? FPC_EXIT_DEFUNCT : (rc ? 1 : 0);
 }
