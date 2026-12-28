@@ -288,6 +288,7 @@ last.
 | Denial | works | 2026-11-01, user | |
 | Native apps | works | 2026-11-01, user | Settings joins Wi-Fi |
 | Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
+| NPU (CDSP) | partial | 2026-12-28, devices-662, probe | CDSP (`remoteproc3`) boots cleanly at start from `modem_b` (`cdsp.mdt`, `CDSP.HT.3.2-00895-KAANAPALI-1`, pinned in `stock-firmware.sha256`), exposing `/dev/fastrpc-cdsp`, `/dev/fastrpc-cdsp-secure` and all 10 `compute-cb` IOMMU groups; `fastrpc-dsp-partition.service` mounts `dsp_b` (identical to `dsp_a`) read-only at `/run/dsp/cdsp` with matching Hexagon v81 `fastrpc_shell_3` and `fastrpc_shell_unsigned_3`. Live `fastrpc` package install, `cdsprpcd` attach and unsigned FastRPC / QNN HTP (`qnn-conv`) test pending |
 
 ## erhai: OnePlus Pad 3 (SM8750)
 

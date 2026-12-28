@@ -106,6 +106,26 @@ settings (`vmax` 1250 mV, LRA period 5715 us), handled by `hapticd`.
 proximity and pressure sensors, and `adsprpcd_audiopd` serves stock ADSP
 audio libraries (including Fluence voice ECNS) from the `dsp` partition.
 
+## NPU (CDSP)
+
+The kernel boots the Hexagon v81 compute DSP (`remoteproc_cdsp`) at start from
+`cdsp.mdt` and `cdsp_dtb.mdt` (`CDSP.HT.3.2-00895-KAANAPALI-1`) on the stock
+`modem` partition (`OS3.0.335.0.XPCEUXM`, pinned in
+`boot/tail/stock-firmware.sha256`), exposing `/dev/fastrpc-cdsp` and
+`/dev/fastrpc-cdsp-secure`.
+
+`fastrpc-dsp-partition.service` mounts the read-only `dsp` partition (`dsp_b`,
+identical to `dsp_a`, with fallback to `dsp_a` if the booted slot's `dsp`
+partition is blank) at `/run/dsp`; `/run/dsp/cdsp/` carries the matching
+Hexagon v81 FastRPC shells (`fastrpc_shell_3`, `fastrpc_shell_unsigned_3`) and
+runtime libraries (`libc++.so.1`, `libc++abi.so.1`, sysmon skels).
+
+Installing the `fastrpc` package (`services/dsp/fastrpc`) installs `cdsprpcd`,
+`libcdsprpc.so`, `/usr/lib/rfsa/adsp -> /usr/share/qcom/phonewave/dsp/cdsp`,
+the `fastrpc` group and `61-fastrpc-cdsp.rules`, applying permissions on
+`/dev/fastrpc-cdsp` and `/dev/dma_heap/system` and starting `cdsprpcd.service`
+for unsigned FastRPC processes and QNN HTP v81 workloads (`npud`, `qnn-conv`).
+
 ## Speakers, microphones and voice calls
 
 Two Cirrus CS35L43 amplifiers sit on `PRIMARY_MI2S_RX`: the top one (`T`,
