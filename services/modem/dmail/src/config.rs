@@ -273,6 +273,7 @@ pub const RADIO_ENABLED: &str = "radio-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
 pub const SIM_SLOT: &str = "sim-slot";
 pub const WIFI_LOCATION: &str = "wifi-location";
+pub const PREFERRED_MODE: &str = "preferred-mode";
 /// The SIM slots a phone can have, 1-based.
 pub const SIM_SLOTS: std::ops::RangeInclusive<u8> = 1..=2;
 
@@ -291,6 +292,8 @@ pub struct Settings {
     /// Off by default: on, GeoClue sends the access points around the phone
     /// to an online service.
     pub wifi_location: bool,
+    /// Preferred RAT mode: 0 = 5g (auto), 1 = 4g, 2 = 4g-only.
+    pub preferred_mode: u8,
 }
 
 impl Settings {
@@ -308,6 +311,7 @@ impl Settings {
                 .filter(|s| SIM_SLOTS.contains(s))
                 .unwrap_or(1),
             wifi_location: read(WIFI_LOCATION) == Some(1),
+            preferred_mode: read(PREFERRED_MODE).filter(|&m| m <= 2).unwrap_or(0),
         }
     }
 }
@@ -415,6 +419,7 @@ ims_apn = "VZWIMS"
             delivery_reports: false,
             sim_slot: 1,
             wifi_location: false,
+            preferred_mode: 0,
         };
         assert_eq!(Settings::load(&dir), defaults);
         save(&dir, DATA_ENABLED, 0).unwrap();
