@@ -1,0 +1,32 @@
+#!/bin/sh
+# OnePlus 15's oplus-project driver exposes the modem feature map that the
+# stock Android writes before starting the modem. Read the XML <Feature>
+# record from the phone's own oplusreserve1 partition and hand it to the
+# kernel before dmail starts the modem; without it the modem has no IMEI.
+set -u
+attr=/sys/devices/platform/project-info/feature_map
+i=0
+while [ ! -e "$attr" ] && [ "$i" -lt 100 ]; do
+	sleep 0.1
+	i=$((i + 1))
+done
+[ -e "$attr" ] || exit 0
+
+part=
+for b in /sys/class/block/sd*; do
+	[ -r "$b/uevent" ] || continue
+	if grep -qx 'PARTNAME=oplusreserve1' "$b/uevent" 2>/dev/null; then
+		part=/dev/${b##*/}
+		break
+	fi
+done
+[ -n "$part" ] || exit 0
+
+off=$(LC_ALL=C grep -abo '<?xml' "$part" 2>/dev/null | head -n 1 | cut -d: -f1)
+[ -n "$off" ] || exit 0
+end=$(tail -c +$((off + 1)) "$part" 2>/dev/null | LC_ALL=C grep -abo '</Feature>' | head -n 1 | cut -d: -f1)
+[ -n "$end" ] || exit 0
+size=$((end + 10))
+# Verify this is the Feature record before replacing the map.
+{ head -c $((off + size)) "$part" | tail -c "$size"; } | grep -q '<Feature>' || exit 0
+{ head -c $((off + size)) "$part" | tail -c "$size"; } > "$attr" 2>/dev/null || exit 0
