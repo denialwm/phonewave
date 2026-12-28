@@ -1,0 +1,46 @@
+# Realme GT2 Pro (RMX3301 / ferrari) voice call profile:
+# qcom/sm8450/Realme-GT2-Pro-voice.bin, built from stock odm_a acdb_cal.acdb
+# via phonewave services/audio/voicegen.
+
+acdb = "ferrari/acdb_cal.acdb"
+firmware = "qcom/sm8450/Realme-GT2-Pro-voice.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "TERTIARY_MI2S_RX"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000004],  # DEVICERX: HANDSET (no TFA speaker protection module)
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# Media format converters before the I2S sink (0x425d): set to 48 kHz, 16-bit, 2 ch
+# so the call copies cleanly to both TFA9874 slots (UCM switches Top/Bottom amps
+# between Earpiece and Speaker).
+converters = [0x465b, 0x41dd]
+# Tertiary MI2S SD1: LPAIF=0, TERTIARY=2, SD1=2, WS_SRC_INT=1.
+endpoint = 0x425d
+format = [48000, 16, 2]
+i2s = [0, 2, 2, 1]
+
+[tx]
+port = "TX_CODEC_DMA_TX_3"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000004],  # DEVICETX: HANDSETMIC
+  [0xAD000000, 0xAD000009],  # DEVICEPP_TX: VOICE_FLUENCE_ENDFIRE
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+# Bypass dynamic module 0x48a9 (0x070010d9, capi_fluence_nn_ns /
+# fluence_nn_module_fvxi.so.1): live SM8450 probe confirmed it fails TX OPEN
+# (-121 / apps_std_fopen_with_env ENOENT) because it requires external eai_util_*
+# and SPKPhone_* libraries from Android vendor_a/odm_a (/vendor/lib/rfsa/adsp)
+# that are absent from dsp_a (/run/dsp/adsp). Primary Fluence ECNS (0x0700103c)
+# and vendor 0x1700b500 remain static and active in adsp.b18.
+drop = [0x48a9]
+join = [0x48a7, 1, 0x4452, 2]
+# WCD9385 TX3: LPAIF_RXTX=1, CODEC_INTF_IDX_TX3=4.
+endpoint = 0x43af
+format = [48000, 16]
+codec_dma = [1, 4]

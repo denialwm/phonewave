@@ -1,0 +1,11 @@
+[Unit]
+Description=Grant video group read access to Ferrari camera factory EEPROMs
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for f in /sys/bus/i2c/devices/4-0050/eeprom /sys/bus/i2c/devices/5-0050/eeprom /sys/bus/i2c/devices/6-0052/eeprom /sys/bus/i2c/devices/7-0054/eeprom; do [ -e "$f" ] && chgrp video "$f" && chmod 0440 "$f"; done; true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
