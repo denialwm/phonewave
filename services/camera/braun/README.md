@@ -21,7 +21,7 @@ from. Apps get previews and photos; the Camera app is one.
 
 braun takes from the kernel what it says: the frame size and Bayer order,
 the line time and exposure range, gain codes, facing, rotation and the lens.
-What it does not say comes from two kinds of file:
+The following files supply the remaining settings.
 
 | File | Holds | Comes with |
 |---|---|---|
@@ -60,6 +60,7 @@ rotation = 270           # optional, as camera_sensor_rotation states it
 [focus]
 travel = [0x500, 0xc00]  # what the sweep covers
 start = 0x700            # where the lens waits for the first sweep
+settle_frames = 1        # frames to skip after a focus move, one by default
 
 [[locus]]                # the light's colour, warm to cool
 ct = 2300.0
@@ -217,8 +218,9 @@ braunctl shot ov50e40 photo.jpg
 ```
 
 `list` finds the cameras itself, without the daemon; the others go through
-it. `preview` and `shot` stream 60 frames first, so exposure, white balance
-and focus settle.
+it. `preview` and `shot` wait 60 frames for a fixed-focus camera or 91
+frames with a lens. This gives auto exposure time to settle before the
+focus sweep and the lens time to return to the best position.
 
 ## Devices
 

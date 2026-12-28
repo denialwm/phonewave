@@ -36,6 +36,9 @@ const TRAVEL: u32 = 1023;
 /// Frames the sweep waits for auto exposure to settle before it measures
 /// anyway: frames on their way to a new exposure measure noise, not focus.
 const SWEEP_HOLD: usize = 30;
+/// Allow the initial frame, both passes and the final move on a lens
+/// that skips two frames per step, even after the full exposure hold.
+pub const FOCUS_PREVIEW_FRAMES: usize = SWEEP_HOLD + 1 + 60;
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
 
@@ -176,6 +179,7 @@ fn rotation(mount: u32, facing: Facing, edge: &str) -> Option<u32> {
 fn focus_tracks_the_same_cell_after_a_turn() {
     let lens = Lens {
         entity: String::new(),
+        settle_frames: 1,
         travel: 0..=1023,
         start: 511,
     };
@@ -217,6 +221,7 @@ struct Sweep {
     travel: RangeInclusive<u32>,
     coarse_step: u32,
     fine_step: u32,
+    skip_frames: usize,
 }
 
 impl Sweep {
@@ -234,7 +239,9 @@ impl Sweep {
 
     fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
         let span = lens.travel.end() - lens.travel.start();
-        let coarse_step = (COARSE * span / TRAVEL).max(1);
+        // Take fewer coarse samples on slower lenses.
+        let coarse = if lens.settle_frames > 1 { 96 } else { COARSE };
+        let coarse_step = (coarse * span / TRAVEL).max(1);
         Self {
             x,
             y,
@@ -247,6 +254,7 @@ impl Sweep {
             travel: lens.travel.clone(),
             coarse_step,
             fine_step: (FINE * span / TRAVEL).max(1),
+            skip_frames: lens.settle_frames,
         }
     }
 
@@ -259,6 +267,25 @@ impl Sweep {
         positions
     }
 
+    /// Fit a parabola only across an interior maximum with equally
+    /// spaced neighbours. Clipped end steps and plateaus keep the sample.
+    fn refine(&self, best: u32) -> u32 {
+        let Some(i) = self.scores.iter().position(|&(pos, _)| pos == best) else {
+            return best;
+        };
+        if i == 0 || i + 1 == self.scores.len() {
+            return best;
+        }
+        let (left, a) = self.scores[i - 1];
+        let (_, b) = self.scores[i];
+        let (right, c) = self.scores[i + 1];
+        if best - left != right - best || b <= a || b <= c {
+            return best;
+        }
+        let offset = (c - a) / ((b - a) + (b - c)) * 0.5;
+        best.saturating_add_signed((offset * (right - best) as f32).round() as i32)
+    }
+
     /// Return the chosen focus, or set up a finer pass around the peak.
     fn finish_pass(&mut self, focus: u32) -> Option<u32> {
         let &(best, score) = self.scores.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -267,7 +294,7 @@ impl Sweep {
             return Some(self.coarse_peak.unwrap_or(focus));
         }
         if self.coarse_peak.is_some() {
-            return Some(best);
+            return Some(self.refine(best));
         }
         self.coarse_peak = Some(best);
         let radius = self.coarse_step.div_ceil(2);
@@ -654,8 +681,7 @@ fn step_sweep(
     let at = sweep.positions[sweep.next];
     device.focus(at)?;
     sweep.next += 1;
-    // The frame being exposed while the lens moves is soft; measure the next.
-    sweep.wait = 1;
+    sweep.wait = sweep.skip_frames;
     Ok(false)
 }
 
@@ -723,6 +749,7 @@ mod tests {
     fn sweep(min: u32, max: u32) -> Sweep {
         let lens = Lens {
             entity: String::new(),
+            settle_frames: 1,
             travel: min..=max,
             start: min + (max - min) / 2,
         };
@@ -758,6 +785,38 @@ mod tests {
                     assert!(pass.positions.iter().all(|p| pass.travel.contains(p)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fine_resolves_a_peak_between_steps() {
+        let mut pass = sweep(0, 1023);
+        pass.coarse_peak = Some(560);
+        pass.scores = vec![(520, 424.), (536, 936.), (552, 936.)];
+        assert_eq!(pass.refine(536), 536);
+        pass.scores = vec![(520, 516.), (536, 964.), (552, 900.)];
+        assert_eq!(pass.finish_pass(511), Some(542));
+        pass.scores[2].0 = 548;
+        assert_eq!(pass.finish_pass(511), Some(536));
+    }
+
+    #[test]
+    fn slower_lens_fits_the_preview_budget_even_after_an_exposure_hold() {
+        let lens = Lens {
+            entity: String::new(),
+            settle_frames: 2,
+            travel: 0..=1023,
+            start: 511,
+        };
+        let coarse = Sweep::coarse(0.5, 0.5, &lens);
+        assert_eq!(coarse.skip_frames, 2);
+        for &peak in &coarse.positions {
+            let mut pass = Sweep::coarse(0.5, 0.5, &lens);
+            pass.scores = vec![(0, 0.), (peak, 1.)];
+            pass.finish_pass(511);
+            let moves = coarse.positions.len() + pass.positions.len() + 1;
+            let frames = super::SWEEP_HOLD + 1 + moves * (1 + pass.skip_frames);
+            assert!(frames <= super::FOCUS_PREVIEW_FRAMES);
         }
     }
 

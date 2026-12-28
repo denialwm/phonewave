@@ -212,6 +212,8 @@ impl Colour {
 pub struct Lens {
     /// Its media entity.
     pub entity: String,
+    /// Frames to discard after a focus command, before scoring.
+    pub settle_frames: usize,
     /// The positions the focus sweep covers.
     pub travel: RangeInclusive<u32>,
     /// Lens position before the first focus sweep ends.
@@ -509,6 +511,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
             let (min, max) = (range.min.max(0) as u32, range.max.max(0) as u32);
             lens = Some(Lens {
                 entity: ancillary.name.clone(),
+                settle_frames: 1,
                 travel: min..=max,
                 start: min + (max - min) / 2,
             });
@@ -606,6 +609,7 @@ fn calibrate(camera: &mut Camera, calibration: &Calibration) {
         camera.rotation = clockwise(rotation);
     }
     if let (Some(lens), Some(focus)) = (&mut camera.lens, &calibration.focus) {
+        lens.settle_frames = usize::from(focus.settle_frames.unwrap_or(1));
         let (min, max) = (*lens.travel.start(), *lens.travel.end());
         let [from, to] = focus.travel.map(|position| position.clamp(min, max));
         if from < to {

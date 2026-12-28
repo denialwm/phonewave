@@ -8,6 +8,8 @@ rotation = 90
 [focus]
 travel = [0, 1023]
 start = 511
+# The second frame can still show the previous lens position on this module.
+settle_frames = 2
 
 # Stock AWB reference points for the blackbody and daylight locus.
 # As on aston, assign 10000 K to the high-CCT point.
