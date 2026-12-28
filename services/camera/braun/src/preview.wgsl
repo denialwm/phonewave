@@ -101,6 +101,38 @@ fn tone_lookup(v: f32) -> u32 {
     return tone_lut[idx];
 }
 
+// One Bayer cell as [R, G1, G2, B].
+fn read_cell(cell_x: u32, cell_y: u32, stride: u32, is_mtk: bool) -> vec4<f32> {
+    let left = cell_x * 2u;
+    let top = cell_y * 2u;
+    let row0 = top * stride;
+    let row1 = (top + 1u) * stride;
+    if is_mtk {
+        let w0 = raw_words[(row0 + left * 2u) >> 2u];
+        let w1 = raw_words[(row1 + left * 2u) >> 2u];
+        let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
+        let p10 = f32(min((w0 >> 20u), 1023u));
+        let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
+        let p11 = f32(min((w1 >> 20u), 1023u));
+        return vec4<f32>(
+            pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x),
+            pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y),
+            pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z),
+            pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w),
+        );
+    }
+    let r_row = select(row0, row1, params.cell_dy.x != 0u);
+    let g1_row = select(row0, row1, params.cell_dy.y != 0u);
+    let g2_row = select(row0, row1, params.cell_dy.z != 0u);
+    let b_row = select(row0, row1, params.cell_dy.w != 0u);
+    return vec4<f32>(
+        read_sample_qcom(r_row, left + params.cell_dx.x),
+        read_sample_qcom(g1_row, left + params.cell_dx.y),
+        read_sample_qcom(g2_row, left + params.cell_dx.z),
+        read_sample_qcom(b_row, left + params.cell_dx.w),
+    );
+}
+
 // Dispatched in input (x, y) 16x16 tiles so raw reads are always coalesced
 // along sensor rows; 90/270-degree rotations transpose through shared memory
 // so output BGRA writes are also contiguous cache lines.
@@ -132,37 +164,26 @@ fn main(
 
         let cell_x = first_x + x * step;
         let cell_y = first_y + y * step;
-        let left = cell_x * 2u;
-        let top = cell_y * 2u;
-        let row0 = top * stride;
-        let row1 = (top + 1u) * stride;
-
-        var r0: f32;
-        var g1: f32;
-        var g2: f32;
-        var b0: f32;
-        if is_mtk {
-            let w0 = raw_words[(row0 + left * 2u) >> 2u];
-            let w1 = raw_words[(row1 + left * 2u) >> 2u];
-            let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
-            let p10 = f32(min((w0 >> 20u), 1023u));
-            let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
-            let p11 = f32(min((w1 >> 20u), 1023u));
-            r0 = pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x);
-            g1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
-            g2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);
-            b0 = pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w);
-        } else {
-            let r_row = select(row0, row1, params.cell_dy.x != 0u);
-            let g1_row = select(row0, row1, params.cell_dy.y != 0u);
-            let g2_row = select(row0, row1, params.cell_dy.z != 0u);
-            let b_row = select(row0, row1, params.cell_dy.w != 0u);
-            r0 = read_sample_qcom(r_row, left + params.cell_dx.x);
-            g1 = read_sample_qcom(g1_row, left + params.cell_dx.y);
-            g2 = read_sample_qcom(g2_row, left + params.cell_dx.z);
-            b0 = read_sample_qcom(b_row, left + params.cell_dx.w);
+        // Average every cell of the step x step block the output pixel
+        // covers, as binning would: one cell in step^2 keeps all of each
+        // cell's noise. Clipping is judged on the block's brightest values,
+        // so a clipped cell still rolls off.
+        var sum = vec4<f32>(0.0);
+        var peak = vec4<f32>(0.0);
+        for (var j = 0u; j < step; j = j + 1u) {
+            for (var i = 0u; i < step; i = i + 1u) {
+                let c = read_cell(cell_x + i, cell_y + j, stride, is_mtk);
+                sum = sum + c;
+                peak = max(peak, c);
+            }
         }
+        let avg = sum / f32(step * step);
+        let r0 = avg.x;
+        let g1 = avg.y;
+        let g2 = avg.z;
+        let b0 = avg.w;
         let brightest = max(max(r0, g1), max(g2, b0));
+        let peakest = max(max(peak.x, peak.y), max(peak.z, peak.w));
 
         let black = params.levels.x;
         let scale = params.levels.y;
@@ -188,7 +209,7 @@ fn main(
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
             let hbin = min(u32(max(brightest - black, 0.0) * scale * 255.0), 255u);
             atomicAdd(&stats[hbin], 1u);
-            if brightest < clip {
+            if peakest < clip {
                 let zx = x * ZONES_X / width;
                 let zy = y * ZONES_Y / height;
                 let base = 256u + (zy * ZONES_X + zx) * 4u;
@@ -199,11 +220,11 @@ fn main(
             }
         }
 
-        if brightest > knee {
-            let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
-            let cr = r0 >= knee;
-            let cg = g1 >= knee || g2 >= knee;
-            let cb = b0 >= knee;
+        if peakest > knee {
+            let clipping = clamp((peakest - knee) / CLIP_RAMP, 0.0, 1.0);
+            let cr = peak.x >= knee;
+            let cg = peak.y >= knee || peak.z >= knee;
+            let cb = peak.w >= knee;
             var held = 0.0;
             if !cr { held = max(held, rgb.x); }
             if !cg { held = max(held, rgb.y); }
