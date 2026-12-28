@@ -476,7 +476,7 @@ last.
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Boot | works | 2026-12-05, perpetua aa414231401d, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`; with the shared init_boot it reaches the install screen in 11 s |
+| Boot | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | `boot_b` and `init_boot_b`, stock firmware W1TRS36H.56-13-1-4 from `modem_b`; with the shared init_boot it reaches the install screen in 11 s. The Edge+ of 2023 (XT2301-1) too, with stock V1TRS35H.60-33-5 |
 | Display | works | 2026-12-03, perpetua 3b15d65f3c04, user | CSOT NT37705, 1080x2400 at 48, 60, 90, 120 or 165 Hz |
 | Brightness | works | 2026-12-03, perpetua 3b15d65f3c04, user | |
 | Wake from screen off | works | 2026-12-03, 7.3.0+, user | Power key |
@@ -497,22 +497,23 @@ last.
 | Headphone jack | none | | |
 | Mobile data | works | 2026-12-02, 7.3.0+, probe | dmail on giffgaff, 5G; ping and HTTPS |
 | SMS | works | 2026-12-02, 7.3.0+, user | Sent and received |
-| Calls | partial | 2026-12-02, 7.3.0+, user | A call to voicemail connects; no call audio |
-| Call audio | not started | | |
+| Calls | partial | 2026-12-02, 7.3.0+, user | A call to voicemail connects. No call since call audio came, for want of a SIM with service |
+| Call audio | partial | 2026-12-28, 7.4.0 with the phone's kernel PR, probe | The ADSP's voice graphs, stock's handset path with Fluence, start and stop behind the UCM `Voice Call` verb: the earpiece is the top speaker alone, the speakerphone both, Mic1; eight volume levels, both amplifiers on. Not yet heard in a real call |
 | VoLTE | works | 2026-12-02, 7.3.0+, probe | IMS registers on giffgaff through dmail's `[ims]` |
-| GNSS | ? | | |
-| NFC | ? | | |
-| Camera | not started | | |
+| GNSS | partial | 2026-12-28, 7.4.0 with the phone's kernel PR, probe | The modem's engine takes the framework client type (1). `dmailctl location` by a window, cold with predicted orbits: heard 8 satellites and made no fix in 90 s, when the modem ended the session. That was without a rough position; not tried since dmail gives one |
+| NFC | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | NXP SN series on `nxp-nci`: neard's poll loop selects a card with two protocols (ISO-DEP and T2T), and it answers neard's commands. Reading and writing an NDEF tag untested, no tag at hand |
+| Camera | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | Four cameras through CAMSS and braun: OV50A40 main (4096x3072), S5KJN1 ultrawide, IMX663 telephoto and OV60A40 front, 30 fps, upright, with stock's colours; the first three focus. No OIS, no full-resolution modes |
 | Video decode | works | 2026-12-03, 7.3.0+, probe | Iris with `vpu30_4v.mbn` from `modem_b`: H.264, HEVC and VP9 bit-exact against software at 1080p; AV1 drops its first frame |
-| Rotation | partial | 2026-12-02, 7.3.0+, probe | lsm6dso through the ADSP; the rotation direction is unchecked |
-| Light and proximity | partial | 2026-12-02, 7.3.0+, probe | tcs3720 through the ADSP; light reports, proximity untested |
+| Rotation | partial | 2026-12-28, 7.4.0 with the phone's kernel PR, user | lsm6dso through the ADSP: the right edge up reads `right-up`. The screen has not been seen to turn yet, perhaps for its setting |
+| Light and proximity | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | tcs3720 through the ADSP: the light reports, and a hand over the earpiece reads as near |
 | Compass and gyroscope | works | 2026-12-02, 7.3.0+, probe | lsm6dso and qmc6308 through the ADSP |
-| Fingerprint | partial | 2026-12-05, 7.3.0+ with test modules, user | Goodix G3s optical ("SZ" goodixfp64) through fprintd and fingerprint-phonewave like the other phones: Settings sets the PIN in the TEE's Gatekeeper and adds a finger, and it unlocks the phone in about 0.3 s from touch, lit by the panel through `/dev/fp_illumination`. The sensor's device-tree node and the panel's `/dev/fp_illumination` are not in linux-perpetua yet; tested with them as modules |
-| Suspend | not started | | |
+| Fingerprint | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | Goodix G3s optical ("SZ" goodixfp64) on `tee-fp`, through fprintd and fingerprint-phonewave like the other phones, lit by the panel through `/dev/fp_illumination`: the PIN moved into the TEE's Gatekeeper at the next unlock, Settings enrolls, and the finger unlocks 0.3 s after touch, also after sleep and after a restart |
+| Suspend | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | `s2idle`: with the radios off and the fingerprint service on, 24 of 27 s with CX, DDR and XO down; Wi-Fi keeps its link through sleep, and touch, speakers, cameras and the fingerprint sensor come back. A modem that finds no service keeps DDR up, and Bluetooth, while on, XO. No night with a SIM in service yet |
 | Cooling | ? | | |
 | Denial | works | 2026-12-02, 7.3.0+, user | |
 | Native apps | ? | | |
 | Android apps | works | 2026-12-27, devices-659, probe | Droidloom (`0.1.0-74.22` + `droidloom-gapps-49`) starts cell `u1000` cleanly on Wayland |
+| Flashlight | works | 2026-12-28, 7.4.0 with the phone's kernel PR, user | PM8550, two channels (`white:flash-0`) |
 
 ## ivan: OnePlus Nord CE 2 5G (MT6877)
 
