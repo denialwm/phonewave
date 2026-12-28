@@ -812,3 +812,43 @@ last.
 | Flashlight | works | 2026-12-20, 7.3.7+, probe | PM8350C LED controller exposes `white:flash` (`leds-qcom-flash`) |
 | Pen | works | 2026-12-20, 7.3.7+, user | Novatek NT36532 pen input (`NVTCapacitivePen`) works with a stylus |
 | Keyboard cover | untested | 2026-12-20, 7.3.7+, probe | Nanosic WN8030 keyboard bridge enumerates Keyboard, Consumer, Mouse and Touch input devices; key and touchpad use has not been verified (no keyboard to test with) |
+
+## dodge: OnePlus 13 (SM8750)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-26, devices-1, probe | Native UFS boot (`7.4.0-devices1-dodge`) from `sda16` + `boot_b` EROFS tail (`sde48`) + `modem_b` (`sde42`). `ARB=1` fuse blown; `slot-success` kept off, `[boot]` omitted from `device.toml` |
+| Display | works | 2026-12-26, devices-1, user | AA569 (`oneplus,dodge-aa569-dsc`), 1440x3168 DSI command mode with DSC 1.2 at 60, 90, and 120 Hz (`1.36224 GHz/lane` bit clock) |
+| Brightness | works | 2026-12-26, devices-1, user | 16-bit large-DCS brightness with 26-point gamma-2.2 LUT (`0..1000` -> DBV `0..3515`); `actual_brightness` returns cached level with no DSI I/O |
+| Wake from screen off | works | 2026-12-26, devices-1, user | Power key; clean `screen=off -> screen=on` transitions |
+| GPU | works | 2026-12-26, devices-1, probe | Adreno 830 (`gen80000_*` + `gen80000_zap.mbn`, Mesa 27.0-devel) |
+| Touch | works | 2026-12-26, devices-1, user | Synaptics S3910 on SPI4 (`14399x31679`, 10 objects) |
+| Keys | partial | 2026-12-26, devices-1, user | Power, volume up and down work; AK09970 alert slider emits `EV_ABS/ABS_SND_PROFILE` (no userspace consumer yet) |
+| Haptics | works | 2026-12-26, devices-1, user | PMIH0108 LRA (`qcom-spmi-haptics`), verified with `hapticd` |
+| Storage | works | 2026-12-26, devices-1, probe | Native UFS rootfs on `sda16` (`24G` ext4); hardware KeyMint/fscrypt encryption not enabled yet |
+| USB device | works | 2026-12-26, devices-1, probe | SuperSpeed (`5000M`) in both cable orientations with `orientation-gpios` (GPIO 61); SSH over USB NCM |
+| USB host | works | 2026-12-26, devices-1, probe | Cold passive OTG hub VBUS bring-up and Host->Peripheral recovery under `oneplus,allow-otg-vbus`; PD pass-through guard untested |
+| Video out (USB-C) | partial | 2026-12-26, devices-1, probe | `wcd_usbss` SBU mux and `mdss_dp0` AltMode enabled; DP AltMode untested on external monitor |
+| Display audio (USB-C) | untested | | `MultiMedia4` (`hw,3`) DP audio sink exposed as `External display` (`priority.session=1500`); pending live external monitor test |
+| Charging | not started | | Read-only (`oneplus,read-only`); active charging and SuperVOOC not enabled yet |
+| Battery | works | 2026-12-26, devices-1, probe | Read-only telemetry via ADSP `pmic_glink`/`qcom_battmgr` (`status`, `capacity`, `voltage_now`, `current_now`, `temp`, `usb/online`, `wls/online`) |
+| Wi-Fi | works | 2026-12-26, devices-1, probe | WCN7860 (`peach`, `pci17cb,110e`), `ath12k` (`wlp1s0`) |
+| Bluetooth | works | 2026-12-26, devices-1, user | WCN7860 (`hci_qca` on UART14), `hci0` powered with public address |
+| Speakers | works | 2026-12-26, devices-1, user | 2x AW88461 on `SECONDARY_MI2S_RX` (`FL=Top`, `FR=Bottom`); capped at `959` (`-6 dB` under stock tuning's `1023`) without DSP speaker protection |
+| Microphones | works | 2026-12-26, devices-1, user | WCD939x TX on `swr2`; `HiFi.conf` sets explicit `Device 1` on all four `SplitPCMDevice` capture blocks, `Mic1` `ADC1 Volume 10` and `TX_DEC0/1 Volume 96` |
+| Headphone jack | untested | | USB-C analog (WCD9395 HPH); no 3.5 mm jack |
+| Mobile data | works | 2026-12-28, v4-voice, user | `dmail` with `[data]` endpoints, `10-wait-ipa.conf`, and modem/IPA firmware hashes |
+| SMS | untested | | Not yet verified live |
+| Calls | works | 2026-12-28, v4-voice, user | Outgoing/incoming voice calls via `dmail` and `VoiceCall.conf` |
+| Call audio | works | 2026-12-28, v4-voice, user | Earpiece (`Receiver` at `1023`) and Speakerphone (capped at `959`) with `voice.toml` (stock `0xAD00000F` TX Fluence) and `audio-pd=adsp` |
+| VoLTE | works | 2026-12-28, v4-voice, user | `dmail` `[ims]` enabled and verified on `v4` |
+| GNSS | partial | 2026-12-28, v4-voice, probe | XTRA loaded; outdoor fix not logged |
+| NFC | works | 2026-12-26, devices-1, user | NXP SN220T on `&i2c0` (`nxp-nci-i2c`, `nfc0` + `neard`) |
+| Camera | not started | | `front-camera.json` calibrated for `AA569` (`1440x3168`, `center_x=720`, `center_y=80`); `braun` deferred |
+| Video decode | untested | | Iris VPU 3.5 (`/dev/video0`, `/dev/video1`) with `vpu35_4v.mbn` |
+| Fingerprint | not started | | |
+| Suspend | partial | 2026-12-28, v4-voice, probe | Shallow `s2idle` / `domain_ss3` stripped |
+| Cooling | untested | | |
+| Denial | works | 2026-12-26, devices-1, user | Denial shell running |
+| Native apps | works | 2026-12-26, devices-1, user | |
+| Android apps | untested | | |
