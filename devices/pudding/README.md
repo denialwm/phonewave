@@ -75,11 +75,30 @@ the tail: `boot/tail/stock-firmware.conf` mounts the phone's own `modem`,
 boot (falling back to `_b` if `_a` is absent) and checks the tested
 `OS3.0.335.0.XPCEUXM` hashes in `boot/tail/stock-firmware.sha256`.
 
-`boot/tail/denial/front-camera.json`, `screen-corners.json` and
-`fingerprint.json` carry the 1220x2656 panel's punch-hole camera position,
-corner radius and under-display ultrasonic sensor circle (centre 610, 1970,
-radius 110 px, from stock overlays) for Denial's status bar, island and lock
-screen.
+`boot/tail/denial/front-camera.json`, `screen-corners.json`,
+`fingerprint.json` and `ambient-display.json` carry the 1220x2656 panel's
+punch-hole camera position, corner radius, under-display ultrasonic sensor
+circle (centre 610, 1970, radius 110 px, from stock overlays) and always-on
+display profile for Denial's status bar, island and lock screen.
+
+## Always-on display
+
+The Xiaomi P3 42 02 0a OLED (`panel-xiaomi-pudding-p3`) is a Video Hybrid
+Mode (VHM) panel with full-frame DDIC GRAM. When `ambient` is set on
+`/sys/module/panel_xiaomi_pudding_p3/parameters/ambient`, blanking sends
+the stock `sticky_still_en` (`0xa9` batch setting `0x18=0x01`) while video
+is streaming and waits `idle_settle_ms` (default 150 ms) so the panel
+latches the lock screen's always-on picture into GRAM and keeps refreshing
+it (stepping down via its init tables to 1 Hz) while the DSI link and
+display hardware power down. The panel uses normal `0x51` brightness in
+self-refresh, so Denial's backlight fade to `brightness` (412 / `0x019c`,
+stock `mi,doze-hbm-dbv-level`, ~31 nit) stays undisturbed across the blank.
+On each minute redraw, the driver exits `sticky_still` in `prepare` before
+video starts while keeping touch followers suppressed in their screen-off
+state, then latches the updated frame back into GRAM on blank; clearing
+`ambient` wakes touch and resumes normal display. The shared image copies
+`boot/tail/denial/ambient-display.json` to `/etc/denial` and lets the
+`video` group write the `ambient` parameter.
 
 ## Wi-Fi and Bluetooth
 
