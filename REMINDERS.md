@@ -10,6 +10,13 @@ not part of any device's configuration.
   image: put `"brightness_range": [15, 412]` back in
   `devices/pudding/boot/tail/denial/ambient-display.json` once that release
   is out. The 12R's still has it: no new boot image for the 12R before then.
+- **After a sleep, the power controller sometimes does not answer.** The
+  first bandwidth request fails after 10 s (`rpmh_write_batch`, `Error
+  sending AMC RPMH requests (-110)`) and what waits on it hangs. Edge 70 on
+  2026-12-25 (devices-628, screen stayed black until a restart); OnePlus 12R
+  on 2026-12-28 (devices-652, camera start 68 s after a sleep: cameras and
+  new logins hung for some minutes, then it cleared by itself). Cause
+  unknown.
 - **Publish the 11T Pro's encryption.** Encrypted on the 11T Pro (vili) on
   2026-12-25. Its owners need, together: Phonewave pushed
   (`phonewave-keymint` with the QSEECOM backend, `fingerprint-phonewave`
