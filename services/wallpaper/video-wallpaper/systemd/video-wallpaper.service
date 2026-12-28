@@ -5,11 +5,18 @@ PartOf=graphical-session.target
 After=graphical-session.target
 # Without a chosen video the shell's own wallpaper stays.
 ConditionPathExists=%E/denial/video-wallpaper.conf
+# Settings restarts this for every video the person tries, however fast.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/video-wallpaper
 Restart=on-failure
+# A decoder or compositor that keeps failing is asked ever more rarely.
 RestartSec=2s
+RestartSteps=6
+RestartMaxDelaySec=5min
+# The video itself does not play here.
+RestartPreventExitStatus=65
 
 [Install]
 WantedBy=graphical-session.target

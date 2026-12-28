@@ -56,13 +56,27 @@ VENDOR_FW=$V/firmware/tail
 FW=$T/device/firmware
 ADSP=$FW/qcom/sm7250/google/barbet/adsp
 ATH=$FW/ath10k/WCN3990/hw1.0
-mkdir -p "$ADSP" "$ATH/barbet" "$FW/qca"
+CDSP=$FW/qcom/sm7250/google/barbet/cdsp
+FPC=$FW/qcom/sm7250/google/barbet
+mkdir -p "$ADSP" "$CDSP" "$ATH/barbet" "$FW/qca" "$FPC"
 install -m644 "$VENDOR_FW/adsp.mdt" "$VENDOR_FW"/adsp.b* "$ADSP/"
+# The compute DSP, which phone.conf's remoteproc-start= starts.
+install -m644 "$VENDOR_FW/cdsp.mdt" "$VENDOR_FW"/cdsp.b* "$CDSP/"
 # tqftpserv scans every remoteproc's firmware folder, so the WLAN firmware
 # the modem asks for is found beside the ADSP's files.
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.mbn"
 install -m644 "$VENDOR_FW/wlanmdsp.mbn" "$ADSP/wlanmdsp.otaupdate"
 install -m644 "$VENDOR_FW/bdwlan-barbet.bin" "$ADSP/bdwlan.bin"
+# The modem's carrier configurations (MCFG) and their digests, which it reads
+# as /readonly/vendor/mbn/. tqftpserv looks for them in an mbn directory beside
+# a remoteproc's firmware (tqftpserv-modem-configuration.patch); the modem's
+# own folder is its bound partition, so they go beside the ADSP's files.
+(cd "$VENDOR_FW" && find mbn -type f) | while read -r f; do
+	install -Dm644 "$VENDOR_FW/$f" "$ADSP/$f"
+done
+# The FPC1020's trusted application, which the fingerprint driver loads at
+# runtime and the helper reads from the same file in the tail.
+install -m644 "$VENDOR_FW/fpctzappfingerprint.mbn" "$FPC/fpctzappfingerprint.mbn"
 # The RT5514P requests its DSP blobs by bare name.
 install -m644 "$VENDOR_FW"/rt5514p_dsp_fw*.bin "$FW/"
 # The WCN3990 patch and NVM.
@@ -78,6 +92,10 @@ install -m644 "$VENDOR_FW/a650_sqe.fw" "$VENDOR_FW/a650_gmu.bin" \
 # driver does not probe.
 install -m644 "$VENDOR_FW/ipa_fws.mdt" "$VENDOR_FW/ipa_fws.elf" \
 	"$VENDOR_FW"/ipa_fws.b0? "$FW/qcom/sm7250/google/barbet/"
+# The video codec's firmware, which venus loads by the name the device tree
+# gives it.
+install -m644 "$VENDOR_FW/venus.mdt" "$VENDOR_FW"/venus.b0? \
+	"$FW/qcom/sm7250/google/barbet/"
 # ath10k's firmware, the API-5 descriptor of the firmware the modem runs.
 install -m644 "$VENDOR_FW/firmware-5.bin" "$ATH/firmware-5.bin"
 # ath10k's board file, built from the phone's own calibration, under the

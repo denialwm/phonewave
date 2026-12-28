@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::camera::{Camera, Pipeline};
 use crate::media::Graph;
+use crate::ois::{self, OisGuard};
 use crate::v4l2::{
     self, Buffer, ExportBuffer, Format, PixFormatMplane, Plane, RequestBuffers, cid, ioctl,
 };
@@ -49,6 +50,9 @@ pub struct Device {
     /// Held open while streaming: the focus motor powers down a second
     /// after its node closes.
     lens: Option<File>,
+    /// Active OIS session, mutually excluded across all cameras on the shared
+    /// gyro AUX-SPI bus and soft-parked on close/drop.
+    ois: Option<OisGuard<'static>>,
     video: File,
     buffers: Vec<Mapping>,
     stride: usize,
@@ -65,6 +69,9 @@ impl Device {
     /// requested coherent (zero CPU cache invalidation per preview frame since
     /// the GPU reads the DMA-BUF directly from DRAM).
     pub fn open(camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
+        // Ensure any previously active OIS releases the shared gyro SPI bus
+        // before opening or streaming the next camera.
+        ois::arbiter().park_all();
         let graph = Graph::open(&camera.media)?;
         let format = |file: &File, pad: u32| {
             v4l2::set_subdev_format(
@@ -190,6 +197,7 @@ impl Device {
             camera,
             sensor,
             lens,
+            ois: None,
             video,
             buffers: Vec::new(),
             stride,
@@ -237,6 +245,13 @@ impl Device {
         }
         let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
         ioctl(&device.video, v4l2::VIDIOC_STREAMON, &mut kind)?;
+        match ois::open_for_camera(&device.camera, &graph) {
+            Ok(guard) => device.ois = guard,
+            Err(error) => eprintln!(
+                "braun: {}: OIS unavailable ({error}); streaming without OIS",
+                device.camera.id
+            ),
+        }
         Ok(device)
     }
 
@@ -367,6 +382,10 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        // Park and release OIS synchronously BEFORE STREAMOFF so controllers
+        // sharing power rails with the image sensor finish their soft-landing
+        // park ramp while those rails are still active.
+        self.ois.take();
         let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
         let _ = ioctl(&self.video, v4l2::VIDIOC_STREAMOFF, &mut kind);
         self.buffers.clear();

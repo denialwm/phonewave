@@ -14,9 +14,9 @@
 #   target    where the kernel looks for it, under RELEASE_DIR/firmware/
 # (required is then relative to target), or a layout of several:
 #   mounts    NAME=SOURCE ...: SOURCE mounted read-only (erofs, else ext4
-#             without its journal) at /run/stock-firmware/NAME. SOURCE is a
-#             partition's label, or super/LOGICAL for a logical partition
-#             inside super.
+#             without its journal, else vfat) at /run/stock-firmware/NAME.
+#             SOURCE is a partition label or super/LOGICAL for a logical
+#             partition inside super.
 #   copies    MOUNT/PATH=FILE ...: a file copied into
 #             /run/stock-firmware/copies, for one the kernel wants by
 #             another name.
@@ -101,21 +101,58 @@ lp_slot_table() {
 	return 1
 }
 
-# A block device for logical partition $1 of super, read-only.
+# A block device for logical partition $1 of super, read-only. If a slotted
+# partition (_a or _b) is absent from super (dual-boot phones whose Android
+# dynamic partitions stay on one slot), fall back to the other slot.
 logical_dev() {
 	super=$(part_dev super) || return 1
-	table=$(lp_slot_table "$super" "$1") || return 1
+	name=$1
+	if ! table=$(lp_slot_table "$super" "$name"); then
+		case $name in
+		*_a) alt=${name%_a}_b ;;
+		*_b) alt=${name%_b}_a ;;
+		*) return 1 ;;
+		esac
+		table=$(lp_slot_table "$super" "$alt") || return 1
+		name=$alt
+	fi
 	if [ "$(echo "$table" | wc -l)" = 1 ] && [ "$(echo "$table" | cut -d' ' -f3)" = linear ]; then
 		lo=$(losetup -f) &&
 			losetup -r -o $(($(echo "$table" | cut -d' ' -f5) * 512)) "$lo" "$super" &&
 			echo "$lo"
 		return
 	fi
-	echo "$table" | dmsetup_root create "stock-$1" --readonly --noudevsync >/dev/null 2>&1 || return 1
+	echo "$table" | dmsetup_root create "stock-$name" --readonly --noudevsync >/dev/null 2>&1 || return 1
 	for b in /sys/class/block/dm-*; do
-		[ "$(cat "$b/dm/name" 2>/dev/null)" = "stock-$1" ] && { echo "/dev/${b##*/}"; return 0; }
+		[ "$(cat "$b/dm/name" 2>/dev/null)" = "stock-$name" ] && { echo "/dev/${b##*/}"; return 0; }
 	done
 	return 1
+}
+
+# Overlayfs rejects vfat lowerdirs (case-insensitive dentry ops). Fall back to
+# a directory of symlinks under /run/stock-firmware/merged/ (which survives
+# switch_root via mount --move /run), with the first listed layer winning.
+merge_dir() {
+	local dst=$1 src=$2 e base prev
+	mkdir -p "$dst"
+	for e in "$src"/*; do
+		[ -e "$e" ] || [ -L "$e" ] || continue
+		base=${e##*/}
+		if [ -d "$e" ] && [ ! -L "$e" ]; then
+			if [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+				ln -s "$e" "$dst/$base"
+			elif [ -L "$dst/$base" ] && [ -d "$dst/$base" ]; then
+				prev=$(readlink "$dst/$base")
+				rm -f "$dst/$base"
+				merge_dir "$dst/$base" "$prev"
+				merge_dir "$dst/$base" "$e"
+			elif [ -d "$dst/$base" ]; then
+				merge_dir "$dst/$base" "$e"
+			fi
+		elif [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+			ln -s "$e" "$dst/$base"
+		fi
+	done
 }
 
 if [ "${1-}" = --lp-table ]; then
@@ -152,6 +189,7 @@ else
 		mkdir -p "$mnt/$name"
 		mount -t erofs -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			mount -t ext4 -o ro,noload "$dev" "$mnt/$name" 2>/dev/null ||
+			mount -t vfat -o ro "$dev" "$mnt/$name" 2>/dev/null ||
 			say "cannot mount $source"
 		label="$label${label:+, }$source"
 	done
@@ -161,14 +199,24 @@ else
 			chmod 644 "$mnt/copies/${c#*=}"
 	done
 	for f in $firmware; do
+		dest=${f%%=*}
 		lower=
 		for l in $(echo "${f#*=}" | tr : ' '); do
 			[ -d "$mnt/$l" ] && lower="$lower${lower:+:}$mnt/$l"
 		done
 		case $lower in
 		'') ;;
-		*:*) mount -t overlay overlay -o "ro,lowerdir=$lower" "$where/${f%%=*}" ;;
-		*) mount --bind "$lower" "$where/${f%%=*}" ;;
+		*:*)
+			if ! mount -t overlay overlay -o "ro,lowerdir=$lower" "$where/$dest" 2>/dev/null; then
+				merged=$mnt/merged/$dest
+				rm -rf "$merged"
+				for l in $(echo "${f#*=}" | tr : ' '); do
+					[ -d "$mnt/$l" ] && merge_dir "$merged" "$mnt/$l"
+				done
+				mount --bind "$merged" "$where/$dest"
+			fi
+			;;
+		*) mount --bind "$lower" "$where/$dest" ;;
 		esac
 	done
 	for f in $files; do
@@ -178,7 +226,7 @@ fi
 
 missing=
 for f in $required; do
-	[ -e "$where/$f" ] || missing="$missing $f"
+	[ -s "$where/$f" ] || missing="$missing $f"
 done
 if [ -n "$missing" ]; then
 	say "$label lacks$missing. Flash stock firmware $release for this phone."

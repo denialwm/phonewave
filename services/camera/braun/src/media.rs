@@ -427,16 +427,20 @@ impl Graph {
         }
     }
 
-    /// Opens `name`'s device node.
-    pub fn node(&self, name: &str) -> io::Result<File> {
+    /// Path of `name`'s device node.
+    pub fn node_path(&self, name: &str) -> io::Result<&Path> {
         let entity = self.entity(name)?;
-        let path = entity.node.as_deref().ok_or_else(|| {
+        entity.node.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{name} has no device node"),
             )
-        })?;
-        open(path)
+        })
+    }
+
+    /// Opens `name`'s device node.
+    pub fn node(&self, name: &str) -> io::Result<File> {
+        open(self.node_path(name)?)
     }
 }
 

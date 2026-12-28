@@ -334,6 +334,7 @@ dependencies = [
  "async-channel",
  "async-executor",
  "async-io",
+ "async-lock",
  "async-signal",
  "blocking",
  "crypto_box",

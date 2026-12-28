@@ -38,6 +38,7 @@ build() {
 package_fastrpc() {
   local d
   depends+=(fastrpc-audio)
+  install=fastrpc.install
   cp -a "$srcdir/installed/usr" "$pkgdir/"
   # The boot tail opts into audiopd. hexagonrpcd serves the sensor domain.
   rm -f "$pkgdir"/usr/lib/udev/rules.d/60-fastrpc.rules

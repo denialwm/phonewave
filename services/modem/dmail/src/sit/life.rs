@@ -18,6 +18,7 @@ use futures_lite::{StreamExt, future};
 use super::calls::{self, Calls};
 use super::carrier;
 use super::data::{self, Data, Failure};
+use super::files::SimFiles;
 use super::ims::{Ims, State};
 use super::msg::{self, CarrierStatus, Reg, id};
 use super::port::{Error as SitError, Port};
@@ -28,6 +29,7 @@ use crate::daemon::{Daemon, End, Tracked, fail_send, log, receive, run_setup, up
 use crate::mms::fetch;
 use crate::netlink::RouteWatch;
 use crate::network::Reject;
+use crate::phonebook::Phonebook;
 use crate::sms::store::MmsNotice;
 
 /// The card can read as absent for a while after the slot map, and its
@@ -145,6 +147,8 @@ struct Life {
         async_channel::Sender<std::result::Result<u8, Error>>,
         Instant,
     )>,
+    /// The open SIM's.
+    phonebook: Option<Phonebook>,
     _forward: Task<()>,
     _routes: Option<Task<()>>,
 }
@@ -240,6 +244,7 @@ impl Daemon<'_> {
             tracked: Vec::new(),
             audio_on: false,
             dial: None,
+            phonebook: None,
             _forward: forward,
             _routes: routes,
         };
@@ -374,6 +379,11 @@ impl Life {
             Sim::Ready => "SIM: ready",
         });
         self.sim = read;
+        self.phonebook = (read == Sim::Ready).then(|| {
+            let files = SimFiles::new(self.port.clone());
+            Phonebook::open(d.ex, d.bus.clone(), files)
+        });
+        d.bus.contacts_changed();
         match read {
             Sim::Unknown => Ok(()),
             Sim::Ready => {
@@ -1526,6 +1536,10 @@ impl Life {
                 d.location.remove(&name);
                 let _ = reply.try_send(Ok(()));
             }
+            Command::Contacts(request) => match &self.phonebook {
+                Some(book) => book.ask(request),
+                None => request.refuse_closed(),
+            },
             Command::NameLost(name) => {
                 d.location.remove(&name);
             }

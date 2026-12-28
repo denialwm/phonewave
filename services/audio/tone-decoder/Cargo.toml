@@ -1,0 +1,21 @@
+[package]
+name = "tone-decoder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Decodes a tone file on its own thread and loops it from memory"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+# What a tone may be, and no more: WAV, FLAC, Ogg Vorbis and MP3. Opus has no
+# decoder here; libopus is loaded for it.
+symphonia = { version = "0.5.5", default-features = false, features = [
+    "flac",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }

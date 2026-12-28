@@ -310,9 +310,13 @@ static int exit_status(int ret, int sent)
 
 int main(int argc, char **argv)
 {
-    (void)argv;
+    const char *layout = NULL;
+    if (argc == 3 && !strcmp(argv[1], "--layout"))
+        layout = argv[2];
+    else if (argc != 1)
+        return 2;
     struct stat in_stat, out_stat;
-    if (argc != 1 || geteuid() || prctl(PR_SET_DUMPABLE, 0) ||
+    if (geteuid() || prctl(PR_SET_DUMPABLE, 0) ||
         fstat(STDIN_FILENO, &in_stat) || fstat(STDOUT_FILENO, &out_stat) ||
         !(S_ISFIFO(in_stat.st_mode) || S_ISSOCK(in_stat.st_mode)) ||
         !(S_ISFIFO(out_stat.st_mode) || S_ISSOCK(out_stat.st_mode))) return 2;
@@ -364,7 +368,7 @@ int main(int argc, char **argv)
         kept = state_load(directory, &secrets->kept);
         ret = state_admits(op, kept, &secrets->kept, get64(header + 24), secrets->body, h);
     }
-    if (!ret) ret = gatekeeper_backend_open(&backend);
+    if (!ret) ret = gatekeeper_backend_open(&backend, layout);
     if (!ret) {
         secrets->current.uid = GATEKEEPER_NATIVE_UID;
         if (op == 3 && !h && !get64(header + 24)) {

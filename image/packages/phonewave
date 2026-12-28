@@ -12,8 +12,11 @@ stylus-link
 alsa-ucm-phonewave
 # Speaker protection; it sets up the card a phone's tail names.
 cs35l41-protection
+tfadsp-calibration
 callaudio
 calls-manager
+# Ringtones, notification sounds and alarms.
+denial-sounds
 qrtr
 rmtfs
 tqftpserv
@@ -27,14 +30,15 @@ steinerd
 braun
 screen-record
 wallpaper-depth
+# A video as the wallpaper; idle until one is chosen in Settings.
+video-wallpaper
 weatherd
 phonewave-pushd
-denial-app-calls
 denial-app-camera
 denial-app-clock
 denial-app-files
 denial-app-gallery
-denial-app-messages
+denial-app-phone
 # Denial's store.
 denial-app-packages
 # The apps it features, by other makers.

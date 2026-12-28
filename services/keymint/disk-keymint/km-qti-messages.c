@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Qualcomm numbered-CBOR dialect codec for SM8550 keymaster64. */
+/* Qualcomm numbered-CBOR dialect codec for keymaster64. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -51,6 +51,10 @@ bool km_qti_command_allowed(uint32_t cmd)
 	case QTI_KM_CMD_UPDATE_AAD:
 	case QTI_KM_CMD_GENERATE_TIMESTAMP:
 	case QTI_KM_CMD_SET_VERSION:
+	case QTI_KM4_CMD_GENERATE_KEY:
+	case QTI_KM4_CMD_BEGIN:
+	case QTI_KM4_CMD_UPDATE:
+	case QTI_KM4_CMD_FINISH:
 		return true;
 	default:
 		return false;
@@ -390,7 +394,7 @@ int km_qti_decode_timestamp(const uint8_t *buf, size_t len,
 	return 0;
 }
 
-int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
+int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap, bool keymaster4,
 	uint64_t secure_user_id, uint64_t creation_time_ms, size_t *out_len)
 {
 	if (!buf || !secure_user_id || !out_len)
@@ -420,6 +424,11 @@ int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
 	if (ret)
 		return ret;
 
+	if (keymaster4) {
+		QCBOREncode_CloseMap(&ctx);
+		return finish_encode(&ctx, out_len);
+	}
+
 	/* Empty attestation key map (key 51) and zeroed tztm arrays (keys 52, 53),
 	 * matching KeymasterSerialize::serializeKeymintGenerateKey(). */
 	QCBOREncode_OpenMapInMapN(&ctx, QTI_K_ATTEST_KEY);
@@ -442,12 +451,20 @@ int km_qti_encode_generate_disk_key(uint8_t *buf, size_t cap,
 	return finish_encode(&ctx, out_len);
 }
 
-int km_qti_decode_generate_key(const uint8_t *buf, size_t len,
+int km_qti_decode_generate_key(const uint8_t *buf, size_t len, bool keymaster4,
 	struct keymint_key_blob *key_out)
 {
 	if (!buf || !len || !key_out)
 		return -EINVAL;
 	keymint_clear(key_out, sizeof(*key_out));
+
+	if (keymaster4) {
+		if (len > KEYMINT_KEY_BLOB_MAX)
+			return -EPROTO;
+		memcpy(key_out->data, buf, len);
+		key_out->size = len;
+		return 0;
+	}
 
 	QCBORDecodeContext ctx;
 	QCBORDecode_Init(&ctx, (UsefulBufC){ buf, len }, QCBOR_DECODE_MODE_NORMAL);
@@ -626,30 +643,49 @@ int km_qti_encode_update_aad(uint8_t *buf, size_t cap, uint64_t op_handle,
 	return finish_encode(&ctx, out_len);
 }
 
+/* The parameter list of UPDATE and FINISH: associated data, auth token. */
+static int add_operation_params(QCBOREncodeContext *ctx,
+	const uint8_t *aad, size_t aad_size,
+	const uint8_t auth_token[KEYMINT_HAT_SIZE])
+{
+	struct km_param params[2];
+	size_t n = 0;
+
+	if (aad_size)
+		params[n++] = (struct km_param){
+			.tag = KM_TAG_ASSOCIATED_DATA,
+			.bytes = aad,
+			.bytes_len = aad_size,
+		};
+	if (auth_token)
+		params[n++] = (struct km_param){
+			.tag = KM_TAG_AUTH_TOKEN,
+			.bytes = auth_token,
+			.bytes_len = KEYMINT_HAT_SIZE,
+		};
+	if (n)
+		return add_param_list(ctx, params, n);
+	QCBOREncode_AddUInt64ToMapN(ctx, QTI_K_PARAM_COUNT, 0);
+	return 0;
+}
+
 int km_qti_encode_update(uint8_t *buf, size_t cap, uint64_t op_handle,
+	const uint8_t *aad, size_t aad_size,
 	const uint8_t *input, size_t input_size,
 	const uint8_t auth_token[KEYMINT_HAT_SIZE], size_t *out_len)
 {
 	if (!buf || !op_handle || !out_len || input_size > KEYMINT_DATA_MAX ||
-	    (input_size && !input))
+	    (input_size && !input) || aad_size > KEYMINT_AAD_MAX ||
+	    (aad_size && !aad))
 		return -EINVAL;
 
 	QCBOREncodeContext ctx;
 	QCBOREncode_Init(&ctx, (UsefulBuf){ buf, cap });
 	QCBOREncode_OpenMap(&ctx);
 	QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_OP_HANDLE, op_handle);
-	if (auth_token) {
-		struct km_param hat = {
-			.tag = KM_TAG_AUTH_TOKEN,
-			.bytes = auth_token,
-			.bytes_len = KEYMINT_HAT_SIZE,
-		};
-		int ret = add_param_list(&ctx, &hat, 1);
-		if (ret)
-			return ret;
-	} else {
-		QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_PARAM_COUNT, 0);
-	}
+	int ret = add_operation_params(&ctx, aad, aad_size, auth_token);
+	if (ret)
+		return ret;
 	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
 				   (UsefulBufC){ input_size ? input : NULL, input_size });
 	QCBOREncode_CloseMap(&ctx);
@@ -707,29 +743,22 @@ int km_qti_decode_update(const uint8_t *buf, size_t len, size_t *consumed,
 }
 
 int km_qti_encode_finish(uint8_t *buf, size_t cap, uint64_t op_handle,
+	const uint8_t *aad, size_t aad_size,
 	const uint8_t *input, size_t input_size,
 	const uint8_t auth_token[KEYMINT_HAT_SIZE], size_t *out_len)
 {
 	if (!buf || !op_handle || !out_len || input_size > KEYMINT_DATA_MAX ||
-	    (input_size && !input))
+	    (input_size && !input) || aad_size > KEYMINT_AAD_MAX ||
+	    (aad_size && !aad))
 		return -EINVAL;
 
 	QCBOREncodeContext ctx;
 	QCBOREncode_Init(&ctx, (UsefulBuf){ buf, cap });
 	QCBOREncode_OpenMap(&ctx);
 	QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_OP_HANDLE, op_handle);
-	if (auth_token) {
-		struct km_param hat = {
-			.tag = KM_TAG_AUTH_TOKEN,
-			.bytes = auth_token,
-			.bytes_len = KEYMINT_HAT_SIZE,
-		};
-		int ret = add_param_list(&ctx, &hat, 1);
-		if (ret)
-			return ret;
-	} else {
-		QCBOREncode_AddUInt64ToMapN(&ctx, QTI_K_PARAM_COUNT, 0);
-	}
+	int ret = add_operation_params(&ctx, aad, aad_size, auth_token);
+	if (ret)
+		return ret;
 	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_INPUT,
 				   (UsefulBufC){ input_size ? input : NULL, input_size });
 	QCBOREncode_AddBytesToMapN(&ctx, QTI_K_SIGNATURE, (UsefulBufC){ NULL, 0 });
@@ -822,7 +851,7 @@ int km_qti_decode_upgrade_key(const uint8_t *buf, size_t len,
 	 * upgraded keyblob directly in the response payload, or a CBOR map
 	 * containing key 23 on older TAs. If the response decodes cleanly as
 	 * a CBOR map with key 23, extract key 23; otherwise copy raw bytes. */
-	if (km_qti_decode_generate_key(buf, len, upgraded_out) == 0)
+	if (km_qti_decode_generate_key(buf, len, false, upgraded_out) == 0)
 		return 0;
 	if (len > KEYMINT_KEY_BLOB_MAX)
 		return -EMSGSIZE;

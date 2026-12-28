@@ -13,6 +13,9 @@ SUBSYSTEM=="devfreq", DRIVERS=="panthor", RUN+="/usr/bin/chgrp video /sys%p/min_
 # names that switch (/etc/denial/ambient-display.json). A panel driver built
 # into the kernel sends no event: phonewave-ambient-display.conf.
 ACTION=="add", SUBSYSTEM=="module", TEST=="parameters/ambient", RUN+="/usr/bin/chgrp video /sys%p/parameters/ambient", RUN+="/usr/bin/chmod g+w /sys%p/parameters/ambient"
+# A panel driver may offer the switch as an attribute of its DSI device
+# instead; the attribute appears when the driver binds.
+ACTION!="remove", SUBSYSTEM=="mipi-dsi", TEST=="ambient", RUN+="/usr/bin/chgrp video /sys%p/ambient", RUN+="/usr/bin/chmod g+w /sys%p/ambient"
 # Denial keeps Wi-Fi power save off while a screen is lit, so a frame after a
 # quiet gap is not held until the chip's next wake, and allows it again when
 # every screen is dark.
@@ -33,3 +36,6 @@ SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_behaviour", RUN+
 # Only touch controllers still at 13: others on this driver boot faster (the
 # AI2202 FT3658U at 240 Hz), and forcing 18 there causes ghost touches.
 ACTION=="add|change", SUBSYSTEM=="i2c", ATTR{name}=="ft3518", ATTR{report_rate}=="13", ATTR{report_rate}="18"
+# The Synaptics S3908 touchscreen (Pixel 7 Pro) is the touch wake source
+# across system sleep; wakeup is off in the driver until user space asks.
+SUBSYSTEM=="spi", DRIVER=="synaptics-tcm", ATTR{power/wakeup}="enabled"

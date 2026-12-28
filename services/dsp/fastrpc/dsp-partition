@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
-# Mounts the booted slot's stock dsp partition at /run/dsp, read-only: the
-# FastRPC shells (cdsp/fastrpc_shell_3, fastrpc_shell_unsigned_3) and the
-# skeletons the stock firmware ships. The block device is set read-only
-# first and the journal is never replayed (noload), so nothing is ever
-# written to the partition.
+# Mounts the stock dsp partition at /run/dsp, read-only: the FastRPC shells
+# (cdsp/fastrpc_shell_3, fastrpc_shell_unsigned_3) and the skeletons the stock
+# firmware ships. Tries the booted slot first and falls back to the other slot
+# (for dual-boot phones whose stock Android stays on one slot) or an unslotted
+# dsp partition. The block device is set read-only first and the journal is
+# never replayed (noload), so nothing is ever written to the partition.
 set -eu
 dir=/run/dsp
 case ${1:-mount} in
@@ -12,12 +13,31 @@ unmount)
 	mountpoint -q "$dir" && umount "$dir"
 	exit 0 ;;
 esac
-slot=$(sed -n 's/^androidboot.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig 2>/dev/null)
-[ -n "$slot" ] || slot=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.slot_suffix=//p')
-part=/dev/disk/by-partlabel/dsp${slot}
-[ -e "$part" ] || part=/dev/disk/by-partlabel/dsp
-[ -e "$part" ] || { echo "no dsp partition" >&2; exit 1; }
 mountpoint -q "$dir" && exit 0
-blockdev --setro "$(readlink -f "$part")"
+slot=$(sed -n 's/^androidboot.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig 2>/dev/null || true)
+[ -n "$slot" ] || slot=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.slot_suffix=//p')
+alt=
+case $slot in
+_a) alt=_b ;;
+_b) alt=_a ;;
+esac
 mkdir -p "$dir"
-mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$part" "$dir"
+found=0
+err=
+for label in ${slot:+dsp$slot} ${alt:+dsp$alt} dsp; do
+	part=/dev/disk/by-partlabel/$label
+	[ -e "$part" ] || continue
+	found=1
+	blockdev --setro "$(readlink -f "$part")" || continue
+	if err=$(mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$part" "$dir" 2>&1); then
+		exit 0
+	fi
+done
+if [ "$found" = 0 ]; then
+	echo "no dsp partition" >&2
+elif [ -n "$err" ]; then
+	echo "cannot mount dsp partition: $err" >&2
+else
+	echo "cannot mount dsp partition" >&2
+fi
+exit 1

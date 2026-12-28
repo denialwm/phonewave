@@ -20,6 +20,7 @@ source=("firefox-$version-$CARCH.tar.xz::https://archive.mozilla.org/pub/firefox
 sha256sums=("$sha256_aarch64")
 
 build() {
+  fresh_crates "$_apps"
   cargo build --release --locked --target $TARGET --manifest-path "$_apps/Cargo.toml" -p vector5
 }
 

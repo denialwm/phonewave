@@ -4,7 +4,7 @@ pkgdesc='Rings and posts the modem calls for the calls app the user set'
 license=(MIT)
 _src=$startdir/../../../services/modem/calls-manager
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs dbus dmail hapticd)
+depends=(glibc gcc-libs dbus dmail hapticd libpulse)
 
 build() {
   make -C "$_src" TARGET=$TARGET

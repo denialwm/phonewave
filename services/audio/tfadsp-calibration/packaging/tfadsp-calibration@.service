@@ -1,0 +1,14 @@
+# The speakers' factory resistance for the TFA DSP module of a sound card, as
+# it comes (70-tfadsp-calibration.rules), on a phone whose boot image's tail
+# has a tfadsp-calibration.conf; the program leaves any other card alone.
+[Unit]
+Description=TFA DSP speaker calibration on %i
+ConditionPathExists=/usr/lib/modules/%v/tfadsp-calibration.conf
+BindsTo=dev-snd-%i.device
+After=dev-snd-%i.device
+RequiresMountsFor=/run/persist
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/tfadsp-calibration/tfadsp-calibration %i

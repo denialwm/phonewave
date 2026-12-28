@@ -78,8 +78,20 @@ blue = [...]
 
 ## Preview
 
-Every frame becomes an upright BGRA preview up to 1024 cells across, one
-2x2 cell per pixel, then lens shading, white balance, the colour matrix
+A device can put `steinerd` in the tail's `braun/orientation` to turn the
+preview and JPEG as the device turns. The camera list gives the dimensions
+in the normal posture. While streaming, braun claims orientation, watches
+the cached sensor property and sends `Opened` with the same shared memory
+when the dimensions swap. The client still owes releases for held slots.
+The shutter keeps the orientation at capture. Without orientation readings,
+the mount correction alone applies. This follows the physical device, even
+when the desktop has locked screen rotation.
+
+Every frame becomes an upright BGRA preview up to 1024 cells across. Each
+pixel averages the block of 2x2 cells it covers (16 cells for the IMX481's
+full frame), as binning would, so the preview is not grainier than the
+sensor; clipping is judged on the block's brightest cell. Then lens
+shading, white balance, the colour matrix
 with the look, and the tone. The same pass gathers the statistics:
 
 - **Lens shading:** the calibration's gain maps, interpolated in mired
@@ -207,5 +219,7 @@ and focus settle.
 
 | Device | Cameras |
 |---|---|
+| `barbet` (Pixel 5a) | IMX363 main and IMX481 ultrawide, both calibrated from the stock tuning (white balance and colour matrices from Google's AWB tuning, lens shading from the Chromatix tuning); fixed focus (the LC898129 focus and OIS controller has no driver) |
 | `aston` (OnePlus 12R) | IMX890 main with DW9719 focus, S5K3P9 front, both calibrated from the stock tuning; IMX355 ultrawide, untuned |
 | `nx809j` (RedMagic 11 Pro) | OV50E40 main with DW9785 focus, OV50D40 ultrawide, OV02F10 auxiliary, OV16A1Q front; untuned |
+| `liuqin` (Xiaomi Pad 6 Pro) | S5KJN1 main with GT9764 focus, IMX596 front, both calibrated from the stock tuning |

@@ -72,5 +72,8 @@ fi
 # which a boot partition with little room left needs (the RedMagic's, once
 # its kernel carries BTF). Every perpetua kernel reads it (EROFS_FS_ZIP);
 # erofs stores the zstd modules as they are, since they do not shrink.
+# A checkout made with a loose umask leaves group-writable files; the
+# fingerprint helper takes nothing from a folder others may write.
+chmod -R go-w "$stage"
 mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$output" "$stage" >/dev/null
 echo "$output: $name, $(($(stat -c %s "$output") / 1048576)) MiB"

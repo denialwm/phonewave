@@ -60,7 +60,7 @@ artifacts/System.map
 modules-root/lib/modules/<kernel release>/
 ```
 
-To make one from a linux-perpetua checkout on `perpetua/v7.3`, with the
+To make one from a linux-perpetua checkout on `perpetua/v7.4`, with the
 kernel release named `<version>-devicesN-<codename>`:
 
 ```sh

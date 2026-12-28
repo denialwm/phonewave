@@ -10,6 +10,7 @@ license = "MIT"
 async-channel = "2.5"
 async-executor = "1"
 async-io = "2.6"
+async-lock = "3.4"
 async-signal = "0.2"
 blocking = "1"
 crypto_box = { version = "0.9", features = ["seal"] }

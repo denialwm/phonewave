@@ -40,6 +40,9 @@ dnl   $25 = inv_int_bit_clk
 dnl   $26 = inv_ext_bit_clk
 dnl   $27 = device name
 dnl   $28 = dst module IID
+dnl Optional: define DEVICE_AUDIO_IF_HW_INTF_CLK_ATTRI to emit
+dnl   AR_TKN_U32_MODULE_HW_INTF_CLK_ATTRI (PARAM_ID_HW_INTF_CLK_CFG clock
+dnl   attribute) on the endpoint module.
 dnl
 
 define(`AR_MODULE_AUDIO_IF_SINK',
@@ -74,6 +77,8 @@ define(`AR_MODULE_AUDIO_IF_SINK',
 `                AR_TKN_U32_MODULE_BIT_CLK_TYPE STR($24)'
 `                AR_TKN_U32_MODULE_INV_INT_BIT_CLK STR($25)'
 `                AR_TKN_U32_MODULE_INV_EXT_BIT_CLK STR($26)'
+ifdef(`DEVICE_AUDIO_IF_HW_INTF_CLK_ATTRI', `                AR_TKN_U32_MODULE_HW_INTF_CLK_ATTRI STR(DEVICE_AUDIO_IF_HW_INTF_CLK_ATTRI)
+')dnl
 `        }'
 `}'
 `'
@@ -126,6 +131,8 @@ define(`AR_MODULE_AUDIO_IF_SOURCE',
 `                AR_TKN_U32_MODULE_BIT_CLK_TYPE STR($24)'
 `                AR_TKN_U32_MODULE_INV_INT_BIT_CLK STR($25)'
 `                AR_TKN_U32_MODULE_INV_EXT_BIT_CLK STR($26)'
+ifdef(`DEVICE_AUDIO_IF_HW_INTF_CLK_ATTRI', `                AR_TKN_U32_MODULE_HW_INTF_CLK_ATTRI STR(DEVICE_AUDIO_IF_HW_INTF_CLK_ATTRI)
+')dnl
 `        }'
 `}'
 `'

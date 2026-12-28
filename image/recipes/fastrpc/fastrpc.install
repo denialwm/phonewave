@@ -1,0 +1,34 @@
+post_install() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemd-sysusers fastrpc.conf >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  udevadm control --reload >/dev/null 2>&1 || true
+  udevadm trigger --action=change --subsystem-match=dma_heap --sysname-match=system >/dev/null 2>&1 || true
+  udevadm trigger --action=change --subsystem-match=misc --sysname-match='fastrpc-cdsp*' >/dev/null 2>&1 || true
+  udevadm settle >/dev/null 2>&1 || true
+  if [ -e /dev/fastrpc-cdsp ] || [ -e /dev/fastrpc-cdsp-secure ]; then
+    systemctl start --no-block cdsprpcd.service >/dev/null 2>&1 || true
+  fi
+}
+
+post_upgrade() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemd-sysusers fastrpc.conf >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  udevadm control --reload >/dev/null 2>&1 || true
+  udevadm trigger --action=change --subsystem-match=dma_heap --sysname-match=system >/dev/null 2>&1 || true
+  udevadm trigger --action=change --subsystem-match=misc --sysname-match='fastrpc-cdsp*' >/dev/null 2>&1 || true
+  udevadm settle >/dev/null 2>&1 || true
+  systemctl try-restart cdsprpcd.service >/dev/null 2>&1 || true
+}
+
+pre_remove() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemctl stop cdsprpcd.service >/dev/null 2>&1 || true
+}

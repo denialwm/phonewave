@@ -23,7 +23,7 @@ Named after Future Gadget #8 from Steins;Gate, a microwave wired to a phone.
 | `devices/<codename>/boot/` | Packs a linux-perpetua release into the device's boot images, and the init_boot sources. |
 | `devices/<codename>/packaging/` | Pacman packages for the device, where it has them. |
 | `tools/` | Host scripts for any phone: `phone-reboot`, `phone-shot`, `phone-notifications`, `phone-backup` (Android storage to and from this computer), `phone-install` (build recipes here and install them, no publish), `phone-setup-again` (install builds, then back to first-start setup without writing the image), `phone-gpu-memory` (what uses the GPU's memory, each buffer counted once). Each takes the phone's SSH host. |
-| `image/` | The device image builder: one userdata image, per-device boot images. |
+| `image/` | The image builder: one phone userdata image, per-device boot/UEFI images, and generic `x86_64`/`aarch64` UEFI DenialOS images. |
 | `REMINDERS.md` | Open work, until it is done. |
 | `services/<capability>/<name>/` | Daemons and drivers for one hardware capability: haptics, fingerprint, clock. Each is a self-contained project. |
 
@@ -50,8 +50,10 @@ Apps and their libraries are not part of Phonewave; they live in
 | `roadstr` | Motorola Edge 70 | Eliza |
 | `iceland` | OnePlus Pad 4 | Kaanapali (SM8850) |
 | `infiniti` | OnePlus 15 | Kaanapali (SM8850) |
+| `liuqin` | Xiaomi Pad 6 Pro | SM8475 |
 | `pong` | Nothing Phone (2) | SM8475 |
 | `rtwo` | Motorola Edge 40 Pro | SM8550 |
+| `ux3607oa` | ASUS Zenbook A16 | Glymur (Snapdragon X2 Elite) |
 
 ## Services
 
@@ -62,11 +64,14 @@ Apps and their libraries are not part of Phonewave; they live in
 | memory | [`zram-swap`](services/memory/zram-swap) | Compressed swap in RAM, sized from the installed memory | any |
 | radio | [`radio-addr`](services/radio/radio-addr) | Wi-Fi and Bluetooth addresses from the SoC serial, for bootloaders that pass none | `aston`, `infiniti`, `nx809j`, `pudding` |
 | wallpaper | [`wallpaper-depth`](services/wallpaper/wallpaper-depth) | Cuts the wallpaper's subject out so the lock screen clock sits behind it | any with Vulkan |
+| wallpaper | [`video-wallpaper`](services/wallpaper/video-wallpaper) | Plays a video as the wallpaper, decoded in hardware | any with a V4L2 decoder, x86_64 PCs with VA-API |
 | fingerprint | [`jiiov`](services/fingerprint/jiiov) | JIIOV JV0307 optical fingerprint | `roadstr` |
 | fingerprint | [`uff`](services/fingerprint/uff) | OPLUS UFF (Goodix G7s) optical fingerprint | `aston` |
 | modem | [`dmail`](services/modem/dmail) | Modem service over QMI: SIM, calls, messages and mobile data, in place of ModemManager | `aston` |
 | modem | [`qmi-tools`](services/modem/qmi-tools) | Small QMI clients for cellular bring-up | `aston` |
 | audio | [`callaudio`](services/audio/callaudio) | Puts the sound card on its voice call profile while the modem has a call; call volume and mute | any with a `Voice Call` UCM verb |
+| audio | [`sounds`](services/audio/sounds) | Denial's ringtones, notification sounds and alarms as code: a library for what rings, a program for deniald and Settings | any |
+| audio | [`tone-decoder`](services/audio/tone-decoder) | Library: decodes and loops a tone file the person chose, for ringtones and alarms | any |
 | audio | [`voicegen`](services/audio/voicegen) | Builds a voice call profile for the kernel from the stock ACDB, on the workstation | Qualcomm AudioReach |
 | screen | [`screen-record`](services/screen/screen-record) | Records the screen through Denial, scaled on the GPU, to H.264 video | any running Denial |
 | power | [`battery-stats`](services/power/battery-stats) | Books where the battery goes: energy and hardware use per screen state, hour and build | any with a battery |

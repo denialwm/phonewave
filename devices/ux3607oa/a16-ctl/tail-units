@@ -1,0 +1,2 @@
+# ASUS Zenbook A16 (UX3607OA) hardware control daemons, from phone.conf.
+laptop=ux3607oa	multi-user.target.wants	a16-hotkeys.service a16-ltm.service

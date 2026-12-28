@@ -3,6 +3,19 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
+- **Always-on brightness ranges wait for the next Denial release.** Denial
+  0.7.12 rejects an `ambient-display.json` with a field it does not know, so
+  the always-on display would stop working; Denial `dev` 719c8827 reads
+  `brightness_range`. The Xiaomi 17's is out for its first published boot
+  image: put `"brightness_range": [15, 412]` back in
+  `devices/pudding/boot/tail/denial/ambient-display.json` once that release
+  is out. The 12R's still has it: no new boot image for the 12R before then.
+- **Publish the 11T Pro's encryption.** Encrypted on the 11T Pro (vili) on
+  2026-12-25. Its owners need, together: Phonewave pushed
+  (`phonewave-keymint` with the QSEECOM backend, `fingerprint-phonewave`
+  whose secure storage answers TrustZone's clock), and a boot image with
+  the new tail (`keymint=qcom-qseecom`) on a kernel that has the SM8350 ICE
+  node and the ath11k wake on Wi-Fi fix (perpetua/v7.4, 646 or later).
 - **Publish the RedMagic's TrustZone disk key.** Encrypted on the RedMagic
   11 Pro on 2026-12-21 with the OneKeyMint backend (bb2d08e, d6dfb3c, not
   pushed). Push Phonewave so `phone-packages.yml` publishes

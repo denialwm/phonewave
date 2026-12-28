@@ -32,9 +32,13 @@ RX, TX = 0, 1
 MODULES_LIST, MODULE_PROP, MODULE_CONN, CTRL_LINK = 0x08001002, 0x08001003, 0x08001004, 0x08001061
 HW_EP_MF_CFG = 0x08001017
 I2S_INTF_CFG = 0x08001019
+TDM_INTF_CFG, TDM_LANE_CFG, HW_INTF_CLK_CFG = 0x0800101B, 0x0800106A, 0x0800113C
+I2S_SINK, TDM_SINK = 0x0700100A, 0x0700100E
 MFC = 0x07001015
 MFC_OUTPUT_MEDIA_FORMAT = 0x08001024
 CODEC_DMA_INTF_CFG = 0x08001063
+PARAM_ID_GAIN = 0x08001006
+PARAM_ID_MODULE_ENABLE = 0x08001026
 VCPM_VSID, VCPM_TX_CHANNELS, VCPM_CAL_KEYS = 0x080011BC, 0x08001310, 0x0800116B
 VCPM_CAL_TABLE = 0x08001163
 VOLUME_LEVEL, VOLUME_BOOST, BWE = 0x08001166, 0x080011B6, 0x08001167
@@ -153,6 +157,31 @@ def without_modules(payload, drop, join):
     return out
 
 
+def rewrite_endpoint(payload, endpoint, old_mid, new_mid):
+    """Rewrites one endpoint's module ID in a GRAPH_OPEN payload (for example
+    from TDM_SINK to I2S_SINK when Linux drives the interface as I2S)."""
+    out, changed = b'', False
+    for miid, pid, v in params(payload):
+        if pid == MODULES_LIST:
+            n, = struct.unpack_from('<I', v)
+            o, groups = 4, []
+            for _ in range(n):
+                sg, container, count = struct.unpack_from('<3I', v, o)
+                o += 12
+                mods = []
+                for i in range(count):
+                    mid, iid = struct.unpack_from('<2I', v, o + 8 * i)
+                    if iid == endpoint and mid == old_mid:
+                        mid = new_mid
+                        changed = True
+                    mods.append((mid, iid))
+                o += 8 * count
+                groups.append(u32s(sg, container, len(mods)) + b''.join(u32s(*m) for m in mods))
+            v = u32s(len(groups)) + b''.join(groups)
+        out += param(miid, pid, v)
+    return out, changed
+
+
 def calibrated_widths(recording, converters):
     """The sample widths the call calibration gives `converters`. VCPM
     applies it when the call starts, over what the host set before. Its
@@ -213,17 +242,27 @@ def build(voice, recording, channels, levels):
         commands.append((kind, graph, destination, data))
 
     graph = None
+    rewritten_tdm = [False, False]
     for op, dst, src, tok, inband, oob in records(recording):
         data = body(inband, oob)
         if op == GRAPH_OPEN:
             graph = len(graphs)
             side = (rx, tx)[graph]
-            graphs.append(without_modules(data, drops[graph], side.get('join'))
-                          if drops[graph] else data)
+            if drops[graph]:
+                data = without_modules(data, drops[graph], side.get('join'))
+            if 'i2s' in side:
+                data, rewritten_tdm[graph] = rewrite_endpoint(
+                    data, side['endpoint'], TDM_SINK, I2S_SINK)
+            graphs.append(data)
             command(OPEN, graph)
         elif op == SET_CFG and dst == APM and graph is not None:
-            command(SET, graph, APM, b''.join(param(m, p, v) for m, p, v in params(data)
-                                               if m not in drops[graph]))
+            side = (rx, tx)[graph]
+            skip_ep = (TDM_INTF_CFG, TDM_LANE_CFG, HW_INTF_CLK_CFG) if rewritten_tdm[graph] else ()
+            filtered = b''.join(
+                param(m, p, v) for m, p, v in params(data)
+                if m not in drops[graph] and not (m == side['endpoint'] and p in skip_ep))
+            if filtered:
+                command(SET, graph, APM, filtered)
         elif op == REGISTER_CFG:
             command(REGISTER, graph, APM, data)
 
@@ -256,6 +295,13 @@ def build(voice, recording, channels, levels):
             lpaif, interface = side['codec_dma']
             data += param(side['endpoint'], CODEC_DMA_INTF_CFG,
                           u32s(lpaif, interface, (1 << count) - 1))
+        if 'gain' in side:
+            miid, db = side['gain']
+            q13 = min(0xffff, round(8192 * (10 ** (db / 20.0))))
+            data += param(miid, PARAM_ID_MODULE_ENABLE, u32s(1))
+            data += param(miid, PARAM_ID_GAIN, struct.pack('<HH', q13, 0))
+            if 'limiter' in side:
+                data += param(side['limiter'], PARAM_ID_MODULE_ENABLE, u32s(1))
         command(SET, graph, APM, data)
         command(PREPARE, graph)
         command(START, graph)
@@ -280,11 +326,13 @@ def main():
         voice = tomllib.load(f)
     acdb = os.path.join(options.vault, voice['acdb'])
 
-    # The DSP's channel info must match what the ACDB gives the microphones.
-    channels = 1
+    # The DSP's channel info must match what the ACDB gives the microphones,
+    # unless the device names its own: the ACDB's endpoint format is only
+    # its default, and the kernel's backend sets what the codec records.
+    channels = voice['tx'].get('channels', 1)
     recording = record(voice, acdb, channels)
     found = endpoint_channels(recording, voice['tx']['endpoint'])
-    if found != channels:
+    if 'channels' not in voice['tx'] and found != channels:
         channels = found
         recording = record(voice, acdb, channels)
     levels = volume_levels(voice, acdb)

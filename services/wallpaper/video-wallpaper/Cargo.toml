@@ -7,8 +7,9 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+png = "0.18"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 # VA-API, on PCs. Phones decode through V4L2 and need no FFmpeg.

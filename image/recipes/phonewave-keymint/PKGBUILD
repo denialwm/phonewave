@@ -1,6 +1,6 @@
 # Disk-key KeyMint backends (services/keymint/disk-keymint) for Beanpod,
-# Qualcomm QTI numbered-CBOR (SM8550) and Qualcomm OneKeyMint kmr-wire
-# (SM8850) TEEs.
+# Qualcomm QTI numbered-CBOR over QTEE (SM8550) or QSEECOM (SM8350), and
+# Qualcomm OneKeyMint kmr-wire (SM8850) TEEs.
 # Build: image/pack phonewave-keymint
 pkgname=phonewave-keymint
 pkgdesc='Disk-key KeyMint backends, boot setup, and worker socket'
@@ -20,7 +20,8 @@ build() {
   local out=$srcdir/build include=$srcdir/build/include
   rm -rf "$out"
   mkdir -p "$out" "$include/linux"
-  cp "$sysroot/usr/include/linux/tee.h" "$include/linux/"
+  cp "$sysroot/usr/include/linux/tee.h" \
+    "$_goodix/../uff/include/linux/qcom_qseecom.h" "$include/linux/"
 
   local cc=(aarch64-linux-gnu-gcc -std=gnu11 -D_GNU_SOURCE -O2 -g)
   local strict=(-Wall -Wextra -Werror -static)
@@ -59,25 +60,31 @@ build() {
   done
   aarch64-linux-gnu-ar qcs "$out/libqcbor.a" "${objects[@]}"
 
-  # Qualcomm QTI SM8550 (numbered-CBOR keymaster64) binaries.
-  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
-    "$_src/keymint-setup.c" "$_src/keymint-qcom-qti.c" \
-    "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
-    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
-    -o "$out/qcom-qti-keymint-setup"
+  # Qualcomm QTI (numbered-CBOR keymaster64) binaries: the same messages over
+  # QTEE (SM8550) and over QSEECOM (SM8350).
+  local qti tee
+  for qti in qti:qcomtee qseecom:qseecom; do
+    tee=("$_src/qti-transport-${qti#*:}.c")
+    [ "$qti" = qseecom:qseecom ] || tee+=("$out/libqcomtee.a")
+    "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
+      "$_src/keymint-setup.c" "$_src/keymint-qcom-qti.c" \
+      "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+      "${tee[@]}" "$out/libqcbor.a" -lm \
+      -o "$out/qcom-${qti%:*}-keymint-setup"
 
-  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
-    "$_src/keymint-disk-worker.c" "$_src/keymint-qcom-qti.c" \
-    "$_src/km-qti-messages.c" "$_src/km-messages.c" \
-    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
-    -o "$out/qcom-qti-keymint-disk-worker"
+    "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" \
+      "$_src/keymint-disk-worker.c" "$_src/keymint-qcom-qti.c" \
+      "$_src/km-qti-messages.c" "$_src/km-messages.c" \
+      "${tee[@]}" "$out/libqcbor.a" -lm \
+      -o "$out/qcom-${qti%:*}-keymint-disk-worker"
 
-  "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" -I"$_goodix" \
-    "$_src/keymint-selftest.c" "$_src/keymint-qcom-qti.c" \
-    "$_src/selftest-gk-qcom.c" "$_goodix/keymaster-qti.c" \
-    "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
-    "$out/libqcomtee.a" "$out/libqcbor.a" -lm \
-    -o "$out/qcom-qti-keymint-selftest"
+    "${cc[@]}" "${strict[@]}" -pthread "${deps[@]}" "${qdeps[@]}" -I"$_goodix" \
+      "$_src/keymint-selftest.c" "$_src/keymint-qcom-qti.c" \
+      "$_src/selftest-gk-qcom.c" "$_goodix/keymaster-qti.c" \
+      "$_src/km-qti-messages.c" "$_src/km-messages.c" "$_src/keymint-config.c" \
+      "${tee[@]}" "$out/libqcbor.a" -lm \
+      -o "$out/qcom-${qti%:*}-keymint-selftest"
+  done
 
   # Qualcomm OneKeyMint (SM8850 kmr-wire keymaster64) binaries. They never
   # set OS levels (Android does), so no boot config.
@@ -133,11 +140,13 @@ package() {
   local b u
   for b in beanpod-keymint-setup beanpod-keymint-disk-worker beanpod-keymint-selftest \
            qcom-qti-keymint-setup qcom-qti-keymint-disk-worker qcom-qti-keymint-selftest \
+           qcom-qseecom-keymint-setup qcom-qseecom-keymint-disk-worker qcom-qseecom-keymint-selftest \
            qcom-onekm-keymint-setup qcom-onekm-keymint-disk-worker qcom-onekm-keymint-selftest; do
     install -Dm755 "$srcdir/build/$b" "$pkgdir/usr/lib/phonewave-keymint/$b"
   done
   for u in beanpod-keymint-setup.service beanpod-keymint-disk.socket beanpod-keymint-disk@.service \
            qcom-qti-keymint-setup.service qcom-qti-keymint-disk.socket qcom-qti-keymint-disk@.service \
+           qcom-qseecom-keymint-setup.service qcom-qseecom-keymint-disk.socket qcom-qseecom-keymint-disk@.service \
            qcom-onekm-keymint-setup.service qcom-onekm-keymint-disk.socket qcom-onekm-keymint-disk@.service; do
     install -Dm644 "$_src/system/$u" "$pkgdir/usr/lib/systemd/system/$u"
   done

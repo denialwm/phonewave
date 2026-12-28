@@ -12,6 +12,8 @@ partition, unpack and copy files by hand. Being tried on the Motorola Edge 70
 | `init_boot.img` | every phone | the early userspace (`image/init-boot`) |
 | `ramdisk.lz4` | a phone with no `init_boot` partition | the same early userspace (`image/init-boot --ramdisk`), packed into `boot.img` after the kernel |
 | `userdata.img` | one selection | the root filesystem: Arch Linux ARM, Denial, the services |
+| `<codename>.img` | one UEFI device (`image/build-uefi`) | GPT disk image with FAT32 ESP (`systemd-boot`, `vmlinuz`, DTB) and Btrfs root with `make install-device` and kernel modules |
+| `denialos-<arch>.img` | any UEFI PC (`image/build --generic` + `image/build-uefi --generic`) | GPT disk image for `x86_64` or `aarch64` with FAT32 ESP (`systemd-boot`, distro kernel + universal initramfs) and Btrfs root (`DenialOS`) |
 
 Only the active slot's `boot` and `init_boot`, and `userdata` or `denial`. Never the
 partition table, never an `_a` partition, never a slot command.
@@ -363,8 +365,9 @@ its setup instead of the lock screen. No "configured" flag.
   screen. Droidloom, where installed, is set up for it. An account left
   without `--start` (setup stopped halfway) starts the same way when setup
   runs again.
-- The account joins `wheel`, `audio`, `input`, `render`, `video`, `dmail`
-  and `gatekeeper`, as `--dev-access` does for `logix`.
+- The account joins `wheel`, `audio`, `input`, `render`, `video`, `dmail`,
+  `gatekeeper` and (when `fastrpc` is installed) `fastrpc`, as `--dev-access`
+  does for `logix`.
 - `47-phone-setup.rules` lets `denial-setup`, at the phone, run the helper
   and change NetworkManager's connections; nothing else.
 - `denial.service` is the phone session, the same on every device. It starts
@@ -403,6 +406,22 @@ its setup instead of the lock screen. No "configured" flag.
   how in its tail, `denial/ambient-display.json`, which phonewave-system
   copies to `/etc/denial` at boot; the panel driver's `ambient` switch is the
   video group's. Without the file Denial has no always-on display.
+- Front camera: a phone with its camera in the screen says where in its tail,
+  `denial/front-camera.json`, copied to `/etc/denial` at boot as well: the
+  panel's size and the middle of the camera, in pixels from the top left of the
+  upright phone, and `"under_display": true` where the camera is behind the
+  pixels. Denial's island sits around it, and the clock is level with it. A
+  camera in a corner needs its `"radius"` as well, so the clock starts after
+  it. Take the numbers from the phone (the island's Position in Settings, which
+  without the file counts from the line of the clock, 25 px times the scale) or
+  from Android's `config_mainBuiltInDisplayCutout`. A camera in the frame needs
+  no file.
+- Round corners: a phone says how round its screen's top corners are in its
+  tail, `denial/screen-corners.json`, copied to `/etc/denial` at boot too: the
+  panel's width and the radius, in pixels. The clock and the battery stay clear
+  of them. Android has the radius as `rounded_corner_radius`; one in dp counts
+  times the density over 160. Without the file they are 20 px times the scale
+  from the sides.
 - Denial may turn Wi-Fi power save off while a screen is lit
   (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after
@@ -458,6 +477,42 @@ On the phone itself the same is `droidloomctl backup FILE` and
 To try what a new user gets, `image/build --droidloom --published` takes
 every package from the published repositories and none that `image/pack`
 built here; `--dev-access --setup` beside it keeps SSH for the lab.
+
+## Generic UEFI images
+
+In development: we publish no PC image yet.
+
+`image/build --generic --arch x86_64|aarch64` builds a standalone DenialOS
+rootfs for standard UEFI machines without phone-only packages (`phonewave-system`
+is omitted; `packages/generic` lists the desktop/hardware set instead: distro
+kernel + `mkinitcpio` universal initramfs, `linux-firmware`, Mesa + Vulkan,
+PipeWire, NetworkManager, Bluetooth, `seatd`, `denial`, and `systemd-boot`).
+`--generic` implies `--rootfs-only` and `--published`, writes to
+`$PHONEWAVE_CACHE/image/out-generic-<arch>/root`, sets `/etc/hostname` to
+`DenialOS`, and writes `/etc/os-release` with `ID=denialos` and `ID_LIKE=arch`.
+Native `x86_64` builds run without QEMU; `aarch64` builds on an `x86_64` host
+use `qemu-aarch64-static` as usual.
+
+`image/build-uefi --generic` packs that rootfs into a bootable GPT raw disk
+image (FAT32 ESP with `systemd-boot` `BOOTX64.EFI` or `BOOTAA64.EFI`, kernel,
+and fallback initramfs + auto-sized Btrfs root with `x-systemd.growfs`),
+re-entering a user namespace automatically when run unprivileged:
+
+    image/build --generic --arch x86_64
+    image/build-uefi --generic --arch x86_64 \
+      /mnt/development/phonewave-cache/image/out-generic-x86_64/root \
+      denialos-x86_64.img
+
+The resulting image can be written directly to a disk or USB drive (`dd`) or
+booted in a UEFI VM. Every UEFI image built by `image/build-uefi` (generic or
+device) bundles `/usr/local/bin/denial-install` (`image/denial-install`), which
+installs the running live USB system onto an internal disk (`sudo denial-install`
+interactively, `--disk /dev/nvme0n1 --wipe` for a whole-disk install, or
+`--root-part PART --esp-part PART` to dual-boot alongside an existing OS while
+preserving its ESP). For UEFI devices with a custom `linux-perpetua` kernel
+and DTB (such as `ux3607oa`), use `image/build --rootfs-only` with device-mode
+`image/build-uefi DEVICE BOOT_BUNDLE MODULES_ROOT ROOTFS_DIR OUTPUT.img`
+(see `devices/<codename>/README.md`).
 
 ## Publishing
 

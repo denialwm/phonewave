@@ -83,10 +83,8 @@ configuration exists.
 
 ## Devices
 
-Each Phonewave device carries its configuration: pudding in
-`devices/pudding/rootfs/etc/slot-success.conf`; devices built with
-`image/`, roadstr and oriole among them, in the phonewave-system package
-(`image/rootfs/etc/slot-success.conf`).
+Devices built with `image/` carry `slot-success.conf` in the phonewave-system
+package (`image/rootfs/etc/slot-success.conf`).
 
 ## License
 

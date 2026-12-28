@@ -11,16 +11,19 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use async_io::{Async, Timer};
+use async_lock::Mutex;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{Call, Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, AtConfig};
 use crate::daemon::Daemon;
 use crate::netlink::{self, Netlink, RouteWatch};
+use crate::phonebook::{self, File, Phonebook, Records};
 use crate::sms::pdu;
 use crate::{apn, resolved};
 
@@ -67,6 +70,8 @@ struct AtClient {
     tx_fd: Async<OwnedFd>,
     cmd_tx: Sender<PendingCmd>,
     urc_rx: Receiver<Urc>,
+    /// Held from a command to its answer: the port takes one at a time.
+    turn: Mutex<()>,
 }
 
 impl AtClient {
@@ -94,6 +99,7 @@ impl AtClient {
             tx_fd: tx_async,
             cmd_tx,
             urc_rx,
+            turn: Mutex::new(()),
         })
     }
 
@@ -120,6 +126,7 @@ impl AtClient {
     }
 
     async fn cmd_timeout(&self, cmd: &str, timeout: Duration) -> Result<Vec<String>, String> {
+        let _turn = self.turn.lock().await;
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         self.cmd_tx
             .send(PendingCmd {
@@ -155,6 +162,7 @@ impl AtClient {
     }
 
     async fn send_sms_pdu(&self, tpdu_len: usize, pdu_hex: &str) -> Result<u8, String> {
+        let _turn = self.turn.lock().await;
         let (prompt_tx, prompt_rx) = async_channel::bounded(1);
         self.cmd_tx
             .send(PendingCmd {
@@ -778,6 +786,94 @@ fn to_bus_call(t: &TrackedCall) -> Call {
     )
 }
 
+/* ---------- SIM files ---------- */
+
+/// The SIM's files over AT+CRSM (TS 27.007 8.18).
+struct SimFiles(Rc<AtClient>);
+
+const CRSM_READ_RECORD: u8 = 178;
+const CRSM_GET_RESPONSE: u8 = 192;
+const CRSM_UPDATE_RECORD: u8 = 220;
+
+/// `path` is the last parameter, from the MF; data comes before it, empty
+/// when there is none.
+fn crsm(command: u8, file: File, p: [u8; 3], data: &[u8]) -> String {
+    let path: String = file.path.iter().map(|dir| format!("{dir:04X}")).collect();
+    let [p1, p2, p3] = p;
+    let data = match data {
+        [] => String::new(),
+        data => format!("\"{}\"", encode_hex(data)),
+    };
+    format!(
+        "AT+CRSM={command},{},{p1},{p2},{p3},{data},\"3F00{path}\"",
+        file.id
+    )
+}
+
+/// The card's status words and data.
+fn parse_crsm(lines: &[String]) -> Option<(u16, Vec<u8>)> {
+    let mut fields = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("+CRSM:"))?
+        .split(',')
+        .map(str::trim);
+    let mut word = || fields.next()?.parse::<u8>().ok();
+    let status = u16::from_be_bytes([word()?, word()?]);
+    let data = fields.next().unwrap_or_default().trim_matches('"');
+    Some((status, decode_hex(data)?))
+}
+
+impl SimFiles {
+    async fn call(&self, command: String) -> Result<(u16, Vec<u8>), String> {
+        let lines = self.0.cmd(&command).await?;
+        parse_crsm(&lines).ok_or_else(|| "malformed +CRSM".into())
+    }
+}
+
+/// 9000, or the ways a card says there is more.
+fn crsm_done(status: u16) -> bool {
+    status == 0x9000 || matches!(status >> 8, 0x91 | 0x9f)
+}
+
+impl phonebook::Card for SimFiles {
+    async fn records(&self, file: File) -> Result<Option<Records>, String> {
+        // 15 bytes is a 2G card's answer; the modem returns a UICC's whole.
+        let answer = self
+            .call(crsm(CRSM_GET_RESPONSE, file, [0, 0, 15], &[]))
+            .await
+            .map_err(|e| format!("{file}: {e}"))?;
+        match answer {
+            (0x6a82 | 0x9404, _) => Ok(None),
+            (status, data) if crsm_done(status) => Ok(phonebook::parse_select(&data)),
+            (status, _) => Err(format!("{file}: card status {status:04X}")),
+        }
+    }
+
+    async fn read(&self, file: File, record: u8, size: u8) -> Result<Vec<u8>, String> {
+        let failed = |e| format!("reading {file} record {record}: {e}");
+        // P2 4: the record P1 names.
+        let command = crsm(CRSM_READ_RECORD, file, [record, 4, size], &[]);
+        match self.call(command).await.map_err(failed)? {
+            (status, data) if crsm_done(status) && data.len() == usize::from(size) => Ok(data),
+            (status, _) => Err(failed(format!("card status {status:04X}"))),
+        }
+    }
+
+    async fn write(&self, file: File, record: u8, data: &[u8]) -> Result<(), String> {
+        let failed = |e| format!("writing {file} record {record}: {e}");
+        let command = crsm(
+            CRSM_UPDATE_RECORD,
+            file,
+            [record, 4, data.len() as u8],
+            data,
+        );
+        match self.call(command).await.map_err(failed)? {
+            (status, _) if crsm_done(status) => Ok(()),
+            (status, _) => Err(failed(format!("card status {status:04X}"))),
+        }
+    }
+}
+
 /* ---------- Data session state ---------- */
 
 struct DataSession {
@@ -792,7 +888,7 @@ struct DataSession {
 
 struct AtLife {
     cfg: AtConfig,
-    at: AtClient,
+    at: Rc<AtClient>,
     nl: Netlink,
     props: ModemProps,
     imsi: Option<String>,
@@ -803,6 +899,8 @@ struct AtLife {
     retry_delay: Duration,
     retry_at: Option<Instant>,
     calls: Vec<TrackedCall>,
+    /// The open SIM's.
+    phonebook: Option<Phonebook>,
 }
 
 enum End {
@@ -900,6 +998,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     }
 
     let at = AtClient::open(d.ex, &cfg.port).map_err(|e| format!("open {}: {e}", cfg.port))?;
+    let at = Rc::new(at);
     let nl = Netlink::new().map_err(|e| format!("netlink: {e}"))?;
     let mut routes = RouteWatch::new().ok();
 
@@ -960,6 +1059,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         retry_delay: FIRST_RETRY,
         retry_at: None,
         calls: Vec::new(),
+        phonebook: None,
     };
 
     st.refresh_modem(d).await;
@@ -1052,6 +1152,14 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 }
 
 impl AtLife {
+    /// The SIM is gone, or locked: so is what was read from it.
+    fn close_sim(&mut self, d: &Daemon<'_>) {
+        self.imsi = None;
+        if self.phonebook.take().is_some() {
+            d.bus.contacts_changed();
+        }
+    }
+
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
         self.props.radio_powered = d.settings.radio_enabled;
         if !d.settings.radio_enabled {
@@ -1085,7 +1193,7 @@ impl AtLife {
             self.props.attached = false;
             self.props.pin_retries = 0;
             self.props.number.clear();
-            self.imsi = None;
+            self.close_sim(d);
             self.rat_configured = false;
             d.bus.publish_modem(&self.props);
             if self.session.is_some() {
@@ -1101,6 +1209,7 @@ impl AtLife {
 
         if let Some(l) = pin_line {
             if l.contains("SIM PIN") || l.contains("SIM PUK") {
+                self.close_sim(d);
                 self.props.state = "locked".into();
                 self.props.attached = false;
                 if let Ok(ep) = self.at.cmd("AT+EPINC?").await
@@ -1124,6 +1233,9 @@ impl AtLife {
             {
                 log(format!("SIM ready, IMSI prefix {}...", &imsi[..5]));
                 self.imsi = Some(imsi.clone());
+                let files = SimFiles(self.at.clone());
+                self.phonebook = Some(Phonebook::open(d.ex, d.bus.clone(), files));
+                d.bus.contacts_changed();
             }
             if let Ok(lines) = self.at.cmd("AT+CNUM").await
                 && let Some(num) = parse_cnum(&lines)
@@ -1888,6 +2000,10 @@ impl AtLife {
             Command::LocationStop(_, reply) => {
                 let _ = reply.try_send(Ok(()));
             }
+            Command::Contacts(request) => match &self.phonebook {
+                Some(book) => book.ask(request),
+                None => request.refuse_closed(),
+            },
             Command::NameLost(_) | Command::Unlocked => {}
         }
         None
@@ -1897,6 +2013,29 @@ impl AtLife {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sim_file_commands() {
+        let file = File {
+            path: &[0x7f10, 0x5f3a],
+            id: 0x4f3a,
+        };
+        assert_eq!(
+            crsm(CRSM_READ_RECORD, file, [7, 4, 28], &[]),
+            r#"AT+CRSM=178,20282,7,4,28,,"3F007F105F3A""#
+        );
+        assert_eq!(
+            crsm(CRSM_UPDATE_RECORD, file, [7, 4, 2], &[0x41, 0xff]),
+            r#"AT+CRSM=220,20282,7,4,2,"41FF","3F007F105F3A""#
+        );
+        let line = |l: &str| parse_crsm(&[l.to_string()]);
+        assert_eq!(
+            line(r#"+CRSM: 144,0,"41FF""#),
+            Some((0x9000, vec![0x41, 0xff]))
+        );
+        assert_eq!(line("+CRSM: 106,130"), Some((0x6a82, vec![])));
+        assert_eq!(line(r#"+CRSM: 106,130,"""#), Some((0x6a82, vec![])));
+    }
 
     #[test]
     fn parses_mtk_responses() {

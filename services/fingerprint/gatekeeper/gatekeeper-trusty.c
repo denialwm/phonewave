@@ -255,8 +255,9 @@ static int tipc_exchange(struct gatekeeper_backend *b, const uint8_t *request, s
     }
 }
 
-int gatekeeper_backend_open(struct gatekeeper_backend **backend)
+int gatekeeper_backend_open(struct gatekeeper_backend **backend, const char *layout)
 {
+    (void)layout;
     *backend = NULL;
     struct gatekeeper_backend *b = calloc(1, sizeof(*b));
     if (!b) return -ENOMEM;

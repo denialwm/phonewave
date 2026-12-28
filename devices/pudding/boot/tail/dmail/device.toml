@@ -5,3 +5,10 @@ qmap = "v5"
 dl_datagrams = 16
 dl_datagram_size = 8192
 mtu_max = 1492
+
+[ims]
+manufacturer = "Xiaomi"
+model = "25113PN0EG"
+build = "CP2A.260605.016"
+release = "17"
+sdk = "37"

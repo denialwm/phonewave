@@ -111,6 +111,7 @@ pub fn set_subdev_format(
 pub mod cid {
     pub const EXPOSURE: u32 = 0x0098_0911;
     pub const FOCUS_ABSOLUTE: u32 = 0x009a_090a;
+    pub const IMAGE_STABILIZATION: u32 = 0x009a_0916;
     pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;
     pub const HBLANK: u32 = 0x009e_0902;

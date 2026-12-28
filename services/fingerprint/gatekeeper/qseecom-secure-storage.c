@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* QSEECOM secure-storage listener service (RPMB 0x2000 and GPFS 0x7000) over
- * /dev/qseecom_app. Reuses goodix/secure-storage.c for protected-file handling
- * and RPMB frame validation (key programming is always refused). */
+/* QSEECOM secure-storage listener service (RPMB 0x2000, GPFS 0x7000 and the
+ * clock 0x0b keymaster64 dates new keys with) over /dev/qseecom_app. Reuses
+ * goodix/secure-storage.c for protected-file handling, RPMB frame validation
+ * (key programming is always refused) and the time. The Chipone fingerprint
+ * app's database goes through 0x7000 too (chipone-gpfs.h).
+ *
+ * --rpmb-only serves RPMB and the clock alone, for a phone whose GPFS listener
+ * belongs to another driver (barbet's fingerprint application): it then opens
+ * no persist directory and always commits authenticated RPMB writes. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -24,13 +30,17 @@
 #include <sys/statvfs.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../chipone/chipone-gpfs.h"
 #include "gpfs_msg.h"
 #include "secure-storage.h"
 
 #define QSEECOM_APP_DEVICE	"/dev/qseecom_app"
 #define QSEECOM_RPMB_LISTENER	0x2000u
 #define QSEECOM_GPFS_LISTENER	0x7000u
+#define QSEECOM_TIME_LISTENER	0x0bu
 #define QSEECOM_RPMB_BUF_SIZE	0x5000u
+#define QSEECOM_TIME_BUF_SIZE	(20u * 1024u)
+#define LISTENERS		3u
 
 static volatile sig_atomic_t stopping;
 
@@ -110,6 +120,26 @@ static int rpmb_io(void *opaque, unsigned opcode, void *data, uint32_t n)
 	return -EIO;
 }
 
+/* The worker makes the folder, maybe after this service started. */
+static int chipone_request(void *buf, size_t size)
+{
+	uint32_t cmd, moved;
+	struct stat st;
+	int dir = open(CHIPONE_DB_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+
+	memcpy(&cmd, buf, sizeof(cmd));
+	if (dir >= 0 && (fstat(dir, &st) || st.st_uid || (st.st_mode & 077))) {
+		close(dir);
+		dir = -1;
+		errno = EACCES;
+	}
+	int error = chipone_gp_serve(dir, buf, size, &moved);
+	fprintf(stderr, "chipone database command=%u status=%d bytes=%u\n", cmd, error, moved);
+	if (dir >= 0)
+		close(dir);
+	return 0;
+}
+
 static void *listener_run(void *arg)
 {
 	struct listener *l = arg;
@@ -142,6 +172,10 @@ static void *listener_run(void *arg)
 			ret = s->authenticated ?
 				secure_rpmb_authenticated(buf, l->size, rpmb_io, s) :
 				secure_rpmb(buf, l->size, rpmb_io, s);
+		} else if (l->id == QSEECOM_TIME_LISTENER) {
+			ret = secure_time(buf, l->size);
+		} else if (chipone_gp_request(buf)) {
+			ret = chipone_request(buf, l->size);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}
@@ -218,9 +252,10 @@ static int register_listener(struct listener *l)
 
 int main(int argc, char **argv)
 {
-	(void)argv;
-	if (argc != 1 || geteuid() || prctl(PR_SET_DUMPABLE, 0))
+	bool rpmb_only = argc == 2 && !strcmp(argv[1], "--rpmb-only");
+	if ((argc != 1 && !rpmb_only) || geteuid() || prctl(PR_SET_DUMPABLE, 0))
 		return 2;
+	unsigned count = rpmb_only ? 2 : LISTENERS;
 
 	umask(077);
 	struct sigaction action = { .sa_handler = on_stop };
@@ -234,8 +269,10 @@ int main(int argc, char **argv)
 		.rpmb = -1,
 		.lock = -1,
 	};
-	struct listener listeners[2] = {
+	struct listener listeners[LISTENERS] = {
 		{ .service = &s, .id = QSEECOM_RPMB_LISTENER, .size = QSEECOM_RPMB_BUF_SIZE, .fd = -1 },
+		{ .service = &s, .id = QSEECOM_TIME_LISTENER, .size = QSEECOM_TIME_BUF_SIZE, .fd = -1 },
+		/* Last: --rpmb-only leaves it to its own driver. */
 		{ .service = &s, .id = QSEECOM_GPFS_LISTENER, .size = GPFILE_SERVICE_BUF_LEN, .fd = -1 },
 	};
 	int ret = 1;
@@ -247,27 +284,32 @@ int main(int argc, char **argv)
 	    st.st_nlink != 1 || (st.st_mode & 077) || flock(s.lock, LOCK_EX | LOCK_NB))
 		goto done;
 
-	s.store.base = open("/run/persist/data", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-	struct statvfs vfs;
-	if (s.store.base < 0 || fstatvfs(s.store.base, &vfs))
-		goto done;
-
-	s.authenticated = !(vfs.f_flag & ST_RDONLY);
-	if (s.authenticated) {
-		s.store.canonical = 1;
-		s.store.persist = fcntl(s.store.base, F_DUPFD_CLOEXEC, 3);
+	if (rpmb_only) {
+		s.authenticated = true;
 	} else {
-		s.store.persist = private_directory("/var/lib/qseecom-secure-storage/persist");
+		s.store.base = open("/run/persist/data",
+				    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+		struct statvfs vfs;
+		if (s.store.base < 0 || fstatvfs(s.store.base, &vfs))
+			goto done;
+
+		s.authenticated = !(vfs.f_flag & ST_RDONLY);
+		if (s.authenticated) {
+			s.store.canonical = 1;
+			s.store.persist = fcntl(s.store.base, F_DUPFD_CLOEXEC, 3);
+		} else {
+			s.store.persist = private_directory("/var/lib/qseecom-secure-storage/persist");
+		}
+		s.store.data = private_directory("/var/lib/qseecom-secure-storage/data");
+		if (s.store.persist < 0 || s.store.data < 0)
+			goto done;
 	}
-	s.store.data = private_directory("/var/lib/qseecom-secure-storage/data");
-	if (s.store.persist < 0 || s.store.data < 0)
-		goto done;
 
 	s.rpmb = open("/dev/bsg/0:0:0:49476", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 	if (s.rpmb < 0 || fstat(s.rpmb, &st) || !S_ISCHR(st.st_mode))
 		goto done;
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -276,7 +318,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -286,6 +328,7 @@ int main(int argc, char **argv)
 		goto done;
 
 	fprintf(stderr, "QSEECom secure storage ready: %s\n",
+		rpmb_only ? "authenticated RPMB only; key programming denied" :
 		s.authenticated ?
 		"canonical protected-file commit and authenticated RPMB; key programming denied" :
 		"private Linux file overlay; stock persist and RPMB read-only");
@@ -296,13 +339,13 @@ int main(int argc, char **argv)
 
 done:
 	stopping = 1;
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (listeners[i].started) {
 			pthread_kill(listeners[i].thread, SIGTERM);
 			pthread_join(listeners[i].thread, NULL);
 		}
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		if (listeners[i].fd >= 0)
 			close(listeners[i].fd);
 	}

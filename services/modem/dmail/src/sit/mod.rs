@@ -4,6 +4,7 @@ pub mod aims;
 pub mod calls;
 pub mod carrier;
 pub mod data;
+pub mod files;
 pub mod ims;
 pub mod life;
 pub mod msg;

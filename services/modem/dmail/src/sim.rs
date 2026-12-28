@@ -1,11 +1,15 @@
 //! The SIM (UIM): card status, the provisioning session, PIN1.
 
+use std::rc::Rc;
 use std::time::Duration;
 
+use crate::phonebook::{self, File, Records};
 use crate::qmi::{Client, Error, Message};
-use crate::sms::gsm7;
 
 const READ_TRANSPARENT: u16 = 0x20;
+const READ_RECORD: u16 = 0x21;
+const WRITE_RECORD: u16 = 0x23;
+const GET_FILE_ATTRIBUTES: u16 = 0x24;
 const VERIFY_PIN: u16 = 0x26;
 const REGISTER_EVENTS: u16 = 0x2e;
 const GET_CARD_STATUS: u16 = 0x2f;
@@ -24,6 +28,9 @@ const ADF_USIM_PATH: [u8; 4] = [0x00, 0x3f, 0xff, 0x7f];
 /// The QMI error for a request that changes nothing, such as activating an
 /// active session.
 const NO_EFFECT: u16 = 0x1a;
+const SIM_FILE_NOT_FOUND: u16 = 0x50;
+/// A file whose records all have one length, in a fixed order.
+const LINEAR_FIXED: u8 = 2;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const CARD_PRESENT: u8 = 1;
@@ -180,28 +187,10 @@ pub async fn deactivate(uim: &Client, session: u8) -> Result<(), Error> {
     }
 }
 
-/// The provider name in EF_SPN: a display condition byte, then the name in
-/// the GSM default alphabet or UCS2 (TS 31.101 Annex A), padded with 0xff.
+/// The provider name in EF_SPN: a display condition byte, then the name.
 pub fn parse_spn(file: &[u8]) -> Option<String> {
-    let name = file.get(1..)?;
-    let name = match name.first() {
-        // UCS2, big endian; the other UCS2 forms (0x81, 0x82) mark a base page.
-        Some(0x80) => char::decode_utf16(
-            name[1..]
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                .take_while(|&c| c != 0xffff),
-        )
-        .collect::<Result<String, _>>()
-        .ok()?,
-        Some(0x81 | 0x82) => return None,
-        _ => {
-            let end = name.iter().position(|&b| b == 0xff).unwrap_or(name.len());
-            gsm7::decode(&name[..end])
-        }
-    };
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
+    let name = phonebook::decode_alpha(file.get(1..)?);
+    (!name.is_empty()).then_some(name)
 }
 
 /// The provider name the SIM holds, if it holds one.
@@ -222,6 +211,89 @@ pub async fn service_provider_name(uim: &Client) -> Result<Option<String>, Error
             .and_then(parse_spn),
         _ => None,
     })
+}
+
+/// The open SIM's files, on the primary session.
+pub struct SimFiles(pub Rc<Client>);
+
+impl SimFiles {
+    /// A request about `file`: the session, then the file by its path from
+    /// the MF.
+    fn about(request: u16, file: File) -> Message {
+        let mut name = file.id.to_le_bytes().to_vec();
+        name.push(2 + 2 * file.path.len() as u8);
+        name.extend(0x3f00u16.to_le_bytes());
+        name.extend(file.path.iter().flat_map(|dir| dir.to_le_bytes()));
+        Message::request(request)
+            .with(0x01, [SESSION_PRIMARY_GW, 0])
+            .with(0x02, name)
+    }
+
+    /// The reply, or why there is none: with the card's own status words
+    /// when it refused.
+    async fn call(&self, msg: Message) -> Result<Message, String> {
+        let reply = self.0.request(msg, TIMEOUT).await;
+        let reply = reply.map_err(|e| e.to_string())?;
+        match (reply.result(), reply.tlv(0x10)) {
+            (Ok(()), _) => Ok(reply),
+            (Err(e), Some(&[sw1, sw2])) => Err(format!("{e}, card status {sw1:02X}{sw2:02X}")),
+            (Err(e), _) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The File Attributes TLV: size, id, type, record size, record count.
+fn parse_file_attributes(v: &[u8]) -> Option<Records> {
+    let &[_, _, _, _, LINEAR_FIXED, s0, s1, c0, c1, ..] = v else {
+        return None;
+    };
+    let size = u8::try_from(u16::from_le_bytes([s0, s1])).ok()?;
+    let count = u8::try_from(u16::from_le_bytes([c0, c1])).ok()?;
+    (size > 0).then_some(Records { size, count })
+}
+
+impl phonebook::Card for SimFiles {
+    async fn records(&self, file: File) -> Result<Option<Records>, String> {
+        let reply = self
+            .0
+            .request(Self::about(GET_FILE_ATTRIBUTES, file), TIMEOUT)
+            .await
+            .map_err(|e| format!("{file}: {e}"))?;
+        // 6A82 and 9404: file not found, on a UICC and on a 2G card.
+        let missing = matches!(reply.tlv(0x10), Some([0x6a, 0x82] | [0x94, 0x04]));
+        match reply.result() {
+            Ok(()) => Ok(reply.tlv(0x11).and_then(parse_file_attributes)),
+            Err(Error::Qmi(SIM_FILE_NOT_FOUND)) => Ok(None),
+            Err(_) if missing => Ok(None),
+            Err(e) => Err(format!("{file}: {e}")),
+        }
+    }
+
+    async fn read(&self, file: File, record: u8, size: u8) -> Result<Vec<u8>, String> {
+        let msg = Self::about(READ_RECORD, file).with(0x03, [record, 0, size, 0]);
+        let failed = |e| format!("reading {file} record {record}: {e}");
+        let reply = self.call(msg).await.map_err(failed)?;
+        match reply.tlv(0x11) {
+            Some([a, b, data @ ..])
+                if data.len() == usize::from(size)
+                    && u16::from_le_bytes([*a, *b]) == u16::from(size) =>
+            {
+                Ok(data.to_vec())
+            }
+            _ => Err(failed("no record in the answer".into())),
+        }
+    }
+
+    async fn write(&self, file: File, record: u8, data: &[u8]) -> Result<(), String> {
+        let mut value = vec![record, 0];
+        value.extend((data.len() as u16).to_le_bytes());
+        value.extend(data);
+        let msg = Self::about(WRITE_RECORD, file).with(0x03, value);
+        self.call(msg)
+            .await
+            .map(drop)
+            .map_err(|e| format!("writing {file} record {record}: {e}"))
+    }
 }
 
 /// Verifies PIN1 once. Returns the outcome and the retries left, which the
@@ -297,6 +369,31 @@ mod tests {
         let ucs2 = [0x00, 0x80, 0x00, b'T', 0x00, b'M', 0xff, 0xff];
         assert_eq!(parse_spn(&ucs2).as_deref(), Some("TM"));
         assert_eq!(parse_spn(&[0x00, 0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn names_files_by_their_path() {
+        let file = File {
+            path: &[0x7f10, 0x5f3a],
+            id: 0x4f3a,
+        };
+        let msg = SimFiles::about(READ_RECORD, file);
+        assert_eq!(msg.tlv(0x01), Some(&[0, 0][..]));
+        let name = [0x3a, 0x4f, 6, 0x00, 0x3f, 0x10, 0x7f, 0x3a, 0x5f];
+        assert_eq!(msg.tlv(0x02), Some(&name[..]));
+    }
+
+    #[test]
+    fn reads_file_attributes() {
+        let mut v = vec![0x58, 0x1b, 0x3a, 0x4f, 2, 28, 0, 250, 0];
+        v.extend([0; 17]);
+        let shape = Records {
+            size: 28,
+            count: 250,
+        };
+        assert_eq!(parse_file_attributes(&v), Some(shape));
+        v[4] = 0;
+        assert_eq!(parse_file_attributes(&v), None);
     }
 
     #[test]

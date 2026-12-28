@@ -151,9 +151,10 @@ that refresh floor instead of turning the display off: the lock screen's
 always-on picture stays exactly as Denial drew it, at the same backlight
 code, while the display hardware is off. The tail's
 `denial/ambient-display.json`, which the image copies to `/etc/denial`,
-names the switch and that code (`brightness`); Denial sets the switch for
-each always-on blank, lights the output once a minute for the clock, and
-clears it on wake. The image lets the video group write it.
+names the switch, default code (`brightness`: 60) and adjustable range
+(`brightness_range`: `[15, 300]`); Denial sets the switch for each always-on
+blank, lights the output once a minute for the clock, and clears it on wake.
+The image lets the video group write it.
 
 Radio addresses: the ABL passes no Wi-Fi or Bluetooth address, so the
 WCN7850 reports its firmware's shared default MAC and its Bluetooth

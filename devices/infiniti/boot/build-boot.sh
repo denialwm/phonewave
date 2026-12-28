@@ -39,6 +39,31 @@ cp -a $HERE/tail/. $T/device/
 (cd $V/firmware/tail && sha256sum -c --quiet SHA256SUMS)
 mkdir -p $T/device/firmware
 (cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/OnePlus/Infiniti ath12k qca -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
+# The audio topology, built from ../audio/topology/OnePlus-15.m4 with the
+# AudioReach macros, Phonewave's one copy (services/audio/topology). The
+# speaker protection modules' configuration comes from the stock ACDB in the
+# vault, as the stock speaker graph and its sense path have it (OPLUS's media
+# scene). alsatplg reports the DAI widgets the kernel adds as undefined.
+ACDB=$V/reference/stock-audio/odm/etc/acdbdata/acdb_cal.acdb
+ACDBCAL=${HERE:h:h:h}/services/audio/voicegen/acdbcal.py
+{
+	python3 $ACDBCAL $ACDB TFADSP_RX_CFG 0xB0000002 0x40CC 0xEF000000=0
+	python3 $ACDBCAL $ACDB TFADSP_POST_CFG 0xB0000002 0x44FA 0xEF000000=0
+	python3 $ACDBCAL $ACDB TFADSP_TX_CFG 0xB00000D5 0x4032
+} > $T/acdb-cal.m4
+m4 -I ${HERE:h:h:h}/services/audio/topology $T/acdb-cal.m4 $HERE/../audio/topology/OnePlus-15.m4 > $T/OnePlus-15.conf
+mkdir -p $T/device/firmware/qcom/kaanapali
+alsatplg -c $T/OnePlus-15.conf -o $T/device/firmware/qcom/kaanapali/OnePlus-15-tplg.bin 2>/dev/null
+# The voice call profile, made from the stock ACDB as audio/voice.toml says;
+# the card reads it when it probes, beside the topology.
+python3 ${HERE:h:h:h}/services/audio/voicegen/voiceprofile.py $HERE/../audio/voice.toml \
+	$T/device/firmware/qcom/kaanapali/OnePlus-15-voice.bin
+# The speaker protection and post-processing modules the topology registers,
+# stock odm's lib/rfsa/adsp, for the ADSP's audio domain, which looks in
+# the tail's dsp/adsp first (fastrpc-audio's audio-libraries.conf).
+(cd $V/dsp/adsp && sha256sum -c --quiet SHA256SUMS)
+mkdir -p $T/device/dsp/adsp
+cp $V/dsp/adsp/{libtfadsp_sb5_5_rx,libtfadsp_sb5_5_tx,nlc_bgth_v1_5}.so $T/device/dsp/adsp/
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot
