@@ -80,7 +80,9 @@ absent) and checks the tested `OS3.0.335.0.XPCEUXM` hashes in
 `fingerprint.json` and `ambient-display.json` carry the 1220x2656 panel's
 punch-hole camera position, corner radius, under-display ultrasonic sensor
 circle (centre 610, 1970, radius 110 px, from stock overlays) and always-on
-display profile for Denial's status bar, island and lock screen.
+display profile for Denial's status bar, island and lock screen. The camera's
+height, 84, is where the island covers it on the phone; the stock overlay says
+75. `settings.json` there makes the island 115%, which covers the camera.
 
 ## Display, touch and always-on display
 
