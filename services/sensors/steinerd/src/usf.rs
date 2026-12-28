@@ -44,6 +44,8 @@ const SENSOR_MGR_UUID: [u8; 16] =
     *b"\x6b\x31\xcb\xf0\x74\x4a\x14\xa1\xd4\xe8\xae\x8a\x3e\x09\xfc\x4d";
 const REGISTRY_UUID: [u8; 16] =
     *b"\xd7\x6a\x14\xcc\x26\x4d\xee\xa1\xc6\x40\x6f\x8b\x46\x16\x82\xc0";
+const DISPLAY_INFO_UUID: [u8; 16] =
+    *b"\xa8\x8e\xc6\x24\x10\x40\x2a\xed\xca\xb9\xa5\xaa\xd6\xa2\xee\xd2";
 
 const MSG_REQ: u32 = 1;
 const MSG_RESP: u32 = 2;
@@ -67,6 +69,7 @@ const REQ_SENSOR_LIST: i32 = 5;
 const REQ_START_SAMPLING: i32 = 8;
 const REQ_STOP_SAMPLING: i32 = 9;
 const REQ_REGISTRY_LOAD_SCRIPT: i32 = 0x18;
+const REQ_DISPLAY_INFO: i32 = 1001;
 
 const MODE_CONTINUOUS: i32 = 1;
 const MODE_ON_CHANGE: i32 = 2;
@@ -86,6 +89,7 @@ pub mod kind {
     pub const ROTATION_VECTOR: u32 = 27;
     pub const SIGNIFICANT_MOTION: u32 = 28;
     pub const STEP_COUNTER: u32 = 30;
+    pub const AUTO_BRIGHTNESS: u32 = 48;
     pub const QUICK_PICKUP: u32 = 52;
 }
 
@@ -224,6 +228,15 @@ impl Info {
     }
 }
 
+/// The panel state the AoC's display-synced sensors need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayState {
+    pub brightness: u32,
+    /// 0 off, 1 on (USF DISP_OFF / DISP_ON).
+    pub status: u8,
+    pub refresh_rate: u32,
+}
+
 /// One reading of a sensor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
@@ -259,6 +272,8 @@ pub struct Hub {
     pending: RefCell<VecDeque<Vec<u8>>>,
     /// The fragments so far of a long message.
     frag: RefCell<Option<Vec<u8>>>,
+    /// Handle of the display info server, once asked for.
+    display: Cell<Option<i32>>,
 }
 
 impl Hub {
@@ -274,6 +289,7 @@ impl Hub {
             req_id: Cell::new(1),
             pending: RefCell::default(),
             frag: RefCell::default(),
+            display: Cell::new(None),
         };
         hub.write_raw(&control(CMD_OPEN)).await?;
         Ok(hub)
@@ -417,6 +433,40 @@ impl Hub {
             (0, Some(p)) => Ok(p),
             (0, None) => Err(Error::Malformed("answer without a payload")),
             (st, _) => Err(Error::Status(req_type, st)),
+        }
+    }
+
+    async fn display_handle(&self) -> Result<i32, Error> {
+        if let Some(handle) = self.display.get() {
+            return Ok(handle);
+        }
+        let handle = self.server(&DISPLAY_INFO_UUID).await?;
+        self.display.set(Some(handle));
+        Ok(handle)
+    }
+
+    /// Reports the panel state to the AoC's display info server.  The
+    /// TMD3719 under-display ambient light and proximity sensors time their
+    /// conversions to the panel and send nothing until this is known.
+    pub async fn report_display(&self, state: &DisplayState) -> Result<(), Error> {
+        let handle = self.display_handle().await?;
+        let mut payload = Builder::new();
+        if state.brightness != 0 {
+            payload = payload.u32(0, state.brightness);
+        }
+        if state.status != 0 {
+            payload = payload.u8(1, state.status);
+        }
+        if state.refresh_rate != 0 {
+            payload = payload.u32(2, state.refresh_rate);
+        }
+        let payload = payload.u32(6, 120).finish();
+        match self
+            .request(REQ_DISPLAY_INFO, handle, Some(&payload), ANSWER)
+            .await?
+        {
+            (0, _) => Ok(()),
+            (status, _) => Err(Error::Status(REQ_DISPLAY_INFO, status)),
         }
     }
 
@@ -594,6 +644,10 @@ impl<'a> Builder<'a> {
 
     fn u32(self, slot: u16, v: u32) -> Self {
         self.scalar(slot, &v.to_le_bytes())
+    }
+
+    fn u8(self, slot: u16, v: u8) -> Self {
+        self.scalar(slot, &[v])
     }
 
     fn i64(self, slot: u16, v: i64) -> Self {
