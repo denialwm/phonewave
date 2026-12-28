@@ -457,15 +457,44 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
 
     let mut lens = None;
     let mut ois = None;
+    let mut deferred_ancillaries = Vec::new();
     for ancillary in graph
         .ancillaries_of(entity)
         .into_iter()
         .filter(|ancillary| ancillary.function == ENT_F_LENS)
     {
-        let file = match graph.node(&ancillary.name) {
-            Ok(file) => file,
+        let path = match graph.node_path(&ancillary.name) {
+            Ok(path) => path,
             Err(error) => {
                 notes.push(format!("ancillary {}: {error}", ancillary.name));
+                continue;
+            }
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                // Some OIS controllers share power rails with their image
+                // sensor and return ENXIO/EIO/EREMOTEIO while the sensor is
+                // off at discovery time; retry them once streaming starts.
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENXIO | libc::EIO | libc::EREMOTEIO)
+                ) {
+                    deferred_ancillaries.push((
+                        ancillary.name.clone(),
+                        std::io::Error::new(error.kind(), format!("{}: {error}", path.display())),
+                    ));
+                } else {
+                    notes.push(format!(
+                        "ancillary {}: {}: {error}",
+                        ancillary.name,
+                        path.display()
+                    ));
+                }
                 continue;
             }
         };
@@ -484,6 +513,16 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
                 entity: ancillary.name.clone(),
                 mode: OisMode::Still,
             });
+        }
+    }
+    for (name, error) in deferred_ancillaries {
+        if ois.is_none() && lens.is_some() {
+            ois = Some(OisBackend::V4l2 {
+                entity: name,
+                mode: OisMode::Still,
+            });
+        } else {
+            notes.push(format!("ancillary {name}: {error}"));
         }
     }
     let phy_entity = graph

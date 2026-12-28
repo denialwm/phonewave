@@ -361,10 +361,12 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        // Park and release OIS synchronously BEFORE STREAMOFF so controllers
+        // sharing power rails with the image sensor finish their soft-landing
+        // park ramp while those rails are still active.
+        self.ois.take();
         let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
         let _ = ioctl(&self.video, v4l2::VIDIOC_STREAMOFF, &mut kind);
-        // Park and release OIS synchronously before tearing down buffers/nodes.
-        self.ois.take();
         self.buffers.clear();
         let mut request = RequestBuffers {
             count: 0,

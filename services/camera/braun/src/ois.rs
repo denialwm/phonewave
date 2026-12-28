@@ -875,7 +875,27 @@ pub struct V4l2OisSession {
 impl V4l2OisSession {
     pub fn open(graph: &Graph, entity: &str, mode: OisMode) -> io::Result<Self> {
         // Opening the subdev powers it up into safe CenteringOn (SPI Hi-Z).
-        let file = graph.node(entity)?;
+        // Retry once after a short settle if the shared camera rail or CCI bus
+        // returns a transient I2C NACK/error during a rapid lens switch.
+        let path = graph.node_path(entity)?;
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(first)
+                if matches!(
+                    first.raw_os_error(),
+                    Some(libc::ENXIO | libc::EIO | libc::EREMOTEIO)
+                ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                graph.node(entity)?
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ));
+            }
+        };
         let mut session = Self {
             file: Some(file),
             state: OisState::Centering,
