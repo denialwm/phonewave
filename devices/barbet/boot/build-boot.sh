@@ -81,6 +81,10 @@ install -m644 "$VENDOR_FW/a650_sqe.fw" "$VENDOR_FW/a650_gmu.bin" \
 # driver does not probe.
 install -m644 "$VENDOR_FW/ipa_fws.mdt" "$VENDOR_FW/ipa_fws.elf" \
 	"$VENDOR_FW"/ipa_fws.b0? "$FW/qcom/sm7250/google/barbet/"
+# The video codec's firmware, which venus loads by the name the device tree
+# gives it.
+install -m644 "$VENDOR_FW/venus.mdt" "$VENDOR_FW"/venus.b0? \
+	"$FW/qcom/sm7250/google/barbet/"
 # ath10k's firmware, the API-5 descriptor of the firmware the modem runs.
 install -m644 "$VENDOR_FW/firmware-5.bin" "$ATH/firmware-5.bin"
 # ath10k's board file, built from the phone's own calibration, under the
