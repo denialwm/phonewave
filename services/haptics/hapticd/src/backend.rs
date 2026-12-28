@@ -1,4 +1,7 @@
-use crate::{Config, DeviceConfig, DeviceInfo, Waveform, parse_effects};
+use crate::{
+    Config, DeviceConfig, DeviceInfo, PcmEffectConfig, PcmWaveform, Waveform,
+    encode_pcm_custom_data, parse_effects, read_pcm_waveform,
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -13,6 +16,16 @@ pub trait Backend: Send {
     fn play_waveform(&mut self, _index: u16, _intensity: f64) -> io::Result<()> {
         Err(io::Error::other("this backend plays no stored waveforms"))
     }
+    /// Plays a raw 8-bit signed PCM FIFO waveform once, to its own end.
+    fn play_pcm(
+        &mut self,
+        _play_rate: u8,
+        _vmax_mv: u16,
+        _samples: &[i8],
+        _intensity: f64,
+    ) -> io::Result<()> {
+        Err(io::Error::other("this backend plays no PCM waveforms"))
+    }
     fn stop(&mut self) -> io::Result<()>;
 }
 
@@ -25,6 +38,8 @@ pub struct Device {
     pub tagged: bool,
     /// The named effects it stores.
     pub effects: BTreeMap<String, Waveform>,
+    /// External signed 8-bit PCM waveforms loaded from configured files.
+    pub pcm_effects: BTreeMap<String, PcmWaveform>,
     /// Minimum duration in ms for nonzero steps.
     pub min_duration_ms: u32,
 }
@@ -68,6 +83,7 @@ pub fn discover(config: &Config) -> io::Result<BTreeMap<String, Device>> {
         match open_tagged(
             &found,
             config.effects.get(&found.id),
+            config.pcm_effects.get(&found.id),
             config.min_duration_ms.get(&found.id).copied().unwrap_or(0),
         ) {
             Ok(device) => {
@@ -101,6 +117,7 @@ pub fn tagged(entry: &udev::Device) -> Option<Tagged> {
 pub fn open_tagged(
     found: &Tagged,
     effects: Option<&String>,
+    pcm_effects: Option<&BTreeMap<String, PcmEffectConfig>>,
     min_duration_ms: u32,
 ) -> io::Result<Device> {
     let mut device = open(&DeviceConfig {
@@ -110,10 +127,33 @@ pub fn open_tagged(
         gain: None,
         gain_max: None,
         effects: effects.cloned(),
+        pcm_effects: pcm_effects.cloned().unwrap_or_default(),
         min_duration_ms,
     })?;
     device.tagged = true;
     Ok(device)
+}
+
+/// Validates all configured PCM entries (failing fast on invalid settings) and
+/// loads each file best-effort so missing, unreadable, oversized, or silent
+/// files only skip their own effect.
+fn load_pcm_effects(
+    device_id: &str,
+    entries: &BTreeMap<String, PcmEffectConfig>,
+) -> io::Result<BTreeMap<String, PcmWaveform>> {
+    let mut loaded = BTreeMap::new();
+    for (name, cfg) in entries {
+        let play_rate = cfg.validate(name).map_err(io::Error::other)?;
+        match read_pcm_waveform(cfg, play_rate) {
+            Ok(waveform) => {
+                loaded.insert(name.clone(), waveform);
+            }
+            Err(error) => {
+                eprintln!("hapticd: {device_id}: skipping PCM effect {name}: {error}");
+            }
+        }
+    }
+    Ok(loaded)
 }
 
 fn open(config: &DeviceConfig) -> io::Result<Device> {
@@ -122,14 +162,14 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
     let (backend, intensity): (Box<dyn Backend>, bool) = match config.backend.as_str() {
         "evdev" => {
             let backend = Evdev::open(&config.path)?;
-            if !effects.is_empty() && !backend.custom {
+            if (!effects.is_empty() || !config.pcm_effects.is_empty()) && !backend.custom {
                 return Err(io::Error::other(
                     "effects require FF_PERIODIC with FF_CUSTOM",
                 ));
             }
             (Box::new(backend), true)
         }
-        "sysfs" if !effects.is_empty() => {
+        "sysfs" if !effects.is_empty() || !config.pcm_effects.is_empty() => {
             return Err(io::Error::other("sysfs devices store no effects"));
         }
         "sysfs" => {
@@ -139,6 +179,7 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
         }
         _ => return Err(io::Error::other("backend must be evdev or sysfs")),
     };
+    let pcm_effects = load_pcm_effects(&config.id, &config.pcm_effects)?;
     Ok(Device {
         info: DeviceInfo {
             id: config.id.clone(),
@@ -150,6 +191,7 @@ fn open(config: &DeviceConfig) -> io::Result<Device> {
         node: config.path.clone(),
         tagged: false,
         effects,
+        pcm_effects,
         min_duration_ms: config.min_duration_ms,
     })
 }
@@ -336,6 +378,55 @@ impl Backend for Evdev {
         self.playing = effect.id;
         self.event(effect.id, 1)
     }
+    fn play_pcm(
+        &mut self,
+        play_rate: u8,
+        vmax_mv: u16,
+        samples: &[i8],
+        intensity: f64,
+    ) -> io::Result<()> {
+        if !self.custom {
+            return Err(io::Error::other("device plays no custom waveforms"));
+        }
+        self.stop()?;
+        if intensity == 0.0 {
+            return Ok(());
+        }
+        let mut data = encode_pcm_custom_data(play_rate, vmax_mv, samples, intensity)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid PCM waveform"))?;
+        let custom_len = u32::try_from(data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PCM waveform too long"))?;
+        // SAFETY: zeroed ff_effect is valid; replay.length stays 0 so the
+        // kernel plays the full PCM sample buffer without cutting it short.
+        let mut effect: libc::ff_effect = unsafe { std::mem::zeroed() };
+        effect.type_ = FF_PERIODIC;
+        effect.id = self.waveform_id;
+        // SAFETY: FF_PERIODIC selects ff_periodic_effect; custom_data points
+        // at `data`, which outlives the upload ioctl below. The kernel ignores
+        // `magnitude` for FIFO streams; intensity is encoded in `data`.
+        unsafe {
+            effect
+                .u
+                .as_mut_ptr()
+                .cast::<libc::ff_periodic_effect>()
+                .write(libc::ff_periodic_effect {
+                    waveform: FF_CUSTOM,
+                    period: 0,
+                    magnitude: i16::MAX,
+                    offset: 0,
+                    phase: 0,
+                    envelope: std::mem::zeroed(),
+                    custom_len,
+                    custom_data: data.as_mut_ptr(),
+                })
+        };
+        // SAFETY: EVIOCSFF reads/writes one initialized ff_effect.
+        unsafe { upload_effect(self.file.as_raw_fd(), std::ptr::from_mut(&mut effect)) }
+            .map_err(io::Error::from)?;
+        self.waveform_id = effect.id;
+        self.playing = effect.id;
+        self.event(effect.id, 1)
+    }
     fn stop(&mut self) -> io::Result<()> {
         if self.playing >= 0 {
             self.event(self.playing, 0)?;
@@ -353,5 +444,93 @@ impl Drop for Evdev {
                 let _ = unsafe { remove_effect(self.file.as_raw_fd(), id as libc::c_ulong) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MAX_PCM_SAMPLES;
+
+    #[test]
+    fn load_pcm_effects_skips_missing_and_bad_files_but_rejects_bad_config() {
+        let dir = std::env::temp_dir().join(format!("hapticd-pcm-backend-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.bin");
+        fs::write(&good, [0u8, 0, 50, 206, 0, 0, 0, 0, 0, 0]).unwrap();
+        let huge = dir.join("huge.bin");
+        fs::write(&huge, vec![10u8; MAX_PCM_SAMPLES + 1]).unwrap();
+        let silent = dir.join("silent.bin");
+        fs::write(&silent, [0u8; 8]).unwrap();
+
+        let entries = BTreeMap::from([
+            (
+                "click".into(),
+                PcmEffectConfig {
+                    path: good,
+                    rate_hz: 24_000,
+                    vmax_mv: 1800,
+                    scale: 0.9,
+                },
+            ),
+            (
+                "missing".into(),
+                PcmEffectConfig {
+                    path: dir.join("missing.bin"),
+                    rate_hz: 24_000,
+                    vmax_mv: 1800,
+                    scale: 1.0,
+                },
+            ),
+            (
+                "huge".into(),
+                PcmEffectConfig {
+                    path: huge,
+                    rate_hz: 24_000,
+                    vmax_mv: 0,
+                    scale: 1.0,
+                },
+            ),
+            (
+                "silent".into(),
+                PcmEffectConfig {
+                    path: silent,
+                    rate_hz: 24_000,
+                    vmax_mv: 0,
+                    scale: 1.0,
+                },
+            ),
+        ]);
+        let loaded = load_pcm_effects("builtin", &entries).unwrap();
+        assert_eq!(loaded.keys().cloned().collect::<Vec<_>>(), vec!["click"]);
+        assert_eq!(loaded["click"].samples, vec![50, -50, 0, 0, 0, 0]);
+
+        let invalid = BTreeMap::from([(
+            "click".into(),
+            PcmEffectConfig {
+                path: PathBuf::from("relative.bin"),
+                rate_hz: 24_000,
+                vmax_mv: 0,
+                scale: 1.0,
+            },
+        )]);
+        assert!(load_pcm_effects("builtin", &invalid).is_err());
+
+        // sysfs devices reject non-empty pcm_effects even if files are missing.
+        fs::write(dir.join("duration"), "0\n").unwrap();
+        fs::write(dir.join("activate"), "0\n").unwrap();
+        let sysfs_cfg = DeviceConfig {
+            id: "s".into(),
+            backend: "sysfs".into(),
+            path: dir.clone(),
+            gain: None,
+            gain_max: None,
+            effects: None,
+            pcm_effects: entries,
+            min_duration_ms: 0,
+        };
+        assert!(open(&sysfs_cfg).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

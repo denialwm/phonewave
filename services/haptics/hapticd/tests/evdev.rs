@@ -162,6 +162,7 @@ fn kernel_evdev_upload_play_stop_and_cleanup() {
             gain: None,
             gain_max: None,
             effects: None,
+            pcm_effects: Default::default(),
             min_duration_ms: 0,
         }],
         ..Config::default()

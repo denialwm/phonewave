@@ -73,6 +73,45 @@ Use the names `tick`, `click`, `heavy-click` and `texture-tick` for those
 roles, so one client call fits every phone that has them. A device without
 an effect rejects it, and its clients play their own pattern instead.
 
+### External PCM waveforms
+
+Actuators whose `FF_PERIODIC` + `FF_CUSTOM` interface accepts raw signed
+8-bit PCM FIFO streams (`[play_rate, vmax_mv, s8_pcm...]`, such as
+`qcom-spmi-haptics`) can load named waveforms directly from read-only files
+on the device through `pcm_effects` (grouped by device ID at the top level
+for tagged devices, or inside an explicit `evdev` device entry):
+
+```json
+{
+  "pcm_effects": {
+    "builtin": {
+      "click": {
+        "path": "/run/stock-firmware/haptics/click.bin",
+        "rate_hz": 16000,
+        "vmax_mv": 3200,
+        "scale": 0.9
+      }
+    }
+  }
+}
+```
+
+- `path` must be an absolute path; files larger than 48,000 samples, empty
+  files, or all-zero files are skipped with a warning.
+- `rate_hz` supports `8000`, `16000`, `24000`, `32000`, `44100`, and `48000`.
+- `vmax_mv` is `0..=10000` (default `0`). Because `FF_CUSTOM` FIFO mode
+  ignores `magnitude`, hapticd scales `vmax_mv` by `intensity * scale`
+  (clamped to `50..=32767`) when `vmax_mv > 0`, or scales the signed 8-bit
+  samples linearly when `vmax_mv == 0`.
+- Leading zero silence is trimmed and at most 4 trailing zero samples are kept.
+- When merging the boot image's config and `/etc/hapticd/config.json`,
+  `pcm_effects` merges per device ID and then per effect name (admin entries
+  override matching hardware entries while keeping the rest).
+- Missing or unreadable files only skip that effect with a warning so
+  `ListEffects` reports only usable effects and startup never fails; a
+  loaded `pcm_effects` entry takes precedence over a same-named `effects`
+  entry.
+
 Restart after configuration changes. Tagged devices that appear or go away
 while hapticd runs (a driver that probes late, a reconnected device) are
 picked up through udev; configured devices are not. `sudo hapticctl rescan`
