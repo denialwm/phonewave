@@ -38,12 +38,16 @@ cp -a $HERE/tail/. $T/device/
 mkdir $T/device/firmware
 (cd $V/firmware/tail && find qcom/gen80200_* qcom/kaanapali/nubia/nx809j-vendor \
 	ath12k qca goodix -type f -print0 | cpio -0 -pdm --quiet $T/device/firmware)
-# The WCN7860's program is the Pad 4's, WLAN.GNG.2.0-01536: the phone's own,
-# 01243.4, crashed in a sleep that keeps Wi-Fi connected. board.bin and
-# regdb.bin stay the phone's.
+# The WCN7860's program is the OnePlus 15's, WLAN.GNG.2.0-01536 patch 31 of
+# October 2026: the phone's own, 01243.4, crashed in a sleep that keeps Wi-Fi
+# connected. The three files go together; board.bin and regdb.bin stay the
+# phone's.
 WLAN=ath12k/WCN7860/hw2.0
-(cd ${V:h}/iceland/firmware/tail && grep -E " $WLAN/(amss|aux_ucode|m3)\.bin\$" SHA256SUMS | sha256sum -c --quiet)
-cp --remove-destination ${V:h}/iceland/firmware/tail/$WLAN/{amss,aux_ucode,m3}.bin $T/device/firmware/$WLAN/
+PEACH=${V:h}/infiniti/firmware/wcn7860-01536-149956.31-20261015
+(cd $PEACH && sha256sum -c --quiet SHA256SUMS)
+cp --remove-destination $PEACH/amss20.bin $T/device/firmware/$WLAN/amss.bin
+cp --remove-destination $PEACH/aux_ucode20.elf $T/device/firmware/$WLAN/aux_ucode.bin
+cp --remove-destination $PEACH/phy_ucode20.elf $T/device/firmware/$WLAN/m3.bin
 # The audio topology, built from ../audio/topology/Nubia-NX809J.m4 (the vault's
 # copy is the shipped one, without the external display). alsatplg reports the
 # DAI widgets the kernel adds as undefined. The AudioReach macros are
