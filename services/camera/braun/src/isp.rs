@@ -104,6 +104,7 @@ pub fn lift(light: f32, digital: f32) -> f32 {
 /// after them, for a light of `light` kelvin shown as `ct` kelvin.
 #[derive(Clone, Copy, Debug)]
 pub struct Rendering {
+    pub processing: crate::profile::Processing,
     pub wb: [f32; 3],
     pub ccm: [f32; 9],
     /// The light white balance measured.
@@ -125,6 +126,7 @@ impl Rendering {
             light: ct,
             ct,
             shading: shading_at(colour, ct, 1.0),
+            processing: Default::default(),
         }
     }
 }
