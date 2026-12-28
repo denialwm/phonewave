@@ -7,7 +7,6 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,10 +26,32 @@ const AE_EVERY: usize = 3;
 /// The burst, relative to the exposure auto exposure chose: a group longer
 /// for the shadows, a shorter one, and a much shorter one for the lights.
 const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
-/// The focus sweep: coarse over the whole travel, then fine around the
-/// best coarse position. The steps are for a travel of `TRAVEL` positions
-/// and scale with the lens's.
-const COARSE: u32 = 80;
+
+/// Temporal denoise for the preview: pixels that barely changed since the
+/// previous frame are averaged with it (a quarter blend), moving ones pass
+/// through untouched so there is no trail.
+fn temporal_blend(prev: &mut [u8], cur: &[u8]) {
+    for (p, c) in prev.chunks_exact_mut(4).zip(cur.chunks_exact(4)) {
+        let d = (c[0] as i32 - p[0] as i32)
+            .abs()
+            .max((c[1] as i32 - p[1] as i32).abs())
+            .max((c[2] as i32 - p[2] as i32).abs());
+        let w = if d <= 18 {
+            64u32
+        } else if d >= 48 {
+            256u32
+        } else {
+            64 + (d as u32 - 18) * 192 / 30
+        };
+        for i in 0..3 {
+            p[i] = ((p[i] as u32 * (256 - w) + c[i] as u32 * w + 128) >> 8) as u8;
+        }
+        p[3] = c[3];
+    }
+}
+/// The focus sweep's precision: it stops once the search bracket is no
+/// wider than this fraction of the lens travel. The steps are for a travel
+/// of `TRAVEL` positions and scale with the lens's.
 const FINE: u32 = 16;
 const TRAVEL: u32 = 1023;
 /// Preview slots: one being written, one with the client, one spare.
@@ -135,37 +156,69 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// A focus sweep: a golden-section search over the lens travel. It probes
+/// two points, then keeps the bracket that holds the sharpest one and
+/// shrinks it by the golden ratio, so it converges in about ten lens moves
+/// instead of walking the whole travel.
 struct Sweep {
     x: f32,
     y: f32,
-    positions: Vec<u32>,
-    next: usize,
     /// Frames to skip before the next measurement.
     wait: usize,
+    /// The lens position to measure next, and which probe it is.
+    measuring: Option<(u8, u32)>,
+    /// How many of the initial two probes have been measured.
+    stage: u8,
+    a: u32,
+    b: u32,
+    p1: u32,
+    p2: u32,
+    f1: f32,
+    f2: f32,
+    tolerance: u32,
     scores: Vec<(u32, f32)>,
-    fine: bool,
-    travel: RangeInclusive<u32>,
-    coarse_step: u32,
-    fine_step: u32,
+    /// The position and sharpness the sweep settled on, once finished.
+    best: Option<(u32, f32)>,
 }
 
 impl Sweep {
-    fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
-        let span = lens.travel.end() - lens.travel.start();
-        let coarse_step = (COARSE * span / TRAVEL).max(1);
+    fn new(x: f32, y: f32, lens: &Lens) -> Self {
+        let a = *lens.travel.start();
+        let b = *lens.travel.end();
+        let span = b.saturating_sub(a).max(1);
+        let tolerance = (FINE * span / TRAVEL).max(1);
+        let lower = 0.381_966_011_250_105_1_f64;
+        let p1 = (a as f64 + lower * span as f64).round() as u32;
+        let p2 = (b as f64 - lower * span as f64).round() as u32;
+        let (p1, p2) = if p1 < p2 { (p1, p2) } else { (a, b) };
         Self {
             x,
             y,
-            positions: lens.travel.clone().step_by(coarse_step as usize).collect(),
-            next: 0,
             wait: 0,
+            measuring: None,
+            stage: 0,
+            a,
+            b,
+            p1,
+            p2,
+            f1: f32::MIN,
+            f2: f32::MIN,
+            tolerance,
             scores: Vec::new(),
-            fine: false,
-            travel: lens.travel.clone(),
-            coarse_step,
-            fine_step: (FINE * span / TRAVEL).max(1),
+            best: None,
         }
     }
+}
+
+/// Keeps reflecting focus after a sweep: the sharpness at the settled
+/// focus is remembered, and when it falls well below that for several
+/// frames in a row the session sweeps again on its own.
+struct Tracking {
+    x: f32,
+    y: f32,
+    score: f32,
+    calm: u32,
+    low: u32,
 }
 
 /// Why streaming stopped.
@@ -244,7 +297,32 @@ impl Session {
         let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
         let gpu = gpu();
         let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
-        let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
+        // The sensor occasionally misses its first stream-on after standby:
+        // STREAMON succeeds but the first frame never arrives. Open and ready
+        // the pipeline a few times before reporting the failure to the client.
+        const OPEN_TRIES: u32 = 5;
+        let mut device = {
+            let mut tries = 0u32;
+            loop {
+                tries += 1;
+                let wait_ms = if tries == 1 { 300 } else { 900 };
+                let opened = Device::open(camera.clone(), gpu_dmabuf).and_then(|mut device| {
+                    let ready = device.ready(wait_ms).map(|_| ());
+                    match ready {
+                        Ok(()) => Ok(device),
+                        Err(error) => Err(error),
+                    }
+                });
+                match opened {
+                    Ok(device) => break device,
+                    Err(error) if tries < OPEN_TRIES => {
+                        eprintln!("braun: {}: retrying after {error}", camera.id);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+        };
         let mut gpu_session = gpu.as_ref().and_then(|gpu| {
             match gpu.open_session(
                 &camera,
@@ -267,10 +345,11 @@ impl Session {
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
+        let mut tracking: Option<Tracking> = None;
         let mut sweep = camera
             .lens
             .as_ref()
-            .map(|lens| Sweep::coarse(0.5, 0.5, lens));
+            .map(|lens| Sweep::new(0.5, 0.5, lens));
         let mut focus = camera.lens.as_ref().map_or(0, |lens| lens.start);
         device.focus(focus).map_err(failed)?;
 
@@ -291,6 +370,7 @@ impl Session {
         let tone = Tone::new();
         let mut since_exposure = 0;
         let mut sequence = 0u64;
+        let mut denoise: Option<(usize, usize, usize, Vec<u8>)> = None;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
@@ -309,10 +389,14 @@ impl Session {
                     Request::Open(next) if next != id => return Ok(Stop::Open(next)),
                     Request::Open(_) => {}
                     Request::Close => return Ok(Stop::Close),
-                    Request::Zoom(zoom) => self.zoom = zoom,
+                    Request::Zoom(zoom) => {
+                        self.zoom = zoom;
+                        tracking = None;
+                    }
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
-                            sweep = Some(Sweep::coarse(x, y, lens));
+                            sweep = Some(Sweep::new(x, y, lens));
+                            tracking = None;
                         }
                     }
                     Request::Release(slot) => {
@@ -328,15 +412,20 @@ impl Session {
                             .expose(exposure.lines, exposure.gain)
                             .map_err(failed)?;
                         since_exposure = 0;
+                        if let Some(t) = &mut tracking {
+                            t.calm = 15;
+                            t.low = 0;
+                        }
                     }
                 }
             }
 
             let frame = device.latest_frame().map_err(failed)?;
+            let frame_index = frame.index;
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
-                    frame.index,
+                    frame_index,
                     frame.data,
                     &camera,
                     &rendering,
@@ -389,11 +478,55 @@ impl Session {
                 since_exposure = 0;
             }
             isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
-            if let Some(active) = &mut sweep
-                && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
-            {
+            let finished = if let Some(active) = &mut sweep {
+                step_sweep(active, bgra, pw, ph, &device, &mut focus)
+                    .map_err(failed)?
+                    .then_some((active.x, active.y, active.best))
+            } else {
+                None
+            };
+            if let Some((x, y, best)) = finished {
+                tracking = best.map(|(_, score)| Tracking {
+                    x,
+                    y,
+                    score,
+                    calm: 15,
+                    low: 0,
+                });
                 sweep = None;
             }
+            if sweep.is_none()
+                && let Some(t) = &mut tracking
+            {
+                if t.calm > 0 {
+                    t.calm -= 1;
+                } else if let Some(lens) = &camera.lens {
+                    let now = isp::sharpness_slice(bgra, pw, ph, t.x, t.y);
+                    if now < t.score * 0.55 {
+                        t.low += 1;
+                        if t.low >= 5 {
+                            eprintln!(
+                                "braun: {}: refocusing: sharpness {:.0} is below {:.0}",
+                                camera.id, now, t.score
+                            );
+                            sweep = Some(Sweep::new(t.x, t.y, lens));
+                            tracking = None;
+                        }
+                    } else {
+                        t.low = 0;
+                    }
+                }
+            }
+            let reuse = matches!(&denoise, Some((w, h, idx, buf))
+                if *w == pw && *h == ph && *idx != frame_index && buf.len() == bgra.len());
+            if reuse {
+                let (_, _, idx, buf) = denoise.as_mut().unwrap();
+                temporal_blend(buf, bgra);
+                *idx = frame_index;
+            } else {
+                denoise = Some((pw, ph, frame_index, bgra.to_vec()));
+            }
+            let bgra: &[u8] = denoise.as_ref().unwrap().3.as_slice();
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
                 && shared.write(slot * slot_bytes, bgra)
@@ -466,6 +599,36 @@ impl Session {
 
 /// Measures the frame for the sweep and moves the lens on; true once the
 /// lens is at the sharpest position found.
+fn golden_probe(a: u32, b: u32, upper: bool) -> u32 {
+    const LOWER: f64 = 0.381_966_011_250_105_1;
+    let span = b.saturating_sub(a) as f64;
+    if upper {
+        (a as f64 + (1.0 - LOWER) * span).round() as u32
+    } else {
+        (a as f64 + LOWER * span).round() as u32
+    }
+}
+
+fn sweep_finish(
+    sweep: &mut Sweep,
+    device: &Device,
+    focus: &mut u32,
+) -> std::io::Result<bool> {
+    let (best, score) = sweep
+        .scores
+        .iter()
+        .cloned()
+        .fold((sweep.p1, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
+    eprintln!(
+        "braun: sweep done best={best} score={score:.4} evals={}",
+        sweep.scores.len()
+    );
+    sweep.best = Some((best, score));
+    *focus = best;
+    device.focus(best)?;
+    Ok(true)
+}
+
 fn step_sweep(
     sweep: &mut Sweep,
     bgra: &[u8],
@@ -478,39 +641,63 @@ fn step_sweep(
         sweep.wait -= 1;
         return Ok(false);
     }
-    if sweep.next > 0 {
-        let at = sweep.positions[sweep.next - 1];
-        sweep.scores.push((
-            at,
-            isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y),
-        ));
-    }
-    if sweep.next == sweep.positions.len() {
-        let best = sweep
-            .scores
-            .iter()
-            .fold((sweep.positions[0], f32::MIN), |a, &b| {
-                if b.1 > a.1 { b } else { a }
-            })
-            .0;
-        if sweep.fine {
-            *focus = best;
-            device.focus(best)?;
-            return Ok(true);
+    if let Some((role, at)) = sweep.measuring.take() {
+        let score = isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y);
+        sweep.scores.push((at, score));
+        if role == 1 {
+            sweep.p1 = at;
+            sweep.f1 = score;
+        } else {
+            sweep.p2 = at;
+            sweep.f2 = score;
         }
-        sweep.fine = true;
-        let start = best
-            .saturating_sub(sweep.coarse_step / 2)
-            .max(*sweep.travel.start());
-        let end = (best + sweep.coarse_step / 2).min(*sweep.travel.end());
-        sweep.positions = (start..=end).step_by(sweep.fine_step as usize).collect();
-        sweep.scores.clear();
-        sweep.next = 0;
+        if sweep.stage < 2 {
+            sweep.stage += 1;
+            if sweep.stage == 1 {
+                let at = sweep.p2;
+                device.focus(at)?;
+                sweep.measuring = Some((2, at));
+                sweep.wait = 1;
+                return Ok(false);
+            }
+        }
+        loop {
+            if sweep.b.saturating_sub(sweep.a) <= sweep.tolerance {
+                return sweep_finish(sweep, device, focus);
+            }
+            if sweep.f1 < sweep.f2 {
+                sweep.a = sweep.p1;
+                sweep.p1 = sweep.p2;
+                sweep.f1 = sweep.f2;
+                let at = golden_probe(sweep.a, sweep.b, true);
+                if at <= sweep.p1 || at >= sweep.b {
+                    return sweep_finish(sweep, device, focus);
+                }
+                sweep.p2 = at;
+                device.focus(at)?;
+                sweep.measuring = Some((2, at));
+                sweep.wait = 1;
+                return Ok(false);
+            } else {
+                sweep.b = sweep.p2;
+                sweep.p2 = sweep.p1;
+                sweep.f2 = sweep.f1;
+                let at = golden_probe(sweep.a, sweep.b, false);
+                if at >= sweep.p2 || at <= sweep.a {
+                    return sweep_finish(sweep, device, focus);
+                }
+                sweep.p1 = at;
+                device.focus(at)?;
+                sweep.measuring = Some((1, at));
+                sweep.wait = 1;
+                return Ok(false);
+            }
+        }
     }
-    let at = sweep.positions[sweep.next];
+    // Start: move to the lower probe.
+    let at = sweep.p1;
     device.focus(at)?;
-    sweep.next += 1;
-    // The frame being exposed while the lens moves is soft; measure the next.
+    sweep.measuring = Some((1, at));
     sweep.wait = 1;
     Ok(false)
 }

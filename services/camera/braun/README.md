@@ -17,6 +17,11 @@ from. Apps get previews and photos; the Camera app is one.
   `focus_absolute`.
 - The `braun` user, which the package makes, in the `video` group.
 
+Some sensors miss their first stream-on after standby: the pipeline starts
+but no frame arrives. When a camera opens, braun waits up to 300 ms for the
+first frame and, if none comes, reopens the pipeline and waits up to 900 ms,
+four more times.
+
 ## Cameras and their files
 
 braun takes from the kernel what it says: the frame size and Bayer order,
@@ -101,9 +106,16 @@ with the look, and the tone. The same pass gathers the statistics:
   tones, highlights rolling off, and light past clipping reaching white. A
   cell near clipping goes to white only when it is near grey (a light
   source); a saturated colour that clips keeps its colour.
-- **Focus:** a contrast sweep where the camera has a lens. Coarse over the
-  travel, then fine around the best position. It runs when the camera opens
-  and on every focus request.
+- **Temporal denoise:** a pixel that barely changed since the previous frame
+  is blended a quarter of the way with it; moving pixels pass through, so
+  the preview has less noise and no trail.
+- **Focus:** a contrast sweep where the camera has a lens. A golden-section
+  search over the lens travel, measuring two probes and shrinking the bracket
+  by the golden ratio, so it settles in about ten measurements instead of a
+  walk over the travel. After a sweep the sharpness at the best position is
+  remembered; if it falls to half of that for five frames in a row, the
+  camera sweeps again on its own. The sweep runs when the camera opens and
+  on every focus request.
 - **Zoom:** crops the middle `1 / zoom` of the frame, in the preview, its
   metering and the photo.
 
