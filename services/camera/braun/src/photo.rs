@@ -26,6 +26,17 @@ const DEFECT_FLOOR: f32 = 48.0;
 /// smoothed by two box filters of this radius in pixels; the brightness is
 /// left as it is.
 const CHROMA_RADIUS: usize = 6;
+/// The colour noise at a brightness: the local colour variance that this
+/// share of the samples in its band of brightness stay under (the flattest
+/// parts of the image), times `NOISE_SCALE`. Colour that varies more than
+/// the noise is texture and is kept, in proportion to how far it exceeds it.
+const NOISE_SHARE: f32 = 0.3;
+const NOISE_SCALE: f32 = 3.0;
+/// Colour is smoothed fully within this many cells of a cell that some
+/// exposures clipped and others did not.
+const MIXED_REACH: usize = 2;
+/// A band needs this many samples (one pixel in 16) to measure its noise.
+const NOISE_SAMPLES: usize = 64;
 
 /// Frames taken at one exposure.
 pub struct Group {
@@ -366,14 +377,35 @@ fn box_blur(plane: &mut Plane, radius: usize) {
 }
 
 /// Colour noise reduction on white-balanced linear RGB: the colour, red
-/// and blue against green, is smoothed and the brightness kept. Left as it
-/// is, noise in the dark comes out purple, as red and blue are lifted more
-/// than green and what goes under black is cut off. `clipped` marks the
-/// cells (2x2 pixels, `cells_x` across) with no measured colour; they are
-/// left out of the smoothing, so their false colour does not spread.
-fn smooth_colour(rgb: &mut Rgb, radius: usize, clipped: &[bool], cells_x: usize) {
+/// and blue against green, is smoothed where it varies no more than the
+/// noise at its brightness, and the brightness is kept. Left as it is,
+/// noise in the dark comes out purple, as red and blue are lifted more than
+/// green and what goes under black is cut off. Colour that varies more than
+/// the noise, such as grass in the sun or a coloured edge, is kept, so the
+/// smoothing is strong in the dark and light in bright light. `clipped`
+/// marks the cells (2x2 pixels, `cells_x` across) with no measured colour;
+/// they are left out of the smoothing, so their false colour does not
+/// spread.
+fn smooth_colour(rgb: &mut Rgb, radius: usize, clipped: &[bool], cells_x: usize, mixed: &[bool]) {
     let (width, height) = (rgb[1].width, rgb[1].height);
     let mut weight = Plane::new(width, height);
+    // Where some exposures clipped, the colour is not to be trusted (the
+    // groups' alignment differs a little at the edges of what clipped, and
+    // demosaicing fringes them): within `MIXED_REACH` cells of such a cell the
+    // colour is smoothed fully, whatever it looks like.
+    let cells_y = height / 2;
+    let mut near = vec![false; cells_x * cells_y];
+    for cy in 0..cells_y {
+        for cx in 0..cells_x {
+            if mixed[cy * cells_x + cx] {
+                for ny in cy.saturating_sub(MIXED_REACH)..(cy + MIXED_REACH + 1).min(cells_y) {
+                    near[ny * cells_x + cx.saturating_sub(MIXED_REACH)
+                        ..ny * cells_x + (cx + MIXED_REACH + 1).min(cells_x)]
+                        .fill(true);
+                }
+            }
+        }
+    }
     // Red becomes the colour against green and blue the other one, each
     // weighted; green becomes the brightness.
     for y in 0..height {
@@ -391,18 +423,98 @@ fn smooth_colour(rgb: &mut Rgb, radius: usize, clipped: &[bool], cells_x: usize)
             weight.data[at] = w;
         }
     }
-    let [u, _, v] = rgb;
-    for plane in [u, v, &mut weight] {
-        box_blur(plane, radius);
-        box_blur(plane, radius);
+    box_blur(&mut weight, radius);
+    box_blur(&mut weight, radius);
+    // Half-stop bands of brightness.
+    let band = |luma: f32| (2.0 * luma.max(1e-6).log2()).floor() as i32;
+    for c in [0, 2] {
+        let original = rgb[c].data.clone();
+        let mut squares = Plane {
+            width,
+            height,
+            data: original.iter().map(|v| v * v).collect(),
+        };
+        for plane in [&mut rgb[c], &mut squares] {
+            box_blur(plane, radius);
+            box_blur(plane, radius);
+        }
+        let moments = |at: usize| {
+            let w = weight.data[at];
+            let mean = rgb[c].data[at] / w;
+            (mean, (squares.data[at] / w - mean * mean).max(0.0))
+        };
+        let mut bands: std::collections::BTreeMap<i32, Vec<f32>> = Default::default();
+        for y in (0..height).step_by(4) {
+            for x in (0..width).step_by(4) {
+                let at = y * width + x;
+                if weight.data[at] > 0.5 && !clipped[y / 2 * cells_x + x / 2] {
+                    bands
+                        .entry(band(rgb[1].data[at]))
+                        .or_default()
+                        .push(moments(at).1);
+                }
+            }
+        }
+        let mut noise: std::collections::BTreeMap<i32, f32> = bands
+            .into_iter()
+            .filter(|(_, samples)| samples.len() >= NOISE_SAMPLES)
+            .map(|(b, mut samples)| {
+                let k = ((samples.len() - 1) as f32 * NOISE_SHARE) as usize;
+                (
+                    b,
+                    *samples.select_nth_unstable_by(k, f32::total_cmp).1 * NOISE_SCALE,
+                )
+            })
+            .collect();
+        // Noise grows with the signal: a band's is no more than that of any
+        // brighter band, which also keeps texture in one band from passing
+        // for noise.
+        let mut least = f32::MAX;
+        for value in noise.values_mut().rev() {
+            least = least.min(*value);
+            *value = least;
+        }
+        // A table from the darkest measured band to the brightest; bands in
+        // between that had too few samples take the next darker one's, and
+        // bands outside it the nearest end's.
+        let first = noise.keys().next().copied().unwrap_or(0);
+        let last = noise.keys().next_back().copied().unwrap_or(0);
+        let mut table = Vec::with_capacity((last - first + 1) as usize);
+        let mut value = f32::INFINITY;
+        for b in first..=last {
+            if let Some(&measured) = noise.get(&b) {
+                value = measured;
+            }
+            table.push(value);
+        }
+        let noise_at = |luma: f32| table[(band(luma).clamp(first, last) - first) as usize];
+        let mut out = vec![0f32; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * width + x;
+                if weight.data[at] <= 1e-3 {
+                    continue;
+                }
+                let (mean, variance) = moments(at);
+                if clipped[y / 2 * cells_x + x / 2] {
+                    out[at] = mean;
+                    continue;
+                }
+                let n = noise_at(rgb[1].data[at]);
+                let keep = if near[y / 2 * cells_x + x / 2] {
+                    0.0
+                } else if variance > n {
+                    (variance - n) / variance
+                } else {
+                    0.0
+                };
+                out[at] = mean + keep * (original[at] - mean);
+            }
+        }
+        rgb[c].data = out;
     }
     for at in 0..width * height {
-        let w = weight.data[at];
-        let (du, dv) = if w > 1e-3 {
-            (rgb[0].data[at] / w, rgb[2].data[at] / w)
-        } else {
-            (0.0, 0.0)
-        };
+        let (du, dv) = (rgb[0].data[at], rgb[2].data[at]);
         let green = rgb[1].data[at] - (du + dv) / 4.0;
         rgb[0].data[at] = green + du;
         rgb[1].data[at] = green;
@@ -443,6 +555,9 @@ pub fn develop(
     let mut numerator = Plane::new(width, height);
     let mut weights = vec![0f32; cells_x * cells_y];
     let mut shortest_clipped = vec![false; cells_x * cells_y];
+    // Cells that some group clipped: with `shortest_clipped`, those clipped
+    // in some groups but not all.
+    let mut mixed = vec![false; cells_x * cells_y];
     let shortest = groups
         .iter()
         .map(|group| group.exposure)
@@ -502,6 +617,9 @@ pub fn develop(
                 *cell += weight;
             }
         }
+        for (any, &clip) in mixed.iter_mut().zip(&clipped) {
+            *any |= clip;
+        }
         if group.exposure == shortest {
             shortest_clipped = clipped;
         }
@@ -535,7 +653,7 @@ pub fn develop(
             *value *= gain;
         }
     }
-    smooth_colour(&mut rgb, CHROMA_RADIUS, &shortest_clipped, cells_x);
+    smooth_colour(&mut rgb, CHROMA_RADIUS, &shortest_clipped, cells_x, &mixed);
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
@@ -746,7 +864,13 @@ mod tests {
             (rgb[0].data[at] + 2.0 * rgb[1].data[at] + rgb[2].data[at]) / 4.0
         };
         let before: Vec<f32> = (0..w * h).map(|at| luma(&rgb, at)).collect();
-        smooth_colour(&mut rgb, 3, &vec![false; (w / 2) * (h / 2)], w / 2);
+        smooth_colour(
+            &mut rgb,
+            3,
+            &vec![false; (w / 2) * (h / 2)],
+            w / 2,
+            &vec![false; (w / 2) * (h / 2)],
+        );
         for (at, value) in before.iter().enumerate() {
             assert!((luma(&rgb, at) - value).abs() < 1e-5);
         }
@@ -754,6 +878,36 @@ mod tests {
         assert!((rgb[0].data[middle] - rgb[1].data[middle]).abs() < 0.02);
         assert!((rgb[2].data[middle] - rgb[1].data[middle]).abs() < 0.02);
     }
+
+    #[test]
+    fn smooth_colour_keeps_colour_that_varies_more_than_the_noise() {
+        // At one brightness: faint colour noise on the left, strong colour
+        // stripes on the right. The noise goes; the stripes stay.
+        let (w, h) = (64, 64);
+        let colour = |x: usize, y: usize| {
+            if x < w / 2 {
+                if (x + y) % 2 == 0 { 0.02 } else { -0.02 }
+            } else if x / 8 % 2 == 0 {
+                0.2
+            } else {
+                -0.2
+            }
+        };
+        let mut rgb = [
+            plane(w, h, |x, y| 0.5 + colour(x, y)),
+            plane(w, h, |_, _| 0.5),
+            plane(w, h, |x, y| 0.5 - colour(x, y)),
+        ];
+        let none = vec![false; (w / 2) * (h / 2)];
+        smooth_colour(&mut rgb, 3, &none, w / 2, &none);
+        let at = |x: usize, y: usize| y * w + x;
+        let red_less_green = |x, y| rgb[0].data[at(x, y)] - rgb[1].data[at(x, y)];
+        assert!(red_less_green(12, 32).abs() < 0.005);
+        assert!(red_less_green(13, 32).abs() < 0.005);
+        assert!(red_less_green(36, 32) > 0.15);
+        assert!(red_less_green(44, 32) < -0.15);
+    }
+
     #[test]
     fn box_blur_matches_a_plain_box_filter() {
         let (w, h, r) = (23, 17, 3);
@@ -793,7 +947,13 @@ mod tests {
             plane(w, h, |x, _| if x < w / 2 { 1.0 } else { 0.5 }),
             plane(w, h, |x, _| if x < w / 2 { 4.0 } else { 0.5 }),
         ];
-        smooth_colour(&mut rgb, 4, &clipped, w / 2);
+        smooth_colour(
+            &mut rgb,
+            4,
+            &clipped,
+            w / 2,
+            &vec![false; (w / 2) * (h / 2)],
+        );
         let at = 15 * w + w / 2 + 1;
         assert!((rgb[0].data[at] - rgb[1].data[at]).abs() < 1e-4);
         assert!((rgb[2].data[at] - rgb[1].data[at]).abs() < 1e-4);
