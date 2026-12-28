@@ -74,6 +74,7 @@ calibration.
 | `crbtfw32.tlv`, `crnv32.bin`, `crnv32u.bin` | `vendor_a/firmware/`, through the vault | `firmware/qca/` |
 | `a650_sqe.fw`, `a650_gmu.bin`, `a620_zap.mdt`, `a620_zap.b00`–`a620_zap.b02` | `vendor_a/firmware/`, through the vault | `firmware/qcom/`, the GPU's microcode and the board's zap shader |
 | `ipa_fws.mdt`, `ipa_fws.b00`–`ipa_fws.b04`, `ipa_fws.elf` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/`, which the IPA driver loads itself |
+| `venus.mdt`, `venus.b00`–`venus.b04` | `vendor_a/firmware/`, through the vault | `firmware/qcom/sm7250/google/barbet/`, for the video codec (VIDEO.IR.1.2-00068) |
 | `firmware-5.bin` | linux-firmware's `ath10k/WCN3990/hw1.0/`, through the vault | `ath10k/WCN3990/hw1.0/` |
 
 The image carries no linux-firmware, so the tail holds every file the
