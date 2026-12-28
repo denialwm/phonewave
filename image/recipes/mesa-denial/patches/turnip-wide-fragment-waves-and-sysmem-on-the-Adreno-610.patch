@@ -1,0 +1,123 @@
+From: Pol Hernandez <kaulfield@protonmail.com>
+Subject: turnip: 128-wide fragment waves and sysmem by default on the Adreno 610
+
+Fragment shaders on the A610 run right at THREAD128, and much faster: a
+long ALU shader took 3.4 ns a pixel instead of 6.0, and drawing a
+screen-sized texture 0.58 instead of 0.84. Turnip's own clear and blit
+shaders already did. supports_double_threadsize would allow it, but it also
+covers compute, and there subgroup ballots then see only half of the
+threads. So give fragment shaders a property of their own and leave compute
+as it is, except that a dispatch now sets its threadsize again: these
+devices take it from SP_PS_WAVE_CNTL, which a draw may have changed since
+the pipeline was bound.
+
+The autotuner's default compares estimated bandwidth and picked GMEM for
+the blended passes of GPUI's apps, which are faster in sysmem. Prefer
+sysmem on the A610; TU_AUTOTUNE_ALGO and drirc still choose otherwise.
+
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -264,6 +264,17 @@ struct fd_dev_info {
+ 
+       bool supports_double_threadsize;
+ 
++      /* Fragment shaders may run at THREAD128 although
++       * supports_double_threadsize is false: with that set, subgroup ballots
++       * in compute shaders miss half of the threads (a610).
++       */
++      bool fs_double_threadsize;
++
++      /* The autotuner's bandwidth estimate sends blended passes to GMEM that
++       * are faster in sysmem, so prefer sysmem unless told otherwise.
++       */
++      bool autotune_prefer_sysmem;
++
+       /* Dual-wave dispatch replaces THREAD128 (supports_double_threadsize)
+        * on newer devices.
+        *
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -300,7 +300,6 @@ a6xx_gen1_low_raw_magic_regs = [
+ 
+ add_gpus([
+         GPUId(605), # TODO: Test it, based only on libwrapfake dumps
+-        GPUId(610),
+     ], A6xxGPUInfo(
+         CHIP.A6XX,
+         [a6xx_base, a6xx_gen1_low],
+@@ -319,6 +318,27 @@ add_gpus([
+         raw_magic_regs = a6xx_gen1_low_raw_magic_regs,
+     ))
+ 
++add_gpus([
++        GPUId(610),
++    ], A6xxGPUInfo(
++        CHIP.A6XX,
++        [a6xx_base, a6xx_gen1_low, GPUProps(fs_double_threadsize = True,
++                                            autotune_prefer_sysmem = True)],
++        num_ccu = 1,
++        tile_align_w = 32,
++        tile_align_h = 16,
++        tile_max_w = 1024,
++        tile_max_h = 1024,
++        num_vsc_pipes = 16,
++        cs_shared_mem_size = 16 * 1024,
++        wave_granularity = 1,
++        fibers_per_sp = 128 * 16,
++        highest_bank_bit = 13,
++        ubwc_swizzle = 0x7,
++        macrotile_mode = 0,
++        raw_magic_regs = a6xx_gen1_low_raw_magic_regs,
++    ))
++
+ add_gpus([
+         GPUId(608),
+         GPUId(612),
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -273,7 +273,8 @@ tu_autotune::get_env_config()
+    static std::once_flag once;
+    static config_t at_config;
+    std::call_once(once, [&] {
+-      algorithm algo = algorithm::DEFAULT;
++      algorithm algo = device->physical_device->info->props.autotune_prefer_sysmem ?
++                          algorithm::PREFER_SYSMEM : algorithm::DEFAULT;
+       const char *algo_str = os_get_option("TU_AUTOTUNE_ALGO");
+       std::string_view algo_strv;
+ 
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10105,6 +10105,14 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+ 
++   /* Compute takes its threadsize from SP_PS_WAVE_CNTL on these devices, and a
++    * draw since the pipeline was bound may have left a doubled one there.
++    */
++   if (cmd->device->physical_device->info->props.fs_double_threadsize) {
++      tu_cs_emit_regs(cs, SP_PS_WAVE_CNTL(CHIP,
++         .threadsize = shader->variant->info.double_threadsize ? THREAD128 : THREAD64));
++   }
++
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+     */
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3727,9 +3727,15 @@ tu_shader_create(struct tu_device *dev,
+       NIR_PASS(_, nir, tu_nir_lower_ssbo_address_size, &lower_ssbo_state);
+    }
+ 
++   /* No fragment shader can tell: these devices have no subgroup operations
++    * outside of compute.
++    */
++   const bool fs_double = nir->info.stage == MESA_SHADER_FRAGMENT &&
++                          dev->compiler->info->props.fs_double_threadsize;
++
+    const struct ir3_shader_options options = {
+       .api_wavesize = key->api_wavesize,
+-      .real_wavesize = key->real_wavesize,
++      .real_wavesize = fs_double ? IR3_SINGLE_OR_DOUBLE : key->real_wavesize,
+       .push_consts_type = shader->const_state.push_consts.type,
+       .push_consts_base = shader->const_state.push_consts.lo_dwords,
+       .push_consts_dwords = shader->const_state.push_consts.dwords,
