@@ -42,16 +42,30 @@ puts the output back first.
 Each kind has its volume in Denial's settings, 0 to 1, followed while a sound
 plays: `sound.ringVolume`, `sound.notificationVolume` and `sound.alarmVolume`.
 An alarm is never below 0.15. It is what is heard, whatever the media volume
-is. When the output is lower than a sound is to be, the output is raised, the
-sound's own samples are turned down to match, whatever else plays is muted
-meanwhile, and all of it is put back at the end. A call and an alarm mute the
-rest in any case; a notification that is not louder than the output plays along
-with it.
+is: a sound louder than the output lets through has louder samples, in floating
+point, and the output turns them down to what they should be. The output stays
+as it is, and music goes on at its own volume under a notification. A call and
+an alarm mute the rest.
+
+An output at 0 or muted lets nothing through. It is put at 1% meanwhile, where
+the rest is at -120 dB, and back at the end. It was raised to 100% until
+2026-12-28: a call that took the output away as it was being put back gave it
+back at 100%, and the next thing to play was as loud as the phone can be.
+**Never raise an output further than that.**
+
+Headphones over Bluetooth that apply the volume themselves cannot be used this
+way: a call or an alarm raises them as far as its own volume, a notification is
+at most as loud as the media volume.
+
+A stream stays on the output it began on, since samples meant for one output
+could be far too loud on another; the player makes a new one when headphones
+come or go. What records the output before its volume (`pw-record` of a
+monitor) has a sound's samples as loud as they were made.
 
 Programs do this together through `$XDG_RUNTIME_DIR/denial-sounds/`, so a call
 that comes during an alarm does not take the raised output for the media
-volume. `src/shared.rs` says what is there. While an output is raised, its
-media volume is what `output-NAME` says, and a program that changes the media
+volume. `src/shared.rs` says what is there. While a sound is louder than the
+output, the media volume is what `output-NAME` says, and a program that changes the media
 volume changes it there, as deniald does.
 
 A person's own tones are files in `ringtones/`, `notifications/` and `alarms/`

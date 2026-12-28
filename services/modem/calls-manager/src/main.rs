@@ -39,7 +39,7 @@ use zbus::zvariant::Value;
 
 use bus::{CallRow, Contacts1Proxy, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
 use denial::SettingsWatch;
-use denial_sounds::player::{Player, Role, Sound, restore};
+use denial_sounds::player::{FOLLOW, Player, Role, Sound, restore};
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -67,6 +67,8 @@ enum Event {
     RunsOut,
     /// Denial's settings changed while a call rings.
     Settings,
+    /// The ringtone follows the output.
+    Follow,
     /// Retry restoring the output sink once `callaudio` returns to HiFi.
     RestoreSink,
     /// SIGTERM or SIGINT received: clean up and exit.
@@ -166,7 +168,7 @@ async fn run() -> zbus::Result<()> {
     let mut built_in = BuiltIn::default();
     // Active ringtone audio playback while a call rings.
     let mut ringer: Option<Player> = None;
-    // If `callaudio` switched profiles before we restored the boosted sink,
+    // If `callaudio` switched profiles before we put the output back,
     // restore it once all calls have ended.
     let mut pending_restore: Option<PendingRestore> = None;
     let mut calls_active = false;
@@ -262,6 +264,11 @@ async fn run() -> zbus::Result<()> {
                     );
                 }
             }
+            Event::Follow => {
+                if let Some(active) = ringer.as_mut() {
+                    active.set_volume(Role::Ringtone.volume(&denial::settings()));
+                }
+            }
             Event::RestoreSink => {
                 if let Some(mut again) = pending_restore.take()
                     && !restore()
@@ -312,6 +319,13 @@ async fn run() -> zbus::Result<()> {
                 _ => future::pending().await,
             }
         };
+        let follow = async {
+            if ringer.is_none() {
+                return future::pending().await;
+            }
+            Timer::after(FOLLOW).await;
+            Some(Event::Follow)
+        };
         let restore_due = async {
             match (!calls_active, pending_restore.as_ref()) {
                 (true, Some(again)) => {
@@ -344,7 +358,7 @@ async fn run() -> zbus::Result<()> {
             }
         };
 
-        let timers = future::or(runs_out, restore_due);
+        let timers = future::or(runs_out, future::or(follow, restore_due));
         let external = future::or(settings_changed, stopped);
         event = match future::or(next, future::or(timers, external)).await {
             Some(event) => event,

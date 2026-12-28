@@ -8,10 +8,12 @@
 //! - `holders`: locked, shared, by every player that has the output. The
 //!   last one puts everything back. The kernel lets go of the lock of a
 //!   program that died, so what is here while nobody holds is only a leftover.
-//! - `output-NAME`: while the output NAME is raised, how it was before, as
-//!   `0 32768 32768`: 1 if it was muted, then PulseAudio's volume, 65536 for
-//!   100%, one a channel. Whoever changes the media volume meanwhile changes
-//!   it here, as deniald does: it is what is put back.
+//! - `output-NAME`: while a sound on the output NAME is louder than that lets
+//!   anything be, how the output was before, as `0 32768 32768`: 1 if it was
+//!   muted, then PulseAudio's volume, 65536 for 100%, one a channel. Whoever
+//!   changes the media volume meanwhile changes it here, as deniald does, and
+//!   not on the output, where it would make the sound far too loud. It is what
+//!   is put back.
 //! - `muted`: a line for each stream that was muted,
 //!   `{"index":7,"properties":{"application.name":"Music"}}`.
 

@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub(crate) const PA_SAMPLE_S16LE: c_int = 3;
+pub(crate) const PA_SAMPLE_FLOAT32LE: c_int = 5;
 pub(crate) const PA_VOLUME_NORM: u32 = 65_536;
 pub(crate) const PA_CONTEXT_READY: c_int = 4;
 pub(crate) const PA_STREAM_READY: c_int = 2;
@@ -14,6 +14,10 @@ pub(crate) const PA_OPERATION_RUNNING: c_int = 0;
 pub(crate) const PA_STREAM_START_CORKED: u32 = 1;
 pub(crate) const PA_STREAM_INTERPOLATE_TIMING: u32 = 2;
 pub(crate) const PA_STREAM_AUTO_TIMING_UPDATE: u32 = 8;
+pub(crate) const PA_STREAM_DONT_MOVE: u32 = 0x0200;
+/// The device itself applies the volume, after the server has made whole
+/// samples: headphones over Bluetooth.
+pub(crate) const PA_SINK_HW_VOLUME_CTRL: c_int = 0x0001;
 pub(crate) const PA_SEEK_RELATIVE: c_int = 0;
 pub(crate) const PA_SUBSCRIPTION_MASK_SINK_INPUT: u32 = 1 << 2;
 pub(crate) const PA_SUBSCRIPTION_EVENT_FACILITY_MASK: u32 = 0x0f;
@@ -105,6 +109,11 @@ pub(crate) struct PaSinkInfoPrefix {
     pub(crate) owner_module: u32,
     pub(crate) volume: PaCVolume,
     pub(crate) mute: c_int,
+    pub(crate) monitor_source: u32,
+    pub(crate) monitor_source_name: *const c_char,
+    pub(crate) latency: u64,
+    pub(crate) driver: *const c_char,
+    pub(crate) flags: c_int,
 }
 
 #[repr(C)]
@@ -341,6 +350,8 @@ pub(crate) struct Sink {
     pub(crate) name: CString,
     pub(crate) volume: Vec<u32>,
     pub(crate) muted: bool,
+    /// Whether the device applies the volume, not the server.
+    pub(crate) hardware: bool,
 }
 
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -479,6 +490,7 @@ pub(crate) struct SinkState {
     pub(crate) done: bool,
     pub(crate) volume: Option<PaCVolume>,
     pub(crate) muted: bool,
+    pub(crate) hardware: bool,
 }
 
 pub(crate) unsafe extern "C" fn on_sink_info(
@@ -502,6 +514,7 @@ pub(crate) unsafe extern "C" fn on_sink_info(
             if info.volume.channels > 0 {
                 s.volume = Some(info.volume);
                 s.muted = info.mute != 0;
+                s.hardware = info.flags & PA_SINK_HW_VOLUME_CTRL != 0;
             }
         }
         s.done
@@ -660,6 +673,7 @@ impl PulseSession {
             name,
             volume: volume.values[..usize::from(volume.channels).min(volume.values.len())].to_vec(),
             muted: state.muted,
+            hardware: state.hardware,
         })
     }
 

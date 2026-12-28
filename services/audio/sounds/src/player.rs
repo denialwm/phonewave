@@ -2,10 +2,17 @@
 //! own, whatever the media volume is.
 //!
 //! Everything on an output goes through its one volume, the media volume. A
-//! sound louder than that raises the output to 100% and is itself quieter by
-//! as much, and the output is put back afterwards. What else plays is muted
-//! meanwhile. A notification quieter than the media volume needs none of
-//! that and plays over the rest; a call or an alarm mutes the rest anyway.
+//! sound louder than that has louder samples, by as much as the output turns
+//! them down: the server mixes in floating point and only the output makes
+//! whole numbers, so nothing is cut. The output stays as it is, and so does
+//! what else plays, unless a call or an alarm mutes it.
+//!
+//! An output at 0 lets nothing through, so it gets [`FLOOR`] meanwhile, at
+//! which the rest is still silent. Never raise it further: a call can take the
+//! output away as it is being put back, and it returns as it was then.
+//!
+//! Headphones over Bluetooth apply the volume themselves, after the samples
+//! are whole numbers. Only a call or an alarm raises those, as far as it needs.
 //!
 //! Several sounds may play at once, of several programs: [`crate::shared`]
 //! has who raised what, and the last to end puts it back.
@@ -19,7 +26,7 @@ use std::io::Read;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tone_decoder::Tone;
 
@@ -32,14 +39,23 @@ use crate::{CHANNELS, SAMPLE_RATE};
 const RAMP: Duration = Duration::from_millis(15);
 /// How much sound of a pipe waits here.
 const PIPED: Duration = Duration::from_millis(250);
+/// What an output at 0 is given for a sound to be heard on it. Volumes are
+/// cubic, so the rest is at -120 dB there: nobody hears it.
+const FLOOR: f64 = 0.01;
 /// Outputs round their volume; this close is the same.
-const CLOSE: f64 = 0.02;
-/// How long the session manager may take to note or to apply a stream's mute.
+const CLOSE: f64 = 0.002;
+/// How long the session manager may take to note or to apply a stream's mute,
+/// or an output's volume.
 const NOTED: Duration = Duration::from_millis(150);
 /// How long a mute takes to be heard: what the server mixes ahead, which is
-/// little while this plays. An output raised sooner lets the rest through at
-/// full volume.
+/// little while this plays. Headphones raised sooner let the rest through.
 const MUTED: Duration = Duration::from_millis(80);
+/// How long headphones may take to be as quiet as they are told, over
+/// Bluetooth, before the rest is heard on them again.
+const LOWERED: Duration = Duration::from_millis(300);
+/// How often to call [`Player::set_volume`] while a sound plays: it notices
+/// another output, and one whose volume has changed.
+pub const FOLLOW: Duration = Duration::from_millis(200);
 /// What the session manager knows a stream by, to give the next one like it
 /// the same mute.
 const KNOWN_BY: [&CStr; 5] = [
@@ -78,8 +94,8 @@ impl Role {
         }
     }
 
-    /// Whether everything else is silent while it sounds, and it raises an
-    /// output that another sound has.
+    /// Whether everything else is silent while it sounds, and it raises
+    /// headphones that apply the volume themselves.
     fn rings(self) -> bool {
         self != Role::Notification
     }
@@ -233,67 +249,110 @@ impl Pipe {
     }
 }
 
-/// How much a sound is turned down to be heard at `volume` on an output at
-/// `level`: volumes are cubic, as every slider has them.
+/// What a sound's samples are multiplied by to be heard at `volume` on an
+/// output at `level`: volumes are cubic, as every slider has them.
 fn gain_for(volume: f64, level: f64) -> f32 {
     if volume <= 0.0 || level <= 0.0 {
         return 0.0;
     }
-    (volume / level).min(1.0).powi(3) as f32
+    (volume / level).powi(3) as f32
 }
 
-/// Whether an output at `level` is too quiet for `volume`.
-fn too_quiet(volume: f64, level: f64) -> bool {
-    volume > 0.0 && level < 1.0 - CLOSE && level + 1e-4 < volume
+/// How loud a volume of PulseAudio lets anything be, 0 to 1.
+fn level_of(volume: &[u32], muted: bool) -> f64 {
+    if muted || volume.is_empty() {
+        return 0.0;
+    }
+    let sum: u64 = volume.iter().map(|&value| u64::from(value)).sum();
+    (sum as f64 / volume.len() as f64 / f64::from(PA_VOLUME_NORM)).clamp(0.0, 1.0)
 }
 
 impl Sink {
-    /// How loud it lets anything be, 0 to 1.
     fn level(&self) -> f64 {
-        if self.muted || self.volume.is_empty() {
-            return 0.0;
+        level_of(&self.volume, self.muted)
+    }
+
+    /// The least level at which a sound for `role` can be heard at `volume`.
+    fn least(&self, role: Role, volume: f64) -> f64 {
+        match (self.hardware, role.rings()) {
+            (false, _) => FLOOR,
+            (true, true) => volume,
+            (true, false) => 0.0,
         }
-        let sum: u64 = self.volume.iter().map(|&value| u64::from(value)).sum();
-        (sum as f64 / self.volume.len() as f64 / f64::from(PA_VOLUME_NORM)).clamp(0.0, 1.0)
+    }
+
+    fn is_as(&self, before: &Before) -> bool {
+        let mut channels = self.volume.iter().zip(&before.volume);
+        self.muted == before.muted && channels.all(|(now, then)| now.abs_diff(*then) <= 2)
     }
 }
 
-/// Raises `sink` to 100%, after noting how it is.
-fn raise(session: &PulseSession, shared: &Shared, sink: &Sink) -> bool {
-    let before = Before {
-        volume: sink.volume.clone(),
-        muted: sink.muted,
-    };
-    if let Err(error) = shared.raise(&sink.name, &before) {
-        eprintln!("denial-sounds: the output stays as quiet as it is: {error}");
+impl Before {
+    fn level(&self) -> f64 {
+        level_of(&self.volume, self.muted)
+    }
+}
+
+/// Whether a leftover output at `now` is still as a sound left it, and not as
+/// someone has set it since. It was at `before`.
+fn left_raised(now: f64, before: f64, hardware: bool) -> bool {
+    if hardware {
+        return now > before + CLOSE;
+    }
+    // Versions until 2026-12-28 raised every output to 100%.
+    (now - FLOOR).abs() < CLOSE || now > 1.0 - CLOSE
+}
+
+/// Puts an output back as it was `before`. False when it is away, or a call
+/// takes it away meanwhile: the server says yes to a volume that is then lost.
+/// One that has just come back gets the volume it left with once more, from
+/// the session manager: a `leftover` is looked at after that.
+fn put_sink_back(session: &PulseSession, name: &CStr, before: &Before, leftover: bool) -> bool {
+    // Muted first and unmuted last: nothing is heard in between.
+    let set = (!before.muted || session.mute_sink(name, true))
+        && session.set_sink_volume(name, &before.volume)
+        && (before.muted || session.mute_sink(name, false));
+    if !set {
         return false;
     }
-    let full = vec![PA_VOLUME_NORM; sink.volume.len()];
-    session.set_sink_volume(&sink.name, &full)
-        && (!sink.muted || session.mute_sink(&sink.name, false))
+    if leftover {
+        std::thread::sleep(NOTED);
+    }
+    let until = Instant::now() + NOTED;
+    loop {
+        match session.sink(name.to_owned()) {
+            Some(sink) if sink.is_as(before) => return true,
+            Some(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => return false,
+        }
+    }
 }
 
 /// Puts back every output that was raised and every stream that was muted.
 /// Take the gate first, and be sure that nobody has the output. False when
 /// an output could not be put back; it is still noted then.
 fn put_back(session: &PulseSession, shared: &Shared, leftover: bool) -> bool {
-    let mut done = true;
+    let (mut done, mut headphones) = (true, false);
     for name in shared.raised() {
         let Some(before) = shared.before(&name) else {
             shared.lowered(&name);
             continue;
         };
-        // Someone may have turned a leftover down since.
-        let changed =
-            leftover && (session.sink(name.clone())).is_some_and(|sink| sink.level() < 1.0 - CLOSE);
-        if changed
-            || (session.set_sink_volume(&name, &before.volume)
-                && session.mute_sink(&name, before.muted))
-        {
+        let Some(sink) = session.sink(name.clone()) else {
+            done = false;
+            continue;
+        };
+        let changed = leftover && !left_raised(sink.level(), before.level(), sink.hardware);
+        let as_it_was = changed || sink.is_as(&before);
+        headphones |= sink.hardware && !as_it_was;
+        if as_it_was || put_sink_back(session, &name, &before, leftover) {
             shared.lowered(&name);
         } else {
             done = false;
         }
+    }
+    if headphones {
+        std::thread::sleep(LOWERED);
     }
     let gone: Vec<Muted> = (shared.take_muted().into_iter())
         .filter(|stream| !session.mute_stream(stream.index, false))
@@ -323,6 +382,7 @@ fn forget_mute(session: &PulseSession, stream: &Muted) {
             .collect::<Vec<_>>(),
         SAMPLE_RATE,
         None,
+        None,
     );
     let Ok(silent) = silent else { return };
     // It gets the remembered mute first; unmuting it before changes nothing.
@@ -350,14 +410,22 @@ pub fn restore() -> bool {
     put_back(&session, &shared, true)
 }
 
+/// Two samples in floating point.
+const FRAME: usize = 8;
+
 struct WriteState {
     api: Arc<PulseApi>,
     sound: Sound,
     /// The sample of `sound` that comes next.
     at: usize,
+    /// Its samples before the gain.
+    samples: Vec<i16>,
     gain: f32,
-    /// How far the gain moves per frame while it changes.
+    /// The gain it moves to, and how far per frame.
+    aim: f32,
     step: f32,
+    /// How many frames a change takes.
+    ramp: f32,
     target: Arc<AtomicU32>,
     /// Silence until then.
     begun: Arc<AtomicBool>,
@@ -372,40 +440,42 @@ unsafe extern "C" fn on_stream_write(
     if userdata.is_null() || requested == 0 {
         return;
     }
-    // SAFETY: WriteState lives inside Player until the stream is disconnected
-    // and the threaded mainloop is stopped.
+    // SAFETY: WriteState lives inside Player, which leaves it alone until the
+    // stream is disconnected.
     let state = unsafe { &mut *userdata.cast::<WriteState>() };
     let mut remaining = requested;
-    while remaining >= 4 && !state.ended.load(Ordering::Relaxed) {
+    while remaining >= FRAME && !state.ended.load(Ordering::Relaxed) {
         let mut ptr: *mut c_void = ptr::null_mut();
         let mut nbytes = remaining;
         // SAFETY: stream is valid during its write callback.
         if unsafe { (state.api.stream_begin_write)(stream, &mut ptr, &mut nbytes) } < 0
             || ptr.is_null()
-            || nbytes < 4
+            || nbytes < FRAME
         {
             break;
         }
-        let frames = nbytes / 4;
-        let bytes = frames * 4;
+        let frames = nbytes / FRAME;
+        let bytes = frames * FRAME;
         // SAFETY: libpulse provides a writable buffer of `nbytes` bytes aligned
-        // for 16-bit PCM frames.
-        let out = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<i16>(), frames * 2) };
-        let target = f32::from_bits(state.target.load(Ordering::Acquire)).clamp(0.0, 1.0);
-        let more = if state.begun.load(Ordering::Acquire) {
-            state.sound.read(&mut state.at, out)
-        } else {
-            out.fill(0);
-            true
-        };
-        for frame in out.chunks_exact_mut(2) {
+        // for the stream's frames.
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), frames * 2) };
+        let target = f32::from_bits(state.target.load(Ordering::Acquire));
+        if target != state.aim {
+            state.aim = target;
+            state.step = (target - state.gain).abs() / state.ramp;
+        }
+        state.samples.clear();
+        state.samples.resize(out.len(), 0);
+        let more = !state.begun.load(Ordering::Acquire)
+            || state.sound.read(&mut state.at, &mut state.samples);
+        for (out, samples) in out.chunks_exact_mut(2).zip(state.samples.chunks_exact(2)) {
             if state.gain < target {
                 state.gain = (state.gain + state.step).min(target);
             } else if state.gain > target {
                 state.gain = (state.gain - state.step).max(target);
             }
-            for sample in frame {
-                *sample = (f32::from(*sample) * state.gain).round() as i16;
+            for (out, sample) in out.iter_mut().zip(samples) {
+                *out = f32::from(*sample) / 32_768.0 * state.gain;
             }
         }
         // SAFETY: ptr came from pa_stream_begin_write; passing free_cb = None
@@ -425,15 +495,17 @@ struct Stream {
     stream: *mut PaStream,
     index: u32,
     _signal: Box<SignalCtx>,
-    _write: Option<Box<WriteState>>,
 }
 
 impl Stream {
+    /// On the output `sink`, which it never leaves, or on the one in use. What
+    /// `write` is must stay where it is, untouched, until [`Self::disconnect`].
     fn connect(
         session: &PulseSession,
         properties: &[(CString, CString)],
         rate: u32,
-        mut write: Option<Box<WriteState>>,
+        sink: Option<&CStr>,
+        write: Option<*mut WriteState>,
     ) -> Result<Self, &'static str> {
         let api = &session.api;
         let mut signal = Box::new(SignalCtx {
@@ -441,14 +513,14 @@ impl Stream {
             signal: api.mainloop_signal,
         });
         let spec = PaSampleSpec {
-            format: PA_SAMPLE_S16LE,
+            format: PA_SAMPLE_FLOAT32LE,
             rate,
             channels: CHANNELS,
         };
         // About 50 ms, so that changes of the volume and the end are heard soon.
         let attr = PaBufferAttr {
             maxlength: u32::MAX,
-            tlength: (rate / 20) * u32::from(CHANNELS) * 2,
+            tlength: rate / 20 * FRAME as u32,
             prebuf: u32::MAX,
             minreq: u32::MAX,
             fragsize: u32::MAX,
@@ -486,20 +558,21 @@ impl Stream {
                 Some(on_stream_state),
                 (&mut *signal as *mut SignalCtx).cast(),
             );
-            if let Some(write) = write.as_deref_mut() {
-                (api.stream_set_write_callback)(
-                    stream,
-                    Some(on_stream_write),
-                    (write as *mut WriteState).cast(),
-                );
+            if let Some(write) = write {
+                (api.stream_set_write_callback)(stream, Some(on_stream_write), write.cast());
             }
             let connected = (api.stream_connect_playback)(
                 stream,
-                ptr::null(),
+                sink.map_or(ptr::null(), CStr::as_ptr),
                 &attr,
                 PA_STREAM_START_CORKED
                     | PA_STREAM_INTERPOLATE_TIMING
-                    | PA_STREAM_AUTO_TIMING_UPDATE,
+                    | PA_STREAM_AUTO_TIMING_UPDATE
+                    | if sink.is_some() {
+                        PA_STREAM_DONT_MOVE
+                    } else {
+                        0
+                    },
                 &full,
                 ptr::null_mut(),
             ) >= 0;
@@ -519,8 +592,17 @@ impl Stream {
                 stream,
                 index: (api.stream_get_index)(stream),
                 _signal: signal,
-                _write: write,
             })
+        }
+    }
+
+    /// Whether the server still has it: it goes with its output.
+    fn lives(&self, session: &PulseSession) -> bool {
+        // SAFETY: the stream is one of `session`, whose mainloop is locked.
+        unsafe {
+            (session.api.mainloop_lock)(session.mainloop);
+            let _unlock = Unlock(session);
+            stream_state_is_good((session.api.stream_get_state)(self.stream))
         }
     }
 
@@ -687,7 +769,12 @@ unsafe extern "C" fn on_subscription(
 /// A sound playing.
 pub struct Player {
     session: PulseSession,
+    /// None while its output is away.
     stream: Option<Stream>,
+    /// The output the stream is on.
+    sink: Option<CString>,
+    /// What the stream plays.
+    write: Box<WriteState>,
     muting: Box<Muting>,
     /// While it has the output.
     held: Option<File>,
@@ -705,27 +792,20 @@ impl Player {
         let target = Arc::new(AtomicU32::new(0f32.to_bits()));
         let begun = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
-        let rate = sound.rate;
         let write = Box::new(WriteState {
             api: Arc::clone(&api),
+            ramp: sound.rate as f32 * RAMP.as_secs_f32(),
             sound,
             at: 0,
+            samples: Vec::new(),
             gain: 0.0,
-            step: 1.0 / (rate as f32 * RAMP.as_secs_f32()),
+            aim: 0.0,
+            step: 0.0,
             target: Arc::clone(&target),
             begun: Arc::clone(&begun),
             ended: Arc::clone(&ended),
         });
-        let property = |key: &CStr, value: &CStr| (key.to_owned(), value.to_owned());
-        let name = CString::new(role.name()).unwrap_or_default();
-        let properties = [
-            property(c"media.role", &name),
-            property(c"media.name", role.program()),
-            property(c"application.name", role.program()),
-            // Its stream is at 100%, whatever another one like it was at.
-            property(c"state.restore-props", c"false"),
-        ];
-        let stream = Stream::connect(&session, &properties, rate, Some(write))?;
+        let sink = session.default_sink().map(|sink| sink.name);
         let mut player = Self {
             muting: Box::new(Muting {
                 api,
@@ -734,22 +814,53 @@ impl Player {
                 any: AtomicBool::new(false),
             }),
             session,
-            stream: Some(stream),
+            stream: None,
+            sink: None,
+            write,
             held: None,
             role,
             target,
             ended,
         };
+        player.play_on(sink)?;
         player.begin(volume);
-        if let Some(stream) = &player.stream {
-            player.session.cork(stream.stream, false);
-        }
         if player.muting.any.load(Ordering::Acquire) {
             std::thread::sleep(MUTED);
         }
         player.set_volume(volume);
         begun.store(true, Ordering::Release);
         Ok(player)
+    }
+
+    /// Plays on `sink` from now on, silent until its gain for that is set. A
+    /// stream never moves by itself: samples made louder for one output would
+    /// be far too loud on another.
+    fn play_on(&mut self, sink: Option<CString>) -> Result<(), &'static str> {
+        self.target.store(0f32.to_bits(), Ordering::Release);
+        if let Some(stream) = self.stream.take() {
+            stream.disconnect(&self.session);
+        }
+        (self.write.gain, self.write.aim) = (0.0, 0.0);
+        let property = |key: &CStr, value: &CStr| (key.to_owned(), value.to_owned());
+        let name = CString::new(self.role.name()).unwrap_or_default();
+        let properties = [
+            property(c"media.role", &name),
+            property(c"media.name", self.role.program()),
+            property(c"application.name", self.role.program()),
+            // Its stream is at 100%, whatever another one like it was at.
+            property(c"state.restore-props", c"false"),
+        ];
+        let stream = Stream::connect(
+            &self.session,
+            &properties,
+            self.write.sound.rate,
+            sink.as_deref(),
+            Some(&mut *self.write),
+        )?;
+        self.session.cork(stream.stream, false);
+        self.stream = Some(stream);
+        self.sink = sink;
+        Ok(())
     }
 
     /// Takes the output if this sound needs it.
@@ -765,23 +876,23 @@ impl Player {
         };
         // One that another sound raised must stay so until this one ends too.
         let raised = taken && shared.before(&sink.name).is_some();
-        if self.role.rings() || raised || (!taken && too_quiet(volume, sink.level())) {
+        if self.role.rings() || raised || volume > sink.level() {
             self.hold(&gate);
+        }
+        if self.role.rings() && self.held.is_some() {
+            self.mute_the_rest();
         }
     }
 
-    /// Has the output from now on: everything else is silent.
+    /// Has the output from now on.
     fn hold(&mut self, _gate: &Option<File>) {
-        if self.held.is_some() {
-            return;
-        }
         match self.muting.shared.hold() {
             Ok(held) => self.held = Some(held),
-            Err(error) => {
-                eprintln!("denial-sounds: could not take the output: {error}");
-                return;
-            }
+            Err(error) => eprintln!("denial-sounds: could not take the output: {error}"),
         }
+    }
+
+    fn mute_the_rest(&self) {
         self.muting.active.store(true, Ordering::Release);
         let (api, muting) = (&self.session.api, &*self.muting);
         // SAFETY: Muting lives until the session is closed.
@@ -815,23 +926,62 @@ impl Player {
     }
 
     /// Changes the volume, 0 to 1, of the sound playing. Also follows the
-    /// output: call it now and then with the same volume, for headphones that
-    /// come or go.
+    /// output: call it every [`FOLLOW`] with the same volume.
     pub fn set_volume(&mut self, volume: f64) {
         let volume = volume.clamp(0.0, 1.0);
         let Some(sink) = self.session.default_sink() else {
             return;
         };
-        let mut level = sink.level();
-        if self.held.is_some() && too_quiet(volume, level) {
-            let shared = &self.muting.shared;
-            let _gate = shared.gate();
-            if raise(&self.session, shared, &sink) {
-                level = 1.0;
-            }
+        let there = self.sink.as_ref() == Some(&sink.name)
+            && (self.stream.as_ref()).is_some_and(|stream| stream.lives(&self.session));
+        // An output that is just coming or going: again next time.
+        if !there && self.play_on(Some(sink.name.clone())).is_err() {
+            return;
         }
-        let gain = gain_for(volume, level);
+        let gain = self.gain_on(&sink, volume);
         self.target.store(gain.to_bits(), Ordering::Release);
+    }
+
+    /// The gain with which this is heard at `volume` on `sink`, which lets it
+    /// through from now on.
+    fn gain_on(&self, sink: &Sink, volume: f64) -> f32 {
+        let level = sink.level();
+        if volume <= level {
+            return gain_for(volume, level);
+        }
+        let ready = self.held.as_ref().and_then(|_| self.ready(sink, volume));
+        match ready {
+            Some(level) if !sink.hardware => gain_for(volume, level),
+            Some(level) => gain_for(volume, level).min(1.0),
+            None => gain_for(volume, level).min(1.0),
+        }
+    }
+
+    /// Readies `sink`, which is quieter than `volume`, and returns its level.
+    /// It is noted even when it can stay as it is: Denial changes the media
+    /// volume in the note then, and not under samples made louder for it.
+    fn ready(&self, sink: &Sink, volume: f64) -> Option<f64> {
+        let shared = &self.muting.shared;
+        let _gate = shared.gate();
+        let before = Before {
+            volume: sink.volume.clone(),
+            muted: sink.muted,
+        };
+        if let Err(error) = shared.raise(&sink.name, &before) {
+            eprintln!("denial-sounds: the output stays as it is: {error}");
+            return None;
+        }
+        let least = (sink.least(self.role, volume) * f64::from(PA_VOLUME_NORM)).round() as u32;
+        let least_level = f64::from(least) / f64::from(PA_VOLUME_NORM);
+        if sink.level() >= least_level {
+            return Some(sink.level());
+        }
+        // Unmuted last: it may have been muted at any volume.
+        let set = self
+            .session
+            .set_sink_volume(&sink.name, &vec![least; sink.volume.len()])
+            && (!sink.muted || self.session.mute_sink(&sink.name, false));
+        set.then_some(least_level)
     }
 
     /// Whether all of the sound was handed over; it is still heard.
@@ -847,17 +997,17 @@ impl Player {
     }
 
     fn end(&mut self) -> bool {
-        let Some(stream) = self.stream.take() else {
-            return true;
-        };
-        if self.ended() {
-            self.session.drain(stream.stream);
-        } else {
-            self.target.store(0f32.to_bits(), Ordering::Release);
-            std::thread::sleep(RAMP + Duration::from_millis(10));
+        if let Some(stream) = self.stream.take() {
+            if self.ended() {
+                self.session.drain(stream.stream);
+            } else {
+                self.target.store(0f32.to_bits(), Ordering::Release);
+                std::thread::sleep(RAMP + Duration::from_millis(10));
+            }
+            self.session.cork(stream.stream, true);
+            self.session.flush(stream.stream);
+            stream.disconnect(&self.session);
         }
-        self.session.cork(stream.stream, true);
-        self.session.flush(stream.stream);
 
         let mut done = true;
         if let Some(held) = self.held.take() {
@@ -876,7 +1026,6 @@ impl Player {
                 done = put_back(&self.session, shared, false);
             }
         }
-        stream.disconnect(&self.session);
         self.session.close();
         done
     }
@@ -892,39 +1041,61 @@ impl Drop for Player {
 mod tests {
     use super::*;
 
+    fn sink(volume: &[u32], muted: bool, hardware: bool) -> Sink {
+        Sink {
+            name: c"speaker".to_owned(),
+            volume: volume.to_vec(),
+            muted,
+            hardware,
+        }
+    }
+
     #[test]
     fn a_sound_is_as_loud_as_its_own_volume() {
         assert_eq!(gain_for(0.0, 0.5), 0.0);
         assert_eq!(gain_for(0.5, 0.0), 0.0);
-        // Heard at 40% whether the media volume is 80% or was raised to 100%.
-        for level in [0.8_f64, 1.0] {
+        // Heard at 40% whatever the media volume is.
+        for level in [FLOOR, 0.2, 0.8, 1.0] {
             let heard = level.powi(3) as f32 * gain_for(0.4, level);
             assert!((heard - 0.4_f32.powi(3)).abs() < 1e-5, "{heard} at {level}");
         }
-        assert_eq!(gain_for(0.8, 0.5), 1.0);
     }
 
     #[test]
-    fn only_an_output_quieter_than_the_sound_is_raised() {
-        assert!(!too_quiet(0.0, 0.0));
-        assert!(!too_quiet(0.5, 0.8));
-        assert!(!too_quiet(0.8, 0.8));
-        // Raised already, and rounded by the output.
-        assert!(!too_quiet(1.0, 0.99));
-        assert!(too_quiet(0.8, 0.5));
-        assert!(too_quiet(0.5, 0.0));
+    fn only_headphones_are_raised_and_as_far_as_a_call_needs() {
+        let (speaker, headphones) = (sink(&[0], false, false), sink(&[0], false, true));
+        for role in Role::ALL {
+            assert_eq!(speaker.least(role, 1.0), FLOOR);
+        }
+        assert_eq!(headphones.least(Role::Ringtone, 0.4), 0.4);
+        assert_eq!(headphones.least(Role::Notification, 0.4), 0.0);
+        // What is left if it is never put back: a 24 bit output's last bits.
+        assert!(gain_for(FLOOR, 1.0) < 1.1e-6);
+    }
+
+    #[test]
+    fn a_leftover_is_put_back_unless_someone_has_set_it() {
+        assert!(left_raised(FLOOR, 0.0, false));
+        assert!(left_raised(1.0, 0.0, false));
+        assert!(!left_raised(0.0, 0.0, false));
+        assert!(!left_raised(0.5, 0.0, false));
+        assert!(left_raised(0.4, 0.1, true));
+        assert!(!left_raised(0.1, 0.1, true));
     }
 
     #[test]
     fn a_muted_output_lets_nothing_be_heard() {
-        let sink = |volume: &[u32], muted| Sink {
-            name: c"speaker".to_owned(),
-            volume: volume.to_vec(),
+        assert_eq!(sink(&[32_768, 32_768], false, false).level(), 0.5);
+        assert_eq!(sink(&[65_536], true, false).level(), 0.0);
+        assert_eq!(sink(&[], false, false).level(), 0.0);
+        // Outputs round their volume.
+        let before = |volume, muted| Before {
+            volume: vec![volume],
             muted,
         };
-        assert_eq!(sink(&[32_768, 32_768], false).level(), 0.5);
-        assert_eq!(sink(&[65_536], true).level(), 0.0);
-        assert_eq!(sink(&[], false).level(), 0.0);
+        assert!(sink(&[32_767], false, false).is_as(&before(32_768, false)));
+        assert!(!sink(&[32_768], true, false).is_as(&before(32_768, false)));
+        assert!(!sink(&[655], false, false).is_as(&before(0, false)));
     }
 
     #[test]

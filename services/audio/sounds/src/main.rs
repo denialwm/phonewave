@@ -10,7 +10,7 @@
 //!
 //! A sound has the volume Denial's settings have for its kind, whatever the
 //! media volume is, and follows it while it plays. SIGTERM ends it. Never end
-//! it with SIGKILL: the output may be raised for it.
+//! it with SIGKILL: others may be muted for it.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use denial_sounds::player::{Player, Role, Sound, restore};
+use denial_sounds::player::{FOLLOW, Player, Role, Sound, restore};
 use denial_sounds::settings::Volume;
 use denial_sounds::{Kind, make};
 use tone_decoder::Tone;
@@ -29,8 +29,6 @@ use tone_decoder::Tone;
 const READY: Duration = Duration::from_secs(1);
 /// How soon a changed volume, and the end of the sound, are noticed.
 const NOTICE: Duration = Duration::from_millis(50);
-/// How often another output is noticed.
-const FOLLOW: Duration = Duration::from_secs(1);
 /// An output that cannot be put back is tried this often, half a second apart.
 const TRIES: u32 = 10;
 
