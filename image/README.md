@@ -251,7 +251,9 @@ on they are packages like any other, and `pacman -Syu` keeps them current.
 
 The kernel, its modules and their firmware are one partition write, so they
 never disagree. Writing a new `boot.img` changes the files under the mounted
-filesystem: reboot right after.
+filesystem: reboot right after. Only `phonewave-boot` keeps the running
+system whole until then: it moves the tail to memory before it writes
+(`services/boot/phonewave-boot`, "The running system after a write").
 
 ## Firmware
 

@@ -57,13 +57,45 @@ A flash:
    against the list, and that it is a boot image (`ANDROID!`);
 3. copies the whole partition to `previous/PART.img`, with its hash and
    release, and checks it read what the partition held;
-4. puts the update on trial (`trial`), then writes it, syncs, and reads it
-   back from the storage. When it reads back different, the kept image goes
-   straight back.
+4. puts the update on trial (`trial`);
+5. moves the running kernel's boot image tail to memory (below), then writes
+   the update, syncs, and reads it back from the storage. When it reads back
+   different, the kept image goes straight back.
 
 `--json` prints progress as lines of `{"stage": ..., "percent": ...}`,
 stages `download`, `verify`, `save`, `write` and `check`; an error goes to
 standard error, with status 1.
+
+## The running system after a write
+
+The early userspace mounts the tail of the running slot's boot image (the
+kernel's modules, the phone's firmware and what services read about the
+hardware, `image/README.md`) at `/usr/lib/modules` straight from the boot
+partition. Writing that partition replaces those files under the running
+system, which may run for days before the person restarts. Then fprintd,
+which starts anew for every use, finds no sensor, Wi-Fi that loads its
+firmware again after a sleep does not come back, and no module loads. Writing
+the old image back does not bring the files back either.
+
+So before every write, an update's or the kept image's, phonewave-boot copies
+the running tail to a tmpfs and mounts it over
+`/usr/lib/modules/RELEASE` (`src/tail.rs`). That costs its unpacked size in
+memory, about 50 MiB, until the restart, which drops it.
+
+- The stock firmware mounted inside the tail (`image/stock-firmware`) is
+  bound into the copy, not copied.
+- It covers the release folder, not `/usr/lib/modules`: a service that
+  already runs with a bind of that folder, as fprintd does, gets the copy too.
+- It happens only when the tail is mounted from the partition about to be
+  written, so an init_boot copies nothing, nor does a second write in the
+  same boot.
+- When the copy fails, for want of memory or because the partition was
+  written by hand and its tail is already gone, a line on standard error says
+  so and the write goes on: it may be what repairs the phone.
+
+It mounts in the namespace it runs in, so whatever starts it, as
+denial-packages.service does, must not have a mount namespace of its own.
+Writing a boot partition by hand (`dd`) has none of this: restart right after.
 
 ## The trial
 
@@ -143,4 +175,5 @@ must be newer than the test list's to be taken: remove
 ## Building
 
 `make`, `make check`, `make install`; the recipe is
-`image/recipes/phonewave-boot`.
+`image/recipes/phonewave-boot`. The test of the tail's copy mounts in a user
+namespace of its own, and says it was skipped where there are none.

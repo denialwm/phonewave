@@ -7,6 +7,7 @@ mod fetch;
 mod image;
 mod index;
 mod state;
+mod tail;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -552,9 +553,9 @@ fn flash(part: &'static str, wanted: &str, out: &mut Output) -> Result<(), Strin
             failed: false,
         })
         .inspect_err(|_| cleanup())?;
-    let written =
-        image::write_partition(&unpacked, &partition.dev, &mut |p| out.progress("write", p))
-            .map_err(|error| format!("writing {}: {error}", partition.name));
+    let written = write(&phone, &unpacked, &partition, &mut |p| {
+        out.progress("write", p)
+    });
     cleanup();
     out.progress("check", 0);
     let landed = written.and_then(|()| {
@@ -568,7 +569,7 @@ fn flash(part: &'static str, wanted: &str, out: &mut Output) -> Result<(), Strin
     });
     if let Err(error) = landed {
         // The kept image goes straight back.
-        let back = write_back(&state, part, &partition);
+        let back = write_back(&phone, &state, part, &partition);
         let _ = state.end_trial();
         return Err(match back {
             Ok(()) => format!("{error}; the previous image was written back"),
@@ -585,9 +586,33 @@ fn flash(part: &'static str, wanted: &str, out: &mut Output) -> Result<(), Strin
     Ok(())
 }
 
+/// Writes `image` over `partition`. The running system keeps its boot image
+/// tail; when that fails the write goes on, since it may be what repairs the
+/// phone, and a restart brings the tail back.
+fn write(
+    phone: &Phone,
+    image: &Path,
+    partition: &device::Partition,
+    progress: &mut dyn FnMut(u32),
+) -> Result<(), String> {
+    if let Err(error) = tail::keep(&phone.kernel, &partition.dev) {
+        eprintln!(
+            "the running kernel's files could not be kept ({error}): \
+             fingerprint and Wi-Fi may stop until the phone restarts"
+        );
+    }
+    image::write_partition(image, &partition.dev, progress)
+        .map_err(|error| format!("writing {}: {error}", partition.name))
+}
+
 /// Writes the kept image of `part` back, after checking it is what was
 /// kept, and reads it back.
-fn write_back(state: &State, part: &str, partition: &device::Partition) -> Result<(), String> {
+fn write_back(
+    phone: &Phone,
+    state: &State,
+    part: &str,
+    partition: &device::Partition,
+) -> Result<(), String> {
     let (hash, _) = state
         .previous(part)
         .ok_or_else(|| format!("no image of {part} is kept"))?;
@@ -596,8 +621,7 @@ fn write_back(state: &State, part: &str, partition: &device::Partition) -> Resul
     if actual != hash || size > partition.size {
         return Err(format!("the kept {part} image is damaged"));
     }
-    image::write_partition(&kept, &partition.dev, &mut |_| {})
-        .map_err(|error| format!("writing {}: {error}", partition.name))?;
+    write(phone, &kept, partition, &mut |_| {})?;
     let back = image::hash_device(&partition.dev, size)
         .map_err(|error| format!("reading {} back: {error}", partition.name))?;
     if back != hash {
@@ -629,7 +653,7 @@ fn restore(part: &'static str, out: &mut Output) -> Result<(), String> {
         return Err(format!("{} already holds the kept image", partition.name));
     }
     out.progress("write", 0);
-    write_back(&state, part, &partition)?;
+    write_back(&phone, &state, part, &partition)?;
     out.progress("check", 100);
     state.end_trial()?;
     state.forget_restored()?;
