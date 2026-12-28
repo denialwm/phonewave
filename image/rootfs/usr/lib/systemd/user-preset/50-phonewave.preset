@@ -4,3 +4,4 @@ enable callaudio.service
 enable calls-manager.service
 enable denial-clockd.service
 enable phonewave-pushd.service
+enable mpris-proxy.service

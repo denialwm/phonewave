@@ -1,0 +1,12 @@
+# Turns on mpris-proxy once, on a phone that already had bluez-utils.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/phonewave-system/enable-mpris-proxy
+Target = usr/lib/systemd/user-preset/50-phonewave.preset
+
+[Action]
+Description = Turning on mpris-proxy for existing phones...
+When = PostTransaction
+Exec = /usr/lib/phonewave-system/enable-mpris-proxy

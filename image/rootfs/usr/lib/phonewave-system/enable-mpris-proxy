@@ -1,0 +1,19 @@
+#!/bin/sh
+# Once: bluez-utils already ships mpris-proxy.service on every phone, so
+# phonewave-new-services (Install of usr/lib/systemd/user/*) never sees it
+# on a phone made before 50-phonewave.preset named it. Enable globally
+# once; the stamp leaves a later disable alone, as enable-new-services
+# leaves units alone after their first install.
+# pacman hook on each phonewave-system install or upgrade; does nothing
+# once the stamp is there. User services start from the next session.
+set -eu
+stamp=/var/lib/phonewave-system/mpris-proxy-preset
+[ -e "$stamp" ] && exit 0
+unit=/usr/lib/systemd/user/mpris-proxy.service
+[ -f "$unit" ] || exit 0
+preset=/usr/lib/systemd/user-preset/50-phonewave.preset
+grep -qxF 'enable mpris-proxy.service' "$preset" || exit 0
+systemctl --global enable mpris-proxy.service
+install -d /var/lib/phonewave-system
+: > "$stamp"
+echo "phonewave: mpris-proxy enabled for every user (once)"
