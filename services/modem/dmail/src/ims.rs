@@ -799,7 +799,7 @@ impl<'a> Ims<'a> {
                 };
                 if settings
                     .tlv(0x14)
-                    .is_some_and(|a| a.eq_ignore_ascii_case(apn.as_bytes()))
+                    .is_some_and(|a| apn_name(a).eq_ignore_ascii_case(apn.as_bytes()))
                 {
                     return Ok(Some(index));
                 }
@@ -820,6 +820,11 @@ impl<'a> Ims<'a> {
         }
         profile
     }
+}
+
+/// A profile's APN (TLV 0x14) without the NUL some modems end it with.
+fn apn_name(raw: &[u8]) -> &[u8] {
+    raw.split(|&b| b == 0).next().unwrap_or(raw)
 }
 
 /// The 3GPP profile indexes in a WDS profile list (TLV 0x01: a count, then
@@ -925,6 +930,13 @@ mod tests {
         assert_eq!(profile_indexes(&[]), Vec::<u8>::new());
         // Truncated: stops without panicking.
         assert_eq!(profile_indexes(&[2, 0, 1, 0, 0, 2, 9, b'x']), vec![1]);
+    }
+
+    #[test]
+    fn reads_profile_apn() {
+        assert_eq!(apn_name(b"IMS"), b"IMS");
+        assert_eq!(apn_name(b"ims\0"), b"ims");
+        assert_eq!(apn_name(b""), b"");
     }
 
     #[test]
