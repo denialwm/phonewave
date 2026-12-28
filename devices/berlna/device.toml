@@ -1,0 +1,25 @@
+# Motorola edge (2021), XT2141-2.
+codename = "berlna"
+model = "Motorola edge (2021)"
+chassis = "handset"
+soc = "sm7325"
+dtb = "qcom/sm7325-motorola-berlna.dtb"
+
+[display]
+# Tianma NT36672E video-mode LCD with DSC. The stock tree lists 144, 120,
+# 90, 60, 50 and 48 Hz; the kernel drives 144 Hz.
+panel = "motorola,berlna-tianma-nt36672e"
+resolution = [1080, 2460]
+refresh_hz = [144]
+
+[touch]
+controller = "novatek,nt36675-spi"
+
+[haptics]
+actuator = "Awinic AW8695 LRA"
+input_name = "aw8697-haptics"
+
+[boot]
+partitions = ["boot"]
+running = true
+bootloader = true
