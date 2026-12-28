@@ -422,6 +422,13 @@ its setup instead of the lock screen. No "configured" flag.
   of them. Android has the radius as `rounded_corner_radius`; one in dp counts
   times the density over 160. Without the file they are 20 px times the scale
   from the sides.
+- Settings: a phone whose hardware needs other values than Denial's own says
+  them in its tail, `denial/settings.json`, copied to
+  `/etc/xdg/denial/settings.json` at boot: only the keys that differ, as they
+  are in the user's file, without `version` and `revision`. What the user sets
+  comes before them. The island's size around a larger camera is one
+  (`plugins`, `denial_mix.island.size`); its position is not, since the
+  camera's own file says that.
 - Denial may turn Wi-Fi power save off while a screen is lit
   (`power_save_allowed`, the video group's).
 - The msm driver keeps GPU buffers out of swap; a hung kernel reboots after

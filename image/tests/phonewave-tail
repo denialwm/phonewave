@@ -80,6 +80,16 @@ if os.path.exists(device):
     assert corners["panel_width"] == min(resolution), (corners, resolution)
 EOF
 	fi
+	# Denial says itself which version and revision its settings have.
+	if [ -f "$tail/denial/settings.json" ]; then
+		python3 - "$tail" <<'EOF' || bad "$device: denial/settings.json"
+import json, sys
+
+settings = json.load(open(f"{sys.argv[1]}/denial/settings.json"))
+assert isinstance(settings, dict) and settings, settings
+assert not settings.keys() & {"version", "revision"}, settings
+EOF
+	fi
 done
 
 # Fake tails.
