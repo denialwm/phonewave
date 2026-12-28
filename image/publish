@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Put the built image, and phones' boot images, where users download them:
+# Put the built image(s), and phones' boot images, where users download them:
 # https://packages.denialwm.org/images/.
-# Usage: image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT]
-#                          [CODENAME=BOOT_IMAGE...]
+# Usage: image/publish HOST [--boot-only] [--microg | --both] [--init-boot IMAGE]
+#                          [--note TEXT] [CODENAME=BOOT_IMAGE...]
 #
 #   HOST                 SSH name of the package server; its user may sudo
 #   --boot-only          send only the boot images, for a phone that joins
 #                        the image already published
+#   --microg             publish $PHONEWAVE_CACHE/image/out-microg as
+#                        denial-mobile-microg-DATE.zip
+#   --both               publish both $PHONEWAVE_CACHE/image/out (GApps) and
+#                        $PHONEWAVE_CACHE/image/out-microg (microG) together
 #   --init-boot IMAGE    an init_boot of image/init-boot to offer installed
 #                        phones (with --boot-only; otherwise the image's own)
 #   --note TEXT          one line on what changed, which Packages shows
@@ -14,12 +18,13 @@
 #   CODENAME=BOOT_IMAGE  a phone's boot image, named after its kernel build:
 #                        nx809j=/path/boot-321.img
 #
-# Packs $PHONEWAVE_CACHE/image/out as denial-mobile-DATE.zip (userdata.img,
-# init_boot.img, flash.sh, SHA256SUMS), DATE the day the image was built, and
-# each boot image as boot/CODENAME/CODENAME-NAME.zip, each with a .sha256
-# beside it: what a phone is installed from. Only an image built without
+# Packs $PHONEWAVE_CACHE/image/out as denial-mobile-DATE.zip and/or
+# $PHONEWAVE_CACHE/image/out-microg as denial-mobile-microg-DATE.zip
+# (userdata.img, init_boot.img, flash.sh, SHA256SUMS), DATE the day the image
+# was built, and each boot image as boot/CODENAME/CODENAME-NAME.zip, each with
+# a .sha256 beside it: what a phone is installed from. Only images built without
 # --dev-access: one that holds the lab's keys never leaves this workstation.
-# The server keeps the two newest images and every boot image.
+# The server keeps the two newest images per variant and every boot image.
 #
 # Installed phones update from the signed list boot/index.json.asc
 # (services/boot/phonewave-boot): each boot image and the init_boot go up
@@ -38,13 +43,15 @@ out=$cache/image/out
 work=${XDG_CACHE_HOME:-$HOME/.cache}/phonewave/image/release
 key_config=${XDG_CONFIG_HOME:-$HOME/.config}/denial-os/release-key
 repo_key=$here/rootfs/usr/share/phonewave-system/denial-repo-key.asc
-usage='usage: image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT] [CODENAME=BOOT_IMAGE...]'
+usage='usage: image/publish HOST [--boot-only] [--microg | --both] [--init-boot IMAGE] [--note TEXT] [CODENAME=BOOT_IMAGE...]'
 host=${1:?$usage}
 shift
-boot_only= init_boot= note=
+boot_only= microg= both= init_boot= note=
 while [ $# -gt 0 ]; do
   case $1 in
     --boot-only) boot_only=1; shift ;;
+    --microg) microg=1; shift ;;
+    --both) both=1; shift ;;
     --init-boot) init_boot=${2:?$usage}; shift 2 ;;
     --note) note=${2?$usage}; shift 2 ;;
     --*) echo "$usage" >&2; exit 2 ;;
@@ -54,6 +61,10 @@ done
 [ -z "$boot_only" ] || [ $# -gt 0 ] || [ -n "$init_boot" ] || { echo "$usage" >&2; exit 2; }
 [ -n "$boot_only" ] || [ -z "$init_boot" ] ||
   { echo "--init-boot goes with --boot-only; the image publishes its own" >&2; exit 2; }
+[ -z "$microg" ] || [ -z "$both" ] ||
+  { echo "--microg and --both exclude each other" >&2; exit 2; }
+[ -z "$boot_only" ] || { [ -z "$microg" ] && [ -z "$both" ]; } ||
+  { echo "--microg and --both cannot be used with --boot-only" >&2; exit 2; }
 remote=/srv/packages/images
 
 # Everything checked before anything is built.
@@ -65,25 +76,39 @@ for tool in gpg gpgv zstd zip python3; do
   command -v $tool > /dev/null || { echo "$tool is missing" >&2; exit 1; }
 done
 
-rm -rf "$work"
-mkdir -p "$work"
-if [ -z "$boot_only" ]; then
-  [ -f "$out/userdata.img" ] || { echo "no image in $out: run image/build" >&2; exit 1; }
-  [ ! -e "$out/root/root/.ssh/authorized_keys" ] ||
-    { echo "this image was built with --dev-access" >&2; exit 1; }
-  size=$(od -An -tu4 -j12 -N4 "$out/init_boot.img" | tr -d ' ')
-  ! tail -c +4097 "$out/init_boot.img" | head -c "$size" | lz4 -dc 2>/dev/null |
+published_names=()
+pack_variant() {  # OUT_DIR PREFIX
+  local dir=$1 prefix=$2 size version name
+  [ -f "$dir/userdata.img" ] || { echo "no image in $dir: run image/build" >&2; exit 1; }
+  [ ! -e "$dir/root/root/.ssh/authorized_keys" ] ||
+    { echo "image in $dir was built with --dev-access" >&2; exit 1; }
+  size=$(od -An -tu4 -j12 -N4 "$dir/init_boot.img" | tr -d ' ')
+  ! tail -c +4097 "$dir/init_boot.img" | head -c "$size" | lz4 -dc 2>/dev/null |
     cpio -t 2>/dev/null | grep -q authorized_keys ||
-    { echo "this init_boot was built with --dev-access" >&2; exit 1; }
-  init_boot=$out/init_boot.img
+    { echo "init_boot in $dir was built with --dev-access" >&2; exit 1; }
+  [ -n "$init_boot" ] || init_boot=$dir/init_boot.img
 
-  version=$(date -r "$out/userdata.img" +%Y.%m.%d)
-  name=denial-mobile-$version
+  version=$(date -r "$dir/userdata.img" +%Y.%m.%d)
+  name=$prefix-$version
   mkdir -p "$work/$name"
-  cp "$out/userdata.img" "$out/init_boot.img" "$out/flash.sh" "$work/$name/"
+  cp "$dir/userdata.img" "$dir/init_boot.img" "$dir/flash.sh" "$work/$name/"
   (cd "$work/$name" && sha256sum userdata.img init_boot.img flash.sh > SHA256SUMS)
   (cd "$work" && zip -q -6 -r "$name.zip" "$name" && sha256sum "$name.zip" > "$name.zip.sha256")
   rm -r "$work/$name"
+  published_names+=("$name")
+}
+
+rm -rf "$work"
+mkdir -p "$work"
+if [ -z "$boot_only" ]; then
+  if [ -n "$both" ]; then
+    pack_variant "$out" denial-mobile
+    pack_variant "$cache/image/out-microg" denial-mobile-microg
+  elif [ -n "$microg" ]; then
+    pack_variant "$cache/image/out-microg" denial-mobile-microg
+  else
+    pack_variant "$out" denial-mobile
+  fi
 fi
 
 list_args=()
@@ -161,11 +186,15 @@ sed -n 's/^drop //p' "$list/drop" | while read -r gone; do
 done
 ssh -o BatchMode=yes "$host" "
   cd $remote
-  ls denial-mobile-*.zip 2>/dev/null | sort | head -n -2 | while read -r old; do
-    sudo -u packages rm -f \"\$old\" \"\$old.sha256\"
+  for pattern in 'denial-mobile-[0-9]*.zip' 'denial-mobile-microg-[0-9]*.zip'; do
+    ls \$pattern 2>/dev/null | sort | head -n -2 | while read -r old; do
+      sudo -u packages rm -f \"\$old\" \"\$old.sha256\"
+    done
   done
   sudo chown -R packages:packages $remote
   sudo restorecon -R $remote
   ls -la . boot/*"
-[ -n "$boot_only" ] || echo "published https://packages.denialwm.org/images/$name.zip"
+for name in "${published_names[@]}"; do
+  echo "published https://packages.denialwm.org/images/$name.zip"
+done
 echo "listed https://packages.denialwm.org/images/boot/index.json.asc"

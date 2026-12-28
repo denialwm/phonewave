@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Build the images that install a phone (or a generic/shared UEFI rootfs).
-# Usage: image/build [--droidloom] [--local-builds | --published] [--dev-access [--setup]] [--rootfs-only] [--generic] [--arch x86_64|aarch64]
+# Usage: image/build [--droidloom [--microg]] [--local-builds | --published] [--dev-access [--setup]] [--rootfs-only] [--generic] [--arch x86_64|aarch64]
 #
-#   --droidloom   include Droidloom
+#   --droidloom   include Droidloom (with droidloom-gapps by default)
+#   --microg      with --droidloom, include droidloom-microg instead of
+#                 droidloom-gapps and write to $PHONEWAVE_CACHE/image/out-microg
 #   --rootfs-only build only the unpacked rootfs ($PHONEWAVE_CACHE/image/out/root),
 #                 skipping Android init_boot.img and ext4 userdata.img packing.
 #   --generic     build a generic UEFI DenialOS rootfs (without phone-only
@@ -42,11 +44,12 @@ denial_key=AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
 
 inside=
 [ "${1:-}" = --inside ] && { inside=1; shift; }
-droidloom= local_builds= published= dev_access= setup= rootfs_only= generic=
+droidloom= microg= local_builds= published= dev_access= setup= rootfs_only= generic=
 arch=aarch64
 while [ $# -gt 0 ]; do
   case $1 in
     --droidloom) droidloom=1; shift ;;
+    --microg) microg=1; shift ;;
     --local-builds) local_builds=1; shift ;;
     --published) published=1; shift ;;
     --dev-access) dev_access=1; shift ;;
@@ -63,6 +66,10 @@ case $arch in
 esac
 [ -n "$generic" ] || [ "$arch" = aarch64 ] ||
   { echo "--arch x86_64 requires --generic" >&2; exit 2; }
+[ -z "$microg" ] || [ -n "$droidloom" ] ||
+  { echo "--microg requires --droidloom" >&2; exit 2; }
+[ -z "$microg" ] || [ -z "$generic" ] ||
+  { echo "--microg and --generic exclude each other" >&2; exit 2; }
 [ -z "$local_builds" ] || [ -z "$published" ] ||
   { echo "--local-builds and --published exclude each other" >&2; exit 2; }
 host_arch=$(uname -m)
@@ -71,6 +78,10 @@ if [ -n "$generic" ]; then
   out=$shared/out-generic-$arch
   pkgcache=$shared/pkg-$arch
   gnupg=$shared/gnupg-$arch
+elif [ -n "$microg" ]; then
+  out=$shared/out-microg
+  pkgcache=$shared/pkg
+  gnupg=$shared/gnupg
 else
   out=$shared/out
   pkgcache=$shared/pkg
@@ -158,8 +169,13 @@ Server = file://$out/repo"
       [ -n "$newest" ] || { echo "no $project build in $builds" >&2; exit 1; }
       echo "local $project: $newest"
       ln "$newest"/*.pkg.tar.zst "$out/repo/"
-      # The local Google apps add-on is not ours to hand out.
-      [ -n "$dev_access" ] || rm -f "$out/repo"/droidloom-gapps-*
+      if [ -n "$microg" ]; then
+        rm -f "$out/repo"/droidloom-gapps-*
+      else
+        rm -f "$out/repo"/droidloom-microg-*
+        # The local Google apps add-on is not ours to hand out.
+        [ -n "$dev_access" ] || rm -f "$out/repo"/droidloom-gapps-*
+      fi
     done
   fi
   if [ -z "$published" ]; then
@@ -221,6 +237,7 @@ EOF
 
   local flags=()
   [ -n "$droidloom" ] && flags+=(--droidloom)
+  [ -n "$microg" ] && flags+=(--microg)
   [ -n "$local_builds" ] && flags+=(--local-builds)
   [ -n "$published" ] && flags+=(--published)
   [ -n "$dev_access" ] && flags+=(--dev-access)
@@ -259,7 +276,7 @@ EOF
 # (devices/<codename>/ in Phonewave).
 # Usage: flash.sh [PACKAGE...]
 # Each PACKAGE is a pacman package the phone installs as it first starts,
-# such as droidloom-gapps, which has to be there before Android first boots.
+# such as droidloom-gapps or droidloom-microg, before Android first boots.
 set -eu
 packages=
 for package; do packages="$packages $(realpath "$package")"; done
@@ -337,9 +354,16 @@ inside() {
     fi
   else
     mapfile -t list < <(grep -hv '^\s*\(#\|$\)' "$here/packages/base" "$here/packages/phonewave")
-    [ -n "$droidloom" ] && list+=(droidloom-runtime droidloom-image)
-    [ -n "$droidloom" ] && { [ -n "$published" ] || compgen -G "$out/repo/droidloom-gapps-*" > /dev/null; } &&
-      list+=(droidloom-gapps)
+    if [ -n "$droidloom" ]; then
+      list+=(droidloom-runtime droidloom-image)
+      if [ -n "$microg" ]; then
+        { [ -n "$published" ] || compgen -G "$out/repo/droidloom-microg-*" > /dev/null; } &&
+          list+=(droidloom-microg)
+      else
+        { [ -n "$published" ] || compgen -G "$out/repo/droidloom-gapps-*" > /dev/null; } &&
+          list+=(droidloom-gapps)
+      fi
+    fi
   fi
   pacman -r "$root" --config "$out/pacman.conf" --gpgdir "$gnupg" --cachedir "$pkgcache" \
     --hookdir "$root/etc/pacman.d/hooks" --logfile "$out/pacman.log" \

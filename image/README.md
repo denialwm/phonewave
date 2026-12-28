@@ -465,8 +465,8 @@ install every user runs and needs nothing but fastboot: use it first. The
 phone makes new SSH host keys, so forget the old ones
 (`ssh-keygen -R HOST`).
 
-`image/install-userdata HOST [PACKAGE...]` does the same over SSH, rescue
-included, and puts the old root's SSH host keys in the new one. It works
+`image/install-userdata [--microg] HOST [PACKAGE...]` does the same over SSH,
+rescue included, and puts the old root's SSH host keys in the new one. It works
 only while the rescue lets the workstation's key in; when it stops at
 "no rescue shell", the phone already sits in the rescue: run `flash.sh`.
 
@@ -529,16 +529,19 @@ Users install from `https://packages.denialwm.org/images/`, as the manual's
 "Install on a phone" page says (denial-website,
 `manual/content/docs/install-on-a-phone.md`, English and Chinese):
 
-    image/build --droidloom --published        # no --dev-access
-    image/publish denial-repo --note "One line on what changed" nx809j=/path/to/boot-321.img
+    image/build --droidloom --published              # GApps image, no --dev-access
+    image/build --droidloom --microg --published     # microG image, into out-microg/
+    image/publish denial-repo --both --note "One line on what changed" nx809j=/path/to/boot-321.img
 
-`image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT]
-[CODENAME=BOOT_IMAGE...]` packs `out/` as `denial-mobile-DATE.zip` and each
-boot image as `boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and
-uploads them; it refuses an image or init_boot built with `--dev-access`.
-For a phone that joins the image already published, `image/publish
-denial-repo --boot-only CODENAME=BOOT_IMAGE` sends its boot image alone.
-The server keeps the two newest images.
+`image/publish HOST [--boot-only] [--microg | --both] [--init-boot IMAGE]
+[--note TEXT] [CODENAME=BOOT_IMAGE...]` packs `out/` as
+`denial-mobile-DATE.zip` and/or `out-microg/` as
+`denial-mobile-microg-DATE.zip`, and each boot image as
+`boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and uploads them;
+it refuses an image or init_boot built with `--dev-access`. For a phone that
+joins the image already published, `image/publish denial-repo --boot-only
+CODENAME=BOOT_IMAGE` sends its boot image alone. The server keeps the two
+newest images per variant.
 
 Installed phones take kernels and init_boots from Packages, never from
 pacman (`services/boot/phonewave-boot`). Each publish also puts every boot

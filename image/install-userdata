@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Write the built image on a phone that already runs one, without going
 # through fastboot. For quick tries; flash.sh is the install.
-# Usage: image/install-userdata HOST [PACKAGE...]
+# Usage: image/install-userdata [--microg] HOST [PACKAGE...]
 #
 # The phone runs Linux, or already sits in our init_boot's rescue. Asks the
 # installed system for rescue, writes the image over SSH where the early
 # userspace boots it from (denial where the phone has one, else userdata),
 # reads it back, reboots into it. Each PACKAGE is a pacman package the phone
-# installs as it first starts, as flash.sh's: droidloom-gapps, say, which has
-# to be there before Android first boots.
+# installs as it first starts, as flash.sh's: droidloom-gapps or
+# droidloom-microg, say, which has to be there before Android first boots.
 set -euo pipefail
 cache=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}
-host=${1:?usage: image/install-userdata HOST [PACKAGE...]}
+out_dir=$cache/image/out
+if [ "${1:-}" = --microg ]; then
+  out_dir=$cache/image/out-microg
+  shift
+fi
+host=${1:?usage: image/install-userdata [--microg] HOST [PACKAGE...]}
 shift
-image=$cache/image/out/userdata.img
+image=$out_dir/userdata.img
 # Rescue's dropbear makes new host keys every boot.
 phone=(ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
   -o ConnectTimeout=3 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$host")
@@ -35,8 +40,8 @@ for name in denial userdata; do
   [ -z "$part" ] || break
 done
 [ -n "$part" ] || { echo "no denial or userdata partition" >&2; exit 1; }
-raw=$cache/image/out/userdata.raw
-kept=$cache/image/out/phone-state.tar
+raw=$out_dir/userdata.raw
+kept=$out_dir/phone-state.tar
 trap 'rm -f "$raw" "$kept"' EXIT
 # The phone keeps what is its own, not the image's: its SSH identity, which
 # the new root would otherwise make on first boot.
