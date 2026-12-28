@@ -106,7 +106,8 @@ pub struct ModemProps {
     pub ims: String,
     /// Whether the cellular radio is powered on; false in airplane mode.
     pub radio_powered: bool,
-    /// Preferred network mode: 5g, 4g, or 4g-only.
+    /// Preferred network mode: 5g, 4g, or 4g-only. Empty until the modem is
+    /// up, and on a modem without the choice.
     pub preferred_mode: String,
     /// What the network last refused and when; empty and 0 for nothing.
     pub last_reject: (String, i64),
@@ -127,7 +128,7 @@ impl ModemProps {
             attached: false,
             ims: "off".into(),
             radio_powered: true,
-            preferred_mode: "5g".into(),
+            preferred_mode: String::new(),
             last_reject: (String::new(), 0),
         }
     }
@@ -204,7 +205,8 @@ impl Modem {
         self.props.radio_powered
     }
 
-    /// Preferred cellular mode: `5g`, `4g`, or `4g-only`.
+    /// Preferred cellular mode: `5g`, `4g`, or `4g-only`. Empty until the
+    /// modem is up, and on a modem without the choice.
     #[zbus(property)]
     fn preferred_mode(&self) -> String {
         self.props.preferred_mode.clone()
@@ -248,7 +250,8 @@ impl Modem {
     }
 
     /// Selects preferred cellular RAT mode: `"5g"` (or `"auto"`), `"4g"`, or
-    /// `"4g-only"`. Saved across restarts.
+    /// `"4g-only"`, which leaves no calls while VoLTE is not registered.
+    /// Saved across restarts. Refused during a call.
     async fn set_preferred_mode(&self, mode: String) -> Result<(), Error> {
         let Some(parsed) = crate::network::PreferredMode::parse(&mode) else {
             return Err(Error::InvalidArgs(
@@ -1108,9 +1111,6 @@ impl Bus {
     ) -> zbus::Result<Self> {
         let mut modem = ModemProps::starting(settings.sim_slot);
         modem.radio_powered = settings.radio_enabled;
-        modem.preferred_mode = crate::network::PreferredMode::from_code(settings.preferred_mode)
-            .as_str()
-            .into();
         if !settings.radio_enabled {
             modem.state = "off".into();
         }

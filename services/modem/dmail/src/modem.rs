@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::qmi::{Client, Error, Message};
 
+const GET_CAPABILITIES: u16 = 0x20;
 const GET_MSISDN: u16 = 0x24;
 const GET_IDS: u16 = 0x25;
 const GET_OPERATING_MODE: u16 = 0x2d;
@@ -11,6 +12,8 @@ const SET_OPERATING_MODE: u16 = 0x2e;
 const BIND_SUBSCRIPTION: u16 = 0x54;
 pub const ONLINE: u8 = 0;
 const LOW_POWER: u8 = 1;
+/// 5G NR among the radio interfaces of the modem's capabilities.
+const RADIO_NR: u8 = 10;
 /// The QMI error for data the SIM does not hold.
 const NOT_PROVISIONED: u16 = 0x10;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,6 +40,22 @@ pub async fn operating_mode(dms: &Client) -> Result<u8, Error> {
         Some(&[mode]) => Ok(mode),
         _ => Err(Error::Malformed("operating mode")),
     }
+}
+
+/// Whether the modem has a 5G radio.
+pub async fn has_nr(dms: &Client) -> Result<bool, Error> {
+    let reply = dms
+        .call(Message::request(GET_CAPABILITIES), TIMEOUT)
+        .await?;
+    parse_has_nr(&reply).ok_or(Error::Malformed("modem capabilities"))
+}
+
+fn parse_has_nr(msg: &Message) -> Option<bool> {
+    // Two data rates, the data service and SIM capabilities, then the
+    // counted radio interfaces.
+    let radios = msg.tlv(0x01)?.get(10..)?;
+    let (&count, list) = radios.split_first()?;
+    Some(list.get(..count.into())?.contains(&RADIO_NR))
 }
 
 pub async fn set_online(dms: &Client) -> Result<(), Error> {
@@ -111,5 +130,19 @@ mod tests {
         assert!(!luhn_valid(b"490154203237519"));
         assert!(!luhn_valid(b"000000000000000"));
         assert!(!luhn_valid(b"49015420323751"));
+    }
+
+    #[test]
+    fn finds_5g_among_the_radios() {
+        let caps = |radios: &[u8]| {
+            let mut v = vec![0; 10];
+            v.push(radios.len() as u8);
+            v.extend(radios);
+            Message::request(GET_CAPABILITIES).with(0x01, v)
+        };
+        assert_eq!(parse_has_nr(&caps(&[4, 5, 8, 10])), Some(true));
+        assert_eq!(parse_has_nr(&caps(&[4, 5, 8])), Some(false));
+        let short = Message::request(GET_CAPABILITIES).with(0x01, vec![0; 9]);
+        assert_eq!(parse_has_nr(&short), None);
     }
 }

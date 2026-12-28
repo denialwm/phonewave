@@ -122,21 +122,21 @@ pub async fn serving(nas: &Client) -> Result<Serving, Error> {
     parse_serving(&nas.call(Message::request(SERVING_SYSTEM), TIMEOUT).await?)
 }
 
-/// Signal strength, 0 to 100: RSRP on 5G NR and LTE, RSSI on 2G and 3G.
+/// Signal strength, 0 to 100: RSRP on LTE and 5G, RSSI on 2G and 3G. A phone
+/// with both follows LTE: 5G comes and goes beside that cell, which carries
+/// the registration and the calls. 5G alone counts by itself.
 pub fn parse_signal(msg: &Message) -> Option<u8> {
     let percent =
         |value: i32, low: i32, high: i32| ((value - low) * 100 / (high - low)).clamp(0, 100) as u8;
-    // 5G NR Signal Strength (TLV 0x17): i16 RSRP (1 dBm) + i16 SNR (0.1 dB);
-    // i16::MIN (-32768) or non-negative values mark an inactive/unavailable NR leg.
-    if let Some(nr) = msg.tlv(0x17).filter(|v| v.len() >= 4) {
-        let rsrp = i16::from_le_bytes([nr[0], nr[1]]);
-        if rsrp != i16::MIN && rsrp < 0 {
-            return Some(percent(rsrp.into(), -140, -98));
-        }
-    }
-    if let Some(lte) = msg.tlv(0x14).filter(|v| v.len() >= 4) {
-        let rsrp = i16::from_le_bytes([lte[2], lte[3]]);
-        return Some(percent(rsrp.into(), -140, -98));
+    // LTE: i8 RSSI, i8 RSRQ, i16 RSRP, i16 SNR. 5G: i16 RSRP, i16 SNR. A cell
+    // the phone is not on is left out, or reads i16::MIN.
+    let rsrp = |tlv: u8, at: usize| {
+        let value = msg.tlv(tlv)?.get(at..at + 2)?;
+        let dbm = i16::from_le_bytes([value[0], value[1]]);
+        (dbm != i16::MIN && dbm < 0).then_some(dbm)
+    };
+    if let Some(dbm) = rsrp(0x14, 2).or_else(|| rsrp(0x17, 0)) {
+        return Some(percent(dbm.into(), -140, -98));
     }
     [0x13, 0x12]
         .iter()
@@ -183,7 +183,6 @@ pub const MODE_PREF_UMTS: u16 = 1 << 3;
 pub const MODE_PREF_LTE: u16 = 1 << 4;
 pub const MODE_PREF_5GNR: u16 = 1 << 6;
 pub const MODE_PREF_AUTO_4G: u16 = MODE_PREF_GSM | MODE_PREF_UMTS | MODE_PREF_LTE;
-pub const MODE_PREF_AUTO_5G: u16 = MODE_PREF_AUTO_4G | MODE_PREF_5GNR;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
 
@@ -242,10 +241,16 @@ impl PreferredMode {
         }
     }
 
+    /// The mask for this mode, from the one the modem has. Radios this does
+    /// not name stay as they are; after `LteOnly`, which turned them all off,
+    /// 2G and 3G come back.
     pub fn apply_to_mask(self, current: Option<u16>) -> u16 {
+        let base = current
+            .filter(|&mask| mask != MODE_PREF_LTE)
+            .unwrap_or(MODE_PREF_AUTO_4G);
         match self {
-            Self::Auto5g => current.unwrap_or(MODE_PREF_AUTO_5G) | MODE_PREF_5GNR | MODE_PREF_LTE,
-            Self::Lte => (current.unwrap_or(MODE_PREF_AUTO_4G) & !MODE_PREF_5GNR) | MODE_PREF_LTE,
+            Self::Auto5g => base | MODE_PREF_LTE | MODE_PREF_5GNR,
+            Self::Lte => (base | MODE_PREF_LTE) & !MODE_PREF_5GNR,
             Self::LteOnly => MODE_PREF_LTE,
         }
     }
@@ -262,10 +267,13 @@ pub async fn mode_preference(nas: &Client) -> Result<Option<u16>, Error> {
     })
 }
 
-/// Sets RAT mode preference (4G/5G) via QMI NAS `SET_SYSTEM_SELECTION_PREFERENCE`.
+/// Prefers `mode` until the modem restarts; a modem that has it is left alone.
 pub async fn set_mode_preference(nas: &Client, mode: PreferredMode) -> Result<u16, Error> {
-    let current = mode_preference(nas).await.ok().flatten();
+    let current = mode_preference(nas).await?;
     let mask = mode.apply_to_mask(current);
+    if current == Some(mask) {
+        return Ok(mask);
+    }
     let msg = Message::request(SET_SELECTION_PREFERENCE)
         .with(0x11, mask.to_le_bytes())
         .with(0x17, [UNTIL_POWER_CYCLE]);
@@ -475,14 +483,23 @@ mod tests {
         let sa = Message::request(SIGNAL_INFO).with(0x17, nr);
         assert_eq!(parse_signal(&sa), Some(50));
 
-        // 5G NR strong signal (-85 dBm) clamps to 100%, preferred over LTE.
+        // Beside LTE at -119 dBm, a strong 5G cell does not count.
         let mut strong = Vec::new();
         strong.extend((-85i16).to_le_bytes());
         strong.extend((200i16).to_le_bytes());
         let both = Message::request(SIGNAL_INFO)
             .with(0x14, [0xc0, 0xf6, 0x89, 0xff, 0, 0])
             .with(0x17, strong);
-        assert_eq!(parse_signal(&both), Some(100));
+        assert_eq!(parse_signal(&both), Some(50));
+
+        // Without a value for LTE it does.
+        let mut alone = Vec::new();
+        alone.extend((-85i16).to_le_bytes());
+        alone.extend((200i16).to_le_bytes());
+        let alone = Message::request(SIGNAL_INFO)
+            .with(0x14, [0, 0, 0x00, 0x80, 0, 0])
+            .with(0x17, alone);
+        assert_eq!(parse_signal(&alone), Some(100));
 
         // 5G NR sentinel i16::MIN (-32768) falls back to LTE RSRP.
         let mut unavail = Vec::new();
@@ -533,7 +550,7 @@ mod tests {
         );
         assert_eq!(PreferredMode::parse("invalid"), None);
 
-        let full = MODE_PREF_AUTO_5G | 0x0003;
+        let full = MODE_PREF_AUTO_4G | MODE_PREF_5GNR | 0x0003;
         let lte = PreferredMode::Lte.apply_to_mask(Some(full));
         assert_eq!(lte & MODE_PREF_5GNR, 0);
         assert_ne!(lte & MODE_PREF_LTE, 0);
@@ -546,5 +563,14 @@ mod tests {
         let only = PreferredMode::LteOnly.apply_to_mask(Some(full));
         assert_eq!(only, MODE_PREF_LTE);
         assert_eq!(PreferredMode::from_mask(only), PreferredMode::LteOnly);
+        // And back: calls need 2G and 3G where VoLTE does not work.
+        assert_eq!(
+            PreferredMode::Auto5g.apply_to_mask(Some(only)),
+            MODE_PREF_AUTO_4G | MODE_PREF_5GNR
+        );
+        assert_eq!(
+            PreferredMode::Lte.apply_to_mask(Some(only)),
+            MODE_PREF_AUTO_4G
+        );
     }
 }

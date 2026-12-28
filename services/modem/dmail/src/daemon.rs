@@ -229,42 +229,18 @@ impl Daemon<'_> {
                     let props = ModemProps {
                         state: if powered { "failed" } else { "off" }.into(),
                         radio_powered: powered,
-                        preferred_mode: network::PreferredMode::from_code(
-                            self.settings.preferred_mode,
-                        )
-                        .as_str()
-                        .into(),
                         ..ModemProps::starting(self.settings.sim_slot)
                     };
                     self.publish_modem(&props);
-                }
-                Command::SetPreferredMode(mode, reply) => {
-                    if let Some(parsed) = network::PreferredMode::parse(&mode) {
-                        self.settings.preferred_mode = parsed.code();
-                        self.save(config::PREFERRED_MODE, parsed.code());
-                        let _ = reply.try_send(Ok(()));
-                        let props = ModemProps {
-                            state: if self.settings.radio_enabled {
-                                "failed"
-                            } else {
-                                "off"
-                            }
-                            .into(),
-                            radio_powered: self.settings.radio_enabled,
-                            preferred_mode: parsed.as_str().into(),
-                            ..ModemProps::starting(self.settings.sim_slot)
-                        };
-                        self.publish_modem(&props);
-                    } else {
-                        let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
-                    }
                 }
                 Command::Restart(reply) => {
                     let _ = reply.try_send(Ok(()));
                     log("starting the modem over, as asked");
                     return true;
                 }
-                Command::Reconnect(reply) | Command::RestartRadio(reply) => {
+                Command::Reconnect(reply)
+                | Command::RestartRadio(reply)
+                | Command::SetPreferredMode(_, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
                 Command::SetSimSlot(slot, reply) => {
@@ -367,9 +343,6 @@ impl Daemon<'_> {
                 "off"
             }
             .into(),
-            preferred_mode: network::PreferredMode::from_code(self.settings.preferred_mode)
-                .as_str()
-                .into(),
             ..ModemProps::starting(self.settings.sim_slot)
         };
         self.publish_modem(&props);
@@ -396,18 +369,21 @@ impl Daemon<'_> {
         let crash = watch_crash(self.ex, tx.clone());
         let gone = async {
             let _ = rx.recv().await;
-            Ok(false)
+            Ok(None)
         };
         let radio_enabled = self.settings.radio_enabled;
         let preferred_mode = network::PreferredMode::from_code(self.settings.preferred_mode);
         let up = async {
             when_ready(|| configure(&m, radio_enabled, preferred_mode))
                 .await
-                .map(|()| true)
+                .map(Some)
                 .map_err(|(step, e)| format!("{step}: {e}"))
         };
-        if !future::or(up, gone).await? {
+        let Some(has_nr) = future::or(up, gone).await? else {
             return Ok(End::ModemGone);
+        };
+        if has_nr {
+            props.preferred_mode = preferred_mode.as_str().into();
         }
 
         let mut tasks = vec![
@@ -583,12 +559,13 @@ where
 }
 
 /// Puts the modem online (or low power when radio is disabled) and asks for
-/// the indications dmail follows. Every step is safe to repeat.
+/// the indications dmail follows. Every step is safe to repeat. Returns
+/// whether the modem has 5G, and with it a mode to prefer.
 async fn configure(
     m: &Modem,
     radio_enabled: bool,
     preferred_mode: network::PreferredMode,
-) -> Result<(), (&'static str, qmi::Error)> {
+) -> Result<bool, (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
@@ -605,9 +582,19 @@ async fn configure(
     network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
         .await
         .map_err(|e| ("voice preference", e))?;
-    if preferred_mode != network::PreferredMode::Auto5g
-        && let Err(e) = network::set_mode_preference(&m.nas, preferred_mode).await
-    {
+    let has_nr = match modem::has_nr(&m.dms).await {
+        Err(e) if e.not_ready() => return Err(("modem capabilities", e)),
+        Err(e) => {
+            log(format!("modem capabilities: {e}"));
+            false
+        }
+        Ok(has_nr) => has_nr,
+    };
+    // The modem keeps the mode while only dmail starts over.
+    if has_nr && let Err(e) = network::set_mode_preference(&m.nas, preferred_mode).await {
+        if e.not_ready() {
+            return Err(("preferred mode", e));
+        }
         log(format!("preferred mode {}: {e}", preferred_mode.as_str()));
     }
     network::report_changes(&m.nas)
@@ -621,7 +608,8 @@ async fn configure(
         .map_err(|e| ("SMS events", e))?;
     sim::report_status(&m.uim)
         .await
-        .map_err(|e| ("SIM events", e))
+        .map_err(|e| ("SIM events", e))?;
+    Ok(has_nr)
 }
 
 /// What the usim's PIN1 state means; None while it settles.
@@ -1860,6 +1848,14 @@ impl Life {
                     let _ = reply.try_send(Err(Error::InvalidArgs("invalid mode".into())));
                     return;
                 };
+                if props.preferred_mode.is_empty() {
+                    let _ = reply.try_send(Err(Error::NotSupported("this modem has no 5G".into())));
+                    return;
+                }
+                if !self.calls.is_empty() {
+                    let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
+                    return;
+                }
                 match network::set_mode_preference(&self.m.nas, parsed).await {
                     Ok(mask) => {
                         log(format!(

@@ -268,7 +268,8 @@ async fn watch() -> Result {
     }
 }
 
-/// Gets or sets the RAT mode preference (5g, 4g, or 4g-only).
+/// The preferred network mode, or another one until dmail starts over. The
+/// saved one is set over the bus, with SetPreferredMode.
 async fn mode(value: Option<&str>) -> Result {
     let nas = client(service::NAS).await?;
     if let Some(v) = value {
