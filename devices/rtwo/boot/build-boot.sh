@@ -82,6 +82,10 @@ PY
 m4 -I "$top/services/audio/topology" "$here/../audio/topology/Motorola-Edge40Pro.m4" > "$work/Motorola-Edge40Pro.conf"
 mkdir -p "$device/firmware/qcom/sm8550"
 alsatplg -c "$work/Motorola-Edge40Pro.conf" -o "$device/firmware/qcom/sm8550/Motorola-Edge40Pro-tplg.bin" 2>/dev/null
+# The voice call profile, made from the stock ACDB as audio/voice.toml says;
+# the card reads it when it probes, beside the topology.
+python3 "$top/services/audio/voicegen/voiceprofile.py" "$here/../audio/voice.toml" \
+  "$device/firmware/qcom/sm8550/Motorola-Edge40Pro-voice.bin"
 # The fingerprint sensor's trusted app, goodixfp64, signed and split in
 # modem_b's image/; assembled whole, as the Goodix worker loads it.
 python3 "$top/services/fingerprint/goodix/build.py" --assemble-only \
