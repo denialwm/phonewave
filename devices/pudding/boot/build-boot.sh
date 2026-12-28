@@ -35,9 +35,12 @@ cp -a $HERE/tail/. $T/device/
 (cd $V/firmware && grep -E ' (vendor-firmware/gen80200_(sqe\.fw|gmu\.bin|aqe\.fw)|vendor-firmware_mnt/image/peach/(amss20\.bin|aux_ucode20\.elf|phy_ucode20\.elf|qdss_trace_config_v2\.cfg|regdb\.bin|bd_p3gl\.elf))$' SHA256SUMS | sha256sum -c --quiet)
 cp $V/firmware/vendor-firmware/gen80200_{sqe.fw,gmu.bin,aqe.fw} $T/device/firmware/qcom/
 PEACH=$V/firmware/vendor-firmware_mnt/image/peach
-cp $PEACH/amss20.bin $T/device/firmware/ath12k/WCN7860/hw2.0/amss.bin
-cp $PEACH/aux_ucode20.elf $T/device/firmware/ath12k/WCN7860/hw2.0/aux_ucode.bin
-cp $PEACH/phy_ucode20.elf $T/device/firmware/ath12k/WCN7860/hw2.0/m3.bin
+# The WCN7860's program is the Pad 4's, WLAN.GNG.2.0-01536, as on the RedMagic:
+# it is the one that has kept Wi-Fi connected through sleep. The board data,
+# regdb and trace configuration stay the phone's.
+WLAN=ath12k/WCN7860/hw2.0
+(cd ${V:h}/iceland/firmware/tail && grep -E " $WLAN/(amss|aux_ucode|m3)\.bin\$" SHA256SUMS | sha256sum -c --quiet)
+cp ${V:h}/iceland/firmware/tail/$WLAN/{amss,aux_ucode,m3}.bin $T/device/firmware/$WLAN/
 cp $PEACH/qdss_trace_config_v2.cfg $T/device/firmware/ath12k/WCN7860/hw2.0/qdss.cfg
 cp $PEACH/regdb.bin $T/device/firmware/ath12k/WCN7860/hw2.0/regdb.bin
 cp $PEACH/bd_p3gl.elf $T/device/firmware/ath12k/WCN7860/hw2.0/board.bin
