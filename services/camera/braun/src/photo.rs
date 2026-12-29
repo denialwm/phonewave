@@ -296,43 +296,15 @@ impl Lift {
                 counts[block] += 1.0;
             }
         }
-        // log2 of each block's light, smoothed by a guided filter guided by
-        // itself: flat where the light changes little, edges kept.
-        let p = Plane {
-            width: bx,
-            height: by,
-            data: sums
-                .iter()
-                .zip(&counts)
-                .map(|(sum, count)| (sum / count).max(1e-5).log2())
-                .collect(),
-        };
-        let blurred = |data: Vec<f32>| box_filter(&data, bx, by, LIFT_RADIUS);
-        let mean = blurred(p.data.clone());
-        let mean_sq = blurred(p.data.iter().map(|v| v * v).collect());
-        let eps = LIFT_EDGE * LIFT_EDGE;
-        let a: Vec<f32> = mean
+        let means: Vec<f32> = sums
             .iter()
-            .zip(&mean_sq)
-            .map(|(m, sq)| {
-                let var = (sq - m * m).max(0.0);
-                var / (var + eps)
-            })
+            .zip(&counts)
+            .map(|(sum, count)| sum / count)
             .collect();
-        let b: Vec<f32> = mean.iter().zip(&a).map(|(m, a)| m - a * m).collect();
-        let (a, b) = (blurred(a), blurred(b));
-        let pivot = LIFT_PIVOT.log2();
         let gains = Plane {
             width: bx,
             height: by,
-            data: (0..bx * by)
-                .map(|i| {
-                    let region = a[i] * p.data[i] + b[i];
-                    ((pivot - region).max(0.0) * LIFT_STRENGTH)
-                        .min(LIFT_MAX.log2())
-                        .exp2()
-                })
-                .collect(),
+            data: lift_gains(&means, bx, by, LIFT_RADIUS),
         };
         Self { gains }
     }
@@ -350,6 +322,44 @@ impl Lift {
         let bottom = g.at(x0, y1) * (1.0 - tx) + g.at(x1, y1) * tx;
         top * (1.0 - ty) + bottom * ty
     }
+}
+
+/// The gain that lifts each of a `width` x `height` grid of block mean
+/// lights (relative to clipping), for the photo and for the preview's
+/// coarser grid: log2 of each block's light, smoothed by a guided filter of
+/// `radius` blocks guided by itself (flat where the light changes little,
+/// edges kept), then raised toward `LIFT_PIVOT`.
+pub(crate) fn lift_gains(means: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+    let (bx, by) = (width, height);
+    let p = Plane {
+        width: bx,
+        height: by,
+        data: means.iter().map(|mean| mean.max(1e-5).log2()).collect(),
+    };
+    let blurred = |data: Vec<f32>| box_filter(&data, bx, by, radius);
+
+    let mean = blurred(p.data.clone());
+    let mean_sq = blurred(p.data.iter().map(|v| v * v).collect());
+    let eps = LIFT_EDGE * LIFT_EDGE;
+    let a: Vec<f32> = mean
+        .iter()
+        .zip(&mean_sq)
+        .map(|(m, sq)| {
+            let var = (sq - m * m).max(0.0);
+            var / (var + eps)
+        })
+        .collect();
+    let b: Vec<f32> = mean.iter().zip(&a).map(|(m, a)| m - a * m).collect();
+    let (a, b) = (blurred(a), blurred(b));
+    let pivot = LIFT_PIVOT.log2();
+    (0..bx * by)
+        .map(|i| {
+            let region = a[i] * p.data[i] + b[i];
+            ((pivot - region).max(0.0) * LIFT_STRENGTH)
+                .min(LIFT_MAX.log2())
+                .exp2()
+        })
+        .collect()
 }
 
 /// `data` (`width` x `height`) through a box filter of `radius` across and
@@ -605,21 +615,12 @@ const LEVELS_WHITE_SHARE: f32 = 0.002;
 const LEVELS_MOST_BLACK: f32 = 32.0;
 const LEVELS_LEAST_WHITE: f32 = 200.0;
 
-/// Anchors the photo's blacks and whites: the darkest `LEVELS_BLACK_SHARE`
-/// of pixels goes to black and the brightest `LEVELS_WHITE_SHARE` to white,
-/// so lifted shadows keep a true black and a dull scene a true white. The
-/// black is pulled out most near black and less toward white, so the lifted
-/// mid tones keep most of their lift. Each pixel is scaled by its luma's
-/// change, so its colour keeps its saturation.
-fn anchor_levels(pixels: &mut [u8]) {
-    let mut histogram = [0u64; 256];
-    for pixel in pixels.as_chunks::<3>().0.iter().step_by(7) {
-        let luma = (pixel[0] as u32 + 2 * pixel[1] as u32 + pixel[2] as u32 + 2) / 4;
-        histogram[luma as usize] += 1;
-    }
+/// The luma codes `anchor_levels` takes to black and to white, from a
+/// histogram of luma codes: (0, 255) for an empty one.
+pub(crate) fn level_points(histogram: &[u64; 256]) -> (f32, f32) {
     let total: u64 = histogram.iter().sum();
     if total == 0 {
-        return;
+        return (0.0, 255.0);
     }
     let find = |share: f32, from_top: bool| {
         let target = (total as f32 * share) as u64;
@@ -633,14 +634,37 @@ fn anchor_levels(pixels: &mut [u8]) {
         }
         if from_top { 0.0 } else { 255.0 }
     };
-    let black = find(LEVELS_BLACK_SHARE, false).min(LEVELS_MOST_BLACK);
-    let white = find(LEVELS_WHITE_SHARE, true).max(LEVELS_LEAST_WHITE);
+    (
+        find(LEVELS_BLACK_SHARE, false).min(LEVELS_MOST_BLACK),
+        find(LEVELS_WHITE_SHARE, true).max(LEVELS_LEAST_WHITE),
+    )
+}
+
+/// The luma code `luma` after `anchor_levels` with points `black` and
+/// `white`.
+pub(crate) fn levelled(luma: f32, black: f32, white: f32) -> f32 {
+    let fade = (1.0 - luma / white).max(0.0);
+    (luma - black * fade * fade) * 255.0 / white
+}
+
+/// Anchors the photo's blacks and whites: the darkest `LEVELS_BLACK_SHARE`
+/// of pixels goes to black and the brightest `LEVELS_WHITE_SHARE` to white,
+/// so lifted shadows keep a true black and a dull scene a true white. The
+/// black is pulled out most near black and less toward white, so the lifted
+/// mid tones keep most of their lift. Each pixel is scaled by its luma's
+/// change, so its colour keeps its saturation.
+fn anchor_levels(pixels: &mut [u8]) {
+    let mut histogram = [0u64; 256];
+    for pixel in pixels.as_chunks::<3>().0.iter().step_by(7) {
+        let luma = (pixel[0] as u32 + 2 * pixel[1] as u32 + pixel[2] as u32 + 2) / 4;
+        histogram[luma as usize] += 1;
+    }
+    let (black, white) = level_points(&histogram);
     let mut table = [0u8; 256];
     for (code, slot) in table.iter_mut().enumerate() {
-        let value = code as f32;
-        let fade = (1.0 - value / white).max(0.0);
-        let shown = (value - black * fade * fade) * 255.0 / white;
-        *slot = shown.round().clamp(0.0, 255.0) as u8;
+        *slot = levelled(code as f32, black, white)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
     // Scale each pixel by its luma's change: pulling out black on each
     // channel would stretch the colour of dark pixels apart.

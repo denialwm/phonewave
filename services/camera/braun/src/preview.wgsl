@@ -25,6 +25,10 @@ struct Params {
     ccm2: vec4<f32>,
     // 17x13 = 221 lens shading nodes [r, g, b, 0]
     shading: array<vec4<f32>, 221>,
+    // [lift and levels on, black, white, 0]
+    tone: vec4<f32>,
+    // 48x36 local tone gains, four a slot
+    lift: array<vec4<f32>, 432>,
 }
 
 @group(0) @binding(0) var<storage, read> raw_words: array<u32>;
@@ -34,6 +38,9 @@ struct Params {
 //   [256..1024]: 16x12 zones, 4 u32s each: [r_q16, g_q16, b_q16, count]
 //   [1024]: total luminance scaled by 512
 //   [1025..1281]: optional centre luminance histogram
+//   [1281..3009]: 48x36 local tone light sums, x 65536, before the lift
+//   [3009..4737]: their sample counts
+//   [4737..4993]: toned luma code histogram, before the levels
 @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
@@ -51,6 +58,31 @@ const NEUTRAL_TO: f32 = 0.4;
 const TONE_RANGE: f32 = 4.0;
 const TONE_BIT_BASE: u32 = 0x39000000u;
 const TONE_BIT_SHIFT: u32 = 16u;
+const LIFT_X: u32 = 48u;
+const LIFT_Y: u32 = 36u;
+const LIFT_OFFSET: u32 = 1281u;
+const LEVELS_OFFSET: u32 = 4737u;
+
+fn lift_node(i: u32, j: u32) -> f32 {
+    let n = j * LIFT_X + i;
+    return params.lift[n / 4u][n % 4u];
+}
+
+// The local tone gain at preview pixel (x, y), bilinear between block
+// centres, as the photo's.
+fn lift_at(x: u32, y: u32, width: u32, height: u32) -> f32 {
+    let fx = clamp((f32(x) + 0.5) * f32(LIFT_X) / f32(width) - 0.5, 0.0, f32(LIFT_X - 1u));
+    let fy = clamp((f32(y) + 0.5) * f32(LIFT_Y) / f32(height) - 0.5, 0.0, f32(LIFT_Y - 1u));
+    let x0 = u32(fx);
+    let y0 = u32(fy);
+    let x1 = min(x0 + 1u, LIFT_X - 1u);
+    let y1 = min(y0 + 1u, LIFT_Y - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let top = mix(lift_node(x0, y0), lift_node(x1, y0), tx);
+    let bottom = mix(lift_node(x0, y1), lift_node(x1, y1), tx);
+    return mix(top, bottom, ty);
+}
 
 fn read_byte(off: u32) -> u32 {
     return (raw_words[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu;
@@ -202,11 +234,24 @@ fn main(
 
         let wb = params.wb_dig.xyz;
         let digital = params.wb_dig.w;
-        var rgb = lift_rgb(vec3<f32>(r, g, b) * wb, digital);
+        let balanced = vec3<f32>(r, g, b) * wb;
+        // Statistics and the local tone's light see the frame before the
+        // local tone, so exposure does not chase it.
+        let unlifted = lift_rgb(balanced, digital);
+        let tone_on = params.tone.x > 0.5;
+        var rgb = unlifted;
+        if tone_on {
+            rgb = lift_rgb(balanced * lift_at(x, y, width, height), digital);
+        }
+        let sampled = ((x & 3u) == 0u) && ((y & 3u) == 0u);
 
         // Sample AE/AWB statistics on a 4x4 grid (~15k-32k cells per frame).
-        if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
-            let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
+        if sampled {
+            let light = (balanced.x + 2.0 * balanced.y + balanced.z) / 4.0;
+            let cell = (y * LIFT_Y / height) * LIFT_X + x * LIFT_X / width;
+            atomicAdd(&stats[LIFT_OFFSET + cell], u32(clamp(light, 0.0, 16.0) * 65536.0 + 0.5));
+            atomicAdd(&stats[LIFT_OFFSET + LIFT_X * LIFT_Y + cell], 1u);
+            let luma = 0.2126 * unlifted.x + 0.7152 * unlifted.y + 0.0722 * unlifted.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
             if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {
                 let bin = u32(clamp(luma, 0.0, 1.0) * 255.0 + 0.5);
@@ -247,9 +292,27 @@ fn main(
         let cr_out = dot(params.ccm0.xyz, rgb);
         let cg_out = dot(params.ccm1.xyz, rgb);
         let cb_out = dot(params.ccm2.xyz, rgb);
-        let red = tone_lookup(cr_out);
-        let green = tone_lookup(cg_out);
-        let blue = tone_lookup(cb_out);
+        var red = tone_lookup(cr_out);
+        var green = tone_lookup(cg_out);
+        var blue = tone_lookup(cb_out);
+        if tone_on {
+            // The photo's black and white anchor, on luma, from the last
+            // frame's histogram.
+            let code = (red + 2u * green + blue + 2u) / 4u;
+            if sampled {
+                atomicAdd(&stats[LEVELS_OFFSET + code], 1u);
+            }
+            if code > 0u {
+                let luma = f32(code);
+                let white = params.tone.z;
+                let fade = max(1.0 - luma / white, 0.0);
+                let shown = (luma - params.tone.y * fade * fade) * 255.0 / white;
+                let ratio = shown / luma;
+                red = u32(clamp(round(f32(red) * ratio), 0.0, 255.0));
+                green = u32(clamp(round(f32(green) * ratio), 0.0, 255.0));
+                blue = u32(clamp(round(f32(blue) * ratio), 0.0, 255.0));
+            }
+        }
 
         pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
     }

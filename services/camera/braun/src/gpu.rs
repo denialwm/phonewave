@@ -17,7 +17,17 @@ use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
 const WORKGROUP_SIZE: u32 = 16;
 const CENTRE_OFFSET: usize = 256 + ZONES_X * ZONES_Y * 4 + 1;
-const STATS_U32S: usize = CENTRE_OFFSET + 256;
+/// The preview's local tone: block light sums and counts on a coarse grid,
+/// then a histogram of the toned luma codes, both gathered before the lift
+/// and the levels so they do not feed back.
+const LIFT_X: usize = 48;
+const LIFT_Y: usize = 36;
+/// The photo's guided filter reaches 8 blocks of 16 of its ~4000 pixels
+/// across: about 1.5 blocks of this grid.
+const LIFT_RADIUS: usize = 2;
+const LIFT_OFFSET: usize = CENTRE_OFFSET + 256;
+const LEVELS_OFFSET: usize = LIFT_OFFSET + 2 * LIFT_X * LIFT_Y;
+const STATS_U32S: usize = LEVELS_OFFSET + 256;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -33,9 +43,13 @@ struct Params {
     ccm1: [f32; 4],
     ccm2: [f32; 4],
     shading: [[f32; 4]; SHADING_NODES],
+    /// [lift and levels on, black, white, 0]
+    tone: [f32; 4],
+    /// The local tone gains on the `LIFT_X` x `LIFT_Y` grid, four a slot.
+    lift: [[f32; 4]; LIFT_X * LIFT_Y / 4],
 }
 
-const _: () = assert!(size_of::<Params>() == 3696);
+const _: () = assert!(size_of::<Params>() == 3696 + 16 + LIFT_X * LIFT_Y * 4);
 
 /// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
 fn compile_shader() -> Result<Vec<u32>, String> {
@@ -496,6 +510,8 @@ impl Gpu {
             command_pool,
             command_buffer,
             fence,
+            lift: vec![1.0; LIFT_X * LIFT_Y],
+            levels: (0.0, 255.0),
         })
     }
 
@@ -848,6 +864,9 @@ pub struct GpuSession {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// The local tone and levels the last frame asked of the next.
+    lift: Vec<f32>,
+    levels: (f32, f32),
 }
 
 impl GpuSession {
@@ -926,6 +945,8 @@ impl GpuSession {
             ccm1: [m[3], m[4], m[5], 0.0],
             ccm2: [m[6], m[7], m[8], 0.0],
             shading,
+            tone: [1.0, self.levels.0, self.levels.1, 0.0],
+            lift: std::array::from_fn(|slot| std::array::from_fn(|i| self.lift[slot * 4 + i])),
         };
 
         // SAFETY: params_buf is mapped and sized to size_of::<Params>().
@@ -1073,8 +1094,23 @@ impl GpuSession {
             counts,
             luminance,
             stats_cells,
-            stats_raw[CENTRE_OFFSET..].try_into().unwrap(),
+            stats_raw[CENTRE_OFFSET..LIFT_OFFSET].try_into().unwrap(),
         );
+
+        // The next frame's local tone and levels, as the photo will have them.
+        let lift_sums = &stats_raw[LIFT_OFFSET..LEVELS_OFFSET];
+        let (sums, counts) = lift_sums.split_at(LIFT_X * LIFT_Y);
+        let means: Vec<f32> = sums
+            .iter()
+            .zip(counts)
+            .map(|(&sum, &count)| sum as f32 / 65536.0 / count.max(1) as f32)
+            .collect();
+        self.lift = crate::photo::lift_gains(&means, LIFT_X, LIFT_Y, LIFT_RADIUS);
+        let mut codes = [0u64; 256];
+        for (slot, &count) in codes.iter_mut().zip(&stats_raw[LEVELS_OFFSET..]) {
+            *slot = count as u64;
+        }
+        self.levels = crate::photo::level_points(&codes);
 
         // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
         let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
@@ -1128,5 +1164,21 @@ mod tests {
         assert!(words.len() > 16);
         // SPIR-V magic number
         assert_eq!(words[0], 0x0723_0203);
+    }
+
+    #[test]
+    fn shader_lays_out_stats_and_lift_as_the_service_reads_them() {
+        for line in [
+            format!("const LIFT_X: u32 = {}u;", super::LIFT_X),
+            format!("const LIFT_Y: u32 = {}u;", super::LIFT_Y),
+            format!("const LIFT_OFFSET: u32 = {}u;", super::LIFT_OFFSET),
+            format!("const LEVELS_OFFSET: u32 = {}u;", super::LEVELS_OFFSET),
+            format!(
+                "lift: array<vec4<f32>, {}>,",
+                super::LIFT_X * super::LIFT_Y / 4
+            ),
+        ] {
+            assert!(super::SHADER_WGSL.contains(&line), "{line}");
+        }
     }
 }
