@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
 use async_executor::LocalExecutor;
@@ -261,6 +262,9 @@ pub struct DataProps {
     pub dns: Vec<String>,
     pub mtu: u32,
     pub since: i64,
+    /// When the running session started on the monotonic clock; reads of
+    /// Since use it so a wall-clock step (NTP) does not skew the duration.
+    pub since_started: Option<Instant>,
     pub retry_at: i64,
     pub drops: u32,
     pub last_failure: (String, i64),
@@ -274,6 +278,7 @@ impl DataProps {
         self.dns.clear();
         self.mtu = 0;
         self.since = 0;
+        self.since_started = None;
     }
 }
 
@@ -327,7 +332,10 @@ impl Data {
     /// When the session came up (Unix time); 0 unless connected.
     #[zbus(property)]
     fn since(&self) -> i64 {
-        self.props.since
+        match self.props.since_started {
+            Some(started) => now() - started.elapsed().as_secs() as i64,
+            None => self.props.since,
+        }
     }
 
     /// When dmail tries again (Unix time); 0 while no try is waiting.

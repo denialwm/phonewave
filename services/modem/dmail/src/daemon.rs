@@ -1527,6 +1527,7 @@ impl Life {
                     p.dns = s.dns.iter().map(ToString::to_string).collect();
                     p.mtu = s.mtu.unwrap_or(0);
                     p.since = now();
+                    p.since_started = Some(Instant::now());
                 });
                 self.dns = s.dns;
                 self.dns_default = None;
