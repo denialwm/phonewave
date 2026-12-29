@@ -36,6 +36,15 @@ const TRAVEL: u32 = 1023;
 /// Frames the sweep waits for auto exposure to settle before it measures
 /// anyway: frames on their way to a new exposure measure noise, not focus.
 const SWEEP_HOLD: usize = 30;
+/// Refocus once the sharpness where the lens focused has moved by more than
+/// `REFOCUS_CHANGE` of what it was for `REFOCUS_FRAMES` frames in a row and
+/// the scene has stopped moving (two frames within `REFOCUS_STEADY` of each
+/// other), as libcamera's IPU3 autofocus does. The reference is taken
+/// `REFOCUS_SKIP` frames after the lens lands.
+const REFOCUS_CHANGE: f32 = 0.5;
+const REFOCUS_FRAMES: usize = 10;
+const REFOCUS_STEADY: f32 = 0.15;
+const REFOCUS_SKIP: usize = 3;
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
 
@@ -173,6 +182,34 @@ fn rotation(mount: u32, facing: Facing, edge: &str) -> Option<u32> {
 }
 
 #[test]
+fn watch_refocuses_only_once_a_changed_scene_holds_still() {
+    let mut watch = Watch::new(0.5, 0.5);
+    for _ in 0..REFOCUS_SKIP {
+        assert!(!watch.lost(1.0));
+    }
+    // Small wobble around the reference: never lost.
+    for frame in 0..50 {
+        assert!(!watch.lost(if frame % 2 == 0 { 1.2 } else { 0.8 }));
+    }
+    // Panning: far off, but changing every frame.
+    for frame in 0..30 {
+        assert!(!watch.lost(if frame % 2 == 0 { 0.2 } else { 0.4 }));
+    }
+    // Settled on a new scene: lost after the run of frames.
+    let mut lost_at = None;
+    for frame in 0..30 {
+        if watch.lost(0.3) {
+            lost_at = Some(frame);
+            break;
+        }
+    }
+    assert!(
+        lost_at.is_some_and(|frame| frame < REFOCUS_FRAMES),
+        "{lost_at:?}"
+    );
+}
+
+#[test]
 fn focus_tracks_the_same_cell_after_a_turn() {
     let lens = Lens {
         entity: String::new(),
@@ -248,6 +285,48 @@ impl Sweep {
             coarse_step,
             fine_step: (FINE * span / TRAVEL).max(1),
         }
+    }
+}
+
+/// Watches the focused spot for the scene changing under it.
+struct Watch {
+    x: f32,
+    y: f32,
+    skip: usize,
+    reference: f32,
+    last: f32,
+    off: usize,
+}
+
+impl Watch {
+    fn new(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            skip: REFOCUS_SKIP,
+            reference: 0.0,
+            last: 0.0,
+            off: 0,
+        }
+    }
+
+    /// Takes the sharpness of this frame; true once focus is lost.
+    fn lost(&mut self, score: f32) -> bool {
+        if self.skip > 0 {
+            self.skip -= 1;
+            self.reference = score;
+            self.last = score;
+            return false;
+        }
+        let change = |a: f32, b: f32| (a - b).abs() / b.max(f32::MIN_POSITIVE);
+        if change(score, self.reference) > REFOCUS_CHANGE {
+            self.off += 1;
+        } else {
+            self.off = 0;
+        }
+        let steady = change(score, self.last) < REFOCUS_STEADY;
+        self.last = score;
+        self.off >= REFOCUS_FRAMES && steady
     }
 }
 
@@ -360,6 +439,7 @@ impl Session {
             .as_ref()
             .map(|lens| Sweep::coarse(0.5, 0.5, lens));
         let mut focus = camera.lens.as_ref().map_or(0, |lens| lens.start);
+        let mut watch: Option<Watch> = None;
         device.focus(focus).map_err(failed)?;
 
         let slot_bytes = isp::largest_preview(&camera);
@@ -518,8 +598,16 @@ impl Session {
                 if !settled && active.held < SWEEP_HOLD {
                     active.held += 1;
                 } else if step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)? {
+                    watch = Some(Watch::new(active.x, active.y));
                     sweep = None;
                 }
+            } else if let (Some(spot), Some(lens)) = (&mut watch, &camera.lens)
+                && settled
+                && spot.lost(isp::sharpness_slice(bgra, pw, ph, spot.x, spot.y))
+            {
+                // A new scene: focus on the middle again, as on opening.
+                sweep = Some(Sweep::coarse(0.5, 0.5, lens));
+                watch = None;
             }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
@@ -621,6 +709,13 @@ fn step_sweep(
             })
             .0;
         if sweep.fine {
+            let scores = sweep.scores.iter().map(|score| score.1);
+            let weakest = scores.clone().fold(f32::MAX, f32::min);
+            let strongest = scores.fold(f32::MIN, f32::max);
+            eprintln!(
+                "braun: focused at {best} ({:.2}x the softest)",
+                strongest / weakest.max(f32::MIN_POSITIVE)
+            );
             *focus = best;
             device.focus(best)?;
             return Ok(true);
