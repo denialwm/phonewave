@@ -18,6 +18,19 @@ const MAX_SHIFT: i32 = 64;
 const SHIFT_WORTH: f32 = 0.9;
 const QUALITY: u8 = 92;
 
+/// Local tone: dark regions are lifted toward `LIFT_PIVOT` (scene light, 1
+/// at the preview's clipping) by `(LIFT_PIVOT / region) ^ LIFT_STRENGTH`, at
+/// most `LIFT_MAX` times. A region's light is the brightness in blocks of
+/// `LIFT_BLOCK` pixels, smoothed by a guided filter of `LIFT_RADIUS` blocks
+/// that keeps edges of more than about `LIFT_EDGE` stops, so a lit window
+/// does not lift the wall around it nor darken itself.
+const LIFT_PIVOT: f32 = 0.12;
+const LIFT_STRENGTH: f32 = 0.7;
+const LIFT_MAX: f32 = 8.0;
+const LIFT_BLOCK: usize = 16;
+const LIFT_RADIUS: usize = 8;
+const LIFT_EDGE: f32 = 0.5;
+
 /// Frames taken at one exposure.
 pub struct Group {
     /// Microseconds x gain.
@@ -265,6 +278,107 @@ fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
     rgb
 }
 
+/// Gains that lift the dark regions of a photo, on a grid of blocks of
+/// `LIFT_BLOCK` pixels: `light` is scene light per pixel (1 at clipping).
+struct Lift {
+    gains: Plane,
+}
+
+impl Lift {
+    fn new(light: impl Fn(usize) -> f32, width: usize, height: usize) -> Self {
+        let (bx, by) = (width.div_ceil(LIFT_BLOCK), height.div_ceil(LIFT_BLOCK));
+        let mut sums = vec![0f32; bx * by];
+        let mut counts = vec![0f32; bx * by];
+        for y in 0..height {
+            for x in 0..width {
+                let block = y / LIFT_BLOCK * bx + x / LIFT_BLOCK;
+                sums[block] += light(y * width + x).max(0.0);
+                counts[block] += 1.0;
+            }
+        }
+        // log2 of each block's light, smoothed by a guided filter guided by
+        // itself: flat where the light changes little, edges kept.
+        let p = Plane {
+            width: bx,
+            height: by,
+            data: sums
+                .iter()
+                .zip(&counts)
+                .map(|(sum, count)| (sum / count).max(1e-5).log2())
+                .collect(),
+        };
+        let blurred = |data: Vec<f32>| box_filter(&data, bx, by, LIFT_RADIUS);
+        let mean = blurred(p.data.clone());
+        let mean_sq = blurred(p.data.iter().map(|v| v * v).collect());
+        let eps = LIFT_EDGE * LIFT_EDGE;
+        let a: Vec<f32> = mean
+            .iter()
+            .zip(&mean_sq)
+            .map(|(m, sq)| {
+                let var = (sq - m * m).max(0.0);
+                var / (var + eps)
+            })
+            .collect();
+        let b: Vec<f32> = mean.iter().zip(&a).map(|(m, a)| m - a * m).collect();
+        let (a, b) = (blurred(a), blurred(b));
+        let pivot = LIFT_PIVOT.log2();
+        let gains = Plane {
+            width: bx,
+            height: by,
+            data: (0..bx * by)
+                .map(|i| {
+                    let region = a[i] * p.data[i] + b[i];
+                    ((pivot - region).max(0.0) * LIFT_STRENGTH)
+                        .min(LIFT_MAX.log2())
+                        .exp2()
+                })
+                .collect(),
+        };
+        Self { gains }
+    }
+
+    /// The gain at pixel (x, y), bilinear between block centres.
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let g = &self.gains;
+        let fx = ((x as f32 + 0.5) / LIFT_BLOCK as f32 - 0.5).clamp(0.0, (g.width - 1) as f32);
+        let fy = ((y as f32 + 0.5) / LIFT_BLOCK as f32 - 0.5).clamp(0.0, (g.height - 1) as f32);
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(g.width - 1), (y0 + 1).min(g.height - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let top = g.at(x0, y0) * (1.0 - tx) + g.at(x1, y0) * tx;
+        let bottom = g.at(x0, y1) * (1.0 - tx) + g.at(x1, y1) * tx;
+        top * (1.0 - ty) + bottom * ty
+    }
+}
+
+/// `data` (`width` x `height`) through a box filter of `radius` across and
+/// then down, with the edges held. For small grids.
+fn box_filter(data: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+    let span = (2 * radius + 1) as f32;
+    let index = |i: usize, length: usize| i.saturating_sub(radius).min(length - 1);
+    let mut across = vec![0f32; data.len()];
+    for y in 0..height {
+        let row = &data[y * width..][..width];
+        for x in 0..width {
+            across[y * width + x] = (0..=2 * radius)
+                .map(|i| row[index(x + i, width)])
+                .sum::<f32>()
+                / span;
+        }
+    }
+    let mut down = vec![0f32; data.len()];
+    for y in 0..height {
+        for x in 0..width {
+            down[y * width + x] = (0..=2 * radius)
+                .map(|i| across[index(y + i, height) * width + x])
+                .sum::<f32>()
+                / span;
+        }
+    }
+    down
+}
+
 /// Develops the burst into a JPEG written to `out`. `rendering` is the white
 /// balance and matrix of the preview when the shutter was pressed, `base`
 /// its exposure on the sensor (microseconds x analogue gain) and `digital`
@@ -384,17 +498,25 @@ pub fn develop(
     let m = rendering.ccm;
     let scale = base / (1023.0 - camera.black);
     let tone = Tone::new();
+    let lift_map = Lift::new(
+        |at| {
+            (rgb[0].data[at] * wr + 2.0 * rgb[1].data[at] * wg + rgb[2].data[at] * wb) / 4.0 * scale
+        },
+        width,
+        height,
+    );
     let (out_width, out_height) = turned(width, height, camera.rotation);
     let mut pixels = vec![0u8; out_width * out_height * 3];
     for y in 0..height {
         for x in 0..width {
             let at = y * width + x;
+            let gain = lift_map.at(x, y);
             let [r, g, b] = [
                 rgb[0].data[at] * wr,
                 rgb[1].data[at] * wg,
                 rgb[2].data[at] * wb,
             ]
-            .map(|value| lift(value * scale, digital));
+            .map(|value| lift(value * scale * gain, digital));
             let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
                 [TONE_RANGE; 3]
             } else {
@@ -478,6 +600,34 @@ fn fit(image: Vec<u8>, width: usize, height: usize, size: (u32, u32)) -> (Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_filter_keeps_a_flat_grid_and_averages_a_step() {
+        let flat = box_filter(&[2.0; 30], 6, 5, 2);
+        assert!(flat.iter().all(|v| (v - 2.0).abs() < 1e-6));
+        // A step across: the middle of a span of 5 straddling it.
+        let step: Vec<f32> = (0..10).map(|x| if x < 5 { 0.0 } else { 5.0 }).collect();
+        let out = box_filter(&step, 10, 1, 2);
+        assert!((out[4] - 2.0).abs() < 1e-6);
+        assert!(out[0].abs() < 1e-6 && (out[9] - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lift_raises_the_dark_side_and_keeps_the_edge() {
+        // A dark half and a bright half, far apart in light.
+        let (w, h) = (256, 64);
+        let light = |at: usize| if at % w < w / 2 { 0.005 } else { 0.5 };
+        let lift = Lift::new(light, w, h);
+        let dark = lift.at(20, 32);
+        assert!(
+            (dark - LIFT_MAX).abs() < 0.05 * LIFT_MAX,
+            "dark gain {dark}"
+        );
+        assert!((lift.at(236, 32) - 1.0).abs() < 1e-3);
+        // Two blocks into the bright side the gain is about 1 again:
+        // the dark side's lift does not spread over the edge.
+        assert!(lift.at(w / 2 + 2 * LIFT_BLOCK, 32) < 1.1);
+    }
 
     /// An RGB image whose red is the column and green the row.
     fn ramp(width: usize, height: usize) -> Vec<u8> {
