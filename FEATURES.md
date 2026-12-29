@@ -830,7 +830,7 @@ last.
 | USB host | works | 2026-12-26, devices-1, probe | Cold passive OTG hub VBUS bring-up and Host->Peripheral recovery under `oneplus,allow-otg-vbus`; PD pass-through guard untested |
 | Video out (USB-C) | partial | 2026-12-26, devices-1, probe | `wcd_usbss` SBU mux and `mdss_dp0` AltMode enabled; DP AltMode untested on external monitor |
 | Display audio (USB-C) | untested | | `MultiMedia4` (`hw,3`) DP audio sink exposed as `External display` (`priority.session=1500`); pending live external monitor test |
-| Charging | not started | | Read-only (`oneplus,read-only`); active charging and SuperVOOC not enabled yet |
+| Charging | works | 2026-12-26, devices-1, probe | Passive cable charging handled by ADSP firmware (`qcom_battmgr` over PMIC GLINK); `oneplus,read-only` disables Linux charger control writes (active charging / SuperVOOC not enabled yet) |
 | Battery | works | 2026-12-26, devices-1, probe | Read-only telemetry via ADSP `pmic_glink`/`qcom_battmgr` (`status`, `capacity`, `voltage_now`, `current_now`, `temp`, `usb/online`, `wls/online`) |
 | Wi-Fi | works | 2026-12-26, devices-1, probe | WCN7860 (`peach`, `pci17cb,110e`), `ath12k` (`wlp1s0`) |
 | Bluetooth | works | 2026-12-26, devices-1, user | WCN7860 (`hci_qca` on UART14), `hci0` powered with public address |
