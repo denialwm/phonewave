@@ -2,15 +2,16 @@
 """Extract braun camera calibration (AWB locus, CCM, 17x13 LSC) from a Qualcomm
 Chromatix tuning binary (`com.qti.tuned.*.bin`).
 
-Parses Qualcomm Parameter Parser binaries (`QTI Chromatix Header`) generically
-across ISP generations (BPS/IFE/IPE/SFE/TFE/OFE: cc12..cc16, lsc34..lsc50,
-refPtV1/V2).
+Supports both Qualcomm Parameter Parser V3.x (named 60-byte node table, e.g.
+SM8475/SM8550) and V6.x (32-byte hashed module table + section-3 descriptor
+table + length-prefixed structs, e.g. SM8850) across ISP generations
+(BPS/IFE/IPE/SFE/TFE/OFE).
 
 Examples:
   chromatix-extract --inspect com.qti.tuned.qtech_imx890.bin
   chromatix-extract com.qti.tuned.qtech_imx890.bin > imx890-colour.toml
-  chromatix-extract --flip-180 --into devices/pudding/boot/tail/braun/ovx9500.toml \
-      ssh://pudding/run/stock-firmware/odm/lib64/camera/com.qti.tuned.pudding_sunny_ovx9500_wide_i.bin
+  chromatix-extract --into devices/pudding/boot/tail/braun/ovx9500.toml \
+      ssh://pudding-wifi/run/stock-firmware/odm/lib64/camera/com.qti.tuned.pudding_sunny_ovx9500_wide_i.bin
 """
 
 import argparse
@@ -46,9 +47,14 @@ CTRL_GAIN = 2
 CTRL_CCT = 6
 CTRL_LED_FLASH = 100
 
+# Well-known V6.x 64-bit module hashes (consistent across SM8850 modules).
+V6_HASH_REFPT = 0xC6DE541C4DF9EF94
+V6_HASH_CCM = 0x8AA6BD9EF7E06A69
+V6_HASH_LSC = 0xB26889E03764C159
+
 
 class ChromatixBin:
-    """Reader for Qualcomm Parameter Parser (`QTI Chromatix Header`) binaries."""
+    """Reader for Qualcomm Parameter Parser V3.x and V6.x binaries."""
 
     def __init__(self, data: bytes):
         if not data.startswith(b"QTI Chromatix Header\0"):
@@ -68,28 +74,54 @@ class ChromatixBin:
             self.sections[sec_type] = (off, size)
 
         if 0 not in self.sections or 1 not in self.sections:
-            raise ValueError("Chromatix binary missing node table (0) or payload section (1)")
+            raise ValueError("Chromatix binary missing section 0 or payload section 1")
         s0_off, s0_sz = self.sections[0]
         s1_off, s1_sz = self.sections[1]
         self.s1_off = s1_off
         self.s1_sz = s1_sz
 
-        rec_size = self._detect_record_size(s0_off, s0_sz)
-        self.rec_size = rec_size
-        name_len = rec_size - 28  # 4 (rid) + name + 24 (f1, f2, f3, doff, dsz, rid2)
-        fmt = f"<I{name_len}sIIIIII"
-        self.records = []
-        self.by_id = {}
-        for pos in range(s0_off, s0_off + s0_sz, rec_size):
-            rid, raw_name, f1, f2, f3, doff, dsz, rid2 = struct.unpack_from(fmt, data, pos)
-            name = raw_name.split(b"\0", 1)[0].decode("ascii", "replace")
-            rec = (rid, name, f1, f2, f3, doff, dsz, rid2)
-            self.records.append(rec)
-            self.by_id[rid] = rec
+        if 3 in self.sections and s0_sz % 32 == 0 and self._looks_v6(s0_off, s0_sz):
+            self.format = "v6"
+            self.rec_size = 32
+            s3_off, s3_sz = self.sections[3]
+            if s3_sz % 12 != 0:
+                raise ValueError(f"unexpected section-3 size {s3_sz}")
+            self.v6_mods = [
+                struct.unpack_from("<QIIIIII", data, pos)
+                for pos in range(s0_off, s0_off + s0_sz, 32)
+            ]
+            self.v6_s3 = [
+                struct.unpack_from("<III", data, pos)
+                for pos in range(s3_off, s3_off + s3_sz, 12)
+            ]
+            self.records = []
+            self.by_id = {}
+        else:
+            self.format = "v3"
+            rec_size = self._detect_v3_record_size(s0_off, s0_sz)
+            self.rec_size = rec_size
+            name_len = rec_size - 28
+            fmt = f"<I{name_len}sIIIIII"
+            self.records = []
+            self.by_id = {}
+            for pos in range(s0_off, s0_off + s0_sz, rec_size):
+                rid, raw_name, f1, f2, f3, doff, dsz, rid2 = struct.unpack_from(fmt, data, pos)
+                name = raw_name.split(b"\0", 1)[0].decode("ascii", "replace")
+                rec = (rid, name, f1, f2, f3, doff, dsz, rid2)
+                self.records.append(rec)
+                self.by_id[rid] = rec
+            self.v6_mods = []
+            self.v6_s3 = []
 
-    def _detect_record_size(self, s0_off: int, s0_sz: int) -> int:
-        # Parameter Parser V3.x uses 60-byte records (32-byte name). Also check
-        # wider name fields (64, 68, 72, 76, 92) in case newer parsers expand names.
+    def _looks_v6(self, s0_off: int, s0_sz: int) -> bool:
+        if s0_sz < 64:
+            return False
+        # Record 0 is a sentinel (mid == 0, mode == 0xffffffff), record 1 has mid == 1.
+        _, _, _, m0, _, _, id0 = struct.unpack_from("<QIIIIII", self.data, s0_off)
+        _, _, _, _, doff1, dsz1, id1 = struct.unpack_from("<QIIIIII", self.data, s0_off + 32)
+        return m0 == 0xFFFFFFFF and id0 == 0 and id1 == 1 and doff1 + dsz1 <= self.s1_sz
+
+    def _detect_v3_record_size(self, s0_off: int, s0_sz: int) -> int:
         for cand in (60, 64, 68, 72, 76, 92):
             if s0_sz % cand != 0 or s0_sz < cand * 2:
                 continue
@@ -101,19 +133,19 @@ class ChromatixBin:
                 return cand
         raise ValueError(f"could not determine section-0 record stride (size={s0_sz})")
 
-    def payload(self, rid: int) -> bytes:
+    # --- V3 helpers ---
+
+    def v3_payload(self, rid: int) -> bytes:
         _, _, _, _, _, doff, dsz, _ = self.by_id[rid]
         if doff + dsz > self.s1_sz:
             return b""
         return self.data[self.s1_off + doff : self.s1_off + doff + dsz]
 
-    def top_modules(self):
-        """Return top-level module records (f3 != 0xffffffff) in binary order."""
+    def v3_top_modules(self):
         return [r for r in self.records if r[4] != 0xFFFFFFFF]
 
-    def walk_trigger_module(self, mod_rid: int):
-        """Return (control_types, [(path, leaf_rid), ...]) for a trigger-tree module."""
-        blob = self.payload(mod_rid)
+    def v3_walk_trigger_module(self, mod_rid: int):
+        blob = self.v3_payload(mod_rid)
         if len(blob) < 16:
             return (), []
         u32s = struct.unpack_from(f"<{len(blob) // 4}I", blob, 0)
@@ -129,59 +161,84 @@ class ChromatixBin:
                 trig_id = val
         if ctrl_id is None or trig_id is None:
             return (), []
-        ctrl_blob = self.payload(ctrl_id)
+        ctrl_blob = self.v3_payload(ctrl_id)
         ctrls = struct.unpack_from(f"<{len(ctrl_blob) // 4}I", ctrl_blob, 0)
         leaves = []
 
         def recurse(tid: int, depth: int, path: tuple):
-            tblob = self.payload(tid)
+            tblob = self.v3_payload(tid)
             if len(tblob) < 24 or len(tblob) % 24 != 0:
                 return
             ctype = ctrls[depth] if depth < len(ctrls) else -1
             for off in range(0, len(tblob), 24):
                 start, end, c_cnt, c_id, r_cnt, r_id = struct.unpack_from("<ffIIII", tblob, off)
                 cur = path + ((ctype, start, end),)
-                if c_cnt > 0 and c_id in self.by_id and len(self.payload(c_id)) > 0:
+                if c_cnt > 0 and c_id in self.by_id and len(self.v3_payload(c_id)) > 0:
                     recurse(c_id, depth + 1, cur)
-                if r_cnt > 0 and r_id in self.by_id and len(self.payload(r_id)) > 0:
+                if r_cnt > 0 and r_id in self.by_id and len(self.v3_payload(r_id)) > 0:
                     leaves.append((cur, r_id))
 
         recurse(trig_id, 0, ())
         return ctrls, leaves
 
+    # --- V6 helpers ---
 
-def extract_locus(cb: ChromatixBin, module_name: str | None = None):
-    """Extract sorted Planckian/daylight AWB locus points `[(ct, rg, bg, label)]`."""
-    candidates = [
-        r for r in cb.top_modules()
-        if (r[1] == module_name if module_name else r[1].lower().startswith("refpt"))
-    ]
-    if not candidates:
-        raise ValueError("no AWB reference point module (refPtV*) found")
-    for rec in candidates:
-        blob = cb.payload(rec[0])
-        if len(blob) < 24 + len(AWB_REF_SLOTS) * 8:
-            continue
-        # Header is 6 u32s (24 bytes), followed by (rg, bg) float32 pairs.
-        n_floats = len(blob) // 4
-        fs = struct.unpack_from(f"<{n_floats}f", blob, 0)
-        pts = []
-        for idx, (label, ct, keep) in enumerate(AWB_REF_SLOTS):
-            if not keep:
-                continue
-            rg = fs[6 + idx * 2]
-            bg = fs[6 + idx * 2 + 1]
-            if (
-                math.isfinite(rg)
-                and math.isfinite(bg)
-                and 0.05 < rg < 4.0
-                and 0.05 < bg < 4.0
-            ):
-                pts.append((ct, rg, bg, label))
-        if len(pts) >= 3:
-            pts.sort(key=lambda p: p[0])
-            return rec[1], pts
-    raise ValueError("refPt module found, but no valid (rg, bg) pairs decoded")
+    def v6_mod_payload(self, doff: int, dsz: int) -> bytes:
+        if doff + dsz > self.s1_sz:
+            return b""
+        return self.data[self.s1_off + doff : self.s1_off + doff + dsz]
+
+    def v6_s3_payload(self, sid: int) -> bytes:
+        if sid <= 0 or sid >= len(self.v6_s3):
+            return b""
+        off, sz, _ = self.v6_s3[sid]
+        if off + sz > self.s1_sz:
+            return b""
+        return self.data[self.s1_off + off : self.s1_off + off + sz]
+
+    def v6_walk_trigger_module(self, doff: int, dsz: int):
+        if dsz < 32 or dsz % 4 != 0:
+            return (), []
+        blob = self.v6_mod_payload(doff, dsz)
+        us = struct.unpack_from(f"<{len(blob) // 4}I", blob, 0)
+        ctrl_id = None
+        ctrls = ()
+        for k in range(len(us) - 2):
+            if us[k] == 8 and 1 <= us[k + 1] <= 8:
+                cid = us[k + 2]
+                if 0 < cid < len(self.v6_s3) and self.v6_s3[cid][1] == us[k + 1] * 4:
+                    cand = struct.unpack_from(f"<{us[k + 1]}I", self.v6_s3_payload(cid), 0)
+                    if (
+                        CTRL_CCT in cand
+                        and cid + 1 < len(self.v6_s3)
+                        and self.v6_s3[cid + 1][1] >= 28
+                        and self.v6_s3[cid + 1][1] % 28 == 0
+                    ):
+                        ctrl_id = cid
+                        ctrls = cand
+                        break
+        if ctrl_id is None:
+            return (), []
+
+        leaves = []
+
+        def recurse(tid: int, depth: int, path: tuple):
+            tblob = self.v6_s3_payload(tid)
+            if len(tblob) < 28 or len(tblob) % 28 != 0:
+                return
+            ctype = ctrls[depth] if depth < len(ctrls) else -1
+            for off in range(0, len(tblob), 28):
+                u0, start, end, c_cnt, c_id, r_cnt, r_id = struct.unpack_from("<IffIIII", tblob, off)
+                if u0 != 24:
+                    return
+                cur = path + ((ctype, start, end),)
+                if c_cnt > 0:
+                    recurse(c_id, depth + 1, cur)
+                if r_cnt > 0 and 0 < r_id < len(self.v6_s3) and self.v6_s3[r_id][1] > 0:
+                    leaves.append((cur, r_id))
+
+        recurse(ctrl_id + 1, 0, ())
+        return ctrls, leaves
 
 
 def _is_non_flash(path) -> bool:
@@ -189,13 +246,6 @@ def _is_non_flash(path) -> bool:
         if ctype == CTRL_LED_FLASH and (start > 0.5 or end > 0.5):
             return False
     return True
-
-
-def _lux_key(path):
-    for ctype, start, end in path:
-        if ctype == CTRL_LUX:
-            return (start, end)
-    return (0.0, 0.0)
 
 
 def _non_cct_key(path):
@@ -218,7 +268,6 @@ def _valid_ccm(vals) -> bool:
     for row in (m[0:3], m[3:6], m[6:9]):
         if abs(sum(row) - 1.0) > 0.25:
             return False
-    # Diagonal entries should dominate for a physical RGB CCM.
     return m[0] > 0.5 and m[4] > 0.5 and m[8] > 0.5
 
 
@@ -227,8 +276,8 @@ def _is_identity_ccm(m) -> bool:
     return all(abs(a - b) < 1e-4 for a, b in zip(m, ident))
 
 
-def _choose_bright_branch(leaves, validate_fn):
-    """Pick the brightest non-flash branch with the richest CCT coverage."""
+def _choose_bright_branch(leaves, validate_fn, min_distinct_fn=None):
+    """Pick the brightest non-flash branch with multi-CCT coverage (and normal >= 1x DRC/gain)."""
     branches = {}
     for path, rid in leaves:
         if not _is_non_flash(path):
@@ -243,86 +292,73 @@ def _choose_bright_branch(leaves, validate_fn):
 
     if not branches:
         return None, []
-    # Prefer branches that have >= 2 distinct CCT entries and lowest lux range.
+
     def score(item):
         key, entries = item
         lux = next(((s, e) for ct, s, e in key if ct == CTRL_LUX), (0.0, 0.0))
-        multi = 0 if len(entries) >= 2 else 1
-        return (multi, lux[0], lux[1], -len(entries))
+        # Prefer normal >= 1.0 DRC/gain branches over sub-1.0 special branches.
+        sub_unit = 1 if any(ct == 1001 and e < 1.0 for ct, s, e in key) else 0
+        distinct = min_distinct_fn(entries) if min_distinct_fn else len(entries)
+        multi = 0 if distinct >= 2 else 1
+        return (multi, sub_unit, lux[0], lux[1], -distinct)
 
     best_key, best_entries = min(branches.items(), key=score)
     best_entries.sort(key=lambda e: (e[0], e[1]))
     return best_key, best_entries
 
 
-def extract_ccm(cb: ChromatixBin, module_name: str | None = None):
-    """Extract sorted bright-light non-flash CCM entries `[(ct, [9 floats])]`."""
-    ccm_re = re.compile(r"^cc\d+_(bps|ipe|ofe|ife|tfe)_v\d+$", re.IGNORECASE)
-    if module_name:
-        candidates = [r for r in cb.top_modules() if r[1] == module_name]
-    else:
-        # Prefer BPS/OFE/IFE/IPE in order (default mode first in top_modules).
-        pref = {"bps": 0, "ofe": 1, "ife": 2, "ipe": 3, "tfe": 4}
-        candidates = [r for r in cb.top_modules() if ccm_re.match(r[1])]
-        candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
-
-    for rec in candidates:
-        _, leaves = cb.walk_trigger_module(rec[0])
-        if not leaves:
-            continue
-
-        def is_valid_leaf(rid: int) -> bool:
-            blob = cb.payload(rid)
-            if len(blob) < 36:
-                return False
-            fs = struct.unpack_from("<9f", blob, 0)
-            return _valid_ccm(fs)
-
-        _, entries = _choose_bright_branch(leaves, is_valid_leaf)
-        if not entries:
-            continue
-        raw_ccms = []
-        for start, end, rid in entries:
-            m = list(struct.unpack_from("<9f", cb.payload(rid), 0))
-            ct = start if start >= 1000.0 else (end if end >= 1000.0 else None)
-            if ct is None:
-                continue
-            raw_ccms.append((ct, m))
-        # Deduplicate strictly ascending CCTs and collapse identical leading/trailing entries.
-        by_ct = []
-        for ct, m in raw_ccms:
-            if by_ct and abs(by_ct[-1][0] - ct) < 1.0:
-                continue
-            by_ct.append((ct, m))
-        # Drop a trailing clamp duplicate (e.g. 7400 K and 7600 K identical).
-        if len(by_ct) >= 2 and all(abs(a - b) < 1e-5 for a, b in zip(by_ct[-1][1], by_ct[-2][1])):
-            by_ct.pop()
-        if by_ct and not all(_is_identity_ccm(m) for _, m in by_ct):
-            return rec[1], by_ct
-    raise ValueError("no non-identity CCM module (cc*_*_v*) found")
+def _parse_ccm_from_blob(blob: bytes):
+    # V3 leaf: 9 floats at offset 0 (48 bytes).
+    # V6 leaf: u32 struct_len=40, u32 arr_len=36, 9 floats at offset 8 (44 bytes).
+    if len(blob) == 44:
+        u0, u1 = struct.unpack_from("<II", blob, 0)
+        if u0 == 40 and u1 == 36:
+            m = struct.unpack_from("<9f", blob, 8)
+            if _valid_ccm(m):
+                return list(m)
+    if len(blob) >= 36:
+        m = struct.unpack_from("<9f", blob, 0)
+        if _valid_ccm(m):
+            return list(m)
+    return None
 
 
 def _parse_lsc_planes(blob: bytes):
-    """Parse 4 contiguous 17x13 (221-float) [R, Gr, Gb, B] gain planes."""
-    if len(blob) < SHADING_NODES * 4 * 4:
-        return None
-    # Standard Chromatix lsc34..lsc42+ places R, Gr, Gb, B right at offset 0.
-    # Also scan small aligned headers (0..64 bytes) if needed for newer ISPs.
-    for hdr_bytes in range(0, min(68, len(blob) - SHADING_NODES * 16 + 1), 4):
-        fs = struct.unpack_from(f"<{SHADING_NODES * 4}f", blob, hdr_bytes)
-        r = fs[0:SHADING_NODES]
-        gr = fs[SHADING_NODES : 2 * SHADING_NODES]
-        gb = fs[2 * SHADING_NODES : 3 * SHADING_NODES]
-        b = fs[3 * SHADING_NODES : 4 * SHADING_NODES]
-        mid = SHADING_NODES // 2
-        if not all(math.isfinite(x) and 0.5 <= x <= 16.0 for x in (r[0], r[mid], gr[mid], b[0], b[mid])):
-            continue
-        if not (0.85 <= r[mid] <= 1.25 and 0.85 <= gr[mid] <= 1.25 and 0.85 <= b[mid] <= 1.25):
-            continue
-        if not all(math.isfinite(x) and 0.5 <= x <= 20.0 for x in fs):
-            continue
-        g = [0.5 * (a + c) for a, c in zip(gr, gb)]
-        return list(r), g, list(b)
+    """Parse 4 17x13 (221-float) [R, Gr, Gb, B] gain planes (V3 contiguous or V6 884-prefixed)."""
+    # V6 format: u32 struct_size, then 4 x (u32 884 + 221 f32) = 3552+ bytes.
+    if len(blob) >= 4 + 4 * 888:
+        pos = blob.find(struct.pack("<I", SHADING_NODES * 4), 0, 64)
+        if pos >= 0 and pos + 4 * 888 <= len(blob):
+            lens = [struct.unpack_from("<I", blob, pos + k * 888)[0] for k in range(4)]
+            if all(x == SHADING_NODES * 4 for x in lens):
+                planes = [
+                    struct.unpack_from(f"<{SHADING_NODES}f", blob, pos + k * 888 + 4)
+                    for k in range(4)
+                ]
+                mid = SHADING_NODES // 2
+                if (
+                    all(0.85 <= planes[k][mid] <= 1.25 for k in range(4))
+                    and all(math.isfinite(x) and 0.5 <= x <= 20.0 for p in planes for x in p)
+                ):
+                    r, gr, gb, b = planes
+                    g = [0.5 * (a + c) for a, c in zip(gr, gb)]
+                    return list(r), g, list(b)
+
+    # V3 format: 4 contiguous 221-float planes starting at offset 0 (or small aligned header).
+    if len(blob) >= SHADING_NODES * 16:
+        for hdr_bytes in range(0, min(68, len(blob) - SHADING_NODES * 16 + 1), 4):
+            fs = struct.unpack_from(f"<{SHADING_NODES * 4}f", blob, hdr_bytes)
+            r = fs[0:SHADING_NODES]
+            gr = fs[SHADING_NODES : 2 * SHADING_NODES]
+            gb = fs[2 * SHADING_NODES : 3 * SHADING_NODES]
+            b = fs[3 * SHADING_NODES : 4 * SHADING_NODES]
+            mid = SHADING_NODES // 2
+            if not (0.85 <= r[mid] <= 1.25 and 0.85 <= gr[mid] <= 1.25 and 0.85 <= b[mid] <= 1.25):
+                continue
+            if not all(math.isfinite(x) and 0.5 <= x <= 20.0 for x in fs):
+                continue
+            g = [0.5 * (a + c) for a, c in zip(gr, gb)]
+            return list(r), g, list(b)
     return None
 
 
@@ -338,6 +374,174 @@ def _flip_grid(grid, hflip: bool, vflip: bool):
     return out
 
 
+def extract_locus(cb: ChromatixBin, module_name: str | None = None):
+    """Extract sorted Planckian/daylight AWB locus points `[(ct, rg, bg, label)]`."""
+    if cb.format == "v6":
+        target_hash = int(module_name, 16) if module_name else V6_HASH_REFPT
+        cands = [m for m in cb.v6_mods if m[0] == target_hash]
+        # Prefer default AWB mode (smallest mode ID, e.g. mode 6).
+        cands.sort(key=lambda m: m[3])
+        for h, ver, fl, mode, doff, dsz, mid in cands:
+            blob = cb.v6_mod_payload(doff, dsz)
+            if len(blob) < 40 + len(AWB_REF_SLOTS) * 12:
+                continue
+            u = struct.unpack_from(f"<{len(blob) // 4}I", blob, 0)
+            f = struct.unpack_from(f"<{len(blob) // 4}f", blob, 0)
+            for off_w in range(6, 16):
+                if off_w + len(AWB_REF_SLOTS) * 3 > len(u):
+                    break
+                if u[off_w] != 8:
+                    continue
+                pts = []
+                ok = True
+                for idx, (label, ct, keep) in enumerate(AWB_REF_SLOTS):
+                    w = off_w + idx * 3
+                    if u[w] != 8:
+                        ok = False
+                        break
+                    if not keep:
+                        continue
+                    rg, bg = f[w + 1], f[w + 2]
+                    if math.isfinite(rg) and math.isfinite(bg) and 0.05 < rg < 4.0 and 0.05 < bg < 4.0:
+                        pts.append((ct, rg, bg, label))
+                if ok and len(pts) >= 3:
+                    pts.sort(key=lambda p: p[0])
+                    return f"refPt({h:#x}, mode={mode})", pts
+        raise ValueError("no valid V6 AWB refPt module found")
+
+    candidates = [
+        r for r in cb.v3_top_modules()
+        if (r[1] == module_name if module_name else r[1].lower().startswith("refpt"))
+    ]
+    if not candidates:
+        raise ValueError("no AWB reference point module (refPtV*) found")
+    for rec in candidates:
+        blob = cb.v3_payload(rec[0])
+        if len(blob) < 24 + len(AWB_REF_SLOTS) * 8:
+            continue
+        fs = struct.unpack_from(f"<{len(blob) // 4}f", blob, 0)
+        pts = []
+        for idx, (label, ct, keep) in enumerate(AWB_REF_SLOTS):
+            if not keep:
+                continue
+            rg = fs[6 + idx * 2]
+            bg = fs[6 + idx * 2 + 1]
+            if math.isfinite(rg) and math.isfinite(bg) and 0.05 < rg < 4.0 and 0.05 < bg < 4.0:
+                pts.append((ct, rg, bg, label))
+        if len(pts) >= 3:
+            pts.sort(key=lambda p: p[0])
+            return rec[1], pts
+    raise ValueError("refPt module found, but no valid (rg, bg) pairs decoded")
+
+
+def _extract_ccm_from_leaves(leaves, payload_fn):
+    def is_valid(rid: int) -> bool:
+        return _parse_ccm_from_blob(payload_fn(rid)) is not None
+
+    def distinct_count(entries) -> int:
+        mats = []
+        for _, _, rid in entries:
+            m = _parse_ccm_from_blob(payload_fn(rid))
+            if m and not any(all(abs(a - b) < 1e-4 for a, b in zip(m, prev)) for prev in mats):
+                mats.append(m)
+        return len(mats)
+
+    _, entries = _choose_bright_branch(leaves, is_valid, min_distinct_fn=distinct_count)
+    if not entries:
+        return []
+    raw_ccms = []
+    for start, end, rid in entries:
+        m = _parse_ccm_from_blob(payload_fn(rid))
+        if m is None:
+            continue
+        # Key each CCT trigger: narrow triggers (e.g. 2500..2501) use start;
+        # wide band triggers (e.g. 2650..3350) use midpoint; low clamp (1..2450)
+        # uses end; open-ended upper (5800..10000) uses start.
+        if start < 1000.0 and end >= 1000.0:
+            ct = round(end, 1)
+        elif start >= 1000.0 and end >= 9000.0:
+            ct = round(start, 1)
+        elif start >= 1000.0 and (end - start) <= 10.0:
+            ct = round(start, 1)
+        elif start >= 1000.0:
+            ct = round(0.5 * (start + end), 1)
+        else:
+            continue
+        raw_ccms.append((ct, m))
+    by_ct = []
+    for ct, m in raw_ccms:
+        if by_ct and abs(by_ct[-1][0] - ct) < 1.0:
+            continue
+        by_ct.append((ct, m))
+    if len(by_ct) >= 2 and all(abs(a - b) < 1e-5 for a, b in zip(by_ct[-1][1], by_ct[-2][1])):
+        by_ct.pop()
+    if by_ct and not all(_is_identity_ccm(m) for _, m in by_ct):
+        return by_ct
+    return []
+
+
+def extract_ccm(cb: ChromatixBin, module_name: str | None = None):
+    """Extract sorted bright-light non-flash CCM entries `[(ct, [9 floats])]`."""
+    if cb.format == "v6":
+        target_hash = int(module_name, 16) if module_name else V6_HASH_CCM
+        cands = [m for m in cb.v6_mods if m[0] == target_hash]
+        cands.sort(key=lambda m: m[3])
+        for h, ver, fl, mode, doff, dsz, mid in cands:
+            _, leaves = cb.v6_walk_trigger_module(doff, dsz)
+            if not leaves:
+                continue
+            by_ct = _extract_ccm_from_leaves(leaves, cb.v6_s3_payload)
+            if by_ct:
+                return f"ccm({h:#x}, mode={mode})", by_ct
+        raise ValueError("no non-identity V6 CCM module found")
+
+    ccm_re = re.compile(r"^cc\d+_(bps|ipe|ofe|ife|tfe)_v\d+$", re.IGNORECASE)
+    if module_name:
+        candidates = [r for r in cb.v3_top_modules() if r[1] == module_name]
+    else:
+        pref = {"bps": 0, "ofe": 1, "ife": 2, "ipe": 3, "tfe": 4}
+        candidates = [r for r in cb.v3_top_modules() if ccm_re.match(r[1])]
+        candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
+
+    for rec in candidates:
+        _, leaves = cb.v3_walk_trigger_module(rec[0])
+        if not leaves:
+            continue
+        by_ct = _extract_ccm_from_leaves(leaves, cb.v3_payload)
+        if by_ct:
+            return rec[1], by_ct
+    raise ValueError("no non-identity CCM module (cc*_*_v*) found")
+
+
+def _extract_lsc_from_leaves(leaves, payload_fn, hflip: bool, vflip: bool):
+    def is_valid(rid: int) -> bool:
+        return _parse_lsc_planes(payload_fn(rid)) is not None
+
+    _, entries = _choose_bright_branch(leaves, is_valid)
+    if not entries:
+        return []
+    maps = []
+    for start, end, rid in entries:
+        planes = _parse_lsc_planes(payload_fn(rid))
+        if planes is None:
+            continue
+        r, g, b = planes
+        r = _flip_grid(r, hflip, vflip)
+        g = _flip_grid(g, hflip, vflip)
+        b = _flip_grid(b, hflip, vflip)
+        if end >= 9000.0 and start >= 3500.0:
+            ct = round(start, 1)
+        elif start < 1000.0 and end >= 1000.0:
+            ct = round(end, 1)
+        else:
+            ct = round(0.5 * (start + end), 1)
+        label = f"{int(round(start))} to {int(round(end))} K"
+        if maps and ct <= maps[-1][0]:
+            ct = maps[-1][0] + 100.0
+        maps.append((ct, label, r, g, b))
+    return maps
+
+
 def extract_shading(
     cb: ChromatixBin,
     module_name: str | None = None,
@@ -345,47 +549,32 @@ def extract_shading(
     vflip: bool = False,
 ):
     """Extract sorted bright-light non-flash 17x13 LSC maps `[(ct, label, r, g, b)]`."""
+    if cb.format == "v6":
+        target_hash = int(module_name, 16) if module_name else V6_HASH_LSC
+        cands = [m for m in cb.v6_mods if m[0] == target_hash]
+        cands.sort(key=lambda m: m[3])
+        for h, ver, fl, mode, doff, dsz, mid in cands:
+            _, leaves = cb.v6_walk_trigger_module(doff, dsz)
+            if not leaves:
+                continue
+            maps = _extract_lsc_from_leaves(leaves, cb.v6_s3_payload, hflip, vflip)
+            if maps:
+                return f"lsc({h:#x}, mode={mode})", maps
+        raise ValueError("no valid V6 17x13 LSC module found")
+
     lsc_re = re.compile(r"^lsc\d+_(bps|ofe|ife|tfe|sfe)_v\d+$", re.IGNORECASE)
     if module_name:
-        candidates = [r for r in cb.top_modules() if r[1] == module_name]
+        candidates = [r for r in cb.v3_top_modules() if r[1] == module_name]
     else:
         pref = {"bps": 0, "ofe": 1, "ife": 2, "tfe": 3, "sfe": 4}
-        candidates = [r for r in cb.top_modules() if lsc_re.match(r[1])]
+        candidates = [r for r in cb.v3_top_modules() if lsc_re.match(r[1])]
         candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
 
     for rec in candidates:
-        _, leaves = cb.walk_trigger_module(rec[0])
+        _, leaves = cb.v3_walk_trigger_module(rec[0])
         if not leaves:
             continue
-
-        def is_valid_leaf(rid: int) -> bool:
-            return _parse_lsc_planes(cb.payload(rid)) is not None
-
-        _, entries = _choose_bright_branch(leaves, is_valid_leaf)
-        if not entries:
-            continue
-        maps = []
-        for start, end, rid in entries:
-            planes = _parse_lsc_planes(cb.payload(rid))
-            if planes is None:
-                continue
-            r, g, b = planes
-            r = _flip_grid(r, hflip, vflip)
-            g = _flip_grid(g, hflip, vflip)
-            b = _flip_grid(b, hflip, vflip)
-            # Key each map to the midpoint of its CCT trigger, or `start` for
-            # open-ended daylight triggers (e.g. 4800..10000 K) so daylight
-            # scenes immediately reach the full daylight shading map.
-            if end >= 9000.0 and start >= 3500.0:
-                ct = round(start, 1)
-            elif start < 1000.0 and end >= 1000.0:
-                ct = round(end, 1)
-            else:
-                ct = round(0.5 * (start + end), 1)
-            label = f"{int(round(start))} to {int(round(end))} K"
-            if maps and ct <= maps[-1][0]:
-                ct = maps[-1][0] + 100.0
-            maps.append((ct, label, r, g, b))
+        maps = _extract_lsc_from_leaves(leaves, cb.v3_payload, hflip, vflip)
         if maps:
             return rec[1], maps
     raise ValueError("no valid 17x13 LSC module (lsc*_*_v*) found")
@@ -454,25 +643,30 @@ def read_input(spec: str) -> bytes:
 
 def inspect_binary(cb: ChromatixBin):
     print(f"binary:  {cb.bin_name}")
-    print(f"parser:  {cb.parser_ver}")
-    print(f"records: {len(cb.records)} (stride={cb.rec_size} bytes)")
+    print(f"parser:  {cb.parser_ver} (format={cb.format}, stride={cb.rec_size})")
+    if cb.format == "v6":
+        print(f"modules: {len(cb.v6_mods)}, descriptors(s3): {len(cb.v6_s3)}")
+        for label, target in [("refPt", V6_HASH_REFPT), ("ccm", V6_HASH_CCM), ("lsc", V6_HASH_LSC)]:
+            hits = [m for m in cb.v6_mods if m[0] == target]
+            hits.sort(key=lambda m: m[3])
+            print(f"  {label:<6s} ({target:#018x}): {len(hits)} instances, first modes={[m[3] for m in hits[:6]]}")
+        return
+    print(f"records: {len(cb.records)}")
     print("interesting top-level modules (first occurrence per name):")
     seen = set()
-    for r in cb.top_modules():
+    for r in cb.v3_top_modules():
         name = r[1]
-        low = name.lower()
-        if not (low.startswith(("refpt", "sensorcal", "cc", "lsc"))):
+        if not name.lower().startswith(("refpt", "sensorcal", "cc", "lsc")):
             continue
         if name in seen:
             continue
         seen.add(name)
-        ctrls, leaves = cb.walk_trigger_module(r[0])
+        ctrls, leaves = cb.v3_walk_trigger_module(r[0])
         print(f"  [{r[0]:6d}] mode={r[4]:<5d} {name:<28s} len={r[6]:<5d} ctrls={ctrls} leaves={len(leaves)}")
 
 
 def merge_into_toml(path: Path, colour_toml: str):
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    # Strip any prior [[locus]], [[ccm]], [[shading]] blocks (and comments right above them).
     lines = existing.splitlines()
     cut = len(lines)
     for idx, line in enumerate(lines):
@@ -490,9 +684,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("binary", help="path to com.qti.tuned.*.bin or ssh://HOST/path/to/file.bin")
     ap.add_argument("--inspect", action="store_true", help="list detected AWB/CCM/LSC modules and exit")
-    ap.add_argument("--locus-module", help="explicit AWB reference point module name")
-    ap.add_argument("--ccm-module", help="explicit CCM module name (e.g. cc13_bps_v2)")
-    ap.add_argument("--lsc-module", help="explicit LSC module name (e.g. lsc42_bps_v2)")
+    ap.add_argument("--locus-module", help="explicit AWB reference point module name or V6 0x hash")
+    ap.add_argument("--ccm-module", help="explicit CCM module name or V6 0x hash")
+    ap.add_argument("--lsc-module", help="explicit LSC module name or V6 0x hash")
     ap.add_argument("--hflip", action="store_true", help="horizontally flip 17x13 LSC grids")
     ap.add_argument("--vflip", action="store_true", help="vertically flip 17x13 LSC grids")
     ap.add_argument("--flip-180", action="store_true", help="flip 17x13 LSC grids 180 degrees (both axes)")

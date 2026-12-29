@@ -1002,7 +1002,7 @@ impl Session {
             strobe_fired || (has_flash && self.capture_config.flash == FlashMode::Torch);
 
         let capture_result: std::io::Result<(Option<Vec<u8>>, Vec<Group>)> = (|| {
-            let raw_frame = if dng.is_some() || raw_dump.is_some() {
+            let raw_frame = if dng.is_some() {
                 Some(device.frame()?.data.to_vec())
             } else {
                 None
@@ -1063,11 +1063,13 @@ impl Session {
             sensor_gain: exposure.gain,
             gpu: gpu(),
         };
+        let mode = self.capture_config.mode;
         std::thread::spawn(move || {
             let result: Result<(), String> = (|| {
-                if let (Some(raw_bytes), Some((raw_file, notes_file))) = (&raw_frame, raw_dump) {
+                if let Some((raw_file, notes_file)) = raw_dump {
                     write_raw_dump(
-                        raw_bytes, stride, &camera, raw_file, notes_file, exposure, &rendering,
+                        &groups, stride, &camera, raw_file, notes_file, exposure, base, mode,
+                        &rendering,
                     )
                     .map_err(|error| format!("writing raw dump: {error}"))?;
                 }
@@ -1195,25 +1197,43 @@ fn burst(
     Ok(groups)
 }
 
-/// Writes the raw frame the preview shows to `raw` (packed RAW10 as the
-/// sensor sends it) and how it was exposed and rendered to `notes`.
+/// Writes every frame of the captured burst to `raw` (concatenated raw frames
+/// as the sensor sends them) and the full capture/group metadata to `notes`.
+/// Single-frame readers that read the first `stride * height` bytes remain
+/// compatible; `braunctl develop` replays the entire multi-group burst.
+#[allow(clippy::too_many_arguments)]
 fn write_raw_dump(
-    frame_data: &[u8],
+    groups: &[Group],
     stride: usize,
     camera: &Camera,
-    mut raw: File,
+    raw: File,
     mut notes: File,
     exposure: Exposure,
+    base: f32,
+    mode: CaptureMode,
     rendering: &Rendering,
 ) -> std::io::Result<()> {
-    raw.write_all(frame_data)?;
+    let mut raw_out = std::io::BufWriter::with_capacity(256 * 1024, raw);
+    for group in groups {
+        for frame in &group.frames {
+            raw_out.write_all(frame)?;
+        }
+    }
+    raw_out.flush()?;
     let pipeline = match camera.pipeline {
         crate::camera::Pipeline::QcomCamss => "qcom",
         crate::camera::Pipeline::MtkSeninf { .. } => "mtk",
     };
-    let text = format!(
-        "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nclip {}\nrotation {}\npipeline {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
+    let mode_name = match mode {
+        CaptureMode::Hdr => "hdr",
+        CaptureMode::Fast => "fast",
+        CaptureMode::Dro => "dro",
+        CaptureMode::Night => "night",
+    };
+    let mut text = format!(
+        "sensor {}\ncamera_id {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nclip {}\nrotation {}\npipeline {}\nmode {}\nbase_exposure {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
         camera.name,
+        camera.id,
         camera.width,
         camera.height,
         stride,
@@ -1222,6 +1242,8 @@ fn write_raw_dump(
         camera.clip,
         camera.rotation,
         pipeline,
+        mode_name,
+        base,
         exposure.lines,
         exposure.gain,
         exposure.digital,
@@ -1233,5 +1255,14 @@ fn write_raw_dump(
         rendering.ct,
         rendering.ccm.map(|value| value.to_string()).join(" "),
     );
+    for group in groups {
+        if !group.frames.is_empty() {
+            text.push_str(&format!(
+                "group {} {}\n",
+                group.exposure,
+                group.frames.len()
+            ));
+        }
+    }
     notes.write_all(text.as_bytes())
 }

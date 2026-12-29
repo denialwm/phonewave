@@ -256,6 +256,7 @@ fn shot(id: &str, file: &str, raw_dump: Option<(&str, &str)>) -> Result<(), Stri
 /// Parsed metadata from a `braun` raw dump notes file.
 struct RawNotes {
     sensor: String,
+    camera_id: Option<String>,
     width: u32,
     height: u32,
     stride: usize,
@@ -264,6 +265,8 @@ struct RawNotes {
     clip: f32,
     rotation: u32,
     is_mtk: bool,
+    mode: Option<String>,
+    base_exposure: Option<f32>,
     gain: f32,
     digital: f32,
     exposure_us: f32,
@@ -271,10 +274,14 @@ struct RawNotes {
     light: f32,
     ct: f32,
     ccm: [f32; 9],
+    /// Multi-frame burst layout `(group_exposure, frame_count)`. Empty for
+    /// legacy single-frame dumps.
+    groups: Vec<(f32, usize)>,
 }
 
 fn parse_notes(text: &str) -> Result<RawNotes, String> {
     let mut sensor = String::from("offline");
+    let mut camera_id = None;
     let mut width = None;
     let mut height = None;
     let mut stride = None;
@@ -283,6 +290,8 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
     let mut clip = 1000.0f32;
     let mut rotation = 0u32;
     let mut pipeline_mtk: Option<bool> = None;
+    let mut mode = None;
+    let mut base_exposure = None;
     let mut gain = 1.0f32;
     let mut digital = 1.0f32;
     let mut exposure_us = 10_000.0f32;
@@ -290,6 +299,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
     let mut light = 5500.0f32;
     let mut ct = 5500.0f32;
     let mut ccm = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut groups = Vec::new();
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -303,6 +313,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
         let bad = |msg: &str| format!("notes line {}: {msg}", line_no + 1);
         match key {
             "sensor" => sensor = val.to_string(),
+            "camera_id" => camera_id = Some(val.to_string()),
             "width" => width = Some(val.parse().map_err(|_| bad("bad width"))?),
             "height" => height = Some(val.parse().map_err(|_| bad("bad height"))?),
             "stride" => stride = Some(val.parse().map_err(|_| bad("bad stride"))?),
@@ -319,11 +330,26 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
             "clip" => clip = val.parse().map_err(|_| bad("bad clip"))?,
             "rotation" => rotation = val.parse().map_err(|_| bad("bad rotation"))?,
             "pipeline" => pipeline_mtk = Some(val.eq_ignore_ascii_case("mtk")),
+            "mode" => mode = Some(val.to_ascii_lowercase()),
+            "base_exposure" => {
+                base_exposure = Some(val.parse().map_err(|_| bad("bad base_exposure"))?)
+            }
             "gain" => gain = val.parse().map_err(|_| bad("bad gain"))?,
             "digital" => digital = val.parse().map_err(|_| bad("bad digital"))?,
             "exposure_us" => exposure_us = val.parse().map_err(|_| bad("bad exposure_us"))?,
             "light" => light = val.parse().map_err(|_| bad("bad light"))?,
             "ct" => ct = val.parse().map_err(|_| bad("bad ct"))?,
+            "group" => {
+                let parts: Vec<&str> = val.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(bad("group expects <exposure> <count>"));
+                }
+                let exp: f32 = parts[0].parse().map_err(|_| bad("bad group exposure"))?;
+                let count: usize = parts[1].parse().map_err(|_| bad("bad group count"))?;
+                if count > 0 {
+                    groups.push((exp.max(1e-6), count));
+                }
+            }
             "wb" => {
                 let parts: Vec<f32> = val
                     .split_whitespace()
@@ -358,6 +384,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
 
     Ok(RawNotes {
         sensor,
+        camera_id,
         width,
         height,
         stride,
@@ -366,6 +393,8 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
         clip,
         rotation,
         is_mtk,
+        mode,
+        base_exposure,
         gain: gain.max(1.0),
         digital: digital.max(1.0),
         exposure_us: exposure_us.max(1.0),
@@ -373,6 +402,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
         light,
         ct,
         ccm,
+        groups,
     })
 }
 
@@ -507,11 +537,41 @@ fn develop_offline(
         .as_ref()
         .map_or("cpu".to_string(), |g| format!("gpu ({})", g.device_name()));
 
-    let base = notes.exposure_us * notes.gain;
-    let groups = vec![Group {
-        exposure: base,
-        frames: vec![raw],
-    }];
+    let base = notes
+        .base_exposure
+        .unwrap_or(notes.exposure_us * notes.gain);
+    let frame_bytes = notes.stride * notes.height as usize;
+    let groups: Vec<Group> = if !notes.groups.is_empty() {
+        let total_frames: usize = notes.groups.iter().map(|(_, c)| *c).sum();
+        let need = total_frames * frame_bytes;
+        if raw.len() < need {
+            return Err(format!(
+                "{raw_path}: {} bytes, burst notes expect {total_frames} frames ({need} bytes)",
+                raw.len()
+            ));
+        }
+        let mut offset = 0usize;
+        let mut out = Vec::with_capacity(notes.groups.len());
+        for &(exp, count) in &notes.groups {
+            let mut frames = Vec::with_capacity(count);
+            for _ in 0..count {
+                frames.push(raw[offset..offset + frame_bytes].to_vec());
+                offset += frame_bytes;
+            }
+            out.push(Group {
+                exposure: exp,
+                frames,
+            });
+        }
+        out
+    } else {
+        vec![Group {
+            exposure: base,
+            frames: vec![raw[..frame_bytes].to_vec()],
+        }]
+    };
+    let n_frames: usize = groups.iter().map(|g| g.frames.len()).sum();
+    let dro = dro || notes.mode.as_deref() == Some("dro");
     let dev_opts = DevelopOptions {
         quality: 94,
         mirror: false,
@@ -537,10 +597,12 @@ fn develop_offline(
         out_file,
     )
     .map_err(|error| format!("develop failed: {error}"))?;
+    let cam_tag = notes.camera_id.as_deref().unwrap_or(&notes.sensor);
     eprintln!(
-        "braunctl: developed {}x{} via {backend} in {:.1} ms -> {}",
+        "braunctl: developed {cam_tag} {}x{} ({n_frames} frames, {} groups) via {backend} in {:.1} ms -> {}",
         notes.width,
         notes.height,
+        groups.len(),
         started.elapsed().as_secs_f64() * 1000.0,
         Path::new(out_path).display()
     );
@@ -597,6 +659,29 @@ ccm 1 0 0 0 1 0 0 0 1
 
         let jpg = std::fs::read(&out_path).unwrap();
         assert!(jpg.starts_with(&[0xff, 0xd8]), "output must be valid JPEG");
+
+        // Multi-group HDR burst round-trip.
+        let burst_notes = format!(
+            "{notes_text}camera_id ovx9500\nmode hdr\nbase_exposure 20000\ngroup 40000 2\ngroup 5000 1\n"
+        );
+        let burst_raw = dir.join("burst.raw");
+        let burst_txt = dir.join("burst.txt");
+        let burst_out = dir.join("burst.jpg");
+        std::fs::write(&burst_raw, vec![0x40u8; 160 * 96 * 3]).unwrap();
+        std::fs::write(&burst_txt, &burst_notes).unwrap();
+        let parsed_b = parse_notes(&burst_notes).expect("burst notes parse");
+        assert_eq!(parsed_b.camera_id.as_deref(), Some("ovx9500"));
+        assert_eq!(parsed_b.groups.len(), 2);
+        assert_eq!(parsed_b.groups[0].1, 2);
+        develop_offline(
+            burst_raw.to_str().unwrap(),
+            burst_txt.to_str().unwrap(),
+            burst_out.to_str().unwrap(),
+            &["--cpu"],
+        )
+        .expect("offline burst develop should succeed");
+        let bjpg = std::fs::read(&burst_out).unwrap();
+        assert!(bjpg.starts_with(&[0xff, 0xd8]), "burst output must be JPEG");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
