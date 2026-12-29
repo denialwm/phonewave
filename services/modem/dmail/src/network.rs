@@ -88,6 +88,24 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+/// The network name from the PLMN TLV: UTF-8 for most names, but Chinese
+/// carriers such as China Mobile send it as UTF-16LE.
+fn decode_plmn_name(bytes: &[u8]) -> String {
+    let utf16 = bytes.len() % 2 == 0
+        && (bytes.contains(&0) || std::str::from_utf8(bytes).is_err());
+    if utf16 {
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -105,7 +123,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = decode_plmn_name(p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -340,6 +358,19 @@ mod tests {
     fn unregistered_has_no_technology() {
         let s = parse_serving(&indication(&[(0x01, &[2, 0, 0, 0, 1, RADIO_GSM])])).unwrap();
         assert_eq!(s.technology(), Technology::None);
+    }
+
+    #[test]
+    fn reads_utf16_plmn_name() {
+        let mut plmn = vec![0xcc, 0x01, 0x00, 0x00, 8];
+        plmn.extend_from_slice(&[0x2d, 0x4e, 0xfd, 0x56, 0xfb, 0x79, 0xa8, 0x52]);
+        let msg = indication(&[
+            (0x01, &[1, 1, 1, 1, 1, RADIO_5GNR]),
+            (0x10, &[1]),
+            (0x12, &plmn),
+        ]);
+        let s = parse_serving(&msg).unwrap();
+        assert_eq!(s.plmn, Some((460, 0, "中国移动".into())));
     }
 
     #[test]
