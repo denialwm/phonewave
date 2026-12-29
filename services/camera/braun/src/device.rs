@@ -370,9 +370,9 @@ impl Device {
     ///
     /// Normal HDR/DRO bursts stay at the 30 fps preview cap (`<= 33 ms`) to
     /// freeze hand shake and avoid multi-second capture holds. Night mode
-    /// extends `V4L2_CID_VBLANK` up to 150 ms with hardware OIS (200 ms when
+    /// extends `V4L2_CID_VBLANK` up to 100 ms with hardware OIS (150 ms when
     /// low-light brightening is active) and up to 100 ms without OIS so dark
-    /// scenes collect real optical photons instead of heavy digital gain.
+    /// scenes collect real optical photons while keeping handheld bursts sharp.
     /// Outside Night mode, low-light brightening extends shutters gently up to
     /// 100 ms with OIS (50 ms without OIS).
     pub fn max_burst_lines(&self, night: bool, brighten: bool) -> u32 {
@@ -384,8 +384,8 @@ impl Device {
         };
         let has_ois = self.ois.is_some() || self.camera.ois.is_some();
         let target_us = match (night, brighten, has_ois) {
-            (true, true, true) => 200_000.0,
-            (true, false, true) => 150_000.0,
+            (true, true, true) => 150_000.0,
+            (true, false, true) => 100_000.0,
             (true, _, false) => 100_000.0,
             (false, true, true) => 100_000.0,
             (false, true, false) => 50_000.0,

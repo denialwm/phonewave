@@ -1561,17 +1561,49 @@ pub(crate) fn develop_to_rgb_gpu(
         && height >= 8
         && (noise.chroma_blend > 0.01 || noise.luma_blend > 0.01 || noise.luma_blend_pass2 > 0.01);
     let inv_2sc2 = 0.5 / (noise.sigma_chroma * noise.sigma_chroma);
+    let inv_2sc2_4 = 0.5 / ((noise.sigma_chroma * 1.25) * (noise.sigma_chroma * 1.25));
+    let inv_2sc2_8 = 0.5 / ((noise.sigma_chroma * 1.45) * (noise.sigma_chroma * 1.45));
     let inv_2syg2 = 0.5 / (noise.sigma_luma_guide * noise.sigma_luma_guide);
     let inv_2sy2 = 0.5 / (noise.sigma_luma * noise.sigma_luma);
     let denoise1_u = DenoiseUniform {
         dims: [width as u32, height as u32, 1, 0],
         cfg0: [inv_2sc2, inv_2syg2, inv_2sy2, noise.chroma_blend],
-        cfg1: [noise.luma_blend, 0.0, 0.0, 0.0],
+        cfg1: [noise.luma_blend, 0.0, noise.shadow_chroma_min_keep, 0.0],
     };
     let denoise2_u = DenoiseUniform {
-        dims: [width as u32, height as u32, 2, 1],
+        dims: [
+            width as u32,
+            height as u32,
+            2,
+            u32::from(!noise.coarse_chroma_passes),
+        ],
         cfg0: [inv_2sc2, inv_2syg2, inv_2sy2, noise.chroma_blend],
-        cfg1: [noise.luma_blend_pass2, noise.shadow_chroma_floor, 0.0, 0.0],
+        cfg1: [
+            noise.luma_blend_pass2,
+            noise.shadow_chroma_floor,
+            noise.shadow_chroma_min_keep,
+            0.0,
+        ],
+    };
+    let denoise3_u = DenoiseUniform {
+        dims: [width as u32, height as u32, 4, 0],
+        cfg0: [inv_2sc2_4, inv_2syg2, inv_2sy2, noise.chroma_blend],
+        cfg1: [
+            noise.luma_blend_pass3,
+            0.0,
+            noise.shadow_chroma_min_keep,
+            0.0,
+        ],
+    };
+    let denoise4_u = DenoiseUniform {
+        dims: [width as u32, height as u32, 8, 1],
+        cfg0: [inv_2sc2_8, inv_2syg2, inv_2sy2, noise.chroma_blend],
+        cfg1: [
+            0.0,
+            noise.shadow_chroma_floor,
+            noise.shadow_chroma_min_keep,
+            0.0,
+        ],
     };
     let do_guided = width >= 64 && height >= 64;
     let ltm_ds_u = LtmDsUniform {
@@ -1628,6 +1660,24 @@ pub(crate) fn develop_to_rgb_gpu(
             gy,
         )?;
         runner.barrier();
+        if noise.coarse_chroma_passes {
+            runner.dispatch(
+                &pipes.denoise,
+                &[ycocg_a.pair(), ycocg_b.pair()],
+                &denoise3_u,
+                gx,
+                gy,
+            )?;
+            runner.barrier();
+            runner.dispatch(
+                &pipes.denoise,
+                &[ycocg_b.pair(), ycocg_a.pair()],
+                &denoise4_u,
+                gx,
+                gy,
+            )?;
+            runner.barrier();
+        }
     }
     if do_guided {
         runner.fill_zero(ltm_hist.raw().buffer, ltm_hist.raw().size);
@@ -1669,6 +1719,7 @@ pub(crate) fn develop_to_rgb_gpu(
             shadow_knee: -1.5,
             hi_knee: -0.4,
             hi_softness: 1.2,
+            black_anchor: -100.0,
             enabled: false,
         }
     };
@@ -1702,7 +1753,12 @@ pub(crate) fn develop_to_rgb_gpu(
             ltm_params.clarity,
             ltm_params.shadow_knee,
         ],
-        ltm2: [ltm_params.hi_knee, ltm_params.hi_softness, 0.0, 0.0],
+        ltm2: [
+            ltm_params.hi_knee,
+            ltm_params.hi_softness,
+            ltm_params.black_anchor,
+            0.0,
+        ],
         ccm0: [m[0], m[1], m[2], 0.0],
         ccm1: [m[3], m[4], m[5], 0.0],
         ccm2: [m[6], m[7], m[8], 0.0],

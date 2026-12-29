@@ -101,11 +101,20 @@ pub(crate) struct NoiseProfile {
     /// Blend weight for pass-2 (stride 2) medium-scale luma denoise in dark
     /// high-ISO scenes (`0.0` below `eff_iso == 5.0`, up to `0.42`).
     pub luma_blend_pass2: f32,
+    /// Blend weight for pass-3 (stride 4) coarse luma denoise in extreme
+    /// high-ISO dark scenes (`0.0` below `eff_iso == 12.0`, up to `0.26`).
+    pub luma_blend_pass3: f32,
     /// Blend weight for spatial chroma denoise (`0.0..=1.0`).
     pub chroma_blend: f32,
     /// Shadow luminance floor (in sqrt-linear Y) below which residual chroma
     /// noise is gently attenuated to prevent high-ISO magenta dark floors.
     pub shadow_chroma_floor: f32,
+    /// Minimum chroma retention below `shadow_chroma_floor` (`0.20` normal,
+    /// stepping down to `0.06` at extreme ISO so dark floors stay neutral).
+    pub shadow_chroma_min_keep: f32,
+    /// Whether to run two extra wide a-trous chroma passes (strides 4 and 8,
+    /// 31x31 px effective window) to eliminate large high-ISO chroma blotches.
+    pub coarse_chroma_passes: bool,
     /// Unsharp mask strength (in sRGB luminance units).
     pub sharpen_amount: f32,
     /// Unsharp mask noise coring threshold (in sRGB luminance units).
@@ -140,11 +149,22 @@ impl NoiseProfile {
         } else {
             0.0
         };
-        let shadow_chroma_floor = if eff_iso > 1.5 {
-            (0.03 + 0.028 * (eff_iso - 1.5).sqrt()).clamp(0.0, 0.18)
+        let luma_blend_pass3 = if eff_iso > 12.0 {
+            (luma_blend_pass2 * 0.55).clamp(0.0, 0.26)
         } else {
             0.0
         };
+        let shadow_chroma_floor = if eff_iso > 1.5 {
+            (0.03 + 0.042 * (eff_iso - 1.5).sqrt()).clamp(0.0, 0.28)
+        } else {
+            0.0
+        };
+        let shadow_chroma_min_keep = if eff_iso > 5.0 {
+            (0.20 - 0.14 * ((eff_iso - 5.0) / 15.0).clamp(0.0, 1.0)).clamp(0.06, 0.20)
+        } else {
+            0.20
+        };
+        let coarse_chroma_passes = eff_iso > 4.0;
         let (sharpen_amount, sharpen_coring) = if brighten && effective_frames >= 4.0 {
             // Multi-frame denoise leaves flat shadows clean while coring
             // keeps residual noise untouched, so real edges can stay crisp.
@@ -165,8 +185,11 @@ impl NoiseProfile {
             sigma_luma,
             luma_blend,
             luma_blend_pass2,
+            luma_blend_pass3,
             chroma_blend,
             shadow_chroma_floor,
+            shadow_chroma_min_keep,
+            coarse_chroma_passes,
             sharpen_amount,
             sharpen_coring,
         }
@@ -241,6 +264,10 @@ pub(crate) struct LtmParams {
     pub hi_knee: f32,
     /// Smooth roll-in width for highlight compression.
     pub hi_softness: f32,
+    /// Deep-black noise floor anchor in log2 luminance (`-100.0` disables the
+    /// toe taper for normal shots; `-7.6` in brightened low-light keeps true
+    /// black backgrounds clean and dark while lifting dark subjects).
+    pub black_anchor: f32,
     /// Whether local tone mapping is active for this frame.
     pub enabled: bool,
 }
@@ -264,6 +291,7 @@ impl LtmParams {
                 shadow_knee: -1.5,
                 hi_knee: -0.4,
                 hi_softness: 1.2,
+                black_anchor: -100.0,
                 enabled: false,
             };
         }
@@ -285,10 +313,10 @@ impl LtmParams {
         let span = (l99 - l05).max(0.0);
 
         if brighten {
-            // Optional low-light brightening: lift dark shadows and dark
-            // midtones into readable tones while strongly compressing bright
-            // HDR highlights (screens, lamps) without halos.
-            let iso_atten = 1.0 / (1.0 + 0.035 * eff_iso.max(0.0).sqrt());
+            // Optional low-light brightening: anchor the deepest noise floor so
+            // black walls/desks stay richly dark, lift dark subjects strongly,
+            // and pull bright HDR screens/lamps down into vivid readable tones.
+            let iso_atten = 1.0 / (1.0 + 0.03 * eff_iso.max(0.0).sqrt());
             // 18% grey sits at log2(0.18) = -2.47 stops; only treat midtones
             // as dark when l50 sits clearly below that.
             let shadow_gap = (-3.0 - l05).max(0.0)
@@ -301,15 +329,15 @@ impl LtmParams {
             if dro {
                 shadow_need = shadow_need.max(0.85);
             }
-            let mut hi_need = ((l99 - (-0.5)) / 1.8).clamp(0.0, 1.0);
-            if multi_exposure && l99 > -0.3 {
-                hi_need = hi_need.max(0.70);
+            let mut hi_need = ((l99 - (-0.6)) / 1.6).clamp(0.0, 1.0);
+            if multi_exposure && l99 > -0.4 {
+                hi_need = hi_need.max(0.78);
             }
             if dro {
                 hi_need = hi_need.max(0.65);
             }
-            let max_shadow = 1.55;
-            let max_hi = if multi_exposure { 0.78 } else { 0.55 };
+            let max_shadow = 1.85;
+            let max_hi = if multi_exposure { 0.84 } else { 0.58 };
             let shadow_lift_stops = max_shadow * shadow_need * iso_atten;
             let highlight_pull = max_hi * hi_need;
             let clarity = (0.16 / (1.0 + 0.12 * eff_iso.max(0.0))).clamp(0.0, 0.16);
@@ -318,9 +346,10 @@ impl LtmParams {
                 shadow_lift_stops,
                 highlight_pull,
                 clarity,
-                shadow_knee: -0.85,
-                hi_knee: -0.80,
-                hi_softness: 0.65,
+                shadow_knee: -0.80,
+                hi_knee: if multi_exposure { -1.10 } else { -0.80 },
+                hi_softness: if multi_exposure { 0.45 } else { 0.65 },
+                black_anchor: -7.6,
                 enabled,
             };
         }
@@ -353,17 +382,21 @@ impl LtmParams {
             shadow_knee: -1.5,
             hi_knee: -0.4,
             hi_softness: 1.2,
+            black_anchor: -100.0,
             enabled,
         }
     }
 
     /// Maps base-layer log2 luminance `b` smoothly: lifts shadows below
-    /// `shadow_knee`, pulls bright highlights above `hi_knee`, and keeps
+    /// `shadow_knee` (anchored above `black_anchor` so deep sensor dark floors
+    /// stay crisp black), pulls bright highlights above `hi_knee`, and keeps
     /// normal midtones monotonic and natural.
     #[inline]
     pub(crate) fn map_base(&self, b: f32) -> f32 {
         let s = (self.shadow_knee - b).max(0.0);
-        let lift = self.shadow_lift_stops * (1.0 - (-s / 2.2).exp()) * (s / (s + 0.8));
+        let t_toe = ((b - self.black_anchor) / 2.6).clamp(0.0, 1.0);
+        let toe = t_toe * t_toe * (3.0 - 2.0 * t_toe);
+        let lift = self.shadow_lift_stops * toe * (1.0 - (-s / 2.2).exp()) * (s / (s + 0.8));
         let h = (b - self.hi_knee).max(0.0);
         let pull = self.highlight_pull * h * (h / (h + self.hi_softness));
         b + lift - pull
@@ -1060,9 +1093,12 @@ fn unpack_aligned(
                         if (sx_f - rx).abs() < 0.02 && (sy_f - ry).abs() < 0.02 {
                             let dx = rx as i32;
                             let dy = ry as i32;
-                            let sy0 = fold(2 * (cy as isize + dy as isize), height);
+                            let scx = cx as isize + dx as isize;
+                            let scy = cy as isize + dy as isize;
+                            let in_bounds = scx >= 0 && scx <= cx_max && scy >= 0 && scy <= cy_max;
+                            let sy0 = fold(2 * scy, height);
                             let sy1 = fold(sy0 as isize + 1, height);
-                            let sx0 = fold(2 * (cx as isize + dx as isize), width);
+                            let sx0 = fold(2 * scx, width);
                             let sx1 = fold(sx0 as isize + 1, width);
                             if let Some((raw_b, raw_p)) = src_ref {
                                 let sr0 = sy0 * width;
@@ -1072,7 +1108,11 @@ fn unpack_aligned(
                                 b_chunk[dst1 + 2 * cx] = raw_b.data[sr1 + sx0];
                                 b_chunk[dst1 + 2 * cx + 1] = raw_b.data[sr1 + sx1];
                                 let peak = raw_p.data[(sy0 / 2) * cells_x + (sx0 / 2)];
-                                c_chunk[c_base + cx] = clip_weight(peak, camera.clip);
+                                c_chunk[c_base + cx] = if in_bounds {
+                                    clip_weight(peak, camera.clip)
+                                } else {
+                                    0.0
+                                };
                             } else {
                                 let r0 = &frame[sy0 * stride..][..stride];
                                 let r1 = &frame[sy1 * stride..][..stride];
@@ -1081,7 +1121,11 @@ fn unpack_aligned(
                                 let s01 = camera.sample(r1, sx0);
                                 let s11 = camera.sample(r1, sx1);
                                 let peak = s00.max(s10).max(s01).max(s11);
-                                c_chunk[c_base + cx] = clip_weight(peak, camera.clip);
+                                c_chunk[c_base + cx] = if in_bounds {
+                                    clip_weight(peak, camera.clip)
+                                } else {
+                                    0.0
+                                };
                                 b_chunk[dst0 + 2 * cx] = s00 - camera.black;
                                 b_chunk[dst0 + 2 * cx + 1] = s10 - camera.black;
                                 b_chunk[dst1 + 2 * cx] = s01 - camera.black;
@@ -1098,6 +1142,10 @@ fn unpack_aligned(
                         let wy = catmull_rom_weights(fy);
                         let base_cx = cx as isize + bx;
                         let base_cy = cy as isize + by;
+                        let in_bounds = base_cx >= 0
+                            && (base_cx + 1) <= cx_max
+                            && base_cy >= 0
+                            && (base_cy + 1) <= cy_max;
 
                         // Conservative peak across the 2x2 bilinear cell corners so
                         // clipped pixels never bleed into unclipped neighbors.
@@ -1109,7 +1157,11 @@ fn unpack_aligned(
                             .max(raw_p.data[pcy0 * cells_x + pcx1])
                             .max(raw_p.data[pcy1 * cells_x + pcx0])
                             .max(raw_p.data[pcy1 * cells_x + pcx1]);
-                        c_chunk[c_base + cx] = clip_weight(peak, camera.clip);
+                        c_chunk[c_base + cx] = if in_bounds {
+                            clip_weight(peak, camera.clip)
+                        } else {
+                            0.0
+                        };
 
                         let xs: [usize; 4] = [
                             (base_cx - 1).clamp(0, cx_max) as usize * 2,
@@ -1745,18 +1797,26 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
     let mut co_next = vec![0.0f32; len];
     let mut cg_next = vec![0.0f32; len];
 
-    // Two a-trous passes: stride 1 (fine grain + luma) and stride 2 (medium
-    // chroma blotches, plus gentle medium-scale luma denoise at high ISO).
-    let passes: [(isize, f32, bool); 2] = [
-        (1, noise.luma_blend, false),
-        (2, noise.luma_blend_pass2, true),
-    ];
+    // Multi-scale a-trous passes: strides 1 and 2 at normal ISO, extending to
+    // strides 4 and 8 (31x31 px edge-preserving receptive field) at high ISO
+    // to clear large low-frequency chroma blotches without softening edges.
+    let mut passes: Vec<(isize, f32, f32, bool)> = Vec::with_capacity(4);
+    if noise.coarse_chroma_passes {
+        passes.push((1, noise.luma_blend, 1.0, false));
+        passes.push((2, noise.luma_blend_pass2, 1.0, false));
+        passes.push((4, noise.luma_blend_pass3, 1.25, false));
+        passes.push((8, 0.0, 1.45, true));
+    } else {
+        passes.push((1, noise.luma_blend, 1.0, false));
+        passes.push((2, noise.luma_blend_pass2, 1.0, true));
+    }
     let spatial: [f32; 9] = [0.25, 0.5, 0.25, 0.5, 1.0, 0.5, 0.25, 0.5, 0.25];
-    let inv_2sc2 = 0.5 / (noise.sigma_chroma * noise.sigma_chroma);
     let inv_2syg2 = 0.5 / (noise.sigma_luma_guide * noise.sigma_luma_guide);
     let inv_2sy2 = 0.5 / (noise.sigma_luma * noise.sigma_luma);
 
-    for (stride, luma_blend, is_final) in passes {
+    for (stride, luma_blend, chroma_scale, is_final) in passes {
+        let sc = noise.sigma_chroma * chroma_scale;
+        let inv_2sc2 = 0.5 / (sc * sc);
         let do_luma = luma_blend > 0.01;
         std::thread::scope(|scope| {
             let y_in = y_buf.as_slice();
@@ -1858,7 +1918,8 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
                             }
                             if is_final && noise.shadow_chroma_floor > 0.001 {
                                 let t = (out_y / noise.shadow_chroma_floor).clamp(0.0, 1.0);
-                                let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
+                                let min_keep = noise.shadow_chroma_min_keep;
+                                let keep = min_keep + (1.0 - min_keep) * (t * t * (3.0 - 2.0 * t));
                                 out_co *= keep;
                                 out_cg *= keep;
                             }
@@ -2102,7 +2163,7 @@ fn apply_local_tone_map(
                         let detail = l_log - base_l;
                         let detail_adj = detail * (1.0 + params.clarity / (1.0 + detail * detail));
                         let mapped_base = params.map_base(base_l);
-                        let delta = (mapped_base + detail_adj - l_log).clamp(-2.5, 2.5);
+                        let delta = (mapped_base + detail_adj - l_log).clamp(-3.2, 2.5);
                         let gain = delta.exp2();
                         rc[idx] = r * gain;
                         gc[idx] = g * gain;
@@ -3373,6 +3434,28 @@ mod tests {
             rgb[p_static] > 210 && rgb[p_static + 1] > 210 && rgb[p_static + 2] > 210,
             "static HDR highlight degraded: {:?}",
             &rgb[p_static..p_static + 3]
+        );
+    }
+
+    #[test]
+    fn warp_zeros_out_of_bounds_border_weights() {
+        let (w, h) = (64usize, 64usize);
+        let stride = w * 5 / 4;
+        let cam = test_camera(w as u32, h as u32, Bayer::Bggr, 0);
+        let raw = pack_raw10(w, h, |_, _| 220);
+        // Shifted by +4 cells in X and -3 cells in Y: right 4 cell columns and
+        // top 3 cell rows fall outside the source sensor and must get weight 0.
+        let tiles = TileField::uniform(w / 2, h / 2, (4, -3));
+        let (_, cw) = unpack_aligned(&raw, stride, &cam, &tiles);
+        assert_eq!(cw.at(0, 0), 0.0, "top shifted edge should have weight 0");
+        assert_eq!(
+            cw.at(w / 2 - 1, 16),
+            0.0,
+            "right shifted edge should have weight 0"
+        );
+        assert!(
+            cw.at(10, 10) > 0.99,
+            "in-bounds interior cell should keep full weight"
         );
     }
 }

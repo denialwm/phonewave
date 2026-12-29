@@ -639,9 +639,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if abs(sf.x - rx) < 0.02 && abs(sf.y - ry) < 0.02 {
         let w_i = i32(width);
         let h_i = i32(height);
-        let sy0 = fold_i(2 * (i32(cy) + i32(ry)), h_i);
+        let scx = i32(cx) + i32(rx);
+        let scy = i32(cy) + i32(ry);
+        let in_bounds = scx >= 0 && scx < i32(cells_x) && scy >= 0 && scy < i32(cells_y);
+        let sy0 = fold_i(2 * scy, h_i);
         let sy1 = fold_i(i32(sy0) + 1, h_i);
-        let sx0 = fold_i(2 * (i32(cx) + i32(rx)), w_i);
+        let sx0 = fold_i(2 * scx, w_i);
         let sx1 = fold_i(i32(sx0) + 1, w_i);
         let sr0 = sy0 * width;
         let sr1 = sy1 * width;
@@ -650,7 +653,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_bayer[dr1 + dx0] = src_bayer[sr1 + sx0];
         dst_bayer[dr1 + dx0 + 1u] = src_bayer[sr1 + sx1];
         let peak = src_peak[(sy0 >> 1u) * cells_x + (sx0 >> 1u)];
-        dst_cw[cy * cells_x + cx] = clip_weight(peak, p.cfg.x, p.cfg.y);
+        dst_cw[cy * cells_x + cx] = select(0.0, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
         return;
     }
 
@@ -664,6 +667,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cy_max = i32(cells_y) - 1;
     let bcx = i32(cx) + bx;
     let bcy = i32(cy) + by;
+    let in_bounds = bcx >= 0 && (bcx + 1) <= cx_max && bcy >= 0 && (bcy + 1) <= cy_max;
 
     let pcx0 = u32(clamp(bcx, 0, cx_max));
     let pcx1 = u32(clamp(bcx + 1, 0, cx_max));
@@ -673,7 +677,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         max(src_peak[pcy0 * cells_x + pcx0], src_peak[pcy0 * cells_x + pcx1]),
         max(src_peak[pcy1 * cells_x + pcx0], src_peak[pcy1 * cells_x + pcx1]),
     );
-    dst_cw[cy * cells_x + cx] = clip_weight(peak, p.cfg.x, p.cfg.y);
+    dst_cw[cy * cells_x + cx] = select(0.0, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
 
     let xs = vec4<u32>(
         u32(clamp(bcx - 1, 0, cx_max)) * 2u,
@@ -1332,7 +1336,7 @@ struct Params {
     dims: vec4<u32>,
     // [inv_2sc2, inv_2syg2, inv_2sy2, chroma_blend]
     cfg0: vec4<f32>,
-    // [luma_blend, shadow_chroma_floor, 0, 0]
+    // [luma_blend, shadow_chroma_floor, shadow_chroma_min_keep, 0]
     cfg1: vec4<f32>,
 }
 
@@ -1414,7 +1418,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if is_final && p.cfg1.y > 0.001 {
         let t = clamp(out_y / p.cfg1.y, 0.0, 1.0);
-        let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
+        let keep = p.cfg1.z + (1.0 - p.cfg1.z) * (t * t * (3.0 - 2.0 * t));
         out_co = out_co * keep;
         out_cg = out_cg * keep;
     }
@@ -1567,7 +1571,7 @@ struct Params {
     flags: vec4<u32>,
     // [shadow_lift_stops, highlight_pull, clarity, shadow_knee]
     ltm: vec4<f32>,
-    // [hi_knee, hi_softness, 0, 0]
+    // [hi_knee, hi_softness, black_anchor, 0]
     ltm2: vec4<f32>,
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
@@ -1651,11 +1655,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let detail = l_log - base_l;
         let detail_adj = detail * (1.0 + p.ltm.z / (1.0 + detail * detail));
         let s = max(p.ltm.w - base_l, 0.0);
-        let lift_s = p.ltm.x * (1.0 - exp(-s / 2.2)) * (s / (s + 0.8));
+        let t_toe = clamp((base_l - p.ltm2.z) / 2.6, 0.0, 1.0);
+        let toe = t_toe * t_toe * (3.0 - 2.0 * t_toe);
+        let lift_s = p.ltm.x * toe * (1.0 - exp(-s / 2.2)) * (s / (s + 0.8));
         let h = max(base_l - p.ltm2.x, 0.0);
         let pull_s = p.ltm.y * h * (h / (h + p.ltm2.y));
         let mapped_base = base_l + lift_s - pull_s;
-        let delta = clamp(mapped_base + detail_adj - l_log, -2.5, 2.5);
+        let delta = clamp(mapped_base + detail_adj - l_log, -3.2, 2.5);
         rgb = rgb * exp2(delta);
     } else if (fl & 2u) != 0u {
         let lum = max(0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z, 0.0);
