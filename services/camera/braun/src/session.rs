@@ -210,17 +210,17 @@ fn is_low_light(exposure: Exposure) -> bool {
     exposure.gain >= 4.0 || exposure.digital > 1.05
 }
 
-/// Builds a scene-adaptive burst plan `(Exposure, frame_count)` and returns
-/// `(groups, effective_base_exposure)`.
+/// Builds a fast, handheld-safe scene-adaptive burst plan `(Exposure, count)`
+/// and returns `(groups, effective_base_exposure)`.
 ///
-/// When the sensor supports `V4L2_CID_VBLANK`, `max_burst_lines` lets HDR and
-/// Night bursts extend shutter time (up to ~125-200 ms with OIS) to absorb
-/// digital gain with real optical exposure. Short highlight brackets (`0.25x`,
-/// `1/16x`) are only taken when preview highlights are actually near clipping.
+/// Keeps per-frame exposure short (`<= 33 ms` in HDR, `<= 50 ms` in Night with
+/// OIS) so hand shake is frozen, and triggers short highlight brackets using
+/// the 99.5th-percentile `peak_high` scaled to the primary burst exposure so
+/// bright screens, lamps, and windows are never blown out.
 fn burst_plan(
     preview: Exposure,
     mode: CaptureMode,
-    highlight_level: f32,
+    peak_high: f32,
     max_burst_lines: u32,
     camera: &Camera,
 ) -> (Vec<(Exposure, usize)>, Exposure) {
@@ -235,26 +235,17 @@ fn burst_plan(
     }
 
     let night = mode == CaptureMode::Night;
-    let frame_ms = (primary.lines as f32 * camera.line_us * 1e-3).max(8.0);
-    let has_mid_hi = highlight_level >= 0.72;
-    let has_strong_hi = highlight_level >= 0.90;
+    let primary_sensor = primary.on_sensor(camera);
+    let boost = (primary_sensor / preview_sensor.max(1.0)).max(1.0);
+    let predicted_peak = peak_high * boost;
+    let has_mid_hi = predicted_peak >= 0.60;
+    let has_strong_hi = predicted_peak >= 1.35 || peak_high >= 0.90;
 
-    let budget_ms = match (night, has_mid_hi, has_strong_hi) {
-        (true, false, _) => 1800.0,
-        (true, true, false) => 1500.0,
-        (true, true, true) => 1300.0,
-        (false, false, _) => 950.0,
-        (false, true, false) => 750.0,
-        (false, true, true) => 650.0,
-    };
-    let (min_n, max_n) = if night { (6, 16) } else { (4, 12) };
-    let n_main = ((budget_ms / frame_ms).floor() as usize).clamp(min_n, max_n);
-
+    let n_main = if night { 10 } else { 8 };
     let mut plan = Vec::with_capacity(3);
     plan.push((primary, n_main));
 
     if has_mid_hi {
-        let primary_sensor = primary.on_sensor(camera);
         let short_target = (primary_sensor * 0.25).min(preview_sensor * 0.25);
         let short1 = Exposure::of(short_target, camera);
         if short1.on_sensor(camera) < primary_sensor * 0.75 {
@@ -849,7 +840,7 @@ impl Session {
                 (preview.bgra.as_slice(), w, h, stats)
             };
 
-            last_high = stats.high;
+            last_high = stats.peak_high;
             let full_manual = self.manual_exposure_us.is_some() && self.manual_gain.is_some();
             if self.ae_lock || full_manual {
                 settled = true;
@@ -1370,17 +1361,22 @@ mod burst_tests {
         let preview = Exposure::of(33_170.0 * 15.9375 * 6.0, &cam);
         assert!(preview.digital > 5.5);
 
-        // With 200 ms VBLANK available and low highlights (0.25), Night mode
-        // absorbs digital gain into real shutter time and skips 0.25x frames.
-        let (plan, base_exp) = burst_plan(preview, CaptureMode::Night, 0.25, 20_000, &cam);
+        // With 50 ms OIS VBLANK available and low peak highlights (0.25), Night
+        // mode uses 50 ms handheld-safe shutter and skips 0.25x frames.
+        let (plan, base_exp) = burst_plan(preview, CaptureMode::Night, 0.25, 5_000, &cam);
         assert_eq!(plan.len(), 1);
-        assert!(base_exp.lines >= 19_000);
-        assert!(base_exp.digital <= 1.05);
-        assert!((6..=12).contains(&plan[0].1));
+        assert_eq!(base_exp.lines, 5_000);
+        assert!(base_exp.digital < preview.digital);
+        assert_eq!(plan[0].1, 10);
 
-        // With strong backlit highlights (0.96), HDR shoots 3 brackets.
+        // A small bright tablet/monitor screen (peak_high = 0.50) boosted 1.5x
+        // to 50 ms predicts clipping (0.75 >= 0.60), so Night adds a 0.25x bracket.
+        let (screen_plan, _) = burst_plan(preview, CaptureMode::Night, 0.50, 5_000, &cam);
+        assert_eq!(screen_plan.len(), 2);
+
+        // With strong backlit highlights (0.96), HDR shoots 3 brackets at 33 ms.
         let bright = Exposure::of(33_170.0, &cam);
-        let (hdr_plan, _) = burst_plan(bright, CaptureMode::Hdr, 0.96, 12_500, &cam);
+        let (hdr_plan, _) = burst_plan(bright, CaptureMode::Hdr, 0.96, 3_317, &cam);
         assert_eq!(hdr_plan.len(), 3);
         assert!(hdr_plan[1].0.on_sensor(&cam) < hdr_plan[0].0.on_sensor(&cam));
         assert!(hdr_plan[2].0.on_sensor(&cam) < hdr_plan[1].0.on_sensor(&cam));

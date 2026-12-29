@@ -21,6 +21,7 @@ use crate::isp::{self, Rendering};
 use crate::photo::{
     CLIP_TAPER, DevelopOptions, GUIDED_EPS, Group, LTM_HIST_MAX, LTM_HIST_MIN, LtmParams,
     MAX_SHIFT, NoiseProfile, TILE_CELLS, estimate_group_gain, fit, pick_ref_group,
+    select_sharp_frame_order,
 };
 
 const UNIFORM_ALIGN: usize = 256;
@@ -838,18 +839,20 @@ fn fast_raw_sharpness(data: &[u8], stride: usize, camera: &Camera, exposure: f32
     }
 }
 
-fn sharpest_raw_index(frames: &[Vec<u8>], stride: usize, camera: &Camera, exposure: f32) -> usize {
+fn sharp_raw_frame_order(
+    frames: &[Vec<u8>],
+    stride: usize,
+    camera: &Camera,
+    exposure: f32,
+) -> Vec<usize> {
     if frames.len() <= 1 {
-        return 0;
+        return (0..frames.len()).collect();
     }
-    frames
+    let scores: Vec<f32> = frames
         .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| {
-            fast_raw_sharpness(a, stride, camera, exposure)
-                .total_cmp(&fast_raw_sharpness(b, stride, camera, exposure))
-        })
-        .map_or(0, |(idx, _)| idx)
+        .map(|f| fast_raw_sharpness(f, stride, camera, exposure))
+        .collect();
+    select_sharp_frame_order(&scores)
 }
 
 /// Normalized cross-correlation unlikeness on a small pyramid plane.
@@ -889,11 +892,16 @@ fn pyr_unlikeness(
 }
 
 /// Coarse-to-fine global shift search on tiny level-2/3/4 pyramids (~0.2 ms),
-/// returning shift in full-cell (`pyr0`) units.
-fn global_shift_from_pyr2(ref_p2: &[f32], cur_p2: &[f32], w2: usize, h2: usize) -> (i32, i32) {
+/// returning `(shift_in_pyr0_cells, post_alignment_unlikeness)`.
+fn global_shift_from_pyr2(
+    ref_p2: &[f32],
+    cur_p2: &[f32],
+    w2: usize,
+    h2: usize,
+) -> ((i32, i32), f32) {
     let max2 = (MAX_SHIFT >> 2) as usize;
     if w2 <= 2 * (max2 + 2) || h2 <= 2 * (max2 + 2) {
-        return (0, 0);
+        return ((0, 0), 0.0);
     }
     let downsample_cpu = |src: &[f32], sw: usize, sh: usize| -> (Vec<f32>, usize, usize) {
         let dw = (sw / 2).max(1);
@@ -950,16 +958,16 @@ fn global_shift_from_pyr2(ref_p2: &[f32], cur_p2: &[f32], w2: usize, h2: usize) 
         dx = best.1;
         dy = best.2;
     }
-    if dx == 0 && dy == 0 {
-        return (0, 0);
-    }
     let margin = max2 + 2;
-    let shifted = pyr_unlikeness(ref_p2, cur_p2, w2, h2, dx, dy, margin);
     let still = pyr_unlikeness(ref_p2, cur_p2, w2, h2, 0, 0, margin);
+    if dx == 0 && dy == 0 {
+        return ((0, 0), still);
+    }
+    let shifted = pyr_unlikeness(ref_p2, cur_p2, w2, h2, dx, dy, margin);
     if shifted < still * 0.9 {
-        (dx * 4, dy * 4)
+        ((dx * 4, dy * 4), shifted)
     } else {
-        (0, 0)
+        ((0, 0), still)
     }
 }
 
@@ -1154,22 +1162,12 @@ pub(crate) fn develop_to_rgb_gpu(
             let is_short = (group.exposure - shortest_exp).abs() < 1e-3;
 
             let ts = Instant::now();
-            let anchor_idx = sharpest_raw_index(&group.frames, stride, camera, g_exp);
+            let frame_order = sharp_raw_frame_order(&group.frames, stride, camera, g_exp);
             t_sharp += ts.elapsed();
-
-            // Process anchor first, then remaining frames in the group.
-            let mut frame_order = Vec::with_capacity(group.frames.len());
-            frame_order.push(anchor_idx);
-            for i in 0..group.frames.len() {
-                if i != anchor_idx {
-                    frame_order.push(i);
-                }
-            }
-            let frame_count = frame_order.len();
+            let mut merged_frames = 0usize;
 
             for (pos, f_idx) in frame_order.into_iter().enumerate() {
                 let is_anchor = pos == 0;
-                let is_last_frame = pos + 1 == frame_count;
                 let is_identity = is_ref_group && is_anchor;
 
                 let tu = Instant::now();
@@ -1254,8 +1252,6 @@ pub(crate) fn develop_to_rgb_gpu(
                 );
 
                 if is_identity {
-                    // Identity frame needs no alignment: warp + anchor + accum
-                    // (and norm/hdr_merge if single-frame ref group) in the same CB!
                     let warp_u = WarpUniform {
                         dims: [width as u32, height as u32, tiles_x as u32, tiles_y as u32],
                         cfg: [camera.clip, CLIP_TAPER, 1.0, 0.0],
@@ -1297,63 +1293,6 @@ pub(crate) fn develop_to_rgb_gpu(
                         (cells_x as u32).div_ceil(16),
                         (cells_y as u32).div_ceil(16),
                     )?;
-                    if is_last_frame {
-                        let norm_u = NormGroupUniform {
-                            dims: [width as u32, height as u32, 0, 0],
-                            cfg: [1.0 / frame_count as f32, 0.0, 0.0, 0.0],
-                        };
-                        let hdr_u = HdrMergeUniform {
-                            dims: [width as u32, height as u32, 1, u32::from(is_short)],
-                            cfg: [g_exp, ref_exp, g_gain, ref_gain],
-                        };
-                        runner.barrier();
-                        runner.dispatch(
-                            &pipes.norm_group,
-                            &[group_accum.pair(), group_state.pair()],
-                            &norm_u,
-                            (cells_x as u32).div_ceil(16),
-                            (cells_y as u32).div_ceil(16),
-                        )?;
-                        runner.barrier();
-                        runner.copy(
-                            group_accum.buffer(),
-                            ref_mean.buffer(),
-                            bayer_bytes as vk::DeviceSize,
-                        );
-                        runner.barrier();
-                        runner.dispatch(
-                            &pipes.hdr_merge,
-                            &[
-                                group_accum.pair(),
-                                group_state.pair(),
-                                ref_mean.pair(),
-                                hdr_num.pair(),
-                                hdr_state.pair(),
-                            ],
-                            &hdr_u,
-                            (cells_x as u32).div_ceil(16),
-                            (cells_y as u32).div_ceil(16),
-                        )?;
-                        if is_last_group {
-                            let fin_u = FinalizeHdrUniform {
-                                dims: [width as u32, height as u32, 0, 0],
-                                cfg: [
-                                    (camera.clip - camera.black) / shortest_exp.max(1e-6),
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                ],
-                            };
-                            runner.barrier();
-                            runner.dispatch(
-                                &pipes.finalize_hdr,
-                                &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
-                                &fin_u,
-                                (cells_x as u32).div_ceil(16),
-                                (cells_y as u32).div_ceil(16),
-                            )?;
-                        }
-                    }
                     runner.submit_and_wait()?;
                     pyr2_readback.raw().invalidate(&gpu.device)?;
                     // SAFETY: pyr2_readback holds w2 * h2 f32s.
@@ -1361,6 +1300,7 @@ pub(crate) fn develop_to_rgb_gpu(
                         std::slice::from_raw_parts(pyr2_readback.raw().ptr.cast::<f32>(), w2 * h2)
                     };
                     ref_p2_cpu = slice.to_vec();
+                    merged_frames += 1;
                     t_unpack += tu.elapsed();
                     continue;
                 }
@@ -1371,8 +1311,14 @@ pub(crate) fn develop_to_rgb_gpu(
                 let p2 = unsafe {
                     std::slice::from_raw_parts(pyr2_readback.raw().ptr.cast::<f32>(), w2 * h2)
                 };
-                let (gdx, gdy) = global_shift_from_pyr2(&ref_p2_cpu, p2, w2, h2);
+                let ((gdx, gdy), score) = global_shift_from_pyr2(&ref_p2_cpu, p2, w2, h2);
                 t_unpack += tu.elapsed();
+
+                // Drop non-anchor frames that shook past alignment range.
+                if !is_anchor && score > 0.42 {
+                    continue;
+                }
+                merged_frames += 1;
 
                 let tm = Instant::now();
                 runner.begin()?;
@@ -1452,74 +1398,77 @@ pub(crate) fn develop_to_rgb_gpu(
                     (cells_x as u32).div_ceil(16),
                     (cells_y as u32).div_ceil(16),
                 )?;
-
-                if is_last_frame {
-                    let norm_u = NormGroupUniform {
-                        dims: [width as u32, height as u32, 0, 0],
-                        cfg: [1.0 / frame_count as f32, 0.0, 0.0, 0.0],
-                    };
-                    let hdr_u = HdrMergeUniform {
-                        dims: [
-                            width as u32,
-                            height as u32,
-                            u32::from(is_ref_group),
-                            u32::from(is_short),
-                        ],
-                        cfg: [g_exp, ref_exp, g_gain, ref_gain],
-                    };
-                    runner.barrier();
-                    runner.dispatch(
-                        &pipes.norm_group,
-                        &[group_accum.pair(), group_state.pair()],
-                        &norm_u,
-                        (cells_x as u32).div_ceil(16),
-                        (cells_y as u32).div_ceil(16),
-                    )?;
-                    runner.barrier();
-                    if is_ref_group {
-                        runner.copy(
-                            group_accum.buffer(),
-                            ref_mean.buffer(),
-                            bayer_bytes as vk::DeviceSize,
-                        );
-                        runner.barrier();
-                    }
-                    runner.dispatch(
-                        &pipes.hdr_merge,
-                        &[
-                            group_accum.pair(),
-                            group_state.pair(),
-                            ref_mean.pair(),
-                            hdr_num.pair(),
-                            hdr_state.pair(),
-                        ],
-                        &hdr_u,
-                        (cells_x as u32).div_ceil(16),
-                        (cells_y as u32).div_ceil(16),
-                    )?;
-                    if is_last_group {
-                        let fin_u = FinalizeHdrUniform {
-                            dims: [width as u32, height as u32, 0, 0],
-                            cfg: [
-                                (camera.clip - camera.black) / shortest_exp.max(1e-6),
-                                0.0,
-                                0.0,
-                                0.0,
-                            ],
-                        };
-                        runner.barrier();
-                        runner.dispatch(
-                            &pipes.finalize_hdr,
-                            &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
-                            &fin_u,
-                            (cells_x as u32).div_ceil(16),
-                            (cells_y as u32).div_ceil(16),
-                        )?;
-                    }
-                }
                 runner.submit_and_wait()?;
                 t_align_merge += tm.elapsed();
             }
+
+            // Normalize this group by its actual merged frame count and merge
+            // into HDR radiance accumulators (+ finalize after last group).
+            let tm = Instant::now();
+            let norm_u = NormGroupUniform {
+                dims: [width as u32, height as u32, 0, 0],
+                cfg: [1.0 / merged_frames.max(1) as f32, 0.0, 0.0, 0.0],
+            };
+            let hdr_u = HdrMergeUniform {
+                dims: [
+                    width as u32,
+                    height as u32,
+                    u32::from(is_ref_group),
+                    u32::from(is_short),
+                ],
+                cfg: [g_exp, ref_exp, g_gain, ref_gain],
+            };
+            runner.begin()?;
+            runner.dispatch(
+                &pipes.norm_group,
+                &[group_accum.pair(), group_state.pair()],
+                &norm_u,
+                (cells_x as u32).div_ceil(16),
+                (cells_y as u32).div_ceil(16),
+            )?;
+            runner.barrier();
+            if is_ref_group {
+                runner.copy(
+                    group_accum.buffer(),
+                    ref_mean.buffer(),
+                    bayer_bytes as vk::DeviceSize,
+                );
+                runner.barrier();
+            }
+            runner.dispatch(
+                &pipes.hdr_merge,
+                &[
+                    group_accum.pair(),
+                    group_state.pair(),
+                    ref_mean.pair(),
+                    hdr_num.pair(),
+                    hdr_state.pair(),
+                ],
+                &hdr_u,
+                (cells_x as u32).div_ceil(16),
+                (cells_y as u32).div_ceil(16),
+            )?;
+            if is_last_group {
+                let fin_u = FinalizeHdrUniform {
+                    dims: [width as u32, height as u32, 0, 0],
+                    cfg: [
+                        (camera.clip - camera.black) / shortest_exp.max(1e-6),
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                };
+                runner.barrier();
+                runner.dispatch(
+                    &pipes.finalize_hdr,
+                    &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
+                    &fin_u,
+                    (cells_x as u32).div_ceil(16),
+                    (cells_y as u32).div_ceil(16),
+                )?;
+            }
+            runner.submit_and_wait()?;
+            t_align_merge += tm.elapsed();
         }
 
         let eff: f32 = groups

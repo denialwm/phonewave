@@ -15,6 +15,9 @@ use crate::camera::{
 const TARGET_MEAN: f32 = 0.18;
 /// At most this share of the frame may sit over `HIGHLIGHT`.
 const HIGHLIGHT_SHARE: f32 = 0.04;
+/// Top 0.5% highlight percentile used to detect small bright screens or lamps
+/// that need a short HDR bracket even when the 96th percentile is dark.
+const PEAK_HIGHLIGHT_SHARE: f32 = 0.005;
 const HIGHLIGHT: f32 = 0.9;
 /// Exposure changes by the square root of what the meter asks, at most
 /// this factor a step, and not at all within the dead band.
@@ -54,8 +57,8 @@ const SHADING_DIM: f32 = 0.4;
 /// The preview is at most about this wide, in source cells.
 pub const PREVIEW_CELLS: usize = 1024;
 /// The most digital gain auto exposure adds once time and analogue gain
-/// are spent: a dark scene is brightened as the RedMagic brightens it.
-const MAX_DIGITAL: f32 = 8.0;
+/// are spent so handheld bursts can stay at fast shake-free shutter speeds.
+const MAX_DIGITAL: f32 = 12.0;
 
 /// How a frame is exposed: microseconds times analogue gain on the sensor,
 /// and digital gain after it.
@@ -229,6 +232,8 @@ pub struct Stats {
     pub mean: f32,
     /// The 96th percentile of each cell's brightest channel, 0 to 1.
     pub high: f32,
+    /// The 99.5th percentile of each cell's brightest channel, 0 to 1.
+    pub peak_high: f32,
     /// Mean and 96th percentile of white-balanced light in the middle quarter.
     centre: Option<(f32, f32)>,
     /// Colour sums per zone over unclipped cells, and the cells.
@@ -877,7 +882,8 @@ pub fn stats_from_raw(
     });
     Stats {
         mean: (luminance / cells.max(1) as f64) as f32,
-        high: high_percentile(histogram, cells),
+        high: percentile(histogram, cells, HIGHLIGHT_SHARE),
+        peak_high: percentile(histogram, cells, PEAK_HIGHLIGHT_SHARE),
         centre,
         zones,
         counts,
@@ -885,11 +891,15 @@ pub fn stats_from_raw(
 }
 
 fn high_percentile(histogram: &[u32; 256], cells: u32) -> f32 {
+    percentile(histogram, cells, HIGHLIGHT_SHARE)
+}
+
+fn percentile(histogram: &[u32; 256], cells: u32, top_share: f32) -> f32 {
     let mut seen = 0;
     let mut high = 1.0;
     for (bin, count) in histogram.iter().enumerate() {
         seen += count;
-        if seen as f32 >= cells as f32 * (1.0 - HIGHLIGHT_SHARE) {
+        if seen as f32 >= cells as f32 * (1.0 - top_share) {
             high = (bin as f32 + 1.0) / 256.0;
             break;
         }
@@ -1367,6 +1377,7 @@ mod tests {
         Stats {
             mean,
             high,
+            peak_high: high,
             centre: None,
             zones: Vec::new(),
             counts: Vec::new(),

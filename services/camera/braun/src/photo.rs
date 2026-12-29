@@ -158,16 +158,16 @@ pub(crate) fn raw_sigma(val: f32, gain: f32) -> f32 {
 }
 
 /// Still-photo digital gain lift: linear gain `digital` in shadows/midtones,
-/// rolling off smoothly toward `1.65` as raw approaches sensor clipping so dim
-/// indoor walls and labels still reach bright white while saturated clipped
-/// lights retain colour headroom below `TONE_RANGE`.
+/// rolling off smoothly toward `2.40` as raw approaches sensor clipping so dim
+/// indoor walls and labels reach bright white even at fast 33-50 ms shutters,
+/// while saturated clipped lights retain colour headroom below `TONE_RANGE`.
 #[inline]
 pub(crate) fn photo_lift(light: f32, digital: f32) -> f32 {
     if digital <= 1.0 {
         return light * digital;
     }
     let l = light.max(0.0);
-    let cap = 1.65f32;
+    let cap = 2.40f32;
     let k = (digital / cap - 1.0).max(0.0);
     (l * digital) / (1.0 + k * l)
 }
@@ -429,6 +429,32 @@ fn sharpest_index(guides: &[Plane]) -> usize {
         .map_or(0, |(idx, _)| idx)
 }
 
+/// Orders frames sharpest-first and drops motion-blurred outliers whose
+/// sharpness falls below 80% of the sharpest frame (keeping at least half the
+/// group so burst denoising stays strong).
+pub(crate) fn select_sharp_frame_order(scores: &[f32]) -> Vec<usize> {
+    if scores.len() <= 2 {
+        let mut idx: Vec<usize> = (0..scores.len()).collect();
+        idx.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        return idx;
+    }
+    let mut ranked: Vec<usize> = (0..scores.len()).collect();
+    ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let best = scores[ranked[0]];
+    if best <= 1e-5 {
+        return ranked;
+    }
+    let min_keep = scores.len().div_ceil(2).max(2);
+    let cutoff = best * 0.80;
+    let mut out = Vec::with_capacity(scores.len());
+    for (pos, idx) in ranked.into_iter().enumerate() {
+        if pos < min_keep || scores[idx] >= cutoff {
+            out.push(idx);
+        }
+    }
+    out
+}
+
 /// Log radiance of the green channel (exposure-normalized).
 fn guide(green: &Plane, exposure: f32) -> Plane {
     let mut plane = Plane::new(green.width, green.height);
@@ -494,24 +520,30 @@ fn unlikeness(a: &Plane, b: &Plane, dx: i32, dy: i32, margin: usize) -> f32 {
     (1.0 - covariance / spread) as f32
 }
 
-/// Global shift in 2x2 cells that lays `frame` on `reference`, coarse to fine.
-fn align(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
+/// Global shift in 2x2 cells plus post-alignment unlikeness (`0` = identical,
+/// `> 0.42` = severe unalignable motion/rotation).
+fn align_with_score(reference: &[Plane], frame: &[Plane]) -> ((i32, i32), f32) {
     let found = search(reference, frame);
-    if found == (0, 0) {
-        return found;
-    }
     let margin = MAX_SHIFT as usize + 2;
     let (a, b) = (&reference[0], &frame[0]);
     if a.width <= 2 * margin || a.height <= 2 * margin {
-        return (0, 0);
+        return ((0, 0), 0.0);
+    }
+    let still = unlikeness(a, b, 0, 0, margin);
+    if found == (0, 0) {
+        return ((0, 0), still);
     }
     let shifted = unlikeness(a, b, found.0, found.1, margin);
-    let still = unlikeness(a, b, 0, 0, margin);
     if shifted < still * SHIFT_WORTH {
-        found
+        (found, shifted)
     } else {
-        (0, 0)
+        ((0, 0), still)
     }
+}
+
+/// Global shift in 2x2 cells that lays `frame` on `reference`, coarse to fine.
+fn align(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
+    align_with_score(reference, frame).0
 }
 
 fn search(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
@@ -889,11 +921,17 @@ fn merge_group(
         let (g, _) = green_and_peak(frame, stride, camera);
         frame_guides.push(guide(&g, group.exposure));
     }
+    let scores: Vec<f32> = frame_guides.iter().map(frame_sharpness).collect();
+    let frame_order = select_sharp_frame_order(&scores);
     let anchor_idx = if is_ref_group {
         ref_sharp_idx
     } else {
-        sharpest_index(&frame_guides)
+        frame_order[0]
     };
+    let rest_order: Vec<usize> = frame_order
+        .into_iter()
+        .filter(|&i| i != anchor_idx)
+        .collect();
 
     // Align and unpack the group anchor first.
     let anchor_tiles = if is_ref_group {
@@ -906,7 +944,7 @@ fn merge_group(
     let (anchor_bayer, anchor_cw) =
         unpack_aligned(&group.frames[anchor_idx], stride, camera, &anchor_tiles);
 
-    if group.frames.len() == 1 {
+    if rest_order.is_empty() {
         return (anchor_bayer, anchor_cw.clone(), anchor_cw);
     }
 
@@ -932,13 +970,17 @@ fn merge_group(
         }
     }
 
-    // Align and noise-model-merge each remaining frame into the group.
-    for (idx, frame) in group.frames.iter().enumerate() {
-        if idx == anchor_idx {
+    // Align and noise-model-merge each remaining sharp frame into the group,
+    // dropping frames that shook past global alignment range.
+    let mut merged_frames = 1usize;
+    for idx in rest_order {
+        let frame = &group.frames[idx];
+        let pyr = pyramid(frame_guides[idx].clone(), levels);
+        let (gshift, score) = align_with_score(ref_pyramid, &pyr);
+        if score > 0.42 {
             continue;
         }
-        let pyr = pyramid(frame_guides[idx].clone(), levels);
-        let gshift = align(ref_pyramid, &pyr);
+        merged_frames += 1;
         let tiles = align_tiles(ref_pyramid, &pyr, gshift, ref_clip_guide);
         let (cur_bayer, cur_cw) = unpack_aligned(frame, stride, camera, &tiles);
 
@@ -1017,7 +1059,7 @@ fn merge_group(
     }
 
     // Normalize accumulated group sum into mean ADU per pixel.
-    let inv_n = 1.0 / group.frames.len() as f32;
+    let inv_n = 1.0 / merged_frames as f32;
     for cy in 0..cells_y {
         let c_row = cy * cells_x;
         let r0 = 2 * cy * width;

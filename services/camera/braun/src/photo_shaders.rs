@@ -1067,7 +1067,7 @@ fn lift_v(v: f32, digital: f32) -> f32 {
         return v * digital;
     }
     let l = max(v, 0.0);
-    let k = max(digital / 1.65 - 1.0, 0.0);
+    let k = max(digital / 2.40 - 1.0, 0.0);
     return (l * digital) / (1.0 + k * l);
 }
 

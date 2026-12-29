@@ -366,22 +366,24 @@ impl Device {
         self.buffers.iter().map(|buf| buf.length).max().unwrap_or(0)
     }
 
-    /// Maximum shutter lines usable for a handheld still burst when the sensor
-    /// supports raising `V4L2_CID_VBLANK`. Keeps live preview at 30 fps while
-    /// allowing longer real optical exposure (up to 1/8 s - 1/5 s with OIS)
-    /// during bursts.
+    /// Maximum shutter lines usable for a handheld still burst.
+    ///
+    /// Normal HDR/DRO bursts stay at the 30 fps preview cap (`<= 33 ms`) to
+    /// freeze hand shake and avoid multi-second capture holds. Night mode
+    /// gently extends `V4L2_CID_VBLANK` up to 50 ms (1/20 s) when hardware OIS
+    /// is present, keeping handheld bursts sharp and under ~0.7 s.
     pub fn max_burst_lines(&self, night: bool) -> u32 {
+        if !night {
+            return self.camera.max_lines;
+        }
         let Some(max_vb) = self.vblank_max else {
             return self.camera.max_lines;
         };
         let has_ois = self.ois.is_some() || self.camera.ois.is_some();
-        let max_us = match (has_ois, night) {
-            (true, true) => 200_000.0,
-            (true, false) => 125_000.0,
-            (false, true) => 100_000.0,
-            (false, false) => 66_000.0,
-        };
-        let want = (max_us / self.camera.line_us.max(1e-6)) as u32;
+        if !has_ois {
+            return self.camera.max_lines;
+        }
+        let want = (50_000.0 / self.camera.line_us.max(1e-6)) as u32;
         let hw_max = (self.camera.height as i64 + max_vb as i64 - self.vblank_margin as i64)
             .max(self.camera.max_lines as i64) as u32;
         let step = self.camera.line_step.max(1);
