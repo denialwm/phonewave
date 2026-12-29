@@ -921,6 +921,7 @@ impl Session {
     }
 
     fn run(mut self) {
+        let _npu_guard = crate::npu::SessionGuard::new();
         let mut open = None;
         loop {
             let request = match open.take() {
@@ -1717,6 +1718,7 @@ impl Session {
             mirror: camera.mirror && self.capture_config.mirror_photo,
             dro: self.capture_config.mode == CaptureMode::Dro,
             brighten_low_light: brighten_applied,
+            npu_denoise: self.capture_config.npu_denoise,
             exif: Some(meta.clone()),
             sensor_gain: burst_exp.gain,
             gpu: gpu(),

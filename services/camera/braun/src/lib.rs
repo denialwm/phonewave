@@ -26,6 +26,8 @@ pub mod isp;
 #[cfg(feature = "service")]
 pub mod media;
 #[cfg(feature = "service")]
+pub mod npu;
+#[cfg(feature = "service")]
 pub mod ois;
 #[cfg(feature = "service")]
 pub mod photo;

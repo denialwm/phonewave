@@ -976,6 +976,7 @@ fn global_shift_from_pyr2(
 
 /// Runs the full still-photo ISP on Vulkan compute and returns upright,
 /// cropped/fitted RGB8 pixels plus `(width, height, isp_elapsed)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn develop_to_rgb_gpu(
     gpu: &Gpu,
@@ -988,6 +989,25 @@ pub(crate) fn develop_to_rgb_gpu(
     size: Option<(u32, u32)>,
     rendering: &Rendering,
     options: &DevelopOptions,
+) -> Result<(Vec<u8>, usize, usize, Duration), String> {
+    develop_to_rgb_gpu_prepass(
+        gpu, groups, camera, stride, base, digital, zoom, size, rendering, options, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn develop_to_rgb_gpu_prepass(
+    gpu: &Gpu,
+    groups: &[Group],
+    camera: &Camera,
+    stride: usize,
+    base: f32,
+    digital: f32,
+    zoom: f32,
+    size: Option<(u32, u32)>,
+    rendering: &Rendering,
+    options: &DevelopOptions,
+    npu_prepass: bool,
 ) -> Result<(Vec<u8>, usize, usize, Duration), String> {
     let total_frames: usize = groups.iter().map(|g| g.frames.len()).sum();
     if groups.is_empty() || total_frames == 0 {
@@ -1477,13 +1497,16 @@ pub(crate) fn develop_to_rgb_gpu(
     drop(peak_single);
 
     // --- Post-merge full-resolution ISP stages on GPU ---
-    let noise = NoiseProfile::compute(
+    let mut noise = NoiseProfile::compute(
         options.sensor_gain,
         digital,
         effective_frames,
         rendering.processing.denoise,
         options.brighten_low_light,
     );
+    if npu_prepass {
+        noise = noise.for_npu_prepass();
+    }
     let gx = (width as u32).div_ceil(16);
     let gy = (height as u32).div_ceil(16);
     let ycocg_bytes = width * height * size_of::<[u32; 2]>();
@@ -2035,6 +2058,7 @@ mod tests {
                 mirror,
                 dro: false,
                 brighten_low_light: false,
+                npu_denoise: crate::proto::NpuDenoise::Off,
                 exif: None,
                 sensor_gain: 2.0,
                 gpu: Some(gpu.clone()),
@@ -2062,6 +2086,36 @@ mod tests {
                 "GPU vs CPU mismatch ({bayer:?}, rot={rot}, mirror={mirror}, zoom={zoom}): MAD={mad:.3} max={max_abs}"
             );
         }
+
+        // Verify NPU prepass mode (chroma-only linear denoise, luma and
+        // sharpening bypassed) keeps exact CPU vs GPU parity too.
+        let camera = test_cam(w as u32, h as u32, Bayer::Bggr, 90);
+        let rendering = Rendering::neutral(&camera.colour);
+        let pre_opts = DevelopOptions {
+            sensor_gain: 8.0,
+            brighten_low_light: true,
+            gpu: Some(gpu.clone()),
+            ..DevelopOptions::default()
+        };
+        let (cpu_pre, cw, ch, _) = crate::photo::develop_to_rgb_cpu_prepass(
+            &groups, &camera, stride, 10_000.0, 2.0, 1.0, None, &rendering, &pre_opts, true,
+        )
+        .unwrap();
+        let (gpu_pre, gw, gh, _) = develop_to_rgb_gpu_prepass(
+            &gpu, &groups, &camera, stride, 10_000.0, 2.0, 1.0, None, &rendering, &pre_opts, true,
+        )
+        .unwrap();
+        assert_eq!((cw, ch), (gw, gh));
+        let pre_mad = cpu_pre
+            .iter()
+            .zip(&gpu_pre)
+            .map(|(&a, &b)| a.abs_diff(b) as f64)
+            .sum::<f64>()
+            / cpu_pre.len() as f64;
+        assert!(
+            pre_mad < 1.0,
+            "GPU vs CPU NPU-prepass mismatch: MAD={pre_mad:.3}"
+        );
     }
 
     #[test]

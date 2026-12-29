@@ -36,6 +36,17 @@ _find_rife() {
   return 1
 }
 
+_find_denoise() {
+  local f
+  for f in \
+    "${NPUD_DENOISE_WEIGHTS:-}" \
+    /srv/denial-builder/npud/denoise_nafnet32_fp16.bin \
+    "$HOME/.cache/phonewave/npud/denoise_nafnet32_fp16.bin"; do
+    [ -n "$f" ] && [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
+
 build() {
   local qairt
   if ! qairt=$(_find_qairt); then
@@ -47,7 +58,7 @@ build() {
 }
 
 package() {
-  local qairt rife
+  local qairt rife denoise
   qairt=$(_find_qairt) || return 1
   make -C "$_src" install SYSROOT="$sysroot" QAIRT_ROOT="$qairt" DESTDIR="$pkgdir"
 
@@ -68,5 +79,10 @@ package() {
   # MIT-licensed RIFE v4.22-lite quantized frame generation weights
   if rife=$(_find_rife); then
     install -Dm644 "$rife" "$pkgdir/var/lib/npud/fg_rife422_qnn.bin"
+  fi
+
+  # MIT-licensed NAFNet-SIDD-width32 FP16 photo denoiser weights
+  if denoise=$(_find_denoise); then
+    install -Dm644 "$denoise" "$pkgdir/var/lib/npud/denoise_nafnet32_fp16.bin"
   fi
 }

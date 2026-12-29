@@ -49,6 +49,8 @@ pub struct DevelopOptions {
     /// Stronger halo-free shadow lifting and highlight compression for
     /// brightened low-light captures.
     pub brighten_low_light: bool,
+    /// Optional Hexagon NPU neural denoising (`NAFNet-SIDD-width32` via `npud`).
+    pub npu_denoise: crate::proto::NpuDenoise,
     pub exif: Option<crate::exif::ExifMetadata>,
     /// Sensor analogue gain at the preview exposure (1.0 = base ISO).
     pub sensor_gain: f32,
@@ -63,6 +65,7 @@ impl std::fmt::Debug for DevelopOptions {
             .field("mirror", &self.mirror)
             .field("dro", &self.dro)
             .field("brighten_low_light", &self.brighten_low_light)
+            .field("npu_denoise", &self.npu_denoise)
             .field("exif", &self.exif)
             .field("sensor_gain", &self.sensor_gain)
             .field("gpu", &self.gpu.as_ref().map(|g| g.device_name()))
@@ -77,6 +80,7 @@ impl Default for DevelopOptions {
             mirror: false,
             dro: false,
             brighten_low_light: false,
+            npu_denoise: crate::proto::NpuDenoise::Off,
             exif: None,
             sensor_gain: 1.0,
             gpu: None,
@@ -192,6 +196,27 @@ impl NoiseProfile {
             coarse_chroma_passes,
             sharpen_amount,
             sharpen_coring,
+        }
+    }
+
+    /// Strips classical spatial luma smoothing and pre-NPU sharpening when the
+    /// neural NPU denoiser will run on the developed sRGB image, keeping linear
+    /// chroma-blotch, purple-fringe, and shadow-floor cleanup intact while
+    /// preserving full luminance sharpness for the network.
+    pub(crate) fn for_npu_prepass(mut self) -> Self {
+        self.luma_blend = 0.0;
+        self.luma_blend_pass2 = 0.0;
+        self.luma_blend_pass3 = 0.0;
+        self.sharpen_amount = 0.0;
+        self
+    }
+
+    /// Gentle post-NPU luminance unsharp mask tuned for noise-free neural output.
+    pub(crate) fn for_npu_post_sharpen(self) -> Self {
+        Self {
+            sharpen_amount: 0.28,
+            sharpen_coring: 0.008,
+            ..self
         }
     }
 }
@@ -2275,6 +2300,7 @@ fn sharpen_srgb(pixels: &mut [u8], width: usize, height: usize, noise: &NoisePro
 
 /// Runs the full CPU computational still-photo ISP and returns upright,
 /// cropped/fitted RGB8 pixels plus `(width, height)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn develop_to_rgb_cpu(
     groups: &[Group],
@@ -2286,6 +2312,24 @@ pub(crate) fn develop_to_rgb_cpu(
     size: Option<(u32, u32)>,
     rendering: &Rendering,
     options: &DevelopOptions,
+) -> std::io::Result<(Vec<u8>, usize, usize, std::time::Duration)> {
+    develop_to_rgb_cpu_prepass(
+        groups, camera, stride, base, digital, zoom, size, rendering, options, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn develop_to_rgb_cpu_prepass(
+    groups: &[Group],
+    camera: &Camera,
+    stride: usize,
+    base: f32,
+    digital: f32,
+    zoom: f32,
+    size: Option<(u32, u32)>,
+    rendering: &Rendering,
+    options: &DevelopOptions,
+    npu_prepass: bool,
 ) -> std::io::Result<(Vec<u8>, usize, usize, std::time::Duration)> {
     let total_frames: usize = groups.iter().map(|group| group.frames.len()).sum();
     if groups.is_empty() || total_frames == 0 {
@@ -2551,13 +2595,16 @@ pub(crate) fn develop_to_rgb_cpu(
         (hdr_num, short_clip, eff_frames.max(1.0), shortest.max(1e-6))
     };
 
-    let noise = NoiseProfile::compute(
+    let mut noise = NoiseProfile::compute(
         options.sensor_gain,
         digital,
         effective_frames,
         rendering.processing.denoise,
         options.brighten_low_light,
     );
+    if npu_prepass {
+        noise = noise.for_npu_prepass();
+    }
 
     // Stage 2: Bayer bad-pixel correction + 17x13 lens shading.
     let sigma_floor = 2.0 * options.sensor_gain.max(1.0) / base.max(1.0);
@@ -2683,9 +2730,44 @@ pub fn develop_with_options(
         return Err(std::io::Error::other("no frames to develop"));
     }
     let started = std::time::Instant::now();
-    let (pixels, out_width, out_height, merged, backend) = match &options.gpu {
-        Some(gpu) => match crate::photo_gpu::develop_to_rgb_gpu(
-            gpu, groups, camera, stride, base, digital, zoom, size, rendering, options,
+    let effective_frames: f32 = if groups.len() == 1 && groups[0].frames.len() == 1 {
+        1.0
+    } else {
+        groups
+            .iter()
+            .map(|g| g.frames.len() as f32 * (g.exposure / base.max(1.0)).clamp(0.1, 3.0))
+            .sum::<f32>()
+            .max(1.0)
+    };
+    let want_npu = match options.npu_denoise {
+        crate::proto::NpuDenoise::Off => false,
+        crate::proto::NpuDenoise::On => true,
+        crate::proto::NpuDenoise::LowLight => {
+            options.brighten_low_light
+                || options.sensor_gain >= 3.5
+                || digital > 1.05
+                || (options.sensor_gain.max(1.0) * digital.max(1.0)) / effective_frames.sqrt()
+                    >= 3.0
+        }
+    };
+    let use_npu = if want_npu {
+        match crate::npu::prepare() {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "braun: {} NPU denoise unavailable ({err}); using classical ISP",
+                    camera.name
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let (mut pixels, out_width, out_height, merged, backend) = match &options.gpu {
+        Some(gpu) => match crate::photo_gpu::develop_to_rgb_gpu_prepass(
+            gpu, groups, camera, stride, base, digital, zoom, size, rendering, options, use_npu,
         ) {
             Ok((px, w, h, m)) => (px, w, h, m, "gpu"),
             Err(err) => {
@@ -2693,19 +2775,44 @@ pub fn develop_with_options(
                     "braun: {} GPU photo failed ({err}); falling back to CPU",
                     camera.name
                 );
-                let (px, w, h, m) = develop_to_rgb_cpu(
-                    groups, camera, stride, base, digital, zoom, size, rendering, options,
+                let (px, w, h, m) = develop_to_rgb_cpu_prepass(
+                    groups, camera, stride, base, digital, zoom, size, rendering, options, use_npu,
                 )?;
                 (px, w, h, m, "cpu")
             }
         },
         None => {
-            let (px, w, h, m) = develop_to_rgb_cpu(
-                groups, camera, stride, base, digital, zoom, size, rendering, options,
+            let (px, w, h, m) = develop_to_rgb_cpu_prepass(
+                groups, camera, stride, base, digital, zoom, size, rendering, options, use_npu,
             )?;
             (px, w, h, m, "cpu")
         }
     };
+
+    let mut npu_elapsed: Option<std::time::Duration> = None;
+    if use_npu {
+        let base_noise = NoiseProfile::compute(
+            options.sensor_gain,
+            digital,
+            effective_frames,
+            rendering.processing.denoise,
+            options.brighten_low_light,
+        );
+        match crate::npu::denoise_rgb8(&mut pixels, out_width, out_height) {
+            Ok(dt) => {
+                let post = base_noise.for_npu_post_sharpen();
+                sharpen_srgb(&mut pixels, out_width, out_height, &post);
+                npu_elapsed = Some(dt);
+            }
+            Err(err) => {
+                eprintln!(
+                    "braun: {} NPU denoise failed ({err}); keeping ISP output",
+                    camera.name
+                );
+                sharpen_srgb(&mut pixels, out_width, out_height, &base_noise);
+            }
+        }
+    }
 
     let quality = options.quality.clamp(50, 100);
     let mut encoded = Vec::new();
@@ -2729,12 +2836,22 @@ pub fn develop_with_options(
     let mut file = std::io::BufWriter::new(out);
     file.write_all(&final_bytes)?;
     file.flush()?;
-    eprintln!(
-        "braun: {} photo ({out_width}x{out_height}, {backend}) from {total_frames} frames: isp {:.2} s, done {:.2} s",
-        camera.name,
-        merged.as_secs_f32(),
-        started.elapsed().as_secs_f32()
-    );
+    if let Some(npu_dt) = npu_elapsed {
+        eprintln!(
+            "braun: {} photo ({out_width}x{out_height}, {backend}+npu) from {total_frames} frames: isp {:.2} s, npu {:.2} s, done {:.2} s",
+            camera.name,
+            merged.as_secs_f32(),
+            npu_dt.as_secs_f32(),
+            started.elapsed().as_secs_f32()
+        );
+    } else {
+        eprintln!(
+            "braun: {} photo ({out_width}x{out_height}, {backend}) from {total_frames} frames: isp {:.2} s, done {:.2} s",
+            camera.name,
+            merged.as_secs_f32(),
+            started.elapsed().as_secs_f32()
+        );
+    }
     Ok(())
 }
 

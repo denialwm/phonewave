@@ -11,7 +11,7 @@ use braun::gpu::Gpu;
 use braun::isp::{self, Rendering};
 use braun::photo::{self, DevelopOptions, Group};
 use braun::profile;
-use braun::proto::{Reply, Request};
+use braun::proto::{NpuDenoise, Reply, Request};
 
 const USAGE: &str = "usage:
   braunctl list                          the cameras, found here without the daemon
@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   braunctl shot ID FILE                  a photo, as a JPEG
   braunctl shot-raw ID JPEG RAW NOTES    a photo plus raw sensor dump and notes
   braunctl develop RAW NOTES OUT [OPTS]  develop a saved raw frame offline
-    options: --cpu  --dro  --brighten  --denoise  --calibration FILE.toml  --rotation DEG";
+    options: --cpu  --dro  --brighten  --denoise  --npu-denoise  --calibration FILE.toml  --rotation DEG";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -420,6 +420,7 @@ fn develop_offline(
     let mut dro = false;
     let mut brighten = false;
     let mut denoise = false;
+    let mut npu_denoise = NpuDenoise::Off;
     let mut cal_path: Option<PathBuf> = None;
     let mut rot_override: Option<u32> = None;
 
@@ -430,6 +431,7 @@ fn develop_offline(
             "--dro" => dro = true,
             "--brighten" => brighten = true,
             "--denoise" => denoise = true,
+            "--npu-denoise" => npu_denoise = NpuDenoise::On,
             "--calibration" => {
                 i += 1;
                 let Some(p) = opts.get(i) else {
@@ -584,6 +586,7 @@ fn develop_offline(
         mirror: false,
         dro,
         brighten_low_light,
+        npu_denoise,
         exif: None,
         sensor_gain: notes.gain,
         gpu,

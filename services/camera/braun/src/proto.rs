@@ -92,6 +92,15 @@ pub enum FlashMode {
     Torch,
 }
 
+/// Optional Hexagon NPU neural image denoising (`NAFNet-SIDD-width32` via `npud`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NpuDenoise {
+    #[default]
+    Off,
+    LowLight,
+    On,
+}
+
 /// Geographic coordinates embedded in photo EXIF metadata.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpsTag {
@@ -112,6 +121,8 @@ pub struct CaptureConfig {
     /// Actively brighten dim/dark scenes using longer real optical exposure,
     /// multi-stop highlight recovery, and stronger local shadow lifting.
     pub brighten_low_light: bool,
+    /// Optional Hexagon NPU neural denoising pass on top of the classical ISP.
+    pub npu_denoise: NpuDenoise,
 }
 
 impl Default for CaptureConfig {
@@ -123,6 +134,7 @@ impl Default for CaptureConfig {
             flash: FlashMode::Off,
             gps: None,
             brighten_low_light: false,
+            npu_denoise: NpuDenoise::Off,
         }
     }
 }
@@ -395,6 +407,11 @@ impl Request {
                     }
                 }
                 out.push(config.brighten_low_light as u8);
+                out.push(match config.npu_denoise {
+                    NpuDenoise::Off => 0,
+                    NpuDenoise::LowLight => 1,
+                    NpuDenoise::On => 2,
+                });
             }
             Request::SetOrientation(mode) => {
                 out.push(14);
@@ -518,6 +535,12 @@ impl Request {
                     _ => return None,
                 };
                 let brighten_low_light = reader.bool().unwrap_or(false);
+                let npu_denoise = match reader.u8().unwrap_or(0) {
+                    0 => NpuDenoise::Off,
+                    1 => NpuDenoise::LowLight,
+                    2 => NpuDenoise::On,
+                    _ => return None,
+                };
                 Request::SetCapture(CaptureConfig {
                     mode,
                     jpeg_quality,
@@ -525,6 +548,7 @@ impl Request {
                     flash,
                     gps,
                     brighten_low_light,
+                    npu_denoise,
                 })
             }
             14 => {
@@ -882,8 +906,8 @@ mod tests {
     use std::os::fd::AsFd;
 
     use super::{
-        CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, OrientationMode, Reply, Request,
-        Shared, Telemetry, WbMode, pair, recv, send,
+        CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, NpuDenoise, OrientationMode,
+        Reply, Request, Shared, Telemetry, WbMode, pair, recv, send,
     };
 
     #[test]
@@ -951,6 +975,7 @@ mod tests {
                     timestamp: 1_760_000_000,
                 }),
                 brighten_low_light: false,
+                npu_denoise: NpuDenoise::Off,
             }),
             Request::SetCapture(CaptureConfig {
                 mode: CaptureMode::Night,
@@ -964,6 +989,7 @@ mod tests {
                     timestamp: 1_760_000_123,
                 }),
                 brighten_low_light: true,
+                npu_denoise: NpuDenoise::LowLight,
             }),
             Request::SetCapture(CaptureConfig {
                 mode: CaptureMode::Dro,
@@ -972,6 +998,7 @@ mod tests {
                 flash: FlashMode::Torch,
                 gps: None,
                 brighten_low_light: true,
+                npu_denoise: NpuDenoise::On,
             }),
             Request::SetOrientation(OrientationMode::Device),
             Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 0 }),
@@ -1024,15 +1051,26 @@ mod tests {
         assert_eq!(Request::decode(&[11, 9]), None);
         assert_eq!(Request::decode(&[12, 9]), None);
         assert_eq!(Request::decode(&[13, 9, 92, 0, 0, 0]), None);
-        // Legacy SetCapture without trailing brighten_low_light byte decodes as false.
+        // Legacy SetCapture without trailing brighten_low_light / npu_denoise bytes.
         assert_eq!(
             Request::decode(&[13, 2, 92, 0, 0, 0]),
             Some(Request::SetCapture(CaptureConfig {
                 mode: CaptureMode::Night,
                 brighten_low_light: false,
+                npu_denoise: NpuDenoise::Off,
                 ..CaptureConfig::default()
             }))
         );
+        assert_eq!(
+            Request::decode(&[13, 2, 92, 0, 0, 0, 1]),
+            Some(Request::SetCapture(CaptureConfig {
+                mode: CaptureMode::Night,
+                brighten_low_light: true,
+                npu_denoise: NpuDenoise::Off,
+                ..CaptureConfig::default()
+            }))
+        );
+        assert_eq!(Request::decode(&[13, 2, 92, 0, 0, 0, 1, 9]), None);
         assert_eq!(Request::decode(&[14, 9]), None);
         assert_eq!(Request::decode(&[14, 1, 0]), None);
         assert_eq!(Reply::decode(&[6, 0, 0]), None);

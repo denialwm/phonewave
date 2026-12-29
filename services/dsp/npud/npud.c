@@ -6,6 +6,7 @@
  * SCM_RIGHTS, and manages HTP burst power voting with idle release.
  */
 #define _GNU_SOURCE
+#include "denoise-graph.h"
 #include "fsr4-graph.h"
 #include "fg-graph.h"
 #include "npud-proto.h"
@@ -102,7 +103,7 @@ static double g_last_run = 0.0;
 static void (*g_remote_register_buf)(void *buf, int size, int fd) = NULL;
 static char g_cache_dir[512] = "/var/cache/npud";
 /* Set from the command line (main). */
-static const char *g_fsr4_weights, *g_fg_weights, *g_qnn_dir;
+static const char *g_fsr4_weights, *g_fg_weights, *g_denoise_weights, *g_qnn_dir;
 
 static void on_sig(int sig)
 {
@@ -376,6 +377,22 @@ static Qnn_Tensor_t mk_io_tensor(uint32_t id, const char *nm, Qnn_TensorType_t t
 	t.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
 	t.v1.quantizeParams.scaleOffsetEncoding.scale = 1.0f;
 	t.v1.quantizeParams.scaleOffsetEncoding.offset = 0;
+	return t;
+}
+
+static Qnn_Tensor_t mk_fp16_io_tensor(uint32_t id, const char *nm, Qnn_TensorType_t type,
+				      uint32_t *dims)
+{
+	Qnn_Tensor_t t = QNN_TENSOR_INIT;
+	t.version = QNN_TENSOR_VERSION_1;
+	t.v1.id = id;
+	t.v1.name = nm;
+	t.v1.type = type;
+	t.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+	t.v1.dataType = QNN_DATATYPE_FLOAT_16;
+	t.v1.rank = 4;
+	t.v1.dimensions = dims;
+	t.v1.memType = QNN_TENSORMEMTYPE_RAW;
 	return t;
 }
 
@@ -1122,6 +1139,300 @@ static int session_init_fg(struct session *s, uint32_t fw, uint32_t fh,
 	return 0;
 }
 
+static uint8_t *load_default_denoise_weights(size_t *out_len)
+{
+	const char *candidates[] = {
+		g_denoise_weights,
+		"/var/lib/npud/denoise_nafnet32_fp16.bin",
+		"/usr/share/npud/denoise_nafnet32_fp16.bin",
+		NULL,
+	};
+	for (int i = 0; i < 3; i++) {
+		if (!candidates[i] || !candidates[i][0])
+			continue;
+		FILE *f = fopen(candidates[i], "rb");
+		if (!f)
+			continue;
+		fseek(f, 0, SEEK_END);
+		long sz = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		if (sz <= 64 || sz > (128L << 20)) {
+			fclose(f);
+			continue;
+		}
+		uint8_t *buf = malloc((size_t)sz);
+		if (!buf) {
+			fclose(f);
+			return NULL;
+		}
+		if (fread(buf, 1, (size_t)sz, f) == (size_t)sz) {
+			fclose(f);
+			fprintf(stderr, "npud: loaded denoise weights from %s (%.2f MB)\n",
+				candidates[i], sz / 1048576.0);
+			*out_len = (size_t)sz;
+			return buf;
+		}
+		free(buf);
+		fclose(f);
+	}
+	return NULL;
+}
+
+static void denoise_cache_path(char *out, size_t cap, uint64_t whash, uint32_t tw, uint32_t th)
+{
+	snprintf(out, cap, "%s/denoise_%016llx_%ux%u.bin", g_cache_dir,
+		 (unsigned long long)whash, tw, th);
+}
+
+static int load_cached_denoise_graph(const char *path, uint64_t whash, uint32_t tw, uint32_t th,
+				     struct session *s)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	struct cache_head h;
+	void *bin = NULL;
+	int ok = fread(&h, sizeof(h), 1, f) == 1 &&
+		 !memcmp(h.magic, "DNAF32C1", 8) &&
+		 h.weights_hash == whash && h.tw == tw && h.th == th &&
+		 h.size > 0 && h.size < (256ULL << 20);
+	if (ok) {
+		bin = malloc(h.size);
+		ok = bin && fread(bin, 1, h.size, f) == h.size;
+	}
+	fclose(f);
+	if (ok) {
+		ok = g_q.contextCreateFromBinary(g_be, g_dev, NULL, bin, h.size, &s->ctx, NULL) == QNN_SUCCESS &&
+		     g_q.graphRetrieve(s->ctx, "nafnet32", &s->graph) == QNN_SUCCESS;
+	}
+	free(bin);
+	if (!ok) {
+		if (s->ctx) {
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			s->graph = NULL;
+		}
+		return 0;
+	}
+	s->in_dims[0] = 1; s->in_dims[1] = th; s->in_dims[2] = tw; s->in_dims[3] = 3;
+	memcpy(s->out_dims, h.out_dims, sizeof(s->out_dims));
+	snprintf(s->in_name, sizeof(s->in_name), "dn_in");
+	snprintf(s->out_name, sizeof(s->out_name), "dn_out");
+	s->tin_tpl = mk_fp16_io_tensor(h.in_id, s->in_name, QNN_TENSOR_TYPE_APP_WRITE, s->in_dims);
+	s->tout_tpl = mk_fp16_io_tensor(h.out_id, s->out_name, QNN_TENSOR_TYPE_APP_READ, s->out_dims);
+	return 1;
+}
+
+static void save_cached_denoise_graph(const char *path, uint64_t whash, uint32_t tw, uint32_t th,
+				      const struct session *s)
+{
+	Qnn_ContextBinarySize_t size = 0, written = 0;
+	if (g_q.contextGetBinarySize(s->ctx, &size) != QNN_SUCCESS || !size)
+		return;
+	void *bin = malloc(size);
+	if (!bin)
+		return;
+	if (g_q.contextGetBinary(s->ctx, bin, size, &written) != QNN_SUCCESS) {
+		free(bin);
+		return;
+	}
+	ensure_dir(g_cache_dir);
+	struct cache_head h;
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, "DNAF32C1", 8);
+	h.weights_hash = whash;
+	h.tw = tw;
+	h.th = th;
+	h.in_id = s->tin_tpl.v1.id;
+	h.out_id = s->tout_tpl.v1.id;
+	h.out_type = s->tout_tpl.v1.dataType;
+	h.size = written;
+	memcpy(h.out_dims, s->out_dims, sizeof(h.out_dims));
+	char tmp[600];
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, getpid());
+	FILE *f = fopen(tmp, "wb");
+	int ok = f && fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(bin, 1, written, f) == written;
+	if (f && fclose(f))
+		ok = 0;
+	if (ok && rename(tmp, path) == 0) {
+		fprintf(stderr, "npud: cached denoise %ux%u graph in %s (%.1f MB)\n",
+			tw, th, path, written / 1e6);
+	} else {
+		unlink(tmp);
+	}
+	free(bin);
+}
+
+static int session_init_denoise(struct session *s, uint32_t tw, uint32_t th,
+				const uint8_t *weights, size_t weights_len, uint64_t *elapsed_ns)
+{
+	session_destroy(s);
+	session_reset_fds(s);
+
+	if (tw < 64 || th < 64 || (tw % 16u) != 0 || (th % 16u) != 0 || tw > 1024 || th > 1024)
+		return -EINVAL;
+
+	uint64_t t0 = now_ns();
+	uint64_t whash = fnv1a64(weights, weights_len);
+	char cpath[560];
+	denoise_cache_path(cpath, sizeof(cpath), whash, tw, th);
+
+	if (load_cached_denoise_graph(cpath, whash, tw, th, s)) {
+		fprintf(stderr, "npud: loaded cached denoise %ux%u graph in %.1f ms\n",
+			tw, th, (now_ns() - t0) / 1e6);
+	} else {
+		Qnn_ErrorHandle_t e = g_q.contextCreate(g_be, g_dev, NULL, &s->ctx);
+		if (e != QNN_SUCCESS) {
+			fprintf(stderr, "npud: denoise contextCreate failed: %lu\n", (unsigned long)e);
+			return -EIO;
+		}
+		QnnHtpGraph_CustomConfig_t gc_prec = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_prec.option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
+		gc_prec.precision = QNN_PRECISION_FLOAT16;
+
+		QnnHtpGraph_CustomConfig_t gc_opt = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_opt.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+		gc_opt.optimizationOption.type = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG;
+		gc_opt.optimizationOption.floatValue = 2.0f;
+
+		QnnHtpGraph_CustomConfig_t gc_vtcm = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_vtcm.option = QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE_IN_MB;
+		gc_vtcm.vtcmSizeInMB = 8;
+
+		QnnHtpGraph_CustomConfig_t gc_hvx = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_hvx.option = QNN_HTP_GRAPH_CONFIG_OPTION_NUM_HVX_THREADS;
+		gc_hvx.numHvxThreads = 8;
+
+		QnnHtpGraph_CustomConfig_t gc_pack = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+		gc_pack.option = QNN_HTP_GRAPH_CONFIG_OPTION_WEIGHTS_PACKING;
+		gc_pack.weightsPacking = true;
+
+		QnnGraph_Config_t gcfgs[5] = {
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_prec},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_opt},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_vtcm},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_hvx},
+			{.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &gc_pack},
+		};
+		const QnnGraph_Config_t *gcfg_ptrs[] = {&gcfgs[0], &gcfgs[1], &gcfgs[2], &gcfgs[3], &gcfgs[4], NULL};
+		e = g_q.graphCreate(s->ctx, "nafnet32", gcfg_ptrs, &s->graph);
+		if (e != QNN_SUCCESS) {
+			fprintf(stderr, "npud: denoise graphCreate with pack failed (%lu), retrying without pack\n",
+				(unsigned long)e);
+			const QnnGraph_Config_t *gcfg_fb[] = {&gcfgs[0], &gcfgs[1], &gcfgs[2], &gcfgs[3], NULL};
+			e = g_q.graphCreate(s->ctx, "nafnet32", gcfg_fb, &s->graph);
+		}
+		if (e != QNN_SUCCESS) {
+			fprintf(stderr, "npud: denoise graphCreate failed: %lu\n", (unsigned long)e);
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return -EIO;
+		}
+		struct denoise_build_result br;
+		int rc = denoise_graph_build(&g_q, s->graph, weights, weights_len, tw, th, &br);
+		if (rc < 0) {
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return rc;
+		}
+		e = g_q.graphFinalize(s->graph, NULL, NULL);
+		if (e != QNN_SUCCESS) {
+			fprintf(stderr, "npud: denoise graphFinalize(%ux%u) failed: %lu\n",
+				tw, th, (unsigned long)e);
+			denoise_arena_free(br.arena);
+			g_q.contextFree(s->ctx, NULL);
+			s->ctx = NULL;
+			return -EIO;
+		}
+		s->in_dims[0] = 1; s->in_dims[1] = th; s->in_dims[2] = tw; s->in_dims[3] = 3;
+		s->out_dims[0] = 1; s->out_dims[1] = th; s->out_dims[2] = tw; s->out_dims[3] = 3;
+		snprintf(s->in_name, sizeof(s->in_name), "%s", br.tin.v1.name);
+		snprintf(s->out_name, sizeof(s->out_name), "%s", br.tout.v1.name);
+		s->tin_tpl = mk_fp16_io_tensor(br.tin.v1.id, s->in_name, QNN_TENSOR_TYPE_APP_WRITE, s->in_dims);
+		s->tout_tpl = mk_fp16_io_tensor(br.tout.v1.id, s->out_name, QNN_TENSOR_TYPE_APP_READ, s->out_dims);
+		denoise_arena_free(br.arena);
+		fprintf(stderr, "npud: finalized denoise %ux%u (%u convs) in %.0f ms\n",
+			tw, th, br.conv_count, (now_ns() - t0) / 1e6);
+		save_cached_denoise_graph(cpath, whash, tw, th, s);
+		g_q.contextFree(s->ctx, NULL);
+		s->ctx = NULL;
+		s->graph = NULL;
+		if (!load_cached_denoise_graph(cpath, whash, tw, th, s)) {
+			fprintf(stderr, "npud: failed to reload freshly cached denoise %s\n", cpath);
+			return -EIO;
+		}
+	}
+
+	s->tw = tw;
+	s->th = th;
+	s->n_slots = 1;
+	s->tensor_bytes = (size_t)tw * th * 3u * 2u;
+	s->head_bytes = (size_t)tw * th * 3u * 2u;
+	s->alloc_tensor = align4096(s->tensor_bytes);
+	s->alloc_head = align4096(s->head_bytes);
+	s->active = 1;
+
+	s->tensor_fd[0] = heap_alloc(s->alloc_tensor, &s->tensor_map[0]);
+	if (s->tensor_fd[0] < 0) {
+		int e = s->tensor_fd[0];
+		s->tensor_fd[0] = -1;
+		session_destroy(s);
+		return e;
+	}
+	s->head_fd[0] = heap_alloc(s->alloc_head, &s->head_map[0]);
+	if (s->head_fd[0] < 0) {
+		int e = s->head_fd[0];
+		s->head_fd[0] = -1;
+		session_destroy(s);
+		return e;
+	}
+	int rc = mem_register(s->ctx, s->tensor_fd[0], s->tensor_map[0], s->alloc_tensor,
+			      s->in_dims, QNN_DATATYPE_FLOAT_16, &s->tensor_mem[0]);
+	if (rc < 0) {
+		session_destroy(s);
+		return rc;
+	}
+	rc = mem_register(s->ctx, s->head_fd[0], s->head_map[0], s->alloc_head,
+			  s->out_dims, QNN_DATATYPE_FLOAT_16, &s->head_mem[0]);
+	if (rc < 0) {
+		session_destroy(s);
+		return rc;
+	}
+	s->tin[0] = s->tin_tpl;
+	s->tin[0].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+	s->tin[0].v1.memHandle = s->tensor_mem[0];
+	s->tout[0] = s->tout_tpl;
+	s->tout[0].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+	s->tout[0].v1.memHandle = s->head_mem[0];
+
+	s->db_fd = memfd_create("npud-denoise-db", MFD_CLOEXEC);
+	if (s->db_fd < 0 || ftruncate(s->db_fd, 4096) < 0) {
+		int e = -errno;
+		session_destroy(s);
+		return e;
+	}
+	s->db = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, s->db_fd, 0);
+	if (s->db == MAP_FAILED) {
+		int e = -errno;
+		s->db = NULL;
+		session_destroy(s);
+		return e;
+	}
+	memset(s->db, 0, sizeof(*s->db));
+	if (pthread_create(&s->db_thread, NULL, doorbell_main, s) != 0) {
+		session_destroy(s);
+		return -ENOMEM;
+	}
+	s->db_running = 1;
+
+	pthread_mutex_lock(&g_exec_mu);
+	g_burst_active = 0;
+	pthread_mutex_unlock(&g_exec_mu);
+
+	*elapsed_ns = now_ns() - t0;
+	return 0;
+}
+
 static int handle_client(struct client *cl)
 {
 	struct npud_req req;
@@ -1201,6 +1512,29 @@ static int handle_client(struct client *cl)
 		}
 		uint64_t elapsed = 0;
 		rc = session_init_fg(&cl->sess, req.tw, req.th, wbuf, wlen, &elapsed);
+		free(wbuf);
+		rsp.status = rc;
+		if (rc < 0)
+			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
+
+		rsp.tensor_bytes = cl->sess.tensor_bytes;
+		rsp.head_bytes = cl->sess.head_bytes;
+		rsp.alloc_tensor = cl->sess.alloc_tensor;
+		rsp.alloc_head = cl->sess.alloc_head;
+		rsp.time_ns = elapsed;
+		int fds[3] = {cl->sess.tensor_fd[0], cl->sess.head_fd[0], cl->sess.db_fd};
+		return send_rsp_fds(cl->fd, &rsp, fds, 3);
+	}
+
+	case NPUD_OP_INIT_DENOISE: {
+		size_t wlen = 0;
+		uint8_t *wbuf = load_default_denoise_weights(&wlen);
+		if (!wbuf) {
+			rsp.status = -ENOENT;
+			return send_rsp_fds(cl->fd, &rsp, NULL, 0);
+		}
+		uint64_t elapsed = 0;
+		rc = session_init_denoise(&cl->sess, req.tw, req.th, wbuf, wlen, &elapsed);
 		free(wbuf);
 		rsp.status = rc;
 		if (rc < 0)
@@ -1329,7 +1663,7 @@ static int listen_abstract(const char *name)
 
 int main(int argc, char **argv)
 {
-	/* npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE] */
+	/* npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE] [--denoise-weights FILE] */
 	for (int i = 1; i < argc; i += 2) {
 		if (i + 1 >= argc)
 			goto usage;
@@ -1341,6 +1675,8 @@ int main(int argc, char **argv)
 			g_fsr4_weights = argv[i + 1];
 		else if (!strcmp(argv[i], "--fg-weights"))
 			g_fg_weights = argv[i + 1];
+		else if (!strcmp(argv[i], "--denoise-weights"))
+			g_denoise_weights = argv[i + 1];
 		else
 			goto usage;
 	}
@@ -1452,6 +1788,6 @@ int main(int argc, char **argv)
 	fprintf(stderr, "npud: shutdown complete\n");
 	return 0;
 usage:
-	fprintf(stderr, "usage: npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE]\n");
+	fprintf(stderr, "usage: npud [--cache DIR] [--qnn DIR] [--fsr4-weights FILE] [--fg-weights FILE] [--denoise-weights FILE]\n");
 	return 2;
 }

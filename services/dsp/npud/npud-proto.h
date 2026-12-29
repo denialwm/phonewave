@@ -21,6 +21,7 @@ enum npud_op {
 	NPUD_OP_RUN             = 3, /* execute graph on slot 0 over socket */
 	NPUD_OP_INIT_FSR4_STRIP = 4, /* create N-slot FSR 4 strip session + shared-memory doorbell */
 	NPUD_OP_INIT_FG         = 5, /* create 1-slot RIFE v4.22-lite framegen session + doorbell */
+	NPUD_OP_INIT_DENOISE    = 6, /* create 1-slot NAFNet-SIDD-width32 FP16 denoise session + doorbell */
 };
 
 struct npud_req {
@@ -37,6 +38,7 @@ struct npud_req {
  *     [N..2*N-1] = head_fd[0..N-1]   (int8)
  *     [2*N]      = doorbell_fd       (4096-byte shared memfd)
  * - INIT_FG: 3 FDs via SCM_RIGHTS: [0]=in_fd (uint8x6), [1]=out_fd (uint16x5), [2]=doorbell_fd.
+ * - INIT_DENOISE: 3 FDs via SCM_RIGHTS: [0]=in_fd (fp16x3), [1]=out_fd (fp16x3), [2]=doorbell_fd.
  */
 struct npud_rsp {
 	int32_t  status;       /* 0 on success, negative errno on failure */

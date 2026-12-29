@@ -1,11 +1,13 @@
-/* Standalone test client for fsr4-npud.
- *   fsr4-npud-test WEIGHTS.bin [INPUT.bin EXPECTED.bin] [TW TH] [RUNS]
+/* Standalone test client for npud.
+ *   npud-test WEIGHTS.bin [INPUT.bin EXPECTED.bin] [TW TH] [RUNS]
+ *   npud-test --denoise [TW TH] [RUNS]
  */
 #define _GNU_SOURCE
 #include "npud-proto.h"
 
 #include <errno.h>
 #include <linux/dma-buf.h>
+#include <linux/futex.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,10 +112,185 @@ static void cpu_sync(int fd, int end, int write)
 	ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
 }
 
+static uint16_t f32_to_f16(float x)
+{
+	uint32_t u;
+	memcpy(&u, &x, sizeof(u));
+	uint32_t sign = (u >> 16) & 0x8000u;
+	int32_t exp = (int32_t)((u >> 23) & 0xffu) - 127 + 15;
+	uint32_t mant = u & 0x7fffffu;
+	if (exp <= 0)
+		return (uint16_t)sign;
+	if (exp >= 31)
+		return (uint16_t)(sign | 0x7c00u);
+	return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static float f16_to_f32(uint16_t h)
+{
+	uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+	uint32_t exp = (h >> 10) & 0x1fu;
+	uint32_t mant = h & 0x3ffu;
+	uint32_t u;
+	if (exp == 0) {
+		if (mant == 0) {
+			u = sign;
+		} else {
+			float v = ldexpf((float)mant, -24);
+			return sign ? -v : v;
+		}
+	} else if (exp == 31) {
+		u = sign | 0x7f800000u | (mant << 13);
+	} else {
+		u = sign | ((exp + 112u) << 23) | (mant << 13);
+	}
+	float f;
+	memcpy(&f, &u, sizeof(f));
+	return f;
+}
+
+static int run_denoise_test(int argc, char **argv)
+{
+	uint32_t tw = (argc >= 4) ? (uint32_t)atoi(argv[2]) : 512u;
+	uint32_t th = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 512u;
+	int runs = (argc >= 5) ? atoi(argv[4]) : 5;
+
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	addr.sun_path[0] = '\0';
+	memcpy(addr.sun_path + 1, NPUD_SOCK_NAME, strlen(NPUD_SOCK_NAME));
+	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(NPUD_SOCK_NAME));
+	if (connect(fd, (struct sockaddr *)&addr, alen) < 0) {
+		perror("connect @denial-npud");
+		return 1;
+	}
+
+	struct npud_req req = {.op = NPUD_OP_INIT_DENOISE, .flags = 0, .tw = tw, .th = th};
+	struct npud_rsp rsp;
+	int fds[3] = {-1, -1, -1}, nfds = 0;
+	if (write_full(fd, &req, sizeof(req)) < 0 ||
+	    recv_rsp_fds(fd, &rsp, fds, 3, &nfds) < 0 || rsp.status != 0 || nfds != 3) {
+		fprintf(stderr, "INIT_DENOISE %ux%u failed: status=%d nfds=%d\n",
+			tw, th, rsp.status, nfds);
+		return 1;
+	}
+	printf("INIT_DENOISE %ux%u ok in %.1f ms: in=%llu out=%llu\n",
+	       tw, th, rsp.time_ns / 1e6,
+	       (unsigned long long)rsp.tensor_bytes, (unsigned long long)rsp.head_bytes);
+
+	uint16_t *inmap = mmap(NULL, rsp.alloc_tensor, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+	uint16_t *outmap = mmap(NULL, rsp.alloc_head, PROT_READ | PROT_WRITE, MAP_SHARED, fds[1], 0);
+	struct npud_doorbell *db = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fds[2], 0);
+	if (inmap == MAP_FAILED || outmap == MAP_FAILED || db == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+
+	/* Fill with a deterministic smooth gradient + synthetic noise */
+	size_t npix = (size_t)tw * th;
+	uint32_t rng = 0x12345678u;
+	cpu_sync(fds[0], 0, 1);
+	for (uint32_t y = 0; y < th; y++) {
+		for (uint32_t x = 0; x < tw; x++) {
+			size_t idx = ((size_t)y * tw + x) * 3u;
+			float base[3] = {
+				0.2f + 0.5f * ((float)x / (float)tw),
+				0.25f + 0.45f * ((float)y / (float)th),
+				0.3f + 0.3f * (1.0f - (float)x / (float)tw),
+			};
+			for (int c = 0; c < 3; c++) {
+				rng = rng * 1664525u + 1013904223u;
+				float n = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.08f;
+				float v = base[c] + n;
+				if (v < 0.0f) v = 0.0f;
+				if (v > 1.0f) v = 1.0f;
+				inmap[idx + c] = f32_to_f16(v);
+			}
+		}
+	}
+	cpu_sync(fds[0], 1, 1);
+
+	double sum_ms = 0.0, best_ms = 1e9;
+	uint32_t seq = 0;
+	for (int r = 0; r < runs; r++) {
+		seq++;
+		__atomic_store_n(&db->slot, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&db->req_seq, seq, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&db->daemon_sleeping, __ATOMIC_SEQ_CST))
+			syscall(SYS_futex, &db->req_seq, FUTEX_WAKE, 1, NULL, NULL, 0);
+
+		while (__atomic_load_n(&db->rsp_seq, __ATOMIC_ACQUIRE) != seq) {
+			__atomic_store_n(&db->client_sleeping, 1u, __ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&db->rsp_seq, __ATOMIC_SEQ_CST) != seq)
+				syscall(SYS_futex, &db->rsp_seq, FUTEX_WAIT, seq - 1u, NULL, NULL, 0);
+			__atomic_store_n(&db->client_sleeping, 0u, __ATOMIC_RELEASE);
+		}
+		if (db->status != 0) {
+			fprintf(stderr, "DENOISE run %d failed: status=%d\n", r, db->status);
+			return 1;
+		}
+		double ms = db->time_ns / 1e6;
+		if (r > 0 || runs == 1) {
+			sum_ms += ms;
+			if (ms < best_ms)
+				best_ms = ms;
+		}
+	}
+	int counted = runs > 1 ? runs - 1 : 1;
+
+	cpu_sync(fds[1], 0, 0);
+	double in_sq = 0.0, out_sq = 0.0;
+	size_t non_finite = 0;
+	for (uint32_t y = 0; y < th; y++) {
+		for (uint32_t x = 0; x < tw; x++) {
+			size_t idx = ((size_t)y * tw + x) * 3u;
+			float base[3] = {
+				0.2f + 0.5f * ((float)x / (float)tw),
+				0.25f + 0.45f * ((float)y / (float)th),
+				0.3f + 0.3f * (1.0f - (float)x / (float)tw),
+			};
+			for (int c = 0; c < 3; c++) {
+				float iv = f16_to_f32(inmap[idx + c]);
+				float ov = f16_to_f32(outmap[idx + c]);
+				if (!isfinite(ov)) {
+					non_finite++;
+				} else {
+					double di = iv - base[c];
+					double do_ = ov - base[c];
+					in_sq += di * di;
+					out_sq += do_ * do_;
+				}
+			}
+		}
+	}
+	cpu_sync(fds[1], 1, 0);
+	double in_rmse = sqrt(in_sq / (double)(npix * 3u)) * 255.0;
+	double out_rmse = sqrt(out_sq / (double)(npix * 3u)) * 255.0;
+	printf("DENOISE %ux%u (%d timed): mean %.2f ms, best %.2f ms; RMSE %.2f -> %.2f (non_finite=%zu)\n",
+	       tw, th, counted, sum_ms / counted, best_ms, in_rmse, out_rmse, non_finite);
+
+	__atomic_store_n(&db->stop, 1u, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&db->req_seq, 1u, __ATOMIC_RELEASE);
+	syscall(SYS_futex, &db->req_seq, FUTEX_WAKE, 1, NULL, NULL, 0);
+	munmap(db, 4096);
+	munmap(inmap, rsp.alloc_tensor);
+	munmap(outmap, rsp.alloc_head);
+	close(fds[0]);
+	close(fds[1]);
+	close(fds[2]);
+	close(fd);
+	return non_finite ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && strcmp(argv[1], "--denoise") == 0)
+		return run_denoise_test(argc, argv);
 	if (argc < 2) {
-		fprintf(stderr, "usage: fsr4-npud-test WEIGHTS.bin [INPUT.bin EXPECTED.bin] [TW TH] [RUNS]\n");
+		fprintf(stderr, "usage: npud-test WEIGHTS.bin [INPUT.bin EXPECTED.bin] [TW TH] [RUNS]\n"
+				"       npud-test --denoise [TW TH] [RUNS]\n");
 		return 2;
 	}
 	size_t wsz;
