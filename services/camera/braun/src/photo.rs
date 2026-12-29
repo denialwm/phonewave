@@ -609,7 +609,8 @@ const LEVELS_LEAST_WHITE: f32 = 200.0;
 /// of pixels goes to black and the brightest `LEVELS_WHITE_SHARE` to white,
 /// so lifted shadows keep a true black and a dull scene a true white. The
 /// black is pulled out most near black and less toward white, so the lifted
-/// mid tones keep most of their lift.
+/// mid tones keep most of their lift. Each pixel is scaled by its luma's
+/// change, so its colour keeps its saturation.
 fn anchor_levels(pixels: &mut [u8]) {
     let mut histogram = [0u64; 256];
     for pixel in pixels.as_chunks::<3>().0.iter().step_by(7) {
@@ -641,8 +642,17 @@ fn anchor_levels(pixels: &mut [u8]) {
         let shown = (value - black * fade * fade) * 255.0 / white;
         *slot = shown.round().clamp(0.0, 255.0) as u8;
     }
-    for value in pixels.iter_mut() {
-        *value = table[*value as usize];
+    // Scale each pixel by its luma's change: pulling out black on each
+    // channel would stretch the colour of dark pixels apart.
+    for pixel in pixels.as_chunks_mut::<3>().0.iter_mut() {
+        let luma = (pixel[0] as u32 + 2 * pixel[1] as u32 + pixel[2] as u32 + 2) / 4;
+        if luma == 0 {
+            continue;
+        }
+        let ratio = table[luma as usize] as f32 / luma as f32;
+        for value in pixel.iter_mut() {
+            *value = (*value as f32 * ratio).round().min(255.0) as u8;
+        }
     }
 }
 
@@ -671,6 +681,19 @@ mod tests {
             .max()
             .unwrap();
         assert!(most <= 2, "moved {most}");
+    }
+
+    #[test]
+    fn anchor_levels_keeps_a_dark_colour_s_balance() {
+        // A dull grey field with one dark red pixel.
+        let mut pixels: Vec<u8> = (0..3000).map(|at| (24 + (at / 3) % 187) as u8).collect();
+        pixels[0..3].copy_from_slice(&[60, 30, 30]);
+        anchor_levels(&mut pixels);
+        let [r, g, b] = [pixels[0], pixels[1], pixels[2]].map(f32::from);
+        assert!(
+            (r / g - 2.0).abs() < 0.1 && (g - b).abs() <= 1.0,
+            "{r} {g} {b}"
+        );
     }
 
     #[test]
