@@ -340,17 +340,22 @@ impl PreferredMode {
     }
 
     /// The mask for this mode, from the one the modem has. Radios this does
-    /// not name stay as they are; after `LteOnly`, which turned them all off,
-    /// 2G and 3G come back.
+    /// not name stay as they are; after `LteOnly` or [`Self::fast_mask`], which
+    /// turned them all off, 2G and 3G come back.
     pub fn apply_to_mask(self, current: Option<u16>) -> u16 {
         let base = current
-            .filter(|&mask| mask != MODE_PREF_LTE)
+            .filter(|&mask| mask & (MODE_PREF_GSM | MODE_PREF_UMTS) != 0)
             .unwrap_or(MODE_PREF_AUTO_4G);
         match self {
             Self::Auto5g => base | MODE_PREF_LTE | MODE_PREF_5GNR,
             Self::Lte => (base | MODE_PREF_LTE) & !MODE_PREF_5GNR,
             Self::LteOnly => MODE_PREF_LTE,
         }
+    }
+
+    /// The same without 2G and 3G.
+    pub fn fast_mask(self) -> u16 {
+        self.apply_to_mask(None) & (MODE_PREF_LTE | MODE_PREF_5GNR)
     }
 }
 
@@ -369,14 +374,17 @@ pub async fn mode_preference(nas: &Client) -> Result<Option<u16>, Error> {
 pub async fn set_mode_preference(nas: &Client, mode: PreferredMode) -> Result<u16, Error> {
     let current = mode_preference(nas).await?;
     let mask = mode.apply_to_mask(current);
-    if current == Some(mask) {
-        return Ok(mask);
+    if current != Some(mask) {
+        set_mode_mask(nas, mask).await?;
     }
+    Ok(mask)
+}
+
+pub async fn set_mode_mask(nas: &Client, mask: u16) -> Result<(), Error> {
     let msg = Message::request(SET_SELECTION_PREFERENCE)
         .with(0x11, mask.to_le_bytes())
         .with(0x17, [UNTIL_POWER_CYCLE]);
-    nas.call(msg, TIMEOUT).await?;
-    Ok(mask)
+    nas.call(msg, TIMEOUT).await.map(drop)
 }
 
 /// Usage (voice or data centric) and voice domain preference.
@@ -720,6 +728,16 @@ mod tests {
         assert_eq!(
             PreferredMode::Lte.apply_to_mask(Some(only)),
             MODE_PREF_AUTO_4G
+        );
+
+        // While a new main SIM registers, and back.
+        let fast = PreferredMode::Auto5g.fast_mask();
+        assert_eq!(fast, MODE_PREF_LTE | MODE_PREF_5GNR);
+        assert_eq!(PreferredMode::Lte.fast_mask(), MODE_PREF_LTE);
+        assert_eq!(PreferredMode::LteOnly.fast_mask(), MODE_PREF_LTE);
+        assert_eq!(
+            PreferredMode::Auto5g.apply_to_mask(Some(fast)),
+            MODE_PREF_AUTO_4G | MODE_PREF_5GNR
         );
     }
 }

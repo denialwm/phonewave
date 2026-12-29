@@ -328,18 +328,20 @@ on every client, also one bound to the second: a SIM still waiting for its PIN
 read as registered. So the second SIM's comes from System Info (`0x4d`), which
 is each subscription's own, and its network's name from `0x44`.
 
-Changing the main SIM. The modem drops the network mode as the SIM opens
-(0x5c, with 5G, became 0x1c), so dmail sets the user's again each time the
-main SIM attaches; that alone brought 5G back in 1.5 s, without a new
-registration. The new main SIM registers first where it last was. As the
-second SIM that is 3G, for its calls, and five changes in a row went there
-with the LTE cell in reach: mobile data came back 8 to 18 s after the change,
-over 3G, and LTE after 14 to 55 s. A SIM changed back before it had reached 3G
-was on LTE with data after 3 s. What did not help: being data-centric with
-2G/3G voice until attached, LTE as the only mode (the modem drops that too,
-0.6 s later), and opening the other SIM only once this one was attached. The
-SIM that becomes the second one has no service for about 30 s (pudding,
-2026-12-29).
+Changing the main SIM. The modem sets its own network mode as a SIM opens:
+0x5c, with 5G, becomes 0x1c, and does so again as the other SIM opens beside
+it. The new main SIM then registers first where it last was, and as the second
+SIM that is 3G, for its calls: mobile data came back 8 to 18 s after the
+change, over 3G, LTE after 14 to 55 s, and 5G not until dmail set the mode. So
+from the change until the new main SIM attached, dmail allows 4G and 5G alone
+(0x50) and writes that again on each selection preference indication; then,
+or after 10 s without either, the user's mode. Data and 5G are back 3.2 to
+3.7 s after dmail moves to the SIM, 4.4 to 5.3 s after `SetSimSlot` (three
+changes). A 4G-only mode set once does nothing: the modem drops it 0.6 s
+later. Nor did a radio off and on around the change help (3G, data after 15.5 s), being data-centric with 2G/3G voice until
+attached, or opening the other SIM only then. Restarting the modem itself
+resets an SM8850 phone. The SIM that becomes the second one has no service for
+about 30 s (pudding, 2026-12-29).
 
 The two SIMs' calls can have the same id on the modem. On the bus the second
 SIM's have the high bit set, and so do the ids of the contacts on it.

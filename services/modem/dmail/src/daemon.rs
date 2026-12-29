@@ -59,6 +59,9 @@ const MUX_ID: u8 = 1;
 const ROUTE_METRIC: u32 = 10000;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// How long a new main SIM looks for 4G and 5G alone. It attaches in 2 to 3 s
+/// where there is any.
+const FAST_WAIT: Duration = Duration::from_secs(10);
 /// How long the radio stays off when it restarts.
 const RADIO_OFF: Duration = Duration::from_secs(2);
 /// The modem's message format for GSM/UMTS point-to-point SMS.
@@ -111,6 +114,8 @@ enum Event {
     Command(Command),
     ModemGone,
     Retry,
+    /// `Life::fast_until` came.
+    FastEnded,
     Stop,
 }
 
@@ -457,6 +462,7 @@ impl Daemon<'_> {
             session: None,
             retry: FIRST_RETRY,
             retry_at: None,
+            fast_until: None,
             refused: false,
             dns: Vec::new(),
             dns_default: None,
@@ -489,7 +495,7 @@ impl Daemon<'_> {
         let end = loop {
             let commands = &self.commands;
             let signals = &mut self.signals;
-            let retry_at = life.retry_at;
+            let (retry_at, fast_until) = (life.retry_at, life.fast_until);
             let event = future::or(
                 future::or(
                     async { rx.recv().await.unwrap_or(Event::ModemGone) },
@@ -500,13 +506,7 @@ impl Daemon<'_> {
                         signals.next().await;
                         Event::Stop
                     },
-                    async {
-                        match retry_at {
-                            Some(at) => Timer::at(at).await,
-                            None => future::pending::<Instant>().await,
-                        };
-                        Event::Retry
-                    },
+                    future::or(at(retry_at, Event::Retry), at(fast_until, Event::FastEnded)),
                 ),
             );
             match event.await {
@@ -531,6 +531,10 @@ impl Daemon<'_> {
                 Event::Retry => {
                     life.retry_at = None;
                     life.connect(self).await;
+                }
+                Event::FastEnded => {
+                    life.fast_until = None;
+                    life.hold_network_mode(self).await;
                 }
                 Event::ModemGone => break End::ModemGone,
                 Event::Stop => break End::Stop,
@@ -560,6 +564,15 @@ impl Daemon<'_> {
         });
         Ok(end)
     }
+}
+
+/// `event` at that time; never without one.
+async fn at(time: Option<Instant>, event: Event) -> Event {
+    match time {
+        Some(time) => Timer::at(time).await,
+        None => future::pending().await,
+    };
+    event
 }
 
 /// The usim on the SIM in `slot` (1-based) among `cards`, if there is one.
@@ -1105,6 +1118,9 @@ struct Life {
     session: Option<u32>,
     retry: Duration,
     retry_at: Option<Instant>,
+    /// The main SIM changed: until it attached, or then, it registers on 4G
+    /// and 5G alone. See DESIGN.md, Dual SIM.
+    fast_until: Option<Instant>,
     /// The network refused packet service: no retries until it attaches again.
     refused: bool,
     /// The session's DNS servers, and whether resolved sends every lookup to
@@ -1818,6 +1834,9 @@ impl Life {
         if let Err(e) = self.open_main(d).await {
             log(e);
         }
+        // One that waits for its PIN does not register yet.
+        self.fast_until = (self.main.sim == Sim::Ready).then(|| Instant::now() + FAST_WAIT);
+        self.hold_network_mode(d).await;
         self.start_main(d).await;
     }
 
@@ -1929,14 +1948,15 @@ impl Life {
             self.refused = false;
             self.retry = FIRST_RETRY;
             self.retry_at = Some(Instant::now());
-            self.hold_preferred_mode(d).await;
+            self.fast_until = None;
+            self.hold_network_mode(d).await;
         }
         self.attached = attached;
     }
 
     /// Sets the user's network mode again where the modem lost it, as it does
-    /// when a SIM opens.
-    async fn hold_preferred_mode(&self, d: &Daemon<'_>) {
+    /// when a SIM opens; without 2G and 3G until `fast_until`.
+    async fn hold_network_mode(&self, d: &Daemon<'_>) {
         // Empty on a modem without 5G, which has no mode to prefer.
         if self.main.props.preferred_mode.is_empty() {
             return;
@@ -1945,15 +1965,20 @@ impl Life {
         let mode = network::PreferredMode::from_code(d.settings.preferred_mode);
         let held = async {
             let had = network::mode_preference(nas).await?;
-            let mask = network::set_mode_preference(nas, mode).await?;
+            let mask = match self.fast_until {
+                Some(_) => mode.fast_mask(),
+                None => mode.apply_to_mask(had),
+            };
+            if had != Some(mask) {
+                network::set_mode_mask(nas, mask).await?;
+            }
             Ok::<_, qmi::Error>((had, mask))
         };
         match held.await {
             Ok((had, mask)) if had == Some(mask) => {}
             Ok((had, mask)) => log(format!(
-                "network mode was 0x{:04x}; set to {} (0x{mask:04x})",
-                had.unwrap_or(0),
-                mode.as_str()
+                "network mode was 0x{:04x}; set to 0x{mask:04x}",
+                had.unwrap_or(0)
             )),
             Err(e) => log(format!("preferred mode {}: {e}", mode.as_str())),
         }
@@ -2001,7 +2026,12 @@ impl Life {
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
                 self.refresh_network(d, sub).await;
             }
-            network::SELECTION_PREFERENCE => self.hold_voice_preference(sub).await,
+            network::SELECTION_PREFERENCE => {
+                self.hold_voice_preference(sub).await;
+                if sub == Subscription::First && self.fast_until.is_some() {
+                    self.hold_network_mode(d).await;
+                }
+            }
             _ => {}
         }
     }
