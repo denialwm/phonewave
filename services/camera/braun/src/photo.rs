@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::camera::{Camera, place, turned};
 use crate::gpu::Gpu;
-use crate::isp::{self, Rendering, Shader, TONE_RANGE, Tone, lift};
+use crate::isp::{self, Rendering, Shader, TONE_RANGE, Tone};
 
 /// Maximum global alignment search radius in 2x2 Bayer cells.
 pub(crate) const MAX_SHIFT: i32 = 64;
@@ -95,6 +95,9 @@ pub(crate) struct NoiseProfile {
     pub luma_blend: f32,
     /// Blend weight for spatial chroma denoise (`0.0..=1.0`).
     pub chroma_blend: f32,
+    /// Shadow luminance floor (in sqrt-linear Y) below which residual chroma
+    /// noise is gently attenuated to prevent high-ISO magenta dark floors.
+    pub shadow_chroma_floor: f32,
     /// Unsharp mask strength (in sRGB luminance units).
     pub sharpen_amount: f32,
     /// Unsharp mask noise coring threshold (in sRGB luminance units).
@@ -123,6 +126,11 @@ impl NoiseProfile {
         let sigma_luma = (0.025 + 0.028 * sqrt_iso).clamp(0.02, 0.22);
         let chroma_blend = ((eff_iso - 0.15) / (eff_iso + 0.85)).clamp(0.0, 0.96);
         let luma_blend = ((eff_iso - 0.80) / (eff_iso + 4.5)).clamp(0.0, 0.68);
+        let shadow_chroma_floor = if eff_iso > 1.5 {
+            (0.03 + 0.028 * (eff_iso - 1.5).sqrt()).clamp(0.0, 0.18)
+        } else {
+            0.0
+        };
         let sharpen_amount = (0.32 / (1.0 + 0.45 * eff_iso)).clamp(0.06, 0.32);
         let sharpen_coring = (0.012 + 0.005 * sqrt_iso).clamp(0.012, 0.045);
         Self {
@@ -132,6 +140,7 @@ impl NoiseProfile {
             sigma_luma,
             luma_blend,
             chroma_blend,
+            shadow_chroma_floor,
             sharpen_amount,
             sharpen_coring,
         }
@@ -143,9 +152,24 @@ impl NoiseProfile {
 #[inline]
 pub(crate) fn raw_sigma(val: f32, gain: f32) -> f32 {
     let g = gain.max(1.0);
-    let read = 1.8 * g;
-    let shot = 0.14 * g * val.max(0.0);
+    let read = 0.6 + 0.25 * g;
+    let shot = 0.12 * g * val.max(0.0);
     (read * read + shot).sqrt()
+}
+
+/// Still-photo digital gain lift: linear gain `digital` in shadows/midtones,
+/// rolling off smoothly toward `1.65` as raw approaches sensor clipping so dim
+/// indoor walls and labels still reach bright white while saturated clipped
+/// lights retain colour headroom below `TONE_RANGE`.
+#[inline]
+pub(crate) fn photo_lift(light: f32, digital: f32) -> f32 {
+    if digital <= 1.0 {
+        return light * digital;
+    }
+    let l = light.max(0.0);
+    let cap = 1.65f32;
+    let k = (digital / cap - 1.0).max(0.0);
+    (l * digital) / (1.0 + k * l)
 }
 
 /// Estimates a bracket group's analogue gain relative to the preview exposure.
@@ -157,6 +181,22 @@ pub(crate) fn estimate_group_gain(group_exp: f32, base_exp: f32, base_gain: f32)
     } else {
         base_gain.max(1.0)
     }
+}
+
+/// Picks the reference exposure group for burst alignment and inter-group
+/// ghost checking: the non-empty group closest to `base` in log-exposure space.
+pub(crate) fn pick_ref_group(groups: &[Group], base: f32) -> usize {
+    let target = base.max(1e-6);
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.frames.is_empty())
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.exposure.max(1e-6) / target).ln().abs();
+            let db = (b.exposure.max(1e-6) / target).ln().abs();
+            da.total_cmp(&db)
+        })
+        .map_or(0, |(idx, _)| idx)
 }
 
 /// Scene-adaptive parameters for halo-free guided-filter local tone mapping.
@@ -205,8 +245,8 @@ impl LtmParams {
         let span = (l99 - l05).max(0.0);
 
         // Only engage shadow lift when shadows are truly deep relative to
-        // midtones/highlights, and back off at high ISO to keep night skies clean.
-        let iso_atten = 1.0 / (1.0 + 0.14 * eff_iso.max(0.0));
+        // midtones/highlights, gently moderating at extreme ISO so dark skies stay clean.
+        let iso_atten = 1.0 / (1.0 + 0.06 * eff_iso.max(0.0).sqrt());
         let shadow_gap = (-3.2 - l05).max(0.0) + (l50 - l05 - 2.6).max(0.0) * 0.5;
         let mut shadow_need = (shadow_gap / 3.0).clamp(0.0, 1.0);
         let mut hi_need = ((l99 - (-0.1)) / 2.0).clamp(0.0, 1.0);
@@ -219,7 +259,7 @@ impl LtmParams {
             hi_need = hi_need.max(0.65);
         }
 
-        let max_shadow = if dro { 1.35 } else { 0.85 };
+        let max_shadow = if dro { 1.10 } else { 0.65 };
         let max_hi = if dro { 0.42 } else { 0.34 };
         let shadow_lift_stops = max_shadow * shadow_need * iso_atten;
         let highlight_pull = max_hi * hi_need;
@@ -529,9 +569,25 @@ impl TileField {
 
     #[inline]
     pub(crate) fn at_cell(&self, cx: usize, cy: usize) -> (i32, i32) {
-        let tx = (cx / TILE_CELLS).min(self.tiles_x - 1);
-        let ty = (cy / TILE_CELLS).min(self.tiles_y - 1);
-        self.shifts[ty * self.tiles_x + tx]
+        let u = ((cx as f32 + 0.5) / TILE_CELLS as f32 - 0.5).clamp(0.0, (self.tiles_x - 1) as f32);
+        let v = ((cy as f32 + 0.5) / TILE_CELLS as f32 - 0.5).clamp(0.0, (self.tiles_y - 1) as f32);
+        let x0 = (u as usize).min(self.tiles_x - 1);
+        let x1 = (x0 + 1).min(self.tiles_x - 1);
+        let y0 = (v as usize).min(self.tiles_y - 1);
+        let y1 = (y0 + 1).min(self.tiles_y - 1);
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let s00 = self.shifts[y0 * self.tiles_x + x0];
+        let s10 = self.shifts[y0 * self.tiles_x + x1];
+        let s01 = self.shifts[y1 * self.tiles_x + x0];
+        let s11 = self.shifts[y1 * self.tiles_x + x1];
+        let tx0 = s00.0 as f32 + (s10.0 - s00.0) as f32 * fx;
+        let tx1 = s01.0 as f32 + (s11.0 - s01.0) as f32 * fx;
+        let ty0 = s00.1 as f32 + (s10.1 - s00.1) as f32 * fx;
+        let ty1 = s01.1 as f32 + (s11.1 - s01.1) as f32 * fx;
+        let dx = (tx0 + (tx1 - tx0) * fy + 0.5).floor() as i32;
+        let dy = (ty0 + (ty1 - ty0) * fy + 0.5).floor() as i32;
+        (dx, dy)
     }
 }
 
@@ -582,9 +638,14 @@ fn tile_zm_l1(
 }
 
 /// Computes coarse-to-fine per-tile motion vectors seeded by the global shift.
-/// Handles local camera roll, parallax, and OIS drift while keeping flat or
-/// noisy regions anchored to the global shift.
-fn align_tiles(reference: &[Plane], frame: &[Plane], global: (i32, i32)) -> TileField {
+/// Handles local camera roll, parallax, and OIS drift while locking flat or
+/// clipped reference tiles to the global shift and median-filtering outliers.
+fn align_tiles(
+    reference: &[Plane],
+    frame: &[Plane],
+    global: (i32, i32),
+    ref_clip_guide: f32,
+) -> TileField {
     let (a0, b0) = (&reference[0], &frame[0]);
     let tiles_x = a0.width.div_ceil(TILE_CELLS).max(1);
     let tiles_y = a0.height.div_ceil(TILE_CELLS).max(1);
@@ -614,6 +675,29 @@ fn align_tiles(reference: &[Plane], frame: &[Plane], global: (i32, i32)) -> Tile
                     for tx in 0..tiles_x {
                         let x0 = tx * TILE_CELLS;
                         let x1 = (x0 + TILE_CELLS).min(a0.width);
+                        // Lock flat or clipped reference tiles to the global shift so
+                        // short HDR brackets never match texture against saturated white.
+                        let mut min_a = f32::MAX;
+                        let mut max_a = f32::MIN;
+                        let mut clipped = 0u32;
+                        let mut total = 0u32;
+                        for y in y0..y1 {
+                            let row = y * a0.width;
+                            for x in x0..x1 {
+                                let v = a0.data[row + x];
+                                min_a = min_a.min(v);
+                                max_a = max_a.max(v);
+                                if v >= ref_clip_guide {
+                                    clipped += 1;
+                                }
+                                total += 1;
+                            }
+                        }
+                        if max_a - min_a < 0.04 || clipped * 4 >= total {
+                            chunk[lty * tiles_x + tx] = global;
+                            continue;
+                        }
+
                         let hx0 = (x0 / 2).min(a1.width.saturating_sub(1));
                         let hx1 = (x1.div_ceil(2)).min(a1.width).max(hx0 + 1);
 
@@ -670,10 +754,42 @@ fn align_tiles(reference: &[Plane], frame: &[Plane], global: (i32, i32)) -> Tile
             });
         }
     });
-    TileField {
+    let mut field = TileField {
         tiles_x,
         tiles_y,
         shifts,
+    };
+    smooth_tile_shifts(&mut field);
+    field
+}
+
+/// 3x3 component-wise median filter over the tile motion field to eliminate
+/// isolated outlier tiles near clipped or low-texture boundaries.
+fn smooth_tile_shifts(field: &mut TileField) {
+    if field.tiles_x < 3 || field.tiles_y < 3 {
+        return;
+    }
+    let src = field.shifts.clone();
+    let (w, h) = (field.tiles_x, field.tiles_y);
+    for ty in 0..h {
+        for tx in 0..w {
+            let mut xs = [0i32; 9];
+            let mut ys = [0i32; 9];
+            let mut k = 0;
+            for dy in -1isize..=1 {
+                let ny = (ty as isize + dy).clamp(0, h as isize - 1) as usize;
+                for dx in -1isize..=1 {
+                    let nx = (tx as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let s = src[ny * w + nx];
+                    xs[k] = s.0;
+                    ys[k] = s.1;
+                    k += 1;
+                }
+            }
+            xs.sort_unstable();
+            ys.sort_unstable();
+            field.shifts[ty * w + tx] = (xs[4], ys[4]);
+        }
     }
 }
 
@@ -752,11 +868,13 @@ fn unpack_aligned(
 /// Robustly merges all frames within a single exposure group against the group's
 /// sharpest anchor frame (already aligned to the global reference). Returns
 /// `(mean_bayer_adu, sum_weights_per_cell, mean_clip_weight_per_cell)`.
+#[allow(clippy::too_many_arguments)]
 fn merge_group(
     group: &Group,
     stride: usize,
     camera: &Camera,
     ref_pyramid: &[Plane],
+    ref_clip_guide: f32,
     group_gain: f32,
     is_ref_group: bool,
     ref_sharp_idx: usize,
@@ -783,7 +901,7 @@ fn merge_group(
     } else {
         let pyr = pyramid(frame_guides[anchor_idx].clone(), levels);
         let gshift = align(ref_pyramid, &pyr);
-        align_tiles(ref_pyramid, &pyr, gshift)
+        align_tiles(ref_pyramid, &pyr, gshift, ref_clip_guide)
     };
     let (anchor_bayer, anchor_cw) =
         unpack_aligned(&group.frames[anchor_idx], stride, camera, &anchor_tiles);
@@ -821,7 +939,7 @@ fn merge_group(
         }
         let pyr = pyramid(frame_guides[idx].clone(), levels);
         let gshift = align(ref_pyramid, &pyr);
-        let tiles = align_tiles(ref_pyramid, &pyr, gshift);
+        let tiles = align_tiles(ref_pyramid, &pyr, gshift, ref_clip_guide);
         let (cur_bayer, cur_cw) = unpack_aligned(frame, stride, camera, &tiles);
 
         let workers = worker_count(cells_y);
@@ -972,10 +1090,19 @@ fn bpc_and_shading(mosaic: &mut Plane, camera: &Camera, rendering: &Rendering, s
                             let min_n = n0.min(n1).min(n2).min(n3).min(n4).min(n5).min(n6).min(n7);
                             let max_n = n0.max(n1).max(n2).max(n3).max(n4).max(n5).max(n6).max(n7);
                             let val = s[yc + x];
-                            let tol = (0.28 * max_n.abs()).max(4.5 * sigma_floor);
-                            let clean = if val > max_n + tol {
+                            let spread = max_n - min_n;
+                            let tol_hi = (0.40 * max_n.abs())
+                                .max(1.1 * spread)
+                                .max(5.5 * sigma_floor);
+                            let tol_lo = (0.40 * min_n.abs())
+                                .max(1.1 * spread)
+                                .max(5.5 * sigma_floor);
+                            let clean = if val > max_n + tol_hi {
                                 max_n
-                            } else if val < min_n - tol {
+                            } else if val < min_n - tol_lo
+                                && val < 0.35 * min_n
+                                && spread < 0.55 * max_n.max(1e-6)
+                            {
                                 min_n
                             } else {
                                 val
@@ -1056,8 +1183,8 @@ fn demosaic_edge_directed(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
                         let gv = 0.5 * (gu + gd) + 0.25 * lap_v;
                         let wh = (dv * dv) / (dh * dh + dv * dv);
                         let g_est = wh * gh + (1.0 - wh) * gv;
-                        let g_hi = gl.max(gr).max(gu).max(gd) * 1.35 + 1e-5;
-                        let g_lo = gl.min(gr).min(gu).min(gd) * 0.65;
+                        let g_hi = gl.max(gr).max(gu).max(gd) * 1.05 + 1e-5;
+                        let g_lo = gl.min(gr).min(gu).min(gd) * 0.95;
                         *out = g_est.clamp(g_lo.max(0.0), g_hi.max(0.0));
                     }
                 }
@@ -1189,9 +1316,9 @@ fn apply_wb_and_lift(rgb: &mut Rgb, wb: [f32; 3], scale: f32, digital: f32) {
             b_rest = bn;
             scope.spawn(move || {
                 for i in 0..len {
-                    rc[i] = lift(rc[i] * wr * scale, digital);
-                    gc[i] = lift(gc[i] * wg * scale, digital);
-                    bc[i] = lift(bc[i] * wb_g * scale, digital);
+                    rc[i] = photo_lift(rc[i] * wr * scale, digital);
+                    gc[i] = photo_lift(gc[i] * wg * scale, digital);
+                    bc[i] = photo_lift(bc[i] * wb_g * scale, digital);
                 }
             });
         }
@@ -1338,14 +1465,23 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
                             }
                             let filt_co = sum_co / sum_wc.max(1e-6);
                             let filt_cg = sum_cg / sum_wc.max(1e-6);
-                            coo[out_row + x] = co_c + (filt_co - co_c) * noise.chroma_blend;
-                            cgo[out_row + x] = cg_c + (filt_cg - cg_c) * noise.chroma_blend;
-                            yo[out_row + x] = if do_luma && noise.luma_blend > 0.01 {
+                            let mut out_co = co_c + (filt_co - co_c) * noise.chroma_blend;
+                            let mut out_cg = cg_c + (filt_cg - cg_c) * noise.chroma_blend;
+                            let out_y = if do_luma && noise.luma_blend > 0.01 {
                                 let filt_y = sum_y / sum_wy.max(1e-6);
                                 y_c + (filt_y - y_c) * noise.luma_blend
                             } else {
                                 y_c
                             };
+                            if !do_luma && noise.shadow_chroma_floor > 0.001 {
+                                let t = (out_y / noise.shadow_chroma_floor).clamp(0.0, 1.0);
+                                let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
+                                out_co *= keep;
+                                out_cg *= keep;
+                            }
+                            coo[out_row + x] = out_co;
+                            cgo[out_row + x] = out_cg;
+                            yo[out_row + x] = out_y;
                         }
                     }
                 });
@@ -1714,17 +1850,7 @@ pub(crate) fn develop_to_rgb_cpu(
         (bayer, short_clip, 1.0f32)
     } else {
         let levels = 5;
-        let ref_group_idx = {
-            let mid = groups.len() / 2;
-            if !groups[mid].frames.is_empty() {
-                mid
-            } else {
-                groups
-                    .iter()
-                    .position(|g| !g.frames.is_empty())
-                    .unwrap_or(0)
-            }
-        };
+        let ref_group_idx = pick_ref_group(groups, base);
         let ref_group = &groups[ref_group_idx];
         let ref_guides: Vec<Plane> = ref_group
             .frames
@@ -1736,12 +1862,15 @@ pub(crate) fn develop_to_rgb_cpu(
 
         // Merge the reference group first so we have a clean radiance baseline
         // for inter-group HDR ghost rejection.
+        let ref_exp = ref_group.exposure.max(1e-6);
+        let ref_clip_guide = (1.0 + (camera.clip - camera.black) * 0.90 * (1e4 / ref_exp)).ln();
         let ref_gain = estimate_group_gain(ref_group.exposure, base, options.sensor_gain);
         let (ref_mean, ref_weight, ref_clip) = merge_group(
             ref_group,
             stride,
             camera,
             &reference,
+            ref_clip_guide,
             ref_gain,
             true,
             ref_sharp_idx,
@@ -1757,7 +1886,6 @@ pub(crate) fn develop_to_rgb_cpu(
             .fold(f32::MAX, f32::min);
 
         // Accumulate reference group into HDR radiance buffers.
-        let ref_exp = ref_group.exposure.max(1e-6);
         for cy in 0..cells_y {
             let c_row = cy * cells_x;
             let r0 = 2 * cy * width;
@@ -1785,8 +1913,16 @@ pub(crate) fn develop_to_rgb_cpu(
                 continue;
             }
             let g_gain = estimate_group_gain(group.exposure, base, options.sensor_gain);
-            let (g_mean, g_weight, g_clip) =
-                merge_group(group, stride, camera, &reference, g_gain, false, 0);
+            let (g_mean, g_weight, g_clip) = merge_group(
+                group,
+                stride,
+                camera,
+                &reference,
+                ref_clip_guide,
+                g_gain,
+                false,
+                0,
+            );
             let g_exp = group.exposure.max(1e-6);
             for cy in 0..cells_y {
                 let c_row = cy * cells_x;
@@ -2262,7 +2398,7 @@ mod tests {
                 scene(x + 20, y + 20)
             }
         });
-        let field = align_tiles(&pyramid(reference, 4), &pyramid(frame, 4), (0, 0));
+        let field = align_tiles(&pyramid(reference, 4), &pyramid(frame, 4), (0, 0), 100.0);
         assert_eq!(field.at_cell(16, 48), (0, 0));
         assert_eq!(field.at_cell(96, 48), (3, -2));
     }
@@ -2295,7 +2431,7 @@ mod tests {
             group.exposure,
         );
         let ref_pyr = pyramid(ref_g, 4);
-        let (merged, _, _) = merge_group(&group, stride, &camera, &ref_pyr, 1.0, true, 0);
+        let (merged, _, _) = merge_group(&group, stride, &camera, &ref_pyr, 100.0, 1.0, true, 0);
 
         let m = &merged;
         // Inside the moving-object zone, the ghost must be rejected (~236 ADU above black).
@@ -2527,5 +2663,73 @@ mod tests {
         });
         let img_dro = image::load_from_memory(&dro_bytes).unwrap().to_rgb8();
         assert!(img_dro.get_pixel(2, 8)[1] > img_normal.get_pixel(2, 8)[1]);
+    }
+
+    #[test]
+    fn tile_align_locks_clipped_reference_tiles_to_global_shift() {
+        // Reproduces a backlit window: reference is saturated white (>= clip_guide)
+        // across the right half, while a shorter bracket still has high-contrast
+        // mesh texture there. Clipped reference tiles must stay at global (0, 0).
+        let clip_guide = 6.5f32;
+        let reference = plane(128, 96, |x, y| {
+            if x >= 64 {
+                clip_guide + 0.1
+            } else {
+                scene(x + 20, y + 20)
+            }
+        });
+        let short_frame = plane(128, 96, |x, y| {
+            if x >= 64 {
+                // High-contrast window mesh shifted relative to nothing in clipped ref.
+                2.0 + if (x + y) % 7 < 2 { 1.5 } else { 0.0 }
+            } else {
+                scene(x + 20, y + 20)
+            }
+        });
+        let field = align_tiles(
+            &pyramid(reference, 4),
+            &pyramid(short_frame, 4),
+            (0, 0),
+            clip_guide,
+        );
+        for cy in (8..88).step_by(16) {
+            for cx in (72..120).step_by(16) {
+                assert_eq!(
+                    field.at_cell(cx, cy),
+                    (0, 0),
+                    "clipped tile at ({cx},{cy}) drifted from global shift"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bpc_preserves_thin_dark_lines_while_fixing_isolated_dead_pixel() {
+        let (w, h) = (32usize, 32usize);
+        let mut mosaic = Plane::new(w, h);
+        // Bright background (0.8) with a 2-pixel-wide vertical dark mesh wire at x=16..18
+        // and one truly isolated dead pixel at (6, 6).
+        for y in 0..h {
+            for x in 0..w {
+                mosaic.data[y * w + x] = if x == 16 || x == 17 { 0.08 } else { 0.80 };
+            }
+        }
+        mosaic.data[6 * w + 6] = 0.0;
+        let camera = test_camera(w as u32, h as u32, Bayer::Rggb, 0);
+        let rendering = Rendering::neutral(&camera.colour);
+        bpc_and_shading(&mut mosaic, &camera, &rendering, 0.005);
+        // Isolated dead pixel is repaired.
+        assert!(
+            mosaic.at(6, 6) > 0.70,
+            "isolated dead pixel not repaired: {}",
+            mosaic.at(6, 6)
+        );
+        // Thin dark wire stays dark (no false dead-pixel clamping -> no green fringe).
+        assert!(
+            mosaic.at(16, 16) < 0.15 && mosaic.at(17, 16) < 0.15,
+            "thin dark wire falsely clamped by BPC: ({}, {})",
+            mosaic.at(16, 16),
+            mosaic.at(17, 16)
+        );
     }
 }

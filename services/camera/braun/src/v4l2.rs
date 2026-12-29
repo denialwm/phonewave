@@ -114,6 +114,7 @@ pub mod cid {
     pub const IMAGE_STABILIZATION: u32 = 0x009a_0916;
     pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;
+    pub const VBLANK: u32 = 0x009e_0901;
     pub const HBLANK: u32 = 0x009e_0902;
     pub const ANALOGUE_GAIN: u32 = 0x009e_0903;
     pub const PIXEL_RATE: u32 = 0x009f_0902;

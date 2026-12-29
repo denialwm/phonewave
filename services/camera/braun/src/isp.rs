@@ -24,14 +24,18 @@ const AE_DEAD_BAND: f32 = 1.08;
 pub const ZONES_X: usize = 16;
 pub const ZONES_Y: usize = 12;
 /// A zone is grey when its colour is this close to the locus.
-const LOCUS_BAND: f32 = 0.06;
+const LOCUS_BAND: f32 = 0.12;
 /// A zone this dark (0 to 1, after black) says nothing about colour.
 const ZONE_FLOOR: f32 = 4.0 / 1023.0;
 /// A light cooler than this is shown neutral, as the RedMagic shows a cool
 /// monitor scene; a warmer one is moved this much of the way toward it,
-/// and keeps some warmth (a first guess).
+/// keeping a natural warm cast without turning white walls orange.
 const SHOWN_CT: f32 = 5500.0;
-const KEEP_WARM: f32 = 0.4;
+const KEEP_WARM: f32 = 0.62;
+/// Bounded partial correction for off-locus green/magenta (Duv) illuminant tint.
+const TINT_STRENGTH: f32 = 0.50;
+const TINT_MIN: f32 = 0.84;
+const TINT_MAX: f32 = 1.18;
 /// White balance follows its estimate this much each frame, in log space.
 const AWB_SPEED: f32 = 0.25;
 /// Raw codes below clipping over which a cell goes to white.
@@ -74,13 +78,20 @@ impl Exposure {
     }
 
     /// The longest time first, then analogue gain, then digital gain, for
-    /// `total` microseconds x gain.
+    /// `total` microseconds x gain, capped at `camera.max_lines`.
     pub fn of(total: f32, camera: &Camera) -> Self {
-        let longest = camera.max_lines as f32 * camera.line_us;
+        Self::of_max_lines(total, camera.max_lines, camera)
+    }
+
+    /// Like [`Self::of`], allowing shutter times up to `max_lines` (e.g. when
+    /// `V4L2_CID_VBLANK` is raised for long-exposure still bursts).
+    pub fn of_max_lines(total: f32, max_lines: u32, camera: &Camera) -> Self {
+        let cap_lines = max_lines.max(camera.min_lines);
+        let longest = cap_lines as f32 * camera.line_us;
         let time = total.clamp(camera.min_lines as f32 * camera.line_us, longest);
         let step = camera.line_step;
-        let lines = ((time / camera.line_us) as u32 / step * step)
-            .clamp(camera.min_lines, camera.max_lines);
+        let lines =
+            ((time / camera.line_us) as u32 / step * step).clamp(camera.min_lines, cap_lines);
         let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
         // The gain the sensor will really apply.
         let gain = camera.applied_gain(gain);
@@ -112,6 +123,8 @@ pub struct Rendering {
     /// The light the gains and matrix are for: `light`, or for a warm
     /// light, `light` moved toward `SHOWN_CT`, so it stays a little warm.
     pub ct: f32,
+    /// Smoothed orthogonal green/magenta tint multiplier on R and B gains.
+    pub tint: f32,
     /// Lens shading gains for `light` at the exposure's digital gain, red,
     /// green and blue, on the grid of `Shading`.
     pub shading: [[f32; 3]; SHADING_NODES],
@@ -125,6 +138,7 @@ impl Rendering {
             ccm: look(ccm_at(colour, ct)),
             light: ct,
             ct,
+            tint: 1.0,
             shading: shading_at(colour, ct, 1.0),
             processing: Default::default(),
         }
@@ -134,7 +148,7 @@ impl Rendering {
 /// The lens shading gains of `colour` under a light of `light` kelvin at
 /// digital gain `digital`: the tuned maps interpolated in mired, dimmed as
 /// digital gain rises.
-fn shading_at(colour: &Colour, light: f32, digital: f32) -> [[f32; 3]; SHADING_NODES] {
+pub(crate) fn shading_at(colour: &Colour, light: f32, digital: f32) -> [[f32; 3]; SHADING_NODES] {
     let maps = &colour.shading;
     if maps.is_empty() {
         return [[1.0; 3]; SHADING_NODES];
@@ -243,23 +257,24 @@ pub struct Tone {
     lut: Vec<u8>,
 }
 
-/// The curve through (scene light, display light): scene light 1 is the
-/// sensor's clipping at the preview's exposure. Monotone cubic in log-log
-/// between the points, a straight gain below the first.
+/// Photographic filmic S-curve through (scene light, display light): maps
+/// 18% middle grey near ~0.19 linear (~121/255 sRGB), keeps a gentle natural
+/// shadow toe without crushing indoor shadows, and smoothly rolls off HDR
+/// highlights up to `TONE_RANGE`. Monotone cubic in log-log between points.
 const TONE_POINTS: [(f32, f32); 14] = [
-    (0.003, 0.0008),
-    (0.01, 0.0014),
-    (0.02, 0.003),
-    (0.04, 0.0095),
-    (0.07, 0.029),
-    (0.1, 0.057),
-    (0.15, 0.10),
-    (0.22, 0.16),
-    (0.35, 0.25),
-    (0.55, 0.38),
-    (0.8, 0.58),
-    (1.1, 0.75),
-    (1.6, 0.88),
+    (0.003, 0.0014),
+    (0.01, 0.0055),
+    (0.02, 0.013),
+    (0.04, 0.030),
+    (0.07, 0.060),
+    (0.1, 0.095),
+    (0.15, 0.155),
+    (0.22, 0.235),
+    (0.35, 0.37),
+    (0.55, 0.54),
+    (0.8, 0.70),
+    (1.1, 0.82),
+    (1.6, 0.91),
     (TONE_RANGE, 1.0),
 ];
 /// Scene light shown as white.
@@ -1055,6 +1070,7 @@ pub fn balance_manual(ct: f32, rendering: &mut Rendering, colour: &Colour, digit
     };
     rendering.light = ct;
     rendering.ct = ct;
+    rendering.tint = 1.0;
     rendering.shading = shading_at(colour, ct, digital);
     if !colour.locus.is_empty() {
         let (rg, bg) = locus_at(colour, ct);
@@ -1185,12 +1201,23 @@ pub fn balance(stats: &Stats, rendering: &mut Rendering, colour: &Colour, digita
         }
         return;
     }
+    let (rg_meas, bg_meas) = (rg, bg);
     let light = project(colour, &mut rg, &mut bg).0;
     let mired = 1e6 / rendering.light;
     rendering.light = 1e6 / (mired + (1e6 / light - mired) * AWB_SPEED);
     rendering.ct = shown_ct(rendering.light);
+
+    // Bounded partial compensation for off-locus green/magenta (Duv) illuminant
+    // tint (e.g. fluorescent LEDs or tinted indoor ambient light). Moving along
+    // the locus pushes rg and bg in opposite directions, whereas perpendicular
+    // green/magenta shift pushes both rg and bg in the same direction.
+    let tint_log = 0.5 * ((rg_meas / rg.max(1e-4)).ln() + (bg_meas / bg.max(1e-4)).ln());
+    let target_tint = (-TINT_STRENGTH * tint_log).exp().clamp(TINT_MIN, TINT_MAX);
+    let cur_tint = rendering.tint.clamp(TINT_MIN, TINT_MAX).ln();
+    rendering.tint = (cur_tint + (target_tint.ln() - cur_tint) * AWB_SPEED).exp();
+
     let (rg, bg) = locus_at(colour, rendering.ct);
-    rendering.wb = [1.0 / rg, 1.0, 1.0 / bg];
+    rendering.wb = [rendering.tint / rg, 1.0, rendering.tint / bg];
     rendering.ccm = look(ccm_at(colour, rendering.ct));
 }
 

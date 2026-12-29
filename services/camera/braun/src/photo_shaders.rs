@@ -138,6 +138,8 @@ struct Params {
     dims: vec4<u32>,
     // [tiles_x, tiles_y, gdx_i32, gdy_i32]
     grid: vec4<i32>,
+    // [ref_clip_guide, 0, 0, 0]
+    cfg: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> ref_p0: array<f32>;
@@ -276,8 +278,12 @@ fn main(
     // --- Level 0 (full-res 16x16 tile): load ref + global-shift cur ---
     let w0_max = i32(w0) - 1;
     let h0_max = i32(h0) - 1;
+    let ref_clip_guide = p.cfg.x;
     var part_a = 0.0;
     var part_bg = 0.0;
+    var part_min = 1e30;
+    var part_max = -1e30;
+    var part_clip = 0.0;
     for (var i = tid; i < 256u; i = i + 64u) {
         let px = i & 15u;
         let py = i >> 4u;
@@ -290,8 +296,47 @@ fn main(
             cur_s[i] = bg;
             part_a = part_a + ra;
             part_bg = part_bg + bg;
+            part_min = min(part_min, ra);
+            part_max = max(part_max, ra);
+            if ra >= ref_clip_guide {
+                part_clip = part_clip + 1.0;
+            }
         }
     }
+    red_s[tid] = part_min;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = min(red_s[tid], red_s[tid + s]);
+        }
+        workgroupBarrier();
+    }
+    let min_a0 = red_s[0u];
+    workgroupBarrier();
+
+    red_s[tid] = part_max;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = max(red_s[tid], red_s[tid + s]);
+        }
+        workgroupBarrier();
+    }
+    let max_a0 = red_s[0u];
+    workgroupBarrier();
+
+    red_s[tid] = part_clip;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = red_s[tid] + red_s[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let clip_cnt0 = red_s[0u];
+    let tile_invalid = (max_a0 - min_a0 < 0.04) || (clip_cnt0 * 4.0 >= cnt0);
+    workgroupBarrier();
+
     red_s[tid] = part_a;
     workgroupBarrier();
     for (var s = 32u; s > 0u; s = s >> 1u) {
@@ -345,7 +390,7 @@ fn main(
     workgroupBarrier();
 
     var cand_c0 = 1e30;
-    if tid < 25u {
+    if !tile_invalid && tid < 25u {
         let ox = i32(tid % 5u) - 2;
         let oy = i32(tid / 5u) - 2;
         let cx = base_x + ox;
@@ -390,9 +435,67 @@ fn main(
                 best_y = base_y + (i32(k / 5u) - 2);
             }
         }
-        let chosen = select(vec2<i32>(gdx, gdy), vec2<i32>(best_x, best_y), best_c < global_sad * 0.92);
+        let chosen = select(vec2<i32>(gdx, gdy), vec2<i32>(best_x, best_y), !tile_invalid && best_c < global_sad * 0.92);
         shifts[ty * tiles_x + tx] = chosen;
     }
+}
+"#;
+
+pub(super) const TILE_MEDIAN_WGSL: &str = r#"
+struct Params {
+    // [tiles_x, tiles_y, 0, 0]
+    dims: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read> shifts_in: array<vec2<i32>>;
+@group(0) @binding(1) var<storage, read_write> shifts_out: array<vec2<i32>>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = p.dims.x;
+    let h = p.dims.y;
+    if gid.x >= w || gid.y >= h {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    if w < 3u || h < 3u {
+        shifts_out[idx] = shifts_in[idx];
+        return;
+    }
+    let w_max = i32(w) - 1;
+    let h_max = i32(h) - 1;
+    var xs: array<i32, 9>;
+    var ys: array<i32, 9>;
+    var k = 0u;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let ny = u32(clamp(i32(gid.y) + dy, 0, h_max));
+        let row = ny * w;
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let nx = u32(clamp(i32(gid.x) + dx, 0, w_max));
+            let s = shifts_in[row + nx];
+            xs[k] = s.x;
+            ys[k] = s.y;
+            k = k + 1u;
+        }
+    }
+    for (var i = 1u; i < 9u; i = i + 1u) {
+        let vx = xs[i];
+        var j = i;
+        while j > 0u && xs[j - 1u] > vx {
+            xs[j] = xs[j - 1u];
+            j = j - 1u;
+        }
+        xs[j] = vx;
+        let vy = ys[i];
+        var m = i;
+        while m > 0u && ys[m - 1u] > vy {
+            ys[m] = ys[m - 1u];
+            m = m - 1u;
+        }
+        ys[m] = vy;
+    }
+    shifts_out[idx] = vec2<i32>(xs[4], ys[4]);
 }
 "#;
 
@@ -435,9 +538,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var sh = vec2<i32>(0, 0);
     if p.cfg.z < 0.5 {
-        let tx = min(cx >> 4u, p.dims.z - 1u);
-        let ty = min(cy >> 4u, p.dims.w - 1u);
-        sh = shifts[ty * p.dims.z + tx];
+        let tx_n = p.dims.z;
+        let ty_n = p.dims.w;
+        let u = clamp((f32(cx) + 0.5) * (1.0 / 16.0) - 0.5, 0.0, f32(tx_n - 1u));
+        let v = clamp((f32(cy) + 0.5) * (1.0 / 16.0) - 0.5, 0.0, f32(ty_n - 1u));
+        let x0 = min(u32(u), tx_n - 1u);
+        let x1 = min(x0 + 1u, tx_n - 1u);
+        let y0 = min(u32(v), ty_n - 1u);
+        let y1 = min(y0 + 1u, ty_n - 1u);
+        let fx = u - f32(x0);
+        let fy = v - f32(y0);
+        let s00 = vec2<f32>(shifts[y0 * tx_n + x0]);
+        let s10 = vec2<f32>(shifts[y0 * tx_n + x1]);
+        let s01 = vec2<f32>(shifts[y1 * tx_n + x0]);
+        let s11 = vec2<f32>(shifts[y1 * tx_n + x1]);
+        let sf = mix(mix(s00, s10, fx), mix(s01, s11, fx), fy);
+        sh = vec2<i32>(i32(floor(sf.x + 0.5)), i32(floor(sf.y + 0.5)));
     }
 
     let w_i = i32(width);
@@ -483,8 +599,8 @@ struct Params {
 
 fn raw_sigma(val: f32, gain: f32) -> f32 {
     let g = max(gain, 1.0);
-    let r = 1.8 * g;
-    return sqrt(r * r + 0.14 * g * max(val, 0.0));
+    let r = 0.6 + 0.25 * g;
+    return sqrt(r * r + 0.12 * g * max(val, 0.0));
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -611,8 +727,8 @@ struct Params {
 
 fn raw_sigma(val: f32, gain: f32) -> f32 {
     let g = max(gain, 1.0);
-    let r = 1.8 * g;
-    return sqrt(r * r + 0.14 * g * max(val, 0.0));
+    let r = 0.6 + 0.25 * g;
+    return sqrt(r * r + 0.12 * g * max(val, 0.0));
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -820,10 +936,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let min_n = min(min(min(n0, n1), min(n2, n3)), min(min(n4, n5), min(n6, n7)));
         let max_n = max(max(max(n0, n1), max(n2, n3)), max(max(n4, n5), max(n6, n7)));
-        let tol = max(0.28 * abs(max_n), 4.5 * p.cfg.x);
-        if val > max_n + tol {
+        let spread = max_n - min_n;
+        let tol_hi = max(max(0.40 * abs(max_n), 1.1 * spread), 5.5 * p.cfg.x);
+        let tol_lo = max(max(0.40 * abs(min_n), 1.1 * spread), 5.5 * p.cfg.x);
+        if val > max_n + tol_hi {
             val = max_n;
-        } else if val < min_n - tol {
+        } else if val < min_n - tol_lo && val < 0.35 * min_n && spread < 0.55 * max(max_n, 1e-6) {
             val = min_n;
         }
     }
@@ -913,8 +1031,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gv = 0.5 * (gu + gd) + 0.25 * lap_v;
     let wh = (dv * dv) / (dh * dh + dv * dv);
     let g_est = wh * gh + (1.0 - wh) * gv;
-    let g_hi = max(max(gl, gr), max(gu, gd)) * 1.35 + 1e-5;
-    let g_lo = min(min(gl, gr), min(gu, gd)) * 0.65;
+    let g_hi = max(max(gl, gr), max(gu, gd)) * 1.05 + 1e-5;
+    let g_lo = min(min(gl, gr), min(gu, gd)) * 0.95;
     green_out[yc + x] = clamp(g_est, max(g_lo, 0.0), max(g_hi, 0.0));
 }
 "#;
@@ -945,7 +1063,12 @@ fn fold_i(idx: i32, length: i32) -> u32 {
 }
 
 fn lift_v(v: f32, digital: f32) -> f32 {
-    return v * digital / (1.0 + (digital - 1.0) * max(v, 0.0));
+    if digital <= 1.0 {
+        return v * digital;
+    }
+    let l = max(v, 0.0);
+    let k = max(digital / 1.65 - 1.0, 0.0);
+    return (l * digital) / (1.0 + k * l);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -1093,12 +1216,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let filt_co = sum_co / max(sum_wc, 1e-6);
     let filt_cg = sum_cg / max(sum_wc, 1e-6);
-    let out_co = mix(center.y, filt_co, p.cfg0.w);
-    let out_cg = mix(center.z, filt_cg, p.cfg0.w);
+    var out_co = mix(center.y, filt_co, p.cfg0.w);
+    var out_cg = mix(center.z, filt_cg, p.cfg0.w);
     var out_y = center.x;
     if do_luma {
         let filt_y = sum_y / max(sum_wy, 1e-6);
         out_y = mix(center.x, filt_y, p.cfg1.x);
+    }
+    if p.dims.w == 0u && p.cfg1.y > 0.001 {
+        let t = clamp(out_y / p.cfg1.y, 0.0, 1.0);
+        let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
+        out_co = out_co * keep;
+        out_cg = out_cg * keep;
     }
 
     dst[c_idx] = vec2<u32>(pack2x16float(vec2<f32>(out_y, out_co)), pack2x16float(vec2<f32>(out_cg, 0.0)));

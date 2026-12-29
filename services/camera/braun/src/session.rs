@@ -36,14 +36,6 @@ const TELEMETRY_EVERY: usize = 6;
 /// does not hunt.
 const CAF_CHECK_EVERY: u64 = 6;
 const CAF_COOLDOWN: Duration = Duration::from_secs(2);
-/// Default HDR burst relative to the preview exposure.
-const BRACKET_HDR: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
-/// Single-frame fast shutter.
-const BRACKET_FAST: [(f32, usize); 1] = [(1.0, 1)];
-/// Two-frame DRO burst at current exposure.
-const BRACKET_DRO: [(f32, usize); 1] = [(1.0, 2)];
-/// Extended low-light burst for Night mode.
-const BRACKET_NIGHT: [(f32, usize); 3] = [(3.0, 10), (1.0, 6), (0.25, 4)];
 /// The focus sweep: coarse over the whole travel, then fine around the
 /// best coarse position. The steps are for a travel of `TRAVEL` positions
 /// and scale with the lens's.
@@ -218,13 +210,65 @@ fn is_low_light(exposure: Exposure) -> bool {
     exposure.gain >= 4.0 || exposure.digital > 1.05
 }
 
-fn bracket_for(mode: CaptureMode) -> &'static [(f32, usize)] {
-    match mode {
-        CaptureMode::Hdr => &BRACKET_HDR,
-        CaptureMode::Fast => &BRACKET_FAST,
-        CaptureMode::Dro => &BRACKET_DRO,
-        CaptureMode::Night => &BRACKET_NIGHT,
+/// Builds a scene-adaptive burst plan `(Exposure, frame_count)` and returns
+/// `(groups, effective_base_exposure)`.
+///
+/// When the sensor supports `V4L2_CID_VBLANK`, `max_burst_lines` lets HDR and
+/// Night bursts extend shutter time (up to ~125-200 ms with OIS) to absorb
+/// digital gain with real optical exposure. Short highlight brackets (`0.25x`,
+/// `1/16x`) are only taken when preview highlights are actually near clipping.
+fn burst_plan(
+    preview: Exposure,
+    mode: CaptureMode,
+    highlight_level: f32,
+    max_burst_lines: u32,
+    camera: &Camera,
+) -> (Vec<(Exposure, usize)>, Exposure) {
+    if mode == CaptureMode::Fast {
+        return (vec![(preview, 1)], preview);
     }
+    let preview_total = preview.total(camera);
+    let preview_sensor = preview.on_sensor(camera);
+    let primary = Exposure::of_max_lines(preview_total, max_burst_lines, camera);
+    if mode == CaptureMode::Dro {
+        return (vec![(primary, 2)], primary);
+    }
+
+    let night = mode == CaptureMode::Night;
+    let frame_ms = (primary.lines as f32 * camera.line_us * 1e-3).max(8.0);
+    let has_mid_hi = highlight_level >= 0.72;
+    let has_strong_hi = highlight_level >= 0.90;
+
+    let budget_ms = match (night, has_mid_hi, has_strong_hi) {
+        (true, false, _) => 1800.0,
+        (true, true, false) => 1500.0,
+        (true, true, true) => 1300.0,
+        (false, false, _) => 950.0,
+        (false, true, false) => 750.0,
+        (false, true, true) => 650.0,
+    };
+    let (min_n, max_n) = if night { (6, 16) } else { (4, 12) };
+    let n_main = ((budget_ms / frame_ms).floor() as usize).clamp(min_n, max_n);
+
+    let mut plan = Vec::with_capacity(3);
+    plan.push((primary, n_main));
+
+    if has_mid_hi {
+        let primary_sensor = primary.on_sensor(camera);
+        let short_target = (primary_sensor * 0.25).min(preview_sensor * 0.25);
+        let short1 = Exposure::of(short_target, camera);
+        if short1.on_sensor(camera) < primary_sensor * 0.75 {
+            plan.push((short1, 4));
+            if has_strong_hi {
+                let short2 = Exposure::of(short_target * 0.25, camera);
+                if short2.on_sensor(camera) < short1.on_sensor(camera) * 0.75 {
+                    plan.push((short2, 4));
+                }
+            }
+        }
+    }
+
+    (plan, primary)
 }
 
 /// Only the stream owns this connection. Closing it releases the orientation
@@ -304,10 +348,6 @@ fn lens_position_round_trip_and_modes() {
     assert_eq!(lens_position(&lens, 2.0), 820);
     let mid = lens_position(&lens, 0.5);
     assert!((lens_normalized(&lens, mid) - 0.5).abs() < 0.01);
-    assert_eq!(bracket_for(CaptureMode::Fast), &[(1.0, 1)]);
-    assert_eq!(bracket_for(CaptureMode::Dro), &[(1.0, 2)]);
-    assert_eq!(bracket_for(CaptureMode::Hdr).len(), 3);
-    assert_eq!(bracket_for(CaptureMode::Night).len(), 3);
     assert!(!is_low_light(Exposure {
         lines: 100,
         gain: 2.0,
@@ -547,6 +587,7 @@ impl Session {
         let mut telemetry_dirty = true;
         let mut caf_baseline: Option<(f32, f32)> = None;
         let mut caf_last_sweep = Instant::now();
+        let mut last_high: f32 = 0.0;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
@@ -745,6 +786,7 @@ impl Session {
                         fds,
                         &mut device,
                         exposure,
+                        last_high,
                         &rendering,
                         &mut flash_led,
                     )
@@ -807,6 +849,7 @@ impl Session {
                 (preview.bgra.as_slice(), w, h, stats)
             };
 
+            last_high = stats.high;
             let full_manual = self.manual_exposure_us.is_some() && self.manual_gain.is_some();
             if self.ae_lock || full_manual {
                 settled = true;
@@ -946,6 +989,7 @@ impl Session {
         fds: Vec<OwnedFd>,
         device: &mut Device,
         exposure: Exposure,
+        highlight_level: f32,
         rendering: &Rendering,
         flash_led: &mut Option<FlashLed>,
     ) -> std::io::Result<()> {
@@ -1001,35 +1045,41 @@ impl Session {
         let flash_fired =
             strobe_fired || (has_flash && self.capture_config.flash == FlashMode::Torch);
 
-        let capture_result: std::io::Result<(Option<Vec<u8>>, Vec<Group>)> = (|| {
+        let capture_result: std::io::Result<(Option<Vec<u8>>, Vec<Group>, Exposure)> = (|| {
             let raw_frame = if dng.is_some() {
                 Some(device.frame()?.data.to_vec())
             } else {
                 None
             };
-            let groups = if self.capture_config.mode == CaptureMode::Fast
+            let (groups, burst_exp) = if self.capture_config.mode == CaptureMode::Fast
                 && let Some(ref rf) = raw_frame
             {
-                vec![Group {
-                    exposure: exposure.on_sensor(&device.camera),
-                    frames: vec![rf.clone()],
-                }]
+                (
+                    vec![Group {
+                        exposure: exposure.on_sensor(&device.camera),
+                        frames: vec![rf.clone()],
+                    }],
+                    exposure,
+                )
             } else {
-                burst(device, exposure, self.capture_config.mode)?
+                burst(device, exposure, self.capture_config.mode, highlight_level)?
             };
-            Ok((raw_frame, groups))
+            Ok((raw_frame, groups, burst_exp))
         })();
         if strobe_fired && let Some(led) = flash_led.as_mut() {
             let _ = led.strobe_off();
         }
-        let (raw_frame, groups) = capture_result?;
+        let (raw_frame, groups, burst_exp) = capture_result?;
 
         tell(&self.socket, &Reply::Captured(shot));
         let camera = device.camera.clone();
         let stride = device.stride();
         let socket = self.socket.clone();
-        let rendering = *rendering;
-        let base = exposure.on_sensor(&camera);
+        let mut rendering = *rendering;
+        // Recompute lens shading strength for the burst's lower digital gain
+        // when VBLANK extended real optical exposure.
+        rendering.shading = isp::shading_at(&camera.colour, rendering.light, burst_exp.digital);
+        let base = burst_exp.on_sensor(&camera);
         let zoom = self.zoom;
         // SAFETY: libc::time with a null pointer returns the current Unix timestamp.
         let now_secs = unsafe { libc::time(std::ptr::null_mut()) } as i64;
@@ -1039,8 +1089,10 @@ impl Session {
             model: camera.name.clone(),
             software: "Denial Camera (braun)".into(),
             timestamp_secs: Some(now_secs),
-            exposure_us: exposure.lines as f32 * camera.line_us,
-            iso: (exposure.gain * exposure.digital * 100.0).round().max(1.0) as u32,
+            exposure_us: burst_exp.lines as f32 * camera.line_us,
+            iso: (burst_exp.gain * burst_exp.digital * 100.0)
+                .round()
+                .max(1.0) as u32,
             ev_bias: self.ev,
             wb_auto: self.wb_mode == WbMode::Auto && !self.awb_lock,
             wb_kelvin: Some(rendering.ct.round().clamp(1000.0, 20_000.0) as u32),
@@ -1060,7 +1112,7 @@ impl Session {
             mirror: camera.mirror && self.capture_config.mirror_photo,
             dro: self.capture_config.mode == CaptureMode::Dro,
             exif: Some(meta.clone()),
-            sensor_gain: exposure.gain,
+            sensor_gain: burst_exp.gain,
             gpu: gpu(),
         };
         let mode = self.capture_config.mode;
@@ -1068,7 +1120,7 @@ impl Session {
             let result: Result<(), String> = (|| {
                 if let Some((raw_file, notes_file)) = raw_dump {
                     write_raw_dump(
-                        &groups, stride, &camera, raw_file, notes_file, exposure, base, mode,
+                        &groups, stride, &camera, raw_file, notes_file, burst_exp, base, mode,
                         &rendering,
                     )
                     .map_err(|error| format!("writing raw dump: {error}"))?;
@@ -1092,7 +1144,7 @@ impl Session {
                     &camera,
                     stride,
                     base,
-                    exposure.digital,
+                    burst_exp.digital,
                     zoom,
                     size,
                     &rendering,
@@ -1163,21 +1215,20 @@ fn step_sweep(
     Ok(false)
 }
 
-/// Takes the bracketed burst around `exposure` for `mode`.
+/// Takes the scene-adaptive bracketed burst for `mode`, extending `VBLANK`
+/// when available to collect longer real optical exposures in low light.
 fn burst(
     device: &mut Device,
     exposure: Exposure,
     mode: CaptureMode,
-) -> std::io::Result<Vec<Group>> {
+    highlight_level: f32,
+) -> std::io::Result<(Vec<Group>, Exposure)> {
     let camera = device.camera.clone();
-    let mut groups = Vec::new();
+    let max_burst_lines = device.max_burst_lines(mode == CaptureMode::Night);
+    let (plan, burst_exp) = burst_plan(exposure, mode, highlight_level, max_burst_lines, &camera);
+    let mut groups = Vec::with_capacity(plan.len());
     let mut applied = (exposure.lines, exposure.gain);
-    for &(factor, count) in bracket_for(mode) {
-        let group_exposure = if (factor - 1.0).abs() < 1e-4 {
-            exposure
-        } else {
-            Exposure::of(exposure.on_sensor(&camera) * factor, &camera)
-        };
+    for (group_exposure, count) in plan {
         if group_exposure.lines != applied.0 || (group_exposure.gain - applied.1).abs() > 0.01 {
             device.expose(group_exposure.lines, group_exposure.gain)?;
             applied = (group_exposure.lines, group_exposure.gain);
@@ -1194,7 +1245,7 @@ fn burst(
             frames,
         });
     }
-    Ok(groups)
+    Ok((groups, burst_exp))
 }
 
 /// Writes every frame of the captured burst to `raw` (concatenated raw frames
@@ -1265,4 +1316,73 @@ fn write_raw_dump(
         }
     }
     notes.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
+    use crate::profile::GainModel;
+
+    fn ovx9500_like() -> Camera {
+        Camera {
+            id: "ovx9500".into(),
+            model: "ovx9500".into(),
+            name: "OVX9500".into(),
+            entity: "ovx9500 8-0010".into(),
+            media: std::path::PathBuf::new(),
+            phy: "msm_csiphy3".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: Some(crate::camera::Role::Main),
+            zoom: None,
+            width: 4096,
+            height: 3072,
+            bayer: Bayer::Bggr,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 3317,
+            line_step: 1,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 256.0,
+            }),
+            gain_codes: 256..=4080,
+            max_gain: 15.9375,
+            rotation: 90,
+            mirror: false,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn adaptive_burst_uses_vblank_and_skips_short_brackets_in_dim_flat_scene() {
+        let cam = ovx9500_like();
+        // Dim indoor preview capped at 33 ms, 15.9x analog, 6x digital, no highlights.
+        let preview = Exposure::of(33_170.0 * 15.9375 * 6.0, &cam);
+        assert!(preview.digital > 5.5);
+
+        // With 200 ms VBLANK available and low highlights (0.25), Night mode
+        // absorbs digital gain into real shutter time and skips 0.25x frames.
+        let (plan, base_exp) = burst_plan(preview, CaptureMode::Night, 0.25, 20_000, &cam);
+        assert_eq!(plan.len(), 1);
+        assert!(base_exp.lines >= 19_000);
+        assert!(base_exp.digital <= 1.05);
+        assert!((6..=12).contains(&plan[0].1));
+
+        // With strong backlit highlights (0.96), HDR shoots 3 brackets.
+        let bright = Exposure::of(33_170.0, &cam);
+        let (hdr_plan, _) = burst_plan(bright, CaptureMode::Hdr, 0.96, 12_500, &cam);
+        assert_eq!(hdr_plan.len(), 3);
+        assert!(hdr_plan[1].0.on_sensor(&cam) < hdr_plan[0].0.on_sensor(&cam));
+        assert!(hdr_plan[2].0.on_sensor(&cam) < hdr_plan[1].0.on_sensor(&cam));
+    }
 }

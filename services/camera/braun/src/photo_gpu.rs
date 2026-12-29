@@ -20,7 +20,7 @@ use crate::gpu::{DeviceBuffer, Gpu, MappedBuffer, compile_wgsl};
 use crate::isp::{self, Rendering};
 use crate::photo::{
     CLIP_TAPER, DevelopOptions, GUIDED_EPS, Group, LTM_HIST_MAX, LTM_HIST_MIN, LtmParams,
-    MAX_SHIFT, NoiseProfile, TILE_CELLS, estimate_group_gain, fit,
+    MAX_SHIFT, NoiseProfile, TILE_CELLS, estimate_group_gain, fit, pick_ref_group,
 };
 
 const UNIFORM_ALIGN: usize = 256;
@@ -127,6 +127,7 @@ pub(crate) struct PhotoPipelines {
     unpack_guide: ComputeStage,
     downsample: ComputeStage,
     tile_align: ComputeStage,
+    tile_median: ComputeStage,
     warp_frame: ComputeStage,
     group_accum: ComputeStage,
     norm_group: ComputeStage,
@@ -146,10 +147,11 @@ pub(crate) struct PhotoPipelines {
 impl PhotoPipelines {
     pub(crate) fn new(device: &ash::Device) -> Result<Self, String> {
         let mut created: Vec<ComputeStage> = Vec::new();
-        let specs: [(&str, u32); 17] = [
+        let specs: [(&str, u32); 18] = [
             (shaders::UNPACK_GUIDE_WGSL, 4),
             (shaders::DOWNSAMPLE_WGSL, 2),
             (shaders::TILE_ALIGN_WGSL, 5),
+            (shaders::TILE_MEDIAN_WGSL, 2),
             (shaders::WARP_FRAME_WGSL, 5),
             (shaders::GROUP_ACCUM_WGSL, 5),
             (shaders::NORM_GROUP_WGSL, 2),
@@ -181,6 +183,7 @@ impl PhotoPipelines {
             unpack_guide: it.next().unwrap(),
             downsample: it.next().unwrap(),
             tile_align: it.next().unwrap(),
+            tile_median: it.next().unwrap(),
             warp_frame: it.next().unwrap(),
             group_accum: it.next().unwrap(),
             norm_group: it.next().unwrap(),
@@ -202,6 +205,7 @@ impl PhotoPipelines {
         self.unpack_guide.destroy(device);
         self.downsample.destroy(device);
         self.tile_align.destroy(device);
+        self.tile_median.destroy(device);
         self.warp_frame.destroy(device);
         self.group_accum.destroy(device);
         self.norm_group.destroy(device);
@@ -674,6 +678,13 @@ struct DownsampleUniform {
 struct TileAlignUniform {
     dims: [u32; 4],
     grid: [i32; 4],
+    cfg: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TileMedianUniform {
+    dims: [u32; 4],
 }
 
 #[repr(C)]
@@ -1105,19 +1116,10 @@ pub(crate) fn develop_to_rgb_gpu(
         let warped_cw = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
         let group_state = ScopedDevBuf::new(gpu, cell_v4_bytes)?;
         let tile_shifts = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[i32; 2]>())?;
+        let tile_shifts_smooth = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[i32; 2]>())?;
         t_alloc_merge = t0.elapsed();
 
-        let ref_group_idx = {
-            let mid = groups.len() / 2;
-            if !groups[mid].frames.is_empty() {
-                mid
-            } else {
-                groups
-                    .iter()
-                    .position(|g| !g.frames.is_empty())
-                    .unwrap_or(0)
-            }
-        };
+        let ref_group_idx = pick_ref_group(groups, base);
         let shortest_exp = groups
             .iter()
             .filter(|g| !g.frames.is_empty())
@@ -1126,6 +1128,7 @@ pub(crate) fn develop_to_rgb_gpu(
 
         let ref_group = &groups[ref_group_idx];
         let ref_exp = ref_group.exposure.max(1e-6);
+        let ref_clip_guide = (1.0 + (camera.clip - camera.black) * 0.90 * (1e4 / ref_exp)).ln();
         let ref_gain = estimate_group_gain(ref_exp, base, options.sensor_gain);
 
         // Order groups so the reference group runs first (populates ref_pyr0/1/2 and ref_mean).
@@ -1376,6 +1379,7 @@ pub(crate) fn develop_to_rgb_gpu(
                 let align_u = TileAlignUniform {
                     dims: [cells_x as u32, cells_y as u32, w1 as u32, h1 as u32],
                     grid: [tiles_x as i32, tiles_y as i32, gdx, gdy],
+                    cfg: [ref_clip_guide, 0.0, 0.0, 0.0],
                 };
                 runner.dispatch(
                     &pipes.tile_align,
@@ -1391,6 +1395,17 @@ pub(crate) fn develop_to_rgb_gpu(
                     tiles_y as u32,
                 )?;
                 runner.barrier();
+                let med_u = TileMedianUniform {
+                    dims: [tiles_x as u32, tiles_y as u32, 0, 0],
+                };
+                runner.dispatch(
+                    &pipes.tile_median,
+                    &[tile_shifts.pair(), tile_shifts_smooth.pair()],
+                    &med_u,
+                    (tiles_x as u32).div_ceil(8),
+                    (tiles_y as u32).div_ceil(8),
+                )?;
+                runner.barrier();
 
                 let warp_u = WarpUniform {
                     dims: [width as u32, height as u32, tiles_x as u32, tiles_y as u32],
@@ -1401,7 +1416,7 @@ pub(crate) fn develop_to_rgb_gpu(
                     &[
                         cur_bayer.pair(),
                         peak_single.pair(),
-                        tile_shifts.pair(),
+                        tile_shifts_smooth.pair(),
                         warped_bayer.pair(),
                         warped_cw.pair(),
                     ],
@@ -1602,7 +1617,7 @@ pub(crate) fn develop_to_rgb_gpu(
     let denoise2_u = DenoiseUniform {
         dims: [width as u32, height as u32, 2, 0],
         cfg0: [inv_2sc2, inv_2syg2, inv_2sy2, noise.chroma_blend],
-        cfg1: [0.0, 0.0, 0.0, 0.0],
+        cfg1: [0.0, noise.shadow_chroma_floor, 0.0, 0.0],
     };
     let do_guided = width >= 64 && height >= 64;
     let ltm_ds_u = LtmDsUniform {
@@ -1865,6 +1880,7 @@ mod tests {
             ("unpack_guide", shaders::UNPACK_GUIDE_WGSL),
             ("downsample", shaders::DOWNSAMPLE_WGSL),
             ("tile_align", shaders::TILE_ALIGN_WGSL),
+            ("tile_median", shaders::TILE_MEDIAN_WGSL),
             ("warp_frame", shaders::WARP_FRAME_WGSL),
             ("group_accum", shaders::GROUP_ACCUM_WGSL),
             ("norm_group", shaders::NORM_GROUP_WGSL),

@@ -4,6 +4,7 @@
 //! as the sensor's packed 10-bit Bayer samples, and everything after that is
 //! braun's (`isp`, `photo`).
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -61,6 +62,13 @@ pub struct Device {
     stride: usize,
     /// A frame is out with the caller.
     held: Option<u32>,
+    /// Default and max `V4L2_CID_VBLANK` when the sensor supports extending
+    /// frame time for long-exposure still bursts.
+    vblank_default: Option<i32>,
+    vblank_max: Option<i32>,
+    vblank_current: Cell<Option<i32>>,
+    /// Sensor lines reserved between VTS (`height + vblank`) and max exposure.
+    vblank_margin: u32,
 }
 
 // The mappings are only touched from the thread that owns the device.
@@ -172,6 +180,19 @@ impl Device {
             request.flags = 0;
             ioctl(&video, v4l2::VIDIOC_REQBUFS, &mut request)?;
         }
+        let (vblank_default, vblank_max, vblank_margin) = match (
+            v4l2::range(&sensor, cid::VBLANK),
+            v4l2::value(&sensor, cid::VBLANK),
+        ) {
+            (Ok(range), Ok(cur)) if range.max > cur => {
+                let cur_i = cur.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let max_i = range.max.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let margin =
+                    ((camera.height as i64 + cur) - camera.max_lines as i64).clamp(4, 256) as u32;
+                (Some(cur_i), Some(max_i), margin)
+            }
+            _ => (None, None, 16),
+        };
         let mut device = Self {
             camera,
             sensor,
@@ -181,6 +202,10 @@ impl Device {
             buffers: Vec::new(),
             stride,
             held: None,
+            vblank_default,
+            vblank_max,
+            vblank_current: Cell::new(vblank_default),
+            vblank_margin,
         };
         for index in 0..request.count {
             let mut planes = [Plane::default(); 1];
@@ -281,8 +306,9 @@ impl Device {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        // SAFETY: one pollfd for the video node (2 s timeout accommodates long
+        // VBLANK-extended still exposures up to ~200 ms plus sensor settle).
+        let ready = unsafe { libc::poll(&mut poll, 1, 2000) };
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -340,10 +366,68 @@ impl Device {
         self.buffers.iter().map(|buf| buf.length).max().unwrap_or(0)
     }
 
+    /// Maximum shutter lines usable for a handheld still burst when the sensor
+    /// supports raising `V4L2_CID_VBLANK`. Keeps live preview at 30 fps while
+    /// allowing longer real optical exposure (up to 1/8 s - 1/5 s with OIS)
+    /// during bursts.
+    pub fn max_burst_lines(&self, night: bool) -> u32 {
+        let Some(max_vb) = self.vblank_max else {
+            return self.camera.max_lines;
+        };
+        let has_ois = self.ois.is_some() || self.camera.ois.is_some();
+        let max_us = match (has_ois, night) {
+            (true, true) => 200_000.0,
+            (true, false) => 125_000.0,
+            (false, true) => 100_000.0,
+            (false, false) => 66_000.0,
+        };
+        let want = (max_us / self.camera.line_us.max(1e-6)) as u32;
+        let hw_max = (self.camera.height as i64 + max_vb as i64 - self.vblank_margin as i64)
+            .max(self.camera.max_lines as i64) as u32;
+        let step = self.camera.line_step.max(1);
+        (want.min(hw_max) / step * step).max(self.camera.max_lines)
+    }
+
     /// Sets the exposure in lines and the analogue gain, when its codes are
-    /// known; the sensor takes them a few frames later.
+    /// known; the sensor takes them a few frames later. Extends `V4L2_CID_VBLANK`
+    /// automatically when `lines > camera.max_lines` and restores default
+    /// `VBLANK` once exposure returns to preview range.
     pub fn expose(&self, lines: u32, gain: f32) -> io::Result<()> {
-        v4l2::set(&self.sensor, cid::EXPOSURE, lines as i32)?;
+        let mut applied_lines = lines;
+        if let (Some(def_vb), Some(max_vb)) = (self.vblank_default, self.vblank_max) {
+            let target_vb = if lines > self.camera.max_lines {
+                (lines as i64 + self.vblank_margin as i64 - self.camera.height as i64)
+                    .clamp(def_vb as i64, max_vb as i64) as i32
+            } else {
+                def_vb
+            };
+            let cur_vb = self.vblank_current.get().unwrap_or(def_vb);
+            if target_vb > cur_vb {
+                // Raise VBLANK before raising EXPOSURE so the kernel widens the
+                // exposure control's upper bound first.
+                if v4l2::set(&self.sensor, cid::VBLANK, target_vb).is_ok() {
+                    self.vblank_current.set(Some(target_vb));
+                } else {
+                    applied_lines = lines.min(self.camera.max_lines);
+                }
+                v4l2::set(&self.sensor, cid::EXPOSURE, applied_lines as i32)?;
+            } else if target_vb < cur_vb {
+                // Lower EXPOSURE before shrinking VBLANK so the current exposure
+                // stays within the narrower frame length.
+                v4l2::set(&self.sensor, cid::EXPOSURE, applied_lines as i32)?;
+                if v4l2::set(&self.sensor, cid::VBLANK, target_vb).is_ok() {
+                    self.vblank_current.set(Some(target_vb));
+                }
+            } else {
+                v4l2::set(&self.sensor, cid::EXPOSURE, applied_lines as i32)?;
+            }
+        } else {
+            v4l2::set(
+                &self.sensor,
+                cid::EXPOSURE,
+                applied_lines.min(self.camera.max_lines) as i32,
+            )?;
+        }
         match self.camera.gain_code(gain) {
             Some(code) => v4l2::set(&self.sensor, cid::ANALOGUE_GAIN, code as i32),
             None => Ok(()),
@@ -361,6 +445,14 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        // Restore default VBLANK (30 fps) before stopping the stream so the
+        // next consumer starts at the nominal frame rate.
+        if let Some(def_vb) = self.vblank_default
+            && self.vblank_current.get() != Some(def_vb)
+        {
+            let _ = v4l2::set(&self.sensor, cid::EXPOSURE, self.camera.max_lines as i32);
+            let _ = v4l2::set(&self.sensor, cid::VBLANK, def_vb);
+        }
         // Park and release OIS synchronously BEFORE STREAMOFF so controllers
         // sharing power rails with the image sensor finish their soft-landing
         // park ramp while those rails are still active.
