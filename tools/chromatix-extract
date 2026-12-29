@@ -48,8 +48,10 @@ CTRL_CCT = 6
 CTRL_LED_FLASH = 100
 
 # Well-known V6.x 64-bit module hashes (consistent across SM8850 modules).
+# Different OEMs populate either cc13_bps/ife (0x8aa6..., 44-byte leaves) or
+# cc13/14_ipe (0xfd35..., 448-byte leaves with CCM + saturation matrices).
 V6_HASH_REFPT = 0xC6DE541C4DF9EF94
-V6_HASH_CCM = 0x8AA6BD9EF7E06A69
+V6_HASH_CCMS = (0x8AA6BD9EF7E06A69, 0xFD3550F2CFF5DFAC)
 V6_HASH_LSC = 0xB26889E03764C159
 
 
@@ -299,8 +301,17 @@ def _choose_bright_branch(leaves, validate_fn, min_distinct_fn=None):
         # Prefer normal >= 1.0 DRC/gain branches over sub-1.0 special branches.
         sub_unit = 1 if any(ct == 1001 and e < 1.0 for ct, s, e in key) else 0
         distinct = min_distinct_fn(entries) if min_distinct_fn else len(entries)
-        multi = 0 if distinct >= 2 else 1
-        return (multi, sub_unit, lux[0], lux[1], -distinct)
+        cts = [0.5 * (s + e) if (s >= 1000.0 and e < 9000.0) else (e if s < 1000.0 else s) for s, e, _ in entries]
+        cct_span = (max(cts) - min(cts)) if len(cts) >= 2 else 0.0
+        # Prefer a wide-CCT branch (e.g. 2400..6500 K across >=3 matrices) over
+        # an outdoor-only 2-CCT daylight branch (e.g. 5200..5800 K).
+        if distinct >= 3 and cct_span >= 2000.0:
+            coverage = 0
+        elif distinct >= 2:
+            coverage = 1
+        else:
+            coverage = 2
+        return (coverage, sub_unit, lux[0], lux[1], -distinct)
 
     best_key, best_entries = min(branches.items(), key=score)
     best_entries.sort(key=lambda e: (e[0], e[1]))
@@ -309,10 +320,11 @@ def _choose_bright_branch(leaves, validate_fn, min_distinct_fn=None):
 
 def _parse_ccm_from_blob(blob: bytes):
     # V3 leaf: 9 floats at offset 0 (48 bytes).
-    # V6 leaf: u32 struct_len=40, u32 arr_len=36, 9 floats at offset 8 (44 bytes).
-    if len(blob) == 44:
+    # V6 leaf: u32 struct_len (= len-4), u32 arr_len (= 36), 9 floats at offset 8
+    # (44 bytes for cc13_bps/ife, 448 bytes for cc13/14_ipe with saturation blocks).
+    if len(blob) >= 44:
         u0, u1 = struct.unpack_from("<II", blob, 0)
-        if u0 == 40 and u1 == 36:
+        if u0 == len(blob) - 4 and u1 == 36:
             m = struct.unpack_from("<9f", blob, 8)
             if _valid_ccm(m):
                 return list(m)
@@ -483,16 +495,17 @@ def _extract_ccm_from_leaves(leaves, payload_fn):
 def extract_ccm(cb: ChromatixBin, module_name: str | None = None):
     """Extract sorted bright-light non-flash CCM entries `[(ct, [9 floats])]`."""
     if cb.format == "v6":
-        target_hash = int(module_name, 16) if module_name else V6_HASH_CCM
-        cands = [m for m in cb.v6_mods if m[0] == target_hash]
-        cands.sort(key=lambda m: m[3])
-        for h, ver, fl, mode, doff, dsz, mid in cands:
-            _, leaves = cb.v6_walk_trigger_module(doff, dsz)
-            if not leaves:
-                continue
-            by_ct = _extract_ccm_from_leaves(leaves, cb.v6_s3_payload)
-            if by_ct:
-                return f"ccm({h:#x}, mode={mode})", by_ct
+        target_hashes = (int(module_name, 16),) if module_name else V6_HASH_CCMS
+        for target_hash in target_hashes:
+            cands = [m for m in cb.v6_mods if m[0] == target_hash]
+            cands.sort(key=lambda m: m[3])
+            for h, ver, fl, mode, doff, dsz, mid in cands:
+                _, leaves = cb.v6_walk_trigger_module(doff, dsz)
+                if not leaves:
+                    continue
+                by_ct = _extract_ccm_from_leaves(leaves, cb.v6_s3_payload)
+                if by_ct:
+                    return f"ccm({h:#x}, mode={mode})", by_ct
         raise ValueError("no non-identity V6 CCM module found")
 
     ccm_re = re.compile(r"^cc\d+_(bps|ipe|ofe|ife|tfe)_v\d+$", re.IGNORECASE)
@@ -646,10 +659,12 @@ def inspect_binary(cb: ChromatixBin):
     print(f"parser:  {cb.parser_ver} (format={cb.format}, stride={cb.rec_size})")
     if cb.format == "v6":
         print(f"modules: {len(cb.v6_mods)}, descriptors(s3): {len(cb.v6_s3)}")
-        for label, target in [("refPt", V6_HASH_REFPT), ("ccm", V6_HASH_CCM), ("lsc", V6_HASH_LSC)]:
+        probes = [("refPt", V6_HASH_REFPT)] + [("ccm", h) for h in V6_HASH_CCMS] + [("lsc", V6_HASH_LSC)]
+        for label, target in probes:
             hits = [m for m in cb.v6_mods if m[0] == target]
             hits.sort(key=lambda m: m[3])
-            print(f"  {label:<6s} ({target:#018x}): {len(hits)} instances, first modes={[m[3] for m in hits[:6]]}")
+            if hits:
+                print(f"  {label:<6s} ({target:#018x}): {len(hits)} instances, first modes={[m[3] for m in hits[:6]]}")
         return
     print(f"records: {len(cb.records)}")
     print("interesting top-level modules (first occurrence per name):")
