@@ -9,6 +9,7 @@ pub const SERVING_SYSTEM: u16 = 0x24;
 const GET_HOME_NETWORK: u16 = 0x25;
 const SET_SELECTION_PREFERENCE: u16 = 0x33;
 pub const SELECTION_PREFERENCE: u16 = 0x34;
+const GET_PLMN_NAME: u16 = 0x44;
 const SYSTEM_INFO: u16 = 0x4d;
 pub const SYSTEM_INFO_IND: u16 = 0x4e;
 pub const SIGNAL_INFO: u16 = 0x4f;
@@ -118,8 +119,105 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     })
 }
 
+/// The first subscription's, whichever one `nas` is bound to.
 pub async fn serving(nas: &Client) -> Result<Serving, Error> {
     parse_serving(&nas.call(Message::request(SERVING_SYSTEM), TIMEOUT).await?)
+}
+
+/// The same from System Info, without the network's name.
+fn parse_system_info(msg: &Message) -> Serving {
+    // Service status and system info of each radio.
+    let radios = [
+        (RADIO_5GNR, 0x4a, 0x4b),
+        (RADIO_LTE, 0x14, 0x19),
+        (RADIO_UMTS, 0x13, 0x18),
+        (RADIO_GSM, 0x12, 0x17),
+    ];
+    let system = |&(radio, status, info): &(u8, u8, u8)| {
+        // 2 service, 4 service in power save; 1 and 3 are limited, as for a
+        // SIM the network does not take or one that waits for its PIN.
+        if !matches!(msg.tlv(status)?.first()?, 2 | 4) {
+            return None;
+        }
+        // Pairs of whether a value is valid and the value: the domain, the
+        // capability, roaming, forbidden; the area, the cell and the last
+        // reject; the network's MCC and MNC in digits.
+        let info = msg.tlv(info)?;
+        let valid = |at: usize| {
+            (info.get(at) == Some(&1))
+                .then(|| info.get(at + 1))
+                .flatten()
+        };
+        // 1 circuit switched, 2 packet switched, 3 both, 4 camped only.
+        let domain = *valid(0)?;
+        if !matches!(domain, 1..=3) {
+            return None;
+        }
+        let digits = |at: std::ops::Range<usize>| {
+            let digits = info.get(at)?.split(|&b| b == 0xff).next()?;
+            std::str::from_utf8(digits).ok()?.parse().ok()
+        };
+        let plmn = valid(19).and_then(|_| Some((digits(20..23)?, digits(23..26)?, String::new())));
+        Some(Serving {
+            registration: 1,
+            packet: if domain & 2 != 0 { 1 } else { 2 },
+            radios: vec![radio],
+            roaming: valid(4).map(|&r| r != 0),
+            plmn,
+        })
+    };
+    radios.iter().find_map(system).unwrap_or(Serving {
+        registration: 2,
+        packet: 2,
+        radios: Vec::new(),
+        roaming: None,
+        plmn: None,
+    })
+}
+
+/// The registration of the second subscription, which `nas` is bound to:
+/// Serving System answers with the first one's there.
+pub async fn second_serving(nas: &Client) -> Result<Serving, Error> {
+    let mut serving = parse_system_info(&nas.call(Message::request(SYSTEM_INFO), TIMEOUT).await?);
+    if let Some((mcc, mnc, name)) = &mut serving.plmn {
+        // A name is worth no error: the numbers stay.
+        *name = plmn_name(nas, *mcc, *mnc).await.unwrap_or_default();
+    }
+    Ok(serving)
+}
+
+/// The name of a network.
+async fn plmn_name(nas: &Client, mcc: u16, mnc: u16) -> Result<String, Error> {
+    let mut plmn = mcc.to_le_bytes().to_vec();
+    plmn.extend(mnc.to_le_bytes());
+    let msg = Message::request(GET_PLMN_NAME).with(0x01, plmn);
+    let reply = nas.call(msg, TIMEOUT).await?;
+    Ok(reply
+        .tlv(0x10)
+        .and_then(parse_plmn_name)
+        .unwrap_or_default())
+}
+
+/// The long name, else the short one. The value: the SIM provider's name as
+/// encoding, length and text, then the short and the long name, each as
+/// encoding, country initials, spare bits, length and text.
+fn parse_plmn_name(v: &[u8]) -> Option<String> {
+    let text = |encoding: u8, bytes: &[u8]| match encoding {
+        0 => String::from_utf8_lossy(bytes).into_owned(),
+        _ => {
+            let units = bytes.chunks_exact(2);
+            let units: Vec<u16> = units.map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units)
+        }
+    };
+    let name = |v: &[u8]| {
+        let end = 4 + usize::from(*v.get(3)?);
+        Some((text(v[0], v.get(4..end)?), end))
+    };
+    let names = v.get(2 + usize::from(*v.get(1)?)..)?;
+    let (short, end) = name(names)?;
+    let long = name(&names[end..]).map(|(long, _)| long);
+    Some(long.filter(|long| !long.is_empty()).unwrap_or(short))
 }
 
 /// Signal strength, 0 to 100: RSRP on LTE and 5G, RSSI on 2G and 3G. A phone
@@ -440,6 +538,57 @@ mod tests {
     fn indication(tlvs: &[(u8, &[u8])]) -> Message {
         tlvs.iter()
             .fold(Message::request(SERVING_SYSTEM), |m, &(t, v)| m.with(t, v))
+    }
+
+    /// As the Xiaomi 17's modem answered on 2026-12-29, area and cell zeroed.
+    const SECOND_ON_3G: &[u8] =
+        b"\x01\x01\x01\x03\x01\x00\x01\x00\x01\0\0\x01\0\0\0\0\x00\x00\x00\x01222\x35\x30\xff";
+    const FIRST_ON_LTE: &[u8] =
+        b"\x01\x03\x01\x03\x01\x00\x01\x00\x00\0\0\x01\0\0\0\0\x00\x00\x00\x01222\x35\x30\xff";
+
+    #[test]
+    fn reads_registration_from_system_info() {
+        let calls_only = parse_system_info(&indication(&[
+            (0x12, &[0, 0, 0]),
+            (0x13, &[2, 2, 0]),
+            (0x14, &[0, 0, 0]),
+            (0x18, SECOND_ON_3G),
+        ]));
+        assert!(calls_only.registered());
+        assert!(!calls_only.packet_attached());
+        assert_eq!(calls_only.technology(), Technology::G3);
+        assert_eq!(calls_only.roaming, Some(false));
+        assert_eq!(calls_only.plmn, Some((222, 50, String::new())));
+
+        let lte = parse_system_info(&indication(&[(0x14, &[2, 2, 0]), (0x19, FIRST_ON_LTE)]));
+        assert!(lte.registered() && lte.packet_attached());
+        assert_eq!(lte.technology(), Technology::G4);
+    }
+
+    #[test]
+    fn limited_service_is_not_registered() {
+        // A SIM that waits for its PIN, or for its turn on the radio.
+        let mut camped = FIRST_ON_LTE.to_vec();
+        camped[1] = 4;
+        for (status, info) in [([1, 3, 0], camped.as_slice()), ([1, 2, 0], FIRST_ON_LTE)] {
+            let s = parse_system_info(&indication(&[(0x14, &status), (0x19, info)]));
+            assert!(!s.registered() && !s.packet_attached());
+            assert_eq!(s.technology(), Technology::None);
+        }
+        let s = parse_system_info(&indication(&[(0x14, &[2, 2, 0]), (0x19, &camped)]));
+        assert!(!s.registered());
+        assert!(!parse_system_info(&indication(&[])).registered());
+    }
+
+    #[test]
+    fn reads_a_network_name() {
+        let iliad = b"\x00\x05Iliad\x00\x00\x05\x05Iliad\x00\x00\x05\x05Iliad";
+        assert_eq!(parse_plmn_name(iliad).as_deref(), Some("Iliad"));
+        let short = b"\x00\x00\x00\x00\x00\x03Abc\x00\x00\x00\x00";
+        assert_eq!(parse_plmn_name(short).as_deref(), Some("Abc"));
+        let ucs2 = b"\x00\x00\x00\x00\x00\x00\x01\x00\x00\x04A\0\xe9\0";
+        assert_eq!(parse_plmn_name(ucs2).as_deref(), Some("A\u{e9}"));
+        assert_eq!(parse_plmn_name(b"\x00\x05Il"), None);
     }
 
     #[test]

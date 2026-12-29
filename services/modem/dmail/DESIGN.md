@@ -323,6 +323,24 @@ dual standby is off, as a second radio searching costs power. A modem without
 dual standby, one that refuses a step, or one without a second IMEI runs the
 main SIM alone.
 
+Serving System (NAS `0x24`) answers with the first subscription's registration
+on every client, also one bound to the second: a SIM still waiting for its PIN
+read as registered. So the second SIM's comes from System Info (`0x4d`), which
+is each subscription's own, and its network's name from `0x44`.
+
+Changing the main SIM. The modem drops the network mode as the SIM opens
+(0x5c, with 5G, became 0x1c), so dmail sets the user's again each time the
+main SIM attaches; that alone brought 5G back in 1.5 s, without a new
+registration. The new main SIM registers first where it last was. As the
+second SIM that is 3G, for its calls, and five changes in a row went there
+with the LTE cell in reach: mobile data came back 8 to 18 s after the change,
+over 3G, and LTE after 14 to 55 s. A SIM changed back before it had reached 3G
+was on LTE with data after 3 s. What did not help: being data-centric with
+2G/3G voice until attached, LTE as the only mode (the modem drops that too,
+0.6 s later), and opening the other SIM only once this one was attached. The
+SIM that becomes the second one has no service for about 30 s (pudding,
+2026-12-29).
+
 The two SIMs' calls can have the same id on the modem. On the bus the second
 SIM's have the high bit set, and so do the ids of the contacts on it.
 
@@ -353,8 +371,10 @@ Limits:
   one answers `NotSupported`.
 
 Checked on a 12R and an Edge 70, 2026-12-26, without a SIM: the binds above,
-and on the Edge 70 dual standby turned on, read back and turned off again.
-With two SIMs nothing is tested yet.
+and on the Edge 70 dual standby turned on, read back and turned off again. On
+a Xiaomi 17 with two Iliad SIMs, 2026-12-29: both registered, one on LTE with
+VoLTE and the other on 3G or LTE, each unlocked with its own PIN, and mobile
+data moved from one to the other and back.
 
 ## SIM contacts
 

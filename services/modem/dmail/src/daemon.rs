@@ -1471,7 +1471,11 @@ impl Line {
             self.publish(d);
             return false;
         }
-        match network::serving(&self.nas).await {
+        let serving = match self.sub {
+            Subscription::First => network::serving(&self.nas).await,
+            Subscription::Second => network::second_serving(&self.nas).await,
+        };
+        match serving {
             Ok(s) => self.take_serving(&s).await,
             Err(e) => self.log(format!("serving system: {e}")),
         }
@@ -1810,6 +1814,7 @@ impl Life {
         self.main.sim = Sim::Missing;
         self.main.close_phonebook(d);
         self.main.props.number.clear();
+        self.attached = false;
         if let Err(e) = self.open_main(d).await {
             log(e);
         }
@@ -1924,8 +1929,34 @@ impl Life {
             self.refused = false;
             self.retry = FIRST_RETRY;
             self.retry_at = Some(Instant::now());
+            self.hold_preferred_mode(d).await;
         }
         self.attached = attached;
+    }
+
+    /// Sets the user's network mode again where the modem lost it, as it does
+    /// when a SIM opens.
+    async fn hold_preferred_mode(&self, d: &Daemon<'_>) {
+        // Empty on a modem without 5G, which has no mode to prefer.
+        if self.main.props.preferred_mode.is_empty() {
+            return;
+        }
+        let nas = &self.main.nas;
+        let mode = network::PreferredMode::from_code(d.settings.preferred_mode);
+        let held = async {
+            let had = network::mode_preference(nas).await?;
+            let mask = network::set_mode_preference(nas, mode).await?;
+            Ok::<_, qmi::Error>((had, mask))
+        };
+        match held.await {
+            Ok((had, mask)) if had == Some(mask) => {}
+            Ok((had, mask)) => log(format!(
+                "network mode was 0x{:04x}; set to {} (0x{mask:04x})",
+                had.unwrap_or(0),
+                mode.as_str()
+            )),
+            Err(e) => log(format!("preferred mode {}: {e}", mode.as_str())),
+        }
     }
 
     async fn on_nas(&mut self, d: &Daemon<'_>, sub: Subscription, msg: Message) {

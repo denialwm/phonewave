@@ -202,19 +202,18 @@ async fn status() -> Result {
         Ok(false) => println!("standby: the first subscription"),
         Err(e) => println!("standby: one subscription only ({e})"),
     }
-    network_status(&nas).await?;
+    network_status(&nas, network::serving(&nas).await?).await?;
     if dual.unwrap_or(false) {
         println!("second subscription:");
         let nas = client(service::NAS).await?;
         Subscription::Second.bind(&nas, service::NAS).await?;
-        network_status(&nas).await?;
+        network_status(&nas, network::second_serving(&nas).await?).await?;
     }
     Ok(())
 }
 
 /// The network of the subscription `nas` speaks for.
-async fn network_status(nas: &qmi::Client) -> Result {
-    let s = network::serving(nas).await?;
+async fn network_status(nas: &qmi::Client, s: network::Serving) -> Result {
     let technology = network::shown_technology(nas, &s).await?;
     println!("network: {}", network_line(&s, technology));
     let (usage, voice) = network::voice_preference(nas).await?;
