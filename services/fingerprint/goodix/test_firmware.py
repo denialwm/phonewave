@@ -56,6 +56,16 @@ class FirmwareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid program headers"):
                 assemble(path)
 
+    def test_assemble_firmware_under_a_non_default_ta_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            header = self.fixture(path)
+            for file in path.glob("goodixfp64.*"):
+                file.rename(path / file.name.replace("goodixfp64", "gfcep"))
+            data, segments = assemble(path, "gfcep")
+            self.assertEqual(data[:len(header)], header)
+            self.assertEqual(len(segments), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

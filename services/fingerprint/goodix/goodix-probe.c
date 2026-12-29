@@ -54,6 +54,10 @@ static int invoke(struct qcomtee_object *o, const char *name, uint32_t op,
     fprintf(stderr,"%s: transport=%d service=%d\n",name,ret,(int32_t)result);
     return ret ? -1 : (int32_t)result;
 }
+#ifndef GOODIX_TA_NAME
+#define GOODIX_TA_NAME "goodixfp64"
+#endif
+
 /* Any phone whose kernel bound the shared TEE sensor driver; the Goodix app
  * itself tells whether the sensor is its own. */
 static int identity(void)
@@ -80,9 +84,9 @@ static struct qcomtee_object *load(struct qcomtee_object *root,
         offset+=(size_t)n;
     }
     if (memcmp(bytes,"\177ELF\002\001",6)) goto done;
-    char name[]="goodixfp64";
+    char name[] = GOODIX_TA_NAME;
     struct qcomtee_param p[]={in(name,sizeof(name)-1),obj(memory),newobj()};
-    if (!invoke(loader,"load goodixfp64",0,p,3)) app=p[2].object;
+    if (!invoke(loader,"load Goodix TA",0,p,3)) app=p[2].object;
  done:
     if (memory) qcomtee_memory_object_release(memory);
     close(fd);
@@ -292,9 +296,9 @@ int main(int argc,char **argv)
     if (invoke(env,"open IQSEEComCompatAppLoader",0,open_args,2)) goto done;
     loader=open_args[1].object;
     if (km_status || km_agree) { ret=keymaster(loader,km_agree); goto done; }
-    char name[]="goodixfp64"; uint32_t arch=0;
+    char name[] = GOODIX_TA_NAME; uint32_t arch=0;
     struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-    int status=invoke(loader,"lookup goodixfp64",2,find,3);
+    int status=invoke(loader,"lookup Goodix TA",2,find,3);
     if (!status) {
         printf("goodixfp64 already loaded, ELF class=%u\n",arch);
         qcomtee_object_refs_dec(find[2].object);
@@ -314,7 +318,7 @@ int main(int argc,char **argv)
     app=load(root,loader,argv[2]);
     if (!app) goto done;
     ret=auth ? authentication_setup(root,loader,app):detect ? identify(root,app):query ? version(root,app):0;
-    if (invoke(app,"unload owned goodixfp64",2,NULL,0)) ret=1;
+    if (invoke(app,"unload owned Goodix TA",2,NULL,0)) ret=1;
  done:
     if (app) qcomtee_object_refs_dec(app);
     if (control>=0) {

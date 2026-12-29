@@ -29,9 +29,9 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def assemble(directory):
+def assemble(directory, ta_name="goodixfp64"):
     """Preserve every signed segment, including identical overlapping headers."""
-    header = (directory / "goodixfp64.b00").read_bytes()
+    header = (directory / f"{ta_name}.b00").read_bytes()
     if len(header) < 64 or header[:6] != b"\x7fELF\x02\x01":
         raise ValueError("Expected little-endian ELF64 firmware")
     phoff = struct.unpack_from("<Q", header, 32)[0]
@@ -42,7 +42,7 @@ def assemble(directory):
     for index in range(phnum):
         ph = struct.unpack_from("<IIQQQQQQ", header, phoff + index * phsize)
         offset, size = ph[2], ph[5]
-        path = directory / f"goodixfp64.b{index:02d}"
+        path = directory / f"{ta_name}.b{index:02d}"
         data = path.read_bytes()
         if len(data) != size or offset + size > 32 * 1024 * 1024:
             raise ValueError(f"Invalid segment extent: {path.name}")
@@ -74,6 +74,7 @@ def dependency(directory, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firmware", type=Path, default=Path(os.environ.get("PHONEWAVE_VAULT", str(WORKSPACE / "device-vault"))) / "nx809j/firmware/vendor-firmware_mnt/image")
+    parser.add_argument("--ta-name", default="goodixfp64")
     parser.add_argument("--output", type=Path, default=CACHE / "nx809j/fingerprint")
     parser.add_argument("--dependencies", type=Path, default=CACHE / "src")
     parser.add_argument("--kernel", type=Path, default=WORKSPACE / "linux-perpetua")
@@ -87,8 +88,8 @@ def main():
     if output.is_relative_to(vault) or output.is_relative_to(args.firmware.resolve()):
         raise ValueError("Outputs must be outside the vault and firmware inputs")
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    data, segments = assemble(args.firmware)
-    firmware = output / "goodixfp64.elf"
+    data, segments = assemble(args.firmware, args.ta_name)
+    firmware = output / f"{args.ta_name}.elf"
     firmware.write_bytes(data)
     firmware.chmod(0o600)
     record = {"bytes": len(data), "sha256": sha(firmware), "segments": segments}

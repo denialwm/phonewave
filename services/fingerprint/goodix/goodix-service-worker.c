@@ -18,8 +18,11 @@
 
 /* The assembled trusted app this worker's packets are for: the NX809J's,
  * or the Edge 40 Pro's optical SZ app (goodix-sz-worker). */
+#ifndef GOODIX_TA_NAME
+#define GOODIX_TA_NAME "goodixfp64"
+#endif
 #ifndef GOODIX_FIRMWARE_SIZE
-#define GOODIX_FIRMWARE_SIZE 14180440
+#define GOODIX_FIRMWARE_SIZE 0
 #endif
 
 /* A verification without a match leaves its worker warm for the next
@@ -172,7 +175,7 @@ static int worker_cleanup(struct worker_device *d)
     int status=0;
     if (d->app) {
         if (d->powered && d->operation.initialized && goodix_worker_sleep(&d->operation)) status=1;
-        if (invoke(d->app,"unload owned goodixfp64",2,NULL,0)) status=1;
+        if (invoke(d->app,"unload owned Goodix TA",2,NULL,0)) status=1;
         qcomtee_object_refs_dec(d->app);d->app=NULL;
     }
     if (d->control>=0) {
@@ -213,9 +216,9 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     d->loader=open_args[1].object;
     /* A warm worker that just timed out may still be unloading the app. */
     for (int tries=0;;tries++) {
-        char name[]="goodixfp64";uint32_t arch=0;
+        char name[] = GOODIX_TA_NAME;uint32_t arch=0;
         struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-        int present=invoke(d->loader,"lookup goodixfp64",2,find,3);
+        int present=invoke(d->loader,"lookup Goodix TA",2,find,3);
         if (present==23) break;
         if (present) return -EIO;
         qcomtee_object_refs_dec(find[2].object);
@@ -428,7 +431,7 @@ int main(int argc,char **argv)
     struct stat st;
     if (firmware<0) return 2;
     int invalid=fstat(firmware,&st) || !S_ISREG(st.st_mode) || st.st_uid ||
-        (st.st_mode&022) || st.st_size!=GOODIX_FIRMWARE_SIZE;
+        (st.st_mode&022) || (GOODIX_FIRMWARE_SIZE && st.st_size!=GOODIX_FIRMWARE_SIZE);
     close(firmware);if (invalid) return 2;
     uint32_t identifier=0;
     if (deleting) {
