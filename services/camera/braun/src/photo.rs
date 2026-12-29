@@ -534,7 +534,8 @@ pub fn develop(
         }
     }
     drop(rgb);
-    let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
+    let (mut pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
+    anchor_levels(&mut pixels);
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),
         None => (pixels, out_width, out_height),
@@ -597,9 +598,80 @@ fn fit(image: Vec<u8>, width: usize, height: usize, size: (u32, u32)) -> (Vec<u8
     (scaled.into_raw(), out_width, out_height)
 }
 
+/// The share of pixels left at or below black, and at or above white.
+const LEVELS_BLACK_SHARE: f32 = 0.005;
+const LEVELS_WHITE_SHARE: f32 = 0.002;
+/// The most black is pulled down and the least white is stretched to.
+const LEVELS_MOST_BLACK: f32 = 32.0;
+const LEVELS_LEAST_WHITE: f32 = 200.0;
+
+/// Anchors the photo's blacks and whites: the darkest `LEVELS_BLACK_SHARE`
+/// of pixels goes to black and the brightest `LEVELS_WHITE_SHARE` to white,
+/// so lifted shadows keep a true black and a dull scene a true white. The
+/// black is pulled out most near black and less toward white, so the lifted
+/// mid tones keep most of their lift.
+fn anchor_levels(pixels: &mut [u8]) {
+    let mut histogram = [0u64; 256];
+    for pixel in pixels.as_chunks::<3>().0.iter().step_by(7) {
+        let luma = (pixel[0] as u32 + 2 * pixel[1] as u32 + pixel[2] as u32 + 2) / 4;
+        histogram[luma as usize] += 1;
+    }
+    let total: u64 = histogram.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let find = |share: f32, from_top: bool| {
+        let target = (total as f32 * share) as u64;
+        let mut seen = 0;
+        for index in 0..256 {
+            let code = if from_top { 255 - index } else { index };
+            seen += histogram[code];
+            if seen > target {
+                return code as f32;
+            }
+        }
+        if from_top { 0.0 } else { 255.0 }
+    };
+    let black = find(LEVELS_BLACK_SHARE, false).min(LEVELS_MOST_BLACK);
+    let white = find(LEVELS_WHITE_SHARE, true).max(LEVELS_LEAST_WHITE);
+    let mut table = [0u8; 256];
+    for (code, slot) in table.iter_mut().enumerate() {
+        let value = code as f32;
+        let fade = (1.0 - value / white).max(0.0);
+        let shown = (value - black * fade * fade) * 255.0 / white;
+        *slot = shown.round().clamp(0.0, 255.0) as u8;
+    }
+    for value in pixels.iter_mut() {
+        *value = table[*value as usize];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchor_levels_pulls_lifted_black_down_and_stretches_white() {
+        // Luma 24 to 210: a lifted black, a dull white.
+        let mut pixels: Vec<u8> = (0..3000).map(|at| (24 + (at / 3) % 187) as u8).collect();
+        anchor_levels(&mut pixels);
+        let low = *pixels.iter().min().unwrap();
+        let high = *pixels.iter().max().unwrap();
+        // The black fades out toward white, so it lands near, not at, 0.
+        assert!(low <= 10, "black {low}");
+        assert!(high >= 250, "white {high}");
+        // Already full range: left as it is.
+        let mut full: Vec<u8> = (0..3000).map(|at| ((at / 3) % 256) as u8).collect();
+        let before = full.clone();
+        anchor_levels(&mut full);
+        let most = full
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(most <= 2, "moved {most}");
+    }
 
     #[test]
     fn box_filter_keeps_a_flat_grid_and_averages_a_step() {
