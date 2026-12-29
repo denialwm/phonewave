@@ -461,8 +461,9 @@ impl Session {
                     frame.data,
                     &view,
                     &rendering,
-                    exposure.digital,
+                    exposure,
                     self.zoom,
+                    sweep.is_some(),
                 ) {
                     Ok(result) => result,
                     Err(error) => {
@@ -568,19 +569,10 @@ impl Session {
         let stride = device.stride();
         let socket = self.socket.clone();
         let rendering = *rendering;
-        let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
         std::thread::spawn(move || {
             let reply = match photo::develop(
-                &groups,
-                &camera,
-                stride,
-                base,
-                exposure.digital,
-                zoom,
-                size,
-                &rendering,
-                jpeg,
+                &groups, &camera, stride, exposure, zoom, size, &rendering, jpeg,
             ) {
                 Ok(()) => Reply::Saved(shot),
                 Err(error) => Reply::Failed(shot, format!("developing the photo: {error}")),

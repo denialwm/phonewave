@@ -141,8 +141,8 @@ The IMX596 uses centre-weighted exposure to favour a subject against a
 bright background. The rear module retains whole-frame metering. Both
 modules enable spatial noise reduction for preview and JPEG in their
 `braun/<id>.isp` files. These options require a braun with processing
-profile support. At higher gain, stable preview pixels are averaged over
-two frames after focus and exposure settle. JPEG uses its own burst.
+profile support. Vulkan filters the current frame once
+focus settles. CPU previews remain unfiltered. JPEG uses its own burst.
 The rear lens is scored on the third frame after each move. The front
 module has fixed focus.
 
