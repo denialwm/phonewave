@@ -783,23 +783,40 @@ struct SharpenOrientUniform {
     sharp: [f32; 4],
 }
 
-/// Fast CPU sharpness score on a small readback pyramid (e.g. level 2).
-fn pyr_sharpness(data: &[f32], w: usize, h: usize) -> f32 {
-    if w < 6 || h < 6 {
+/// Fast CPU sharpness score sampled directly from raw Bayer bytes (~0.15 ms per
+/// 12 MP frame) using the same log-radiance green metric as the CPU ISP,
+/// avoiding redundant GPU uploads during lucky frame selection.
+fn fast_raw_sharpness(data: &[u8], stride: usize, camera: &Camera, exposure: f32) -> f32 {
+    let cells_x = camera.width as usize / 2;
+    let cells_y = camera.height as usize / 2;
+    if cells_x < 8 || cells_y < 8 {
         return 0.0;
     }
-    let x0 = w / 5;
-    let x1 = w - x0 - 1;
-    let y0 = h / 5;
-    let y1 = h - y0 - 1;
+    let cell = camera.bayer.cell();
+    let (g1x, g1y) = cell[1];
+    let (g2x, g2y) = cell[2];
+    let inv = 1e4 / exposure.max(1e-6);
+    let log_green_at = |cx: usize, cy: usize| -> f32 {
+        let r1 = &data[(2 * cy + g1y) * stride..][..stride];
+        let r2 = &data[(2 * cy + g2y) * stride..][..stride];
+        let g = (0.5 * (camera.sample(r1, 2 * cx + g1x) + camera.sample(r2, 2 * cx + g2x))
+            - camera.black)
+            .max(0.0);
+        (1.0 + g * inv).ln()
+    };
+    let x0 = cells_x / 5;
+    let x1 = cells_x - x0 - 1;
+    let y0 = cells_y / 5;
+    let y1 = cells_y - y0 - 1;
+    let step = (cells_x / 256).max(1);
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
-    for y in y0..y1 {
-        let r = y * w;
-        let nr = (y + 1) * w;
-        for x in x0..x1 {
-            let c = data[r + x];
-            sum += ((data[r + x + 1] - c).abs() + (data[nr + x] - c).abs()) as f64;
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let c = log_green_at(x, y);
+            let dx = (log_green_at(x + 1, y) - c).abs();
+            let dy = (log_green_at(x, y + 1) - c).abs();
+            sum += (dx + dy) as f64;
             cnt += 1;
         }
     }
@@ -808,6 +825,20 @@ fn pyr_sharpness(data: &[f32], w: usize, h: usize) -> f32 {
     } else {
         (sum / cnt as f64) as f32
     }
+}
+
+fn sharpest_raw_index(frames: &[Vec<u8>], stride: usize, camera: &Camera, exposure: f32) -> usize {
+    if frames.len() <= 1 {
+        return 0;
+    }
+    frames
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            fast_raw_sharpness(a, stride, camera, exposure)
+                .total_cmp(&fast_raw_sharpness(b, stride, camera, exposure))
+        })
+        .map_or(0, |(idx, _)| idx)
 }
 
 /// Normalized cross-correlation unlikeness on a small pyramid plane.
@@ -942,6 +973,11 @@ pub(crate) fn develop_to_rgb_gpu(
     }
     let pipes = gpu.photo_pipelines()?;
     let started = Instant::now();
+    let profile = std::env::var_os("BRAUN_PROFILE").is_some();
+    let mut t_sharp = Duration::ZERO;
+    let mut t_unpack = Duration::ZERO;
+    let mut t_align_merge = Duration::ZERO;
+    let mut t_alloc_merge = Duration::ZERO;
 
     let width = camera.width as usize;
     let height = camera.height as usize;
@@ -1045,6 +1081,7 @@ pub(crate) fn develop_to_rgb_gpu(
         let tiles_x = cells_x.div_ceil(TILE_CELLS).max(1);
         let tiles_y = cells_y.div_ceil(TILE_CELLS).max(1);
 
+        let t0 = Instant::now();
         let raw_upload =
             ScopedMapBuf::new(gpu, max_raw, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
         let cur_bayer = ScopedDevBuf::new(gpu, bayer_bytes)?;
@@ -1068,89 +1105,7 @@ pub(crate) fn develop_to_rgb_gpu(
         let warped_cw = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
         let group_state = ScopedDevBuf::new(gpu, cell_v4_bytes)?;
         let tile_shifts = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[i32; 2]>())?;
-
-        // Helper closure: upload one frame, unpack Bayer + pyr0 -> pyr1 -> pyr2,
-        // and read back tiny pyr2 for sharpness / global shift estimation.
-        let unpack_and_pyr = |runner: &mut ShotRunner<'_>,
-                              frame: &[u8],
-                              exposure: f32,
-                              dst_bayer: &ScopedDevBuf<'_>,
-                              dst_p0: &ScopedDevBuf<'_>,
-                              dst_p1: &ScopedDevBuf<'_>,
-                              dst_p2: &ScopedDevBuf<'_>|
-         -> Result<Vec<f32>, String> {
-            // SAFETY: raw_upload holds at least max_raw >= frame.len() bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(frame.as_ptr(), raw_upload.raw().ptr, frame.len());
-            }
-            raw_upload.raw().flush(&gpu.device)?;
-            let unpack_u = UnpackUniform {
-                dims: [width as u32, height as u32, stride as u32, is_mtk],
-                cell_dx: [
-                    cell[0].0 as u32,
-                    cell[1].0 as u32,
-                    cell[2].0 as u32,
-                    cell[3].0 as u32,
-                ],
-                cell_dy: [
-                    cell[0].1 as u32,
-                    cell[1].1 as u32,
-                    cell[2].1 as u32,
-                    cell[3].1 as u32,
-                ],
-                levels: [camera.black, 1e4 / exposure.max(1e-6), camera.clip, 0.0],
-            };
-            let ds1_u = DownsampleUniform {
-                dims: [cells_x as u32, cells_y as u32, w1 as u32, h1 as u32],
-            };
-            let ds2_u = DownsampleUniform {
-                dims: [w1 as u32, h1 as u32, w2 as u32, h2 as u32],
-            };
-            runner.begin()?;
-            runner.dispatch(
-                &pipes.unpack_guide,
-                &[
-                    raw_upload.pair(),
-                    dst_bayer.pair(),
-                    dst_p0.pair(),
-                    peak_single.pair(),
-                ],
-                &unpack_u,
-                (cells_x as u32).div_ceil(16),
-                (cells_y as u32).div_ceil(16),
-            )?;
-            runner.barrier();
-            runner.dispatch(
-                &pipes.downsample,
-                &[dst_p0.pair(), dst_p1.pair()],
-                &ds1_u,
-                (w1 as u32).div_ceil(16),
-                (h1 as u32).div_ceil(16),
-            )?;
-            runner.barrier();
-            runner.dispatch(
-                &pipes.downsample,
-                &[dst_p1.pair(), dst_p2.pair()],
-                &ds2_u,
-                (w2 as u32).div_ceil(16),
-                (h2 as u32).div_ceil(16),
-            )?;
-            runner.barrier();
-            runner.copy(dst_p2.buffer(), pyr2_readback.raw().buffer, dst_p2.size());
-            runner.submit_and_wait()?;
-            pyr2_readback.raw().invalidate(&gpu.device)?;
-            // SAFETY: pyr2_readback holds w2 * h2 f32s.
-            let slice = unsafe {
-                std::slice::from_raw_parts(pyr2_readback.raw().ptr.cast::<f32>(), w2 * h2)
-            };
-            Ok(slice.to_vec())
-        };
-
-        // Zero HDR accumulators once.
-        runner.begin()?;
-        runner.fill_zero(hdr_num.buffer(), hdr_num.size());
-        runner.fill_zero(hdr_state.buffer(), hdr_state.size());
-        runner.submit_and_wait()?;
+        t_alloc_merge = t0.elapsed();
 
         let ref_group_idx = {
             let mid = groups.len() / 2;
@@ -1169,43 +1124,11 @@ pub(crate) fn develop_to_rgb_gpu(
             .map(|g| g.exposure)
             .fold(f32::MAX, f32::min);
 
-        // Pick sharpest frame in reference group and build ref_pyr0/ref_pyr1/ref_pyr2.
         let ref_group = &groups[ref_group_idx];
-        let mut best_ref_idx = 0usize;
-        let mut best_ref_sharp = -1.0f32;
-        let mut ref_p2_cpu = Vec::new();
-        for (idx, frame) in ref_group.frames.iter().enumerate() {
-            let p2 = unpack_and_pyr(
-                &mut runner,
-                frame,
-                ref_group.exposure,
-                &cur_bayer,
-                &cur_pyr0,
-                &cur_pyr1,
-                &cur_pyr2,
-            )?;
-            let sharp = pyr_sharpness(&p2, w2, h2);
-            if sharp > best_ref_sharp || idx == 0 {
-                best_ref_sharp = sharp;
-                best_ref_idx = idx;
-                ref_p2_cpu = p2;
-            }
-        }
-        // Populate ref_pyr0 and ref_pyr1 with the winning sharpest reference frame.
-        let _ = unpack_and_pyr(
-            &mut runner,
-            &ref_group.frames[best_ref_idx],
-            ref_group.exposure,
-            &cur_bayer,
-            &ref_pyr0,
-            &ref_pyr1,
-            &cur_pyr2,
-        )?;
-
         let ref_exp = ref_group.exposure.max(1e-6);
         let ref_gain = estimate_group_gain(ref_exp, base, options.sensor_gain);
 
-        // Order groups so the reference group runs first (populates ref_mean).
+        // Order groups so the reference group runs first (populates ref_pyr0/1/2 and ref_mean).
         let mut order: Vec<usize> = Vec::with_capacity(groups.len());
         order.push(ref_group_idx);
         for (i, group) in groups.iter().enumerate() {
@@ -1213,43 +1136,23 @@ pub(crate) fn develop_to_rgb_gpu(
                 order.push(i);
             }
         }
+        let num_active_groups = order.len();
+        let mut ref_p2_cpu = Vec::new();
 
-        for g_idx in order {
+        for (order_pos, g_idx) in order.into_iter().enumerate() {
             let group = &groups[g_idx];
             if group.frames.is_empty() {
                 continue;
             }
             let is_ref_group = g_idx == ref_group_idx;
+            let is_last_group = order_pos + 1 == num_active_groups;
             let g_exp = group.exposure.max(1e-6);
             let g_gain = estimate_group_gain(g_exp, base, options.sensor_gain);
             let is_short = (group.exposure - shortest_exp).abs() < 1e-3;
 
-            // Choose sharpest anchor within this group.
-            let anchor_idx = if is_ref_group {
-                best_ref_idx
-            } else if group.frames.len() == 1 {
-                0
-            } else {
-                let mut best_i = 0;
-                let mut best_s = -1.0f32;
-                for (i, frame) in group.frames.iter().enumerate() {
-                    let p2 = unpack_and_pyr(
-                        &mut runner,
-                        frame,
-                        g_exp,
-                        &cur_bayer,
-                        &cur_pyr0,
-                        &cur_pyr1,
-                        &cur_pyr2,
-                    )?;
-                    let s = pyr_sharpness(&p2, w2, h2);
-                    if s > best_s {
-                        best_s = s;
-                        best_i = i;
-                    }
-                }
-                best_i
-            };
+            let ts = Instant::now();
+            let anchor_idx = sharpest_raw_index(&group.frames, stride, camera, g_exp);
+            t_sharp += ts.elapsed();
 
             // Process anchor first, then remaining frames in the group.
             let mut frame_order = Vec::with_capacity(group.frames.len());
@@ -1259,55 +1162,239 @@ pub(crate) fn develop_to_rgb_gpu(
                     frame_order.push(i);
                 }
             }
+            let frame_count = frame_order.len();
 
             for (pos, f_idx) in frame_order.into_iter().enumerate() {
                 let is_anchor = pos == 0;
+                let is_last_frame = pos + 1 == frame_count;
                 let is_identity = is_ref_group && is_anchor;
-                let p2 = unpack_and_pyr(
-                    &mut runner,
-                    &group.frames[f_idx],
-                    g_exp,
-                    &cur_bayer,
-                    &cur_pyr0,
-                    &cur_pyr1,
-                    &cur_pyr2,
-                )?;
-                let (gdx, gdy) = if is_identity {
-                    (0, 0)
+
+                let tu = Instant::now();
+                let frame = &group.frames[f_idx];
+                // SAFETY: raw_upload holds at least max_raw >= frame.len() bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        frame.as_ptr(),
+                        raw_upload.raw().ptr,
+                        frame.len(),
+                    );
+                }
+                raw_upload.raw().flush(&gpu.device)?;
+
+                let unpack_u = UnpackUniform {
+                    dims: [width as u32, height as u32, stride as u32, is_mtk],
+                    cell_dx: [
+                        cell[0].0 as u32,
+                        cell[1].0 as u32,
+                        cell[2].0 as u32,
+                        cell[3].0 as u32,
+                    ],
+                    cell_dy: [
+                        cell[0].1 as u32,
+                        cell[1].1 as u32,
+                        cell[2].1 as u32,
+                        cell[3].1 as u32,
+                    ],
+                    levels: [camera.black, 1e4 / g_exp, camera.clip, 0.0],
+                };
+                let ds1_u = DownsampleUniform {
+                    dims: [cells_x as u32, cells_y as u32, w1 as u32, h1 as u32],
+                };
+                let ds2_u = DownsampleUniform {
+                    dims: [w1 as u32, h1 as u32, w2 as u32, h2 as u32],
+                };
+
+                let (dst_p0, dst_p1) = if is_identity {
+                    (&ref_pyr0, &ref_pyr1)
                 } else {
-                    global_shift_from_pyr2(&ref_p2_cpu, &p2, w2, h2)
+                    (&cur_pyr0, &cur_pyr1)
                 };
 
                 runner.begin()?;
-                if !is_identity {
-                    let align_u = TileAlignUniform {
-                        dims: [cells_x as u32, cells_y as u32, w1 as u32, h1 as u32],
-                        grid: [tiles_x as i32, tiles_y as i32, gdx, gdy],
+                if is_identity {
+                    runner.fill_zero(hdr_num.buffer(), hdr_num.size());
+                    runner.fill_zero(hdr_state.buffer(), hdr_state.size());
+                }
+                runner.dispatch(
+                    &pipes.unpack_guide,
+                    &[
+                        raw_upload.pair(),
+                        cur_bayer.pair(),
+                        dst_p0.pair(),
+                        peak_single.pair(),
+                    ],
+                    &unpack_u,
+                    (cells_x as u32).div_ceil(16),
+                    (cells_y as u32).div_ceil(16),
+                )?;
+                runner.barrier();
+                runner.dispatch(
+                    &pipes.downsample,
+                    &[dst_p0.pair(), dst_p1.pair()],
+                    &ds1_u,
+                    (w1 as u32).div_ceil(16),
+                    (h1 as u32).div_ceil(16),
+                )?;
+                runner.barrier();
+                runner.dispatch(
+                    &pipes.downsample,
+                    &[dst_p1.pair(), cur_pyr2.pair()],
+                    &ds2_u,
+                    (w2 as u32).div_ceil(16),
+                    (h2 as u32).div_ceil(16),
+                )?;
+                runner.barrier();
+                runner.copy(
+                    cur_pyr2.buffer(),
+                    pyr2_readback.raw().buffer,
+                    cur_pyr2.size(),
+                );
+
+                if is_identity {
+                    // Identity frame needs no alignment: warp + anchor + accum
+                    // (and norm/hdr_merge if single-frame ref group) in the same CB!
+                    let warp_u = WarpUniform {
+                        dims: [width as u32, height as u32, tiles_x as u32, tiles_y as u32],
+                        cfg: [camera.clip, CLIP_TAPER, 1.0, 0.0],
                     };
                     runner.dispatch(
-                        &pipes.tile_align,
+                        &pipes.warp_frame,
                         &[
-                            ref_pyr0.pair(),
-                            cur_pyr0.pair(),
-                            ref_pyr1.pair(),
-                            cur_pyr1.pair(),
+                            cur_bayer.pair(),
+                            peak_single.pair(),
                             tile_shifts.pair(),
+                            warped_bayer.pair(),
+                            warped_cw.pair(),
                         ],
-                        &align_u,
-                        (tiles_x as u32).div_ceil(8),
-                        (tiles_y as u32).div_ceil(8),
+                        &warp_u,
+                        (cells_x as u32).div_ceil(16),
+                        (cells_y as u32).div_ceil(16),
                     )?;
                     runner.barrier();
+                    runner.copy(
+                        warped_bayer.buffer(),
+                        anchor_bayer.buffer(),
+                        bayer_bytes as vk::DeviceSize,
+                    );
+                    runner.barrier();
+                    let acc_u = GroupAccumUniform {
+                        dims: [width as u32, height as u32, 1, 0],
+                        cfg: [g_gain, 0.0, 0.0, 0.0],
+                    };
+                    runner.dispatch(
+                        &pipes.group_accum,
+                        &[
+                            warped_bayer.pair(),
+                            warped_cw.pair(),
+                            anchor_bayer.pair(),
+                            group_accum.pair(),
+                            group_state.pair(),
+                        ],
+                        &acc_u,
+                        (cells_x as u32).div_ceil(16),
+                        (cells_y as u32).div_ceil(16),
+                    )?;
+                    if is_last_frame {
+                        let norm_u = NormGroupUniform {
+                            dims: [width as u32, height as u32, 0, 0],
+                            cfg: [1.0 / frame_count as f32, 0.0, 0.0, 0.0],
+                        };
+                        let hdr_u = HdrMergeUniform {
+                            dims: [width as u32, height as u32, 1, u32::from(is_short)],
+                            cfg: [g_exp, ref_exp, g_gain, ref_gain],
+                        };
+                        runner.barrier();
+                        runner.dispatch(
+                            &pipes.norm_group,
+                            &[group_accum.pair(), group_state.pair()],
+                            &norm_u,
+                            (cells_x as u32).div_ceil(16),
+                            (cells_y as u32).div_ceil(16),
+                        )?;
+                        runner.barrier();
+                        runner.copy(
+                            group_accum.buffer(),
+                            ref_mean.buffer(),
+                            bayer_bytes as vk::DeviceSize,
+                        );
+                        runner.barrier();
+                        runner.dispatch(
+                            &pipes.hdr_merge,
+                            &[
+                                group_accum.pair(),
+                                group_state.pair(),
+                                ref_mean.pair(),
+                                hdr_num.pair(),
+                                hdr_state.pair(),
+                            ],
+                            &hdr_u,
+                            (cells_x as u32).div_ceil(16),
+                            (cells_y as u32).div_ceil(16),
+                        )?;
+                        if is_last_group {
+                            let fin_u = FinalizeHdrUniform {
+                                dims: [width as u32, height as u32, 0, 0],
+                                cfg: [
+                                    (camera.clip - camera.black) / shortest_exp.max(1e-6),
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                ],
+                            };
+                            runner.barrier();
+                            runner.dispatch(
+                                &pipes.finalize_hdr,
+                                &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
+                                &fin_u,
+                                (cells_x as u32).div_ceil(16),
+                                (cells_y as u32).div_ceil(16),
+                            )?;
+                        }
+                    }
+                    runner.submit_and_wait()?;
+                    pyr2_readback.raw().invalidate(&gpu.device)?;
+                    // SAFETY: pyr2_readback holds w2 * h2 f32s.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(pyr2_readback.raw().ptr.cast::<f32>(), w2 * h2)
+                    };
+                    ref_p2_cpu = slice.to_vec();
+                    t_unpack += tu.elapsed();
+                    continue;
                 }
+
+                runner.submit_and_wait()?;
+                pyr2_readback.raw().invalidate(&gpu.device)?;
+                // SAFETY: pyr2_readback holds w2 * h2 f32s.
+                let p2 = unsafe {
+                    std::slice::from_raw_parts(pyr2_readback.raw().ptr.cast::<f32>(), w2 * h2)
+                };
+                let (gdx, gdy) = global_shift_from_pyr2(&ref_p2_cpu, p2, w2, h2);
+                t_unpack += tu.elapsed();
+
+                let tm = Instant::now();
+                runner.begin()?;
+                let align_u = TileAlignUniform {
+                    dims: [cells_x as u32, cells_y as u32, w1 as u32, h1 as u32],
+                    grid: [tiles_x as i32, tiles_y as i32, gdx, gdy],
+                };
+                runner.dispatch(
+                    &pipes.tile_align,
+                    &[
+                        ref_pyr0.pair(),
+                        cur_pyr0.pair(),
+                        ref_pyr1.pair(),
+                        cur_pyr1.pair(),
+                        tile_shifts.pair(),
+                    ],
+                    &align_u,
+                    tiles_x as u32,
+                    tiles_y as u32,
+                )?;
+                runner.barrier();
 
                 let warp_u = WarpUniform {
                     dims: [width as u32, height as u32, tiles_x as u32, tiles_y as u32],
-                    cfg: [
-                        camera.clip,
-                        CLIP_TAPER,
-                        if is_identity { 1.0 } else { 0.0 },
-                        0.0,
-                    ],
+                    cfg: [camera.clip, CLIP_TAPER, 0.0, 0.0],
                 };
                 runner.dispatch(
                     &pipes.warp_frame,
@@ -1350,76 +1437,75 @@ pub(crate) fn develop_to_rgb_gpu(
                     (cells_x as u32).div_ceil(16),
                     (cells_y as u32).div_ceil(16),
                 )?;
+
+                if is_last_frame {
+                    let norm_u = NormGroupUniform {
+                        dims: [width as u32, height as u32, 0, 0],
+                        cfg: [1.0 / frame_count as f32, 0.0, 0.0, 0.0],
+                    };
+                    let hdr_u = HdrMergeUniform {
+                        dims: [
+                            width as u32,
+                            height as u32,
+                            u32::from(is_ref_group),
+                            u32::from(is_short),
+                        ],
+                        cfg: [g_exp, ref_exp, g_gain, ref_gain],
+                    };
+                    runner.barrier();
+                    runner.dispatch(
+                        &pipes.norm_group,
+                        &[group_accum.pair(), group_state.pair()],
+                        &norm_u,
+                        (cells_x as u32).div_ceil(16),
+                        (cells_y as u32).div_ceil(16),
+                    )?;
+                    runner.barrier();
+                    if is_ref_group {
+                        runner.copy(
+                            group_accum.buffer(),
+                            ref_mean.buffer(),
+                            bayer_bytes as vk::DeviceSize,
+                        );
+                        runner.barrier();
+                    }
+                    runner.dispatch(
+                        &pipes.hdr_merge,
+                        &[
+                            group_accum.pair(),
+                            group_state.pair(),
+                            ref_mean.pair(),
+                            hdr_num.pair(),
+                            hdr_state.pair(),
+                        ],
+                        &hdr_u,
+                        (cells_x as u32).div_ceil(16),
+                        (cells_y as u32).div_ceil(16),
+                    )?;
+                    if is_last_group {
+                        let fin_u = FinalizeHdrUniform {
+                            dims: [width as u32, height as u32, 0, 0],
+                            cfg: [
+                                (camera.clip - camera.black) / shortest_exp.max(1e-6),
+                                0.0,
+                                0.0,
+                                0.0,
+                            ],
+                        };
+                        runner.barrier();
+                        runner.dispatch(
+                            &pipes.finalize_hdr,
+                            &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
+                            &fin_u,
+                            (cells_x as u32).div_ceil(16),
+                            (cells_y as u32).div_ceil(16),
+                        )?;
+                    }
+                }
                 runner.submit_and_wait()?;
+                t_align_merge += tm.elapsed();
             }
-
-            // Normalize group_accum -> mean ADU, copy to ref_mean if ref group,
-            // and merge into HDR radiance accumulators.
-            let norm_u = NormGroupUniform {
-                dims: [width as u32, height as u32, 0, 0],
-                cfg: [1.0 / group.frames.len() as f32, 0.0, 0.0, 0.0],
-            };
-            let hdr_u = HdrMergeUniform {
-                dims: [
-                    width as u32,
-                    height as u32,
-                    u32::from(is_ref_group),
-                    u32::from(is_short),
-                ],
-                cfg: [g_exp, ref_exp, g_gain, ref_gain],
-            };
-            runner.begin()?;
-            runner.dispatch(
-                &pipes.norm_group,
-                &[group_accum.pair(), group_state.pair()],
-                &norm_u,
-                (cells_x as u32).div_ceil(16),
-                (cells_y as u32).div_ceil(16),
-            )?;
-            runner.barrier();
-            if is_ref_group {
-                runner.copy(
-                    group_accum.buffer(),
-                    ref_mean.buffer(),
-                    bayer_bytes as vk::DeviceSize,
-                );
-                runner.barrier();
-            }
-            runner.dispatch(
-                &pipes.hdr_merge,
-                &[
-                    group_accum.pair(),
-                    group_state.pair(),
-                    ref_mean.pair(),
-                    hdr_num.pair(),
-                    hdr_state.pair(),
-                ],
-                &hdr_u,
-                (cells_x as u32).div_ceil(16),
-                (cells_y as u32).div_ceil(16),
-            )?;
-            runner.submit_and_wait()?;
         }
-
-        // Finalize HDR linear radiance mosaic in place.
-        let fin_u = FinalizeHdrUniform {
-            dims: [width as u32, height as u32, 0, 0],
-            cfg: [
-                (camera.clip - camera.black) / shortest_exp.max(1e-6),
-                0.0,
-                0.0,
-                0.0,
-            ],
-        };
-        runner.begin()?;
-        runner.dispatch(
-            &pipes.finalize_hdr,
-            &[hdr_num.pair(), hdr_state.pair(), peak_single.pair()],
-            &fin_u,
-            (cells_x as u32).div_ceil(16),
-            (cells_y as u32).div_ceil(16),
-        )?;
-        runner.submit_and_wait()?;
 
         let eff: f32 = groups
             .iter()
@@ -1530,6 +1616,7 @@ pub(crate) fn develop_to_rgb_gpu(
     };
 
     // Batch 1: BPC+LSC -> Demosaic Green -> Demosaic WB -> Denoise (2 passes) -> LTM 4x Downsample + Hist.
+    let tb1 = Instant::now();
     runner.begin()?;
     runner.dispatch(
         &pipes.bpc_lsc,
@@ -1585,7 +1672,7 @@ pub(crate) fn develop_to_rgb_gpu(
         )?;
     }
     runner.submit_and_wait()?;
-
+    let t_batch1 = tb1.elapsed();
     // Free Bayer buffers before allocating final sRGB / output buffers.
     drop(hdr_num);
     drop(bayer_clean);
@@ -1654,6 +1741,7 @@ pub(crate) fn develop_to_rgb_gpu(
     };
 
     // Batch 2: Guided filter (if active) -> Tonemap -> Sharpen + Orient + Zoom Crop.
+    let tb2 = Instant::now();
     runner.begin()?;
     if ltm_params.enabled {
         let radius = (dw.min(dh) / 24).clamp(4, 24) as u32;
@@ -1730,9 +1818,22 @@ pub(crate) fn develop_to_rgb_gpu(
         (crop_h as u32).div_ceil(16),
     )?;
     runner.submit_and_wait()?;
+    let t_batch2 = tb2.elapsed();
 
     out_rgba.raw().invalidate(&gpu.device)?;
     let isp_elapsed = started.elapsed();
+    if profile {
+        eprintln!(
+            "braun-profile: alloc_merge={:.1}ms sharp={:.1}ms unpack={:.1}ms align_merge={:.1}ms batch1={:.1}ms batch2={:.1}ms total_isp={:.1}ms",
+            t_alloc_merge.as_secs_f64() * 1e3,
+            t_sharp.as_secs_f64() * 1e3,
+            t_unpack.as_secs_f64() * 1e3,
+            t_align_merge.as_secs_f64() * 1e3,
+            t_batch1.as_secs_f64() * 1e3,
+            t_batch2.as_secs_f64() * 1e3,
+            isp_elapsed.as_secs_f64() * 1e3,
+        );
+    }
 
     // Unpack RGBA8 -> RGB8 for JPEG encoding.
     let n_px = crop_w * crop_h;
@@ -2029,6 +2130,67 @@ mod tests {
         assert!(
             mtk_mad < 1.0,
             "GPU MTK single-frame mismatch: MAD={mtk_mad:.3}"
+        );
+    }
+
+    #[test]
+    fn gpu_tile_align_tracks_local_motion_like_cpu() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let (w, h) = (160usize, 128usize);
+        let stride = w * 5 / 4;
+        // Structured checkerboard/sine pattern where right half shifts by (3, -2) cells
+        // (6, -4 pixels) in frame 1 so tile alignment must find non-zero local shifts.
+        let pattern = |x: usize, y: usize| -> u16 {
+            let cx = x / 2;
+            let cy = y / 2;
+            let fx = ((cx as f32 * 0.45).sin() * 140.0) + ((cy as f32 * 0.37).cos() * 140.0);
+            let box_bump = if (cx / 6 + cy / 6).is_multiple_of(2) {
+                90.0
+            } else {
+                -90.0
+            };
+            (460.0 + fx + box_bump).round().clamp(80.0, 960.0) as u16
+        };
+        let frame0 = make_raw10(w, h, pattern);
+        let frame1 = make_raw10(w, h, |x, y| {
+            if x >= w / 2 {
+                let sx = (x as isize - 6).clamp(0, (w - 1) as isize) as usize;
+                let sy = (y as isize + 4).clamp(0, (h - 1) as isize) as usize;
+                pattern(sx, sy)
+            } else {
+                pattern(x, y)
+            }
+        });
+        let groups = vec![Group {
+            exposure: 10_000.0,
+            frames: vec![frame0, frame1],
+        }];
+        let cam = test_cam(w as u32, h as u32, Bayer::Rggb, 0);
+        let rendering = Rendering::neutral(&cam.colour);
+        let opts = DevelopOptions {
+            sensor_gain: 1.5,
+            gpu: Some(gpu.clone()),
+            ..DevelopOptions::default()
+        };
+        let (cpu_px, _, _, _) = develop_to_rgb_cpu(
+            &groups, &cam, stride, 10_000.0, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let (gpu_px, _, _, _) = develop_to_rgb_gpu(
+            &gpu, &groups, &cam, stride, 10_000.0, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let mad = cpu_px
+            .iter()
+            .zip(&gpu_px)
+            .map(|(&a, &b)| a.abs_diff(b) as f64)
+            .sum::<f64>()
+            / cpu_px.len() as f64;
+        assert!(
+            mad < 1.5,
+            "GPU vs CPU local tile-motion alignment mismatch: MAD={mad:.3}"
         );
     }
 }

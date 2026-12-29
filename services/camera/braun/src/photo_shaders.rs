@@ -26,12 +26,15 @@ fn read_byte(off: u32) -> u32 {
     return (raw_words[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu;
 }
 
-fn read_qcom(row_off: u32, x: u32) -> f32 {
-    let group = row_off + (x >> 2u) * 5u;
-    let sub = x & 3u;
-    let hi = read_byte(group + sub);
-    let lo = (read_byte(group + 4u) >> (sub * 2u)) & 3u;
-    return f32((hi << 2u) | lo);
+fn read_qcom_pair(row_off: u32, x0: u32) -> vec2<f32> {
+    let group = row_off + (x0 >> 2u) * 5u;
+    let sub = x0 & 3u;
+    let lsb = read_byte(group + 4u);
+    let hi0 = read_byte(group + sub);
+    let hi1 = read_byte(group + sub + 1u);
+    let lo0 = (lsb >> (sub * 2u)) & 3u;
+    let lo1 = (lsb >> ((sub + 1u) * 2u)) & 3u;
+    return vec2<f32>(f32((hi0 << 2u) | lo0), f32((hi1 << 2u) | lo1));
 }
 
 fn pick4(p00: f32, p10: f32, p01: f32, p11: f32, dx: u32, dy: u32) -> f32 {
@@ -71,10 +74,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         s01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
         s11 = f32(min(w1 >> 20u, 1023u));
     } else {
-        s00 = read_qcom(row0, x0);
-        s10 = read_qcom(row0, x0 + 1u);
-        s01 = read_qcom(row1, x0);
-        s11 = read_qcom(row1, x0 + 1u);
+        let top = read_qcom_pair(row0, x0);
+        let bot = read_qcom_pair(row1, x0);
+        s00 = top.x;
+        s10 = top.y;
+        s01 = bot.x;
+        s11 = bot.y;
     }
 
     let black = p.levels.x;
@@ -144,67 +149,25 @@ struct Params {
 
 const TILE: u32 = 16u;
 
-fn zm_l1_p1(x0: u32, y0: u32, x1: u32, y1: u32, dx: i32, dy: i32) -> f32 {
-    let w = i32(p.dims.z);
-    let h = i32(p.dims.w);
-    let uw = p.dims.z;
-    var sum_a = 0.0;
-    var sum_b = 0.0;
-    var cnt = 0.0;
-    for (var y = y0; y < y1; y = y + 1u) {
-        let by = u32(clamp(i32(y) + dy, 0, h - 1));
-        for (var x = x0; x < x1; x = x + 1u) {
-            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
-            sum_a = sum_a + ref_p1[y * uw + x];
-            sum_b = sum_b + cur_p1[by * uw + bx];
-            cnt = cnt + 1.0;
-        }
-    }
-    let dm = (sum_a - sum_b) / max(cnt, 1.0);
-    var sad = 0.0;
-    for (var y = y0; y < y1; y = y + 1u) {
-        let by = u32(clamp(i32(y) + dy, 0, h - 1));
-        for (var x = x0; x < x1; x = x + 1u) {
-            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
-            sad = sad + abs(ref_p1[y * uw + x] - cur_p1[by * uw + bx] - dm);
-        }
-    }
-    return sad / max(cnt, 1.0);
-}
+var<workgroup> ref_s: array<f32, 256>;
+var<workgroup> cur_s: array<f32, 400>;
+var<workgroup> red_s: array<f32, 64>;
+var<workgroup> best1_s: vec2<i32>;
 
-fn zm_l1_p0(x0: u32, y0: u32, x1: u32, y1: u32, dx: i32, dy: i32) -> f32 {
-    let w = i32(p.dims.x);
-    let h = i32(p.dims.y);
-    let uw = p.dims.x;
-    var sum_a = 0.0;
-    var sum_b = 0.0;
-    var cnt = 0.0;
-    for (var y = y0; y < y1; y = y + 1u) {
-        let by = u32(clamp(i32(y) + dy, 0, h - 1));
-        for (var x = x0; x < x1; x = x + 1u) {
-            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
-            sum_a = sum_a + ref_p0[y * uw + x];
-            sum_b = sum_b + cur_p0[by * uw + bx];
-            cnt = cnt + 1.0;
-        }
-    }
-    let dm = (sum_a - sum_b) / max(cnt, 1.0);
-    var sad = 0.0;
-    for (var y = y0; y < y1; y = y + 1u) {
-        let by = u32(clamp(i32(y) + dy, 0, h - 1));
-        for (var x = x0; x < x1; x = x + 1u) {
-            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
-            sad = sad + abs(ref_p0[y * uw + x] - cur_p0[by * uw + bx] - dm);
-        }
-    }
-    return sad / max(cnt, 1.0);
-}
-
+// One 64-thread workgroup processes one 16x16-cell tile cooperatively in shared
+// memory, achieving coalesced global reads and evaluating all 25 search offsets
+// in parallel per pyramid level.
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
     let tiles_x = u32(p.grid.x);
     let tiles_y = u32(p.grid.y);
-    if gid.x >= tiles_x || gid.y >= tiles_y {
+    let tx = wid.x;
+    let ty = wid.y;
+    if tx >= tiles_x || ty >= tiles_y {
         return;
     }
     let gdx = p.grid.z;
@@ -214,64 +177,222 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w1 = p.dims.z;
     let h1 = p.dims.w;
     if w0 < TILE * 2u || h0 < TILE * 2u {
-        shifts[gid.y * tiles_x + gid.x] = vec2<i32>(gdx, gdy);
+        if tid == 0u {
+            shifts[ty * tiles_x + tx] = vec2<i32>(gdx, gdy);
+        }
         return;
     }
 
-    let x0 = gid.x * TILE;
-    let y0 = gid.y * TILE;
+    let x0 = tx * TILE;
+    let y0 = ty * TILE;
     let x1 = min(x0 + TILE, w0);
     let y1 = min(y0 + TILE, h0);
+    let tw = x1 - x0;
+    let th = y1 - y0;
+    let cnt0 = max(f32(tw * th), 1.0);
+
     let hx0 = min(x0 >> 1u, w1 - 1u);
     let hy0 = min(y0 >> 1u, h1 - 1u);
     let hx1 = max(min((x1 + 1u) >> 1u, w1), hx0 + 1u);
     let hy1 = max(min((y1 + 1u) >> 1u, h1), hy0 + 1u);
+    let htw = hx1 - hx0;
+    let hth = hy1 - hy0;
+    let hcnt = max(f32(htw * hth), 1.0);
 
     let g1x = gdx / 2;
     let g1y = gdy / 2;
-    var best1_cost = 1e30;
-    var best1_x = g1x;
-    var best1_y = g1y;
-    for (var oy = -2; oy <= 2; oy = oy + 1) {
-        for (var ox = -2; ox <= 2; ox = ox + 1) {
-            let cx = g1x + ox;
-            let cy = g1y + oy;
-            let d2 = f32(ox * ox + oy * oy);
-            let cost = zm_l1_p1(hx0, hy0, hx1, hy1, cx, cy) * (1.0 + 0.005 * d2) + 1e-4 * d2;
-            if cost < best1_cost {
-                best1_cost = cost;
-                best1_x = cx;
-                best1_y = cy;
+    let w1_max = i32(w1) - 1;
+    let h1_max = i32(h1) - 1;
+
+    // --- Level 1 (half-res 8x8 tile, 12x12 cur patch) ---
+    var r1_val = 0.0;
+    if lid.x < htw && lid.y < hth {
+        r1_val = ref_p1[(hy0 + lid.y) * w1 + (hx0 + lid.x)];
+        ref_s[lid.y * 8u + lid.x] = r1_val;
+    }
+    red_s[tid] = r1_val;
+    for (var i = tid; i < 144u; i = i + 64u) {
+        let px = i % 12u;
+        let py = i / 12u;
+        let bx = u32(clamp(i32(hx0) + g1x - 2 + i32(px), 0, w1_max));
+        let by = u32(clamp(i32(hy0) + g1y - 2 + i32(py), 0, h1_max));
+        cur_s[i] = cur_p1[by * w1 + bx];
+    }
+    workgroupBarrier();
+
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = red_s[tid] + red_s[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let sum_a1 = red_s[0u];
+    workgroupBarrier();
+
+    var cand_c1 = 1e30;
+    if tid < 25u {
+        let ox = i32(tid % 5u) - 2;
+        let oy = i32(tid / 5u) - 2;
+        let ux = u32(ox + 2);
+        let uy = u32(oy + 2);
+        var sum_b = 0.0;
+        for (var y = 0u; y < hth; y = y + 1u) {
+            let crow = (y + uy) * 12u + ux;
+            for (var x = 0u; x < htw; x = x + 1u) {
+                sum_b = sum_b + cur_s[crow + x];
             }
         }
+        let dm = (sum_a1 - sum_b) / hcnt;
+        var sad = 0.0;
+        for (var y = 0u; y < hth; y = y + 1u) {
+            let rrow = y * 8u;
+            let crow = (y + uy) * 12u + ux;
+            for (var x = 0u; x < htw; x = x + 1u) {
+                sad = sad + abs(ref_s[rrow + x] - cur_s[crow + x] - dm);
+            }
+        }
+        let d2 = f32(ox * ox + oy * oy);
+        cand_c1 = (sad / hcnt) * (1.0 + 0.005 * d2) + 1e-4 * d2;
     }
+    red_s[tid] = cand_c1;
+    workgroupBarrier();
 
-    let base_x = best1_x * 2;
-    let base_y = best1_y * 2;
-    let global_sad = zm_l1_p0(x0, y0, x1, y1, gdx, gdy);
-    var best0_cost = global_sad;
-    var best0_x = gdx;
-    var best0_y = gdy;
-    for (var oy = -2; oy <= 2; oy = oy + 1) {
-        for (var ox = -2; ox <= 2; ox = ox + 1) {
-            let cx = base_x + ox;
-            let cy = base_y + oy;
-            let ddx = cx - gdx;
-            let ddy = cy - gdy;
-            if abs(ddx) > 8 || abs(ddy) > 8 {
-                continue;
+    if tid == 0u {
+        var best_c = 1e30;
+        var best_ox = 0;
+        var best_oy = 0;
+        for (var k = 0u; k < 25u; k = k + 1u) {
+            let c = red_s[k];
+            if c < best_c {
+                best_c = c;
+                best_ox = i32(k % 5u) - 2;
+                best_oy = i32(k / 5u) - 2;
+            }
+        }
+        best1_s = vec2<i32>(g1x + best_ox, g1y + best_oy);
+    }
+    workgroupBarrier();
+
+    // --- Level 0 (full-res 16x16 tile): load ref + global-shift cur ---
+    let w0_max = i32(w0) - 1;
+    let h0_max = i32(h0) - 1;
+    var part_a = 0.0;
+    var part_bg = 0.0;
+    for (var i = tid; i < 256u; i = i + 64u) {
+        let px = i & 15u;
+        let py = i >> 4u;
+        if px < tw && py < th {
+            let ra = ref_p0[(y0 + py) * w0 + (x0 + px)];
+            let gx = u32(clamp(i32(x0 + px) + gdx, 0, w0_max));
+            let gy = u32(clamp(i32(y0 + py) + gdy, 0, h0_max));
+            let bg = cur_p0[gy * w0 + gx];
+            ref_s[i] = ra;
+            cur_s[i] = bg;
+            part_a = part_a + ra;
+            part_bg = part_bg + bg;
+        }
+    }
+    red_s[tid] = part_a;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = red_s[tid] + red_s[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let sum_a0 = red_s[0u];
+    workgroupBarrier();
+
+    red_s[tid] = part_bg;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = red_s[tid] + red_s[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let dm_g = (sum_a0 - red_s[0u]) / cnt0;
+    workgroupBarrier();
+
+    var part_sad_g = 0.0;
+    for (var i = tid; i < 256u; i = i + 64u) {
+        let px = i & 15u;
+        let py = i >> 4u;
+        if px < tw && py < th {
+            part_sad_g = part_sad_g + abs(ref_s[i] - cur_s[i] - dm_g);
+        }
+    }
+    red_s[tid] = part_sad_g;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if tid < s {
+            red_s[tid] = red_s[tid] + red_s[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let global_sad = red_s[0u] / cnt0;
+
+    // Load 20x20 Level-0 cur patch around best1 * 2.
+    let base_x = best1_s.x * 2;
+    let base_y = best1_s.y * 2;
+    for (var i = tid; i < 400u; i = i + 64u) {
+        let px = i % 20u;
+        let py = i / 20u;
+        let bx = u32(clamp(i32(x0) + base_x - 2 + i32(px), 0, w0_max));
+        let by = u32(clamp(i32(y0) + base_y - 2 + i32(py), 0, h0_max));
+        cur_s[i] = cur_p0[by * w0 + bx];
+    }
+    workgroupBarrier();
+
+    var cand_c0 = 1e30;
+    if tid < 25u {
+        let ox = i32(tid % 5u) - 2;
+        let oy = i32(tid / 5u) - 2;
+        let cx = base_x + ox;
+        let cy = base_y + oy;
+        let ddx = cx - gdx;
+        let ddy = cy - gdy;
+        if abs(ddx) <= 8 && abs(ddy) <= 8 {
+            let ux = u32(ox + 2);
+            let uy = u32(oy + 2);
+            var sum_b = 0.0;
+            for (var y = 0u; y < th; y = y + 1u) {
+                let crow = (y + uy) * 20u + ux;
+                for (var x = 0u; x < tw; x = x + 1u) {
+                    sum_b = sum_b + cur_s[crow + x];
+                }
+            }
+            let dm = (sum_a0 - sum_b) / cnt0;
+            var sad = 0.0;
+            for (var y = 0u; y < th; y = y + 1u) {
+                let rrow = y * 16u;
+                let crow = (y + uy) * 20u + ux;
+                for (var x = 0u; x < tw; x = x + 1u) {
+                    sad = sad + abs(ref_s[rrow + x] - cur_s[crow + x] - dm);
+                }
             }
             let d2 = f32(ddx * ddx + ddy * ddy);
-            let cost = zm_l1_p0(x0, y0, x1, y1, cx, cy) * (1.0 + 0.0015 * d2) + 2e-5 * d2;
-            if cost < best0_cost {
-                best0_cost = cost;
-                best0_x = cx;
-                best0_y = cy;
-            }
+            cand_c0 = (sad / cnt0) * (1.0 + 0.0015 * d2) + 2e-5 * d2;
         }
     }
-    let chosen = select(vec2<i32>(gdx, gdy), vec2<i32>(best0_x, best0_y), best0_cost < global_sad * 0.92);
-    shifts[gid.y * tiles_x + gid.x] = chosen;
+    red_s[tid] = cand_c0;
+    workgroupBarrier();
+
+    if tid == 0u {
+        var best_c = global_sad;
+        var best_x = gdx;
+        var best_y = gdy;
+        for (var k = 0u; k < 25u; k = k + 1u) {
+            let c = red_s[k];
+            if c < best_c {
+                best_c = c;
+                best_x = base_x + (i32(k % 5u) - 2);
+                best_y = base_y + (i32(k / 5u) - 2);
+            }
+        }
+        let chosen = select(vec2<i32>(gdx, gdy), vec2<i32>(best_x, best_y), best_c < global_sad * 0.92);
+        shifts[ty * tiles_x + tx] = chosen;
+    }
 }
 "#;
 
@@ -1010,33 +1131,46 @@ fn ycocg_to_luma(raw: vec2<u32>) -> f32 {
     return max(0.2126 * (sr * sr) + 0.7152 * (sg * sg) + 0.0722 * (sb * sb), 1e-4);
 }
 
+var<workgroup> local_hist: array<atomic<u32>, 256>;
+
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    atomicStore(&local_hist[tid], 0u);
+    workgroupBarrier();
+
     let dw = p.dims.z;
     let dh = p.dims.w;
-    if gid.x >= dw || gid.y >= dh {
-        return;
-    }
-    let width = p.dims.x;
-    let height = p.dims.y;
-    let x0 = gid.x * 4u;
-    let y0 = gid.y * 4u;
-    let x1 = min(x0 + 4u, width);
-    let y1 = min(y0 + 4u, height);
+    if gid.x < dw && gid.y < dh {
+        let width = p.dims.x;
+        let height = p.dims.y;
+        let x0 = gid.x * 4u;
+        let y0 = gid.y * 4u;
+        let x1 = min(x0 + 4u, width);
+        let y1 = min(y0 + 4u, height);
 
-    var sum = 0.0;
-    var cnt = 0.0;
-    for (var y = y0; y < y1; y = y + 1u) {
-        let row = y * width;
-        for (var x = x0; x < x1; x = x + 1u) {
-            sum = sum + log2(ycocg_to_luma(ycocg[row + x]));
-            cnt = cnt + 1.0;
+        var sum = 0.0;
+        var cnt = 0.0;
+        for (var y = y0; y < y1; y = y + 1u) {
+            let row = y * width;
+            for (var x = x0; x < x1; x = x + 1u) {
+                sum = sum + log2(ycocg_to_luma(ycocg[row + x]));
+                cnt = cnt + 1.0;
+            }
         }
+        let l_val = sum / max(cnt, 1.0);
+        luma_ds[gid.y * dw + gid.x] = vec2<f32>(l_val, l_val * l_val);
+        let bin = u32(clamp(floor((l_val - p.cfg.x) * p.cfg.y + 0.5), 0.0, 255.0));
+        atomicAdd(&local_hist[bin], 1u);
     }
-    let l_val = sum / max(cnt, 1.0);
-    luma_ds[gid.y * dw + gid.x] = vec2<f32>(l_val, l_val * l_val);
-    let bin = u32(clamp(floor((l_val - p.cfg.x) * p.cfg.y + 0.5), 0.0, 255.0));
-    atomicAdd(&hist[bin], 1u);
+
+    workgroupBarrier();
+    let c = atomicLoad(&local_hist[tid]);
+    if c > 0u {
+        atomicAdd(&hist[tid], c);
+    }
 }
 "#;
 
