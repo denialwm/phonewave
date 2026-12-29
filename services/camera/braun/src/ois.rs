@@ -623,8 +623,7 @@ pub mod qsh {
                 continue;
             }
             let word = |i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
-            let (cmd, id, raw_instance, node, port) =
-                (word(0), word(1), word(2), word(3), word(4));
+            let (cmd, id, raw_instance, node, port) = (word(0), word(1), word(2), word(3), word(4));
             if cmd != TYPE_NEW_SERVER {
                 continue;
             }
@@ -688,10 +687,7 @@ pub mod qsh {
                 let Ok(msg) = decode_qmi_message(&buf[..n]) else {
                     continue;
                 };
-                if msg.kind == QmiKind::Response
-                    && msg.txn == txn
-                    && msg.id == QMI_SNS_CLIENT_REQ
-                {
+                if msg.kind == QmiKind::Response && msg.txn == txn && msg.id == QMI_SNS_CLIENT_REQ {
                     return msg.result().map_err(|code| {
                         io::Error::other(format!("QSH QMI error {code:#06x} for msg {msg_id}"))
                     });
@@ -839,12 +835,7 @@ impl fmt::Display for OisBackend {
                 write!(f, "v4l2 {entity} ({})", mode.name())
             }
             OisBackend::Qsh(cfg) => match cfg.suid {
-                Some(suid) => write!(
-                    f,
-                    "qsh {} ({suid}, {})",
-                    cfg.sensor_type,
-                    cfg.mode.name()
-                ),
+                Some(suid) => write!(f, "qsh {} ({suid}, {})", cfg.sensor_type, cfg.mode.name()),
                 None => write!(f, "qsh {} ({})", cfg.sensor_type, cfg.mode.name()),
             },
         }
@@ -878,7 +869,11 @@ impl V4l2OisSession {
         // Retry once after a short settle if the shared camera rail or CCI bus
         // returns a transient I2C NACK/error during a rapid lens switch.
         let path = graph.node_path(entity)?;
-        let file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             Ok(file) => file,
             Err(first)
                 if matches!(
@@ -1004,7 +999,11 @@ impl QshOisSession {
         Ok(session)
     }
 
-    fn send_config(&mut self, mode: qsh::OisMgrMode, timeout: std::time::Duration) -> io::Result<()> {
+    fn send_config(
+        &mut self,
+        mode: qsh::OisMgrMode,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
         let Some(client) = &mut self.client else {
             return Err(io::Error::other("QSH OIS session is closed"));
         };
@@ -1054,12 +1053,8 @@ impl OisSession for QshOisSession {
             // then close QRTR socket so ADSP runs ois_manager_inst_deinit.
             let _ = self.send_config(qsh::OisMgrMode::CenteringOff, Self::TEARDOWN_TIMEOUT);
             if let Some(mut client) = self.client.take() {
-                let _ = client.send_request(
-                    self.suid,
-                    qsh::MSG_DISABLE,
-                    &[],
-                    Self::TEARDOWN_TIMEOUT,
-                );
+                let _ =
+                    client.send_request(self.suid, qsh::MSG_DISABLE, &[], Self::TEARDOWN_TIMEOUT);
                 drop(client);
             }
         }
@@ -1252,10 +1247,16 @@ mod tests {
         let bytes = msg.encode();
         let fields: Vec<(u32, PbValue<'_>)> = PbReader::new(&bytes).collect();
         assert_eq!(fields.len(), 8);
-        assert_eq!(fields[0], (1, PbValue::Varint(OisMgrMode::CenteringOff as u64)));
+        assert_eq!(
+            fields[0],
+            (1, PbValue::Varint(OisMgrMode::CenteringOff as u64))
+        );
         assert_eq!(
             fields[1],
-            (2, PbValue::Varint(i64::from(OisConfig::pack_target_xy(-12, 34)) as u64))
+            (
+                2,
+                PbValue::Varint(i64::from(OisConfig::pack_target_xy(-12, 34)) as u64)
+            )
         );
         assert_eq!(fields[2], (3, PbValue::Varint(1)));
         assert_eq!(fields[3], (4, PbValue::Varint(42)));
@@ -1313,7 +1314,9 @@ mod tests {
         .encode();
         let req_pb = encode_client_request(suid, MSG_OIS_CONFIG, &payload);
         assert_eq!(
-            pb_field(&req_pb, 1).and_then(PbValue::as_bytes).and_then(Suid::decode),
+            pb_field(&req_pb, 1)
+                .and_then(PbValue::as_bytes)
+                .and_then(Suid::decode),
             Some(suid)
         );
         assert_eq!(pb_field(&req_pb, 2), Some(PbValue::Fixed32(MSG_OIS_CONFIG)));
@@ -1321,7 +1324,10 @@ mod tests {
         assert_eq!(pb_field(susp, 1), Some(PbValue::Varint(1)));
         assert_eq!(pb_field(susp, 2), Some(PbValue::Varint(0)));
         let std_req = pb_field(&req_pb, 4).and_then(PbValue::as_bytes).unwrap();
-        assert_eq!(pb_field(std_req, 2).and_then(PbValue::as_bytes), Some(payload.as_slice()));
+        assert_eq!(
+            pb_field(std_req, 2).and_then(PbValue::as_bytes),
+            Some(payload.as_slice())
+        );
 
         let qmi_bytes = encode_qmi_request(7, QMI_SNS_CLIENT_REQ, &req_pb);
         let decoded = decode_qmi_message(&qmi_bytes).unwrap();
@@ -1329,7 +1335,10 @@ mod tests {
         assert_eq!(decoded.txn, 7);
         assert_eq!(decoded.id, QMI_SNS_CLIENT_REQ);
         let tlv1 = decoded.tlv(0x01).unwrap();
-        assert_eq!(u16::from_le_bytes([tlv1[0], tlv1[1]]) as usize, req_pb.len());
+        assert_eq!(
+            u16::from_le_bytes([tlv1[0], tlv1[1]]) as usize,
+            req_pb.len()
+        );
         assert_eq!(&tlv1[2..], req_pb.as_slice());
         assert_eq!(decoded.tlv(0x10), Some(&[1u8][..]));
 
@@ -1429,13 +1438,21 @@ mod tests {
         let arbiter = OisArbiter::new();
         {
             let guard = arbiter
-                .acquire("s5kjn5", || Ok(MockOis::open("tele", OisMode::Centering, log.clone())))
+                .acquire("s5kjn5", || {
+                    Ok(MockOis::open("tele", OisMode::Centering, log.clone()))
+                })
                 .unwrap();
             assert_eq!(arbiter.active_state(), Some(OisState::Centering));
             guard.set_mode(OisMode::Still).unwrap();
-            assert_eq!(arbiter.active_state(), Some(OisState::Active(OisMode::Still)));
+            assert_eq!(
+                arbiter.active_state(),
+                Some(OisState::Active(OisMode::Still))
+            );
             guard.set_mode(OisMode::Video).unwrap();
-            assert_eq!(arbiter.active_state(), Some(OisState::Active(OisMode::Video)));
+            assert_eq!(
+                arbiter.active_state(),
+                Some(OisState::Active(OisMode::Video))
+            );
             guard.set_mode(OisMode::Centering).unwrap();
             assert_eq!(arbiter.active_state(), Some(OisState::Centering));
         }
@@ -1465,21 +1482,28 @@ mod tests {
 
         // 1. Activate Wide QSH OIS.
         let wide_guard = arbiter
-            .acquire("ovx9500", || Ok(MockOis::open("wide_qsh", OisMode::Still, log.clone())))
+            .acquire("ovx9500", || {
+                Ok(MockOis::open("wide_qsh", OisMode::Still, log.clone()))
+            })
             .unwrap();
         assert_eq!(arbiter.active_owner().as_deref(), Some("ovx9500"));
 
         // 2. Switch directly to Telephoto V4L2 OIS while wide_guard is still held:
         //    arbiter MUST park wide_qsh BEFORE opening tele_v4l2.
         let tele_guard = arbiter
-            .acquire("s5kjn5", || Ok(MockOis::open("tele_v4l2", OisMode::Still, log.clone())))
+            .acquire("s5kjn5", || {
+                Ok(MockOis::open("tele_v4l2", OisMode::Still, log.clone()))
+            })
             .unwrap();
         assert_eq!(arbiter.active_owner().as_deref(), Some("s5kjn5"));
 
         // Dropping the superseded wide_guard must NOT affect tele_v4l2.
         drop(wide_guard);
         assert_eq!(arbiter.active_owner().as_deref(), Some("s5kjn5"));
-        assert_eq!(arbiter.active_state(), Some(OisState::Active(OisMode::Still)));
+        assert_eq!(
+            arbiter.active_state(),
+            Some(OisState::Active(OisMode::Still))
+        );
 
         // 3. Failing to open incoming Wide OIS must still leave Telephoto parked.
         let failed = arbiter.acquire("ovx9500", || Err(io::Error::other("adsp offline")));
@@ -1491,7 +1515,9 @@ mod tests {
 
         // 4. Re-activate Wide OIS, then switch to non-OIS camera via park_all().
         let _wide2 = arbiter
-            .acquire("ovx9500", || Ok(MockOis::open("wide_qsh", OisMode::Video, log.clone())))
+            .acquire("ovx9500", || {
+                Ok(MockOis::open("wide_qsh", OisMode::Video, log.clone()))
+            })
             .unwrap();
         arbiter.park_all();
         assert_eq!(arbiter.active_owner(), None);

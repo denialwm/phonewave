@@ -622,7 +622,9 @@ fn calibrate(camera: &mut Camera, calibration: &Calibration) {
     }
     if let Some(ois_cfg) = &calibration.ois {
         if let Err(error) = ois_cfg.validate() {
-            camera.notes.push(format!("ois calibration ignored: {error}"));
+            camera
+                .notes
+                .push(format!("ois calibration ignored: {error}"));
         } else if ois_cfg.mode == Some(OisMode::Off) {
             camera.ois = None;
         } else {
@@ -632,7 +634,9 @@ fn calibrate(camera: &mut Camera, calibration: &Calibration) {
             if is_qsh {
                 match QshOisConfig::from_profile(ois_cfg) {
                     Ok(cfg) => camera.ois = Some(OisBackend::Qsh(cfg)),
-                    Err(error) => camera.notes.push(format!("ois calibration ignored: {error}")),
+                    Err(error) => camera
+                        .notes
+                        .push(format!("ois calibration ignored: {error}")),
                 }
             } else if let Some(OisBackend::V4l2 { mode, .. }) = &mut camera.ois {
                 if let Some(requested) = ois_cfg.mode {
