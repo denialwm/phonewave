@@ -50,3 +50,13 @@ configuration from `vendor_b` and persist on its non-secure FastRPC node;
 steinerd reads the sensor core. The ADSP also asks for the panel name in
 `/chosen/mmi,panel_name`, which the bootloader writes only into the stock
 device tree.
+
+Camera: braun (services/camera/braun), in every image, finds the S5KGNJ main
+camera (with AK7377 focus), the S5KJNS ultrawide (`s5kjn1-csiphy1`, 0.5x,
+DW9800S focus) and the S5KJNS front camera (`s5kjn1-csiphy3`). The tail
+carries `braun/s5kgnj.toml`, `s5kjn1-csiphy1.toml` and `s5kjn1-csiphy3.toml`
+with stock Chromatix colour calibrations (AWB locus, 5-6 CCT colour matrices,
+and 3-CCT 17x13 lens shading extracted from `vendor_b`
+`com.qti.tuned.mot_roadstr_*.bin`; both S5KJNS shading grids are flipped 180
+degrees to match Linux's unflipped `s5kjn1` readout against stock's
+`0x0101 = 0x03` stream-on flip).

@@ -2,10 +2,11 @@
 """Extract braun camera calibration (AWB locus, CCM, 17x13 LSC) from a Qualcomm
 Chromatix tuning binary (`com.qti.tuned.*.bin`).
 
-Supports both Qualcomm Parameter Parser V3.x (named 60-byte node table, e.g.
-SM8475/SM8550) and V6.x (32-byte hashed module table + section-3 descriptor
-table + length-prefixed structs, e.g. SM8850) across ISP generations
-(BPS/IFE/IPE/SFE/TFE/OFE).
+Supports Qualcomm Parameter Parser V3.x (named 60-byte node table, e.g.
+SM8475/SM8550), V5.x (named 60-byte top-level module table + 16-byte section-3
+descriptor table, e.g. Eliza), and V6.x (32-byte hashed module table + 12-byte
+section-3 descriptor table + length-prefixed structs, e.g. SM8850) across ISP
+generations (BPS/IFE/IPE/SFE/TFE/OFE).
 
 Examples:
   chromatix-extract --inspect com.qti.tuned.qtech_imx890.bin
@@ -96,10 +97,10 @@ class ChromatixBin:
                 struct.unpack_from("<III", data, pos)
                 for pos in range(s3_off, s3_off + s3_sz, 12)
             ]
+            self.v5_s3 = {}
             self.records = []
             self.by_id = {}
         else:
-            self.format = "v3"
             rec_size = self._detect_v3_record_size(s0_off, s0_sz)
             self.rec_size = rec_size
             name_len = rec_size - 28
@@ -114,6 +115,28 @@ class ChromatixBin:
                 self.by_id[rid] = rec
             self.v6_mods = []
             self.v6_s3 = []
+            self.v5_s3 = {}
+            if 3 in self.sections and self._looks_v5_s3(*self.sections[3]):
+                self.format = "v5"
+                s3_off, s3_sz = self.sections[3]
+                for pos in range(s3_off, s3_off + s3_sz, 16):
+                    sid, off, sz, _ = struct.unpack_from("<IIII", data, pos)
+                    if sz > 0 and off + sz <= self.s1_sz:
+                        self.v5_s3[sid] = (off, sz)
+            else:
+                self.format = "v3"
+
+    def _looks_v5_s3(self, s3_off: int, s3_sz: int) -> bool:
+        if s3_sz < 32 or s3_sz % 16 != 0:
+            return False
+        s0, off0, sz0, _ = struct.unpack_from("<IIII", self.data, s3_off)
+        s1, off1, sz1, _ = struct.unpack_from("<IIII", self.data, s3_off + 16)
+        return (
+            s0 == 1
+            and s1 == 2
+            and off0 + sz0 <= self.s1_sz
+            and off1 + sz1 <= self.s1_sz
+        )
 
     def _looks_v6(self, s0_off: int, s0_sz: int) -> bool:
         if s0_sz < 64:
@@ -182,6 +205,70 @@ class ChromatixBin:
 
         recurse(trig_id, 0, ())
         return ctrls, leaves
+
+    # --- V5 helpers (named 60-byte top modules + 16-byte section-3 descriptors) ---
+
+    def v5_s3_payload(self, sid: int) -> bytes:
+        entry = self.v5_s3.get(sid)
+        if not entry:
+            return b""
+        off, sz = entry
+        if off + sz > self.s1_sz:
+            return b""
+        return self.data[self.s1_off + off : self.s1_off + off + sz]
+
+    def v5_walk_trigger_module(self, mod_rid: int):
+        blob = self.v3_payload(mod_rid)
+        if len(blob) < 16 or len(blob) % 4 != 0:
+            return (), []
+        us = struct.unpack_from(f"<{len(blob) // 4}I", blob, 0)
+        ctrl_sid = None
+        ctrls = ()
+        for k in range(len(us) - 1):
+            n = us[k]
+            sid = us[k + 1]
+            entry = self.v5_s3.get(sid)
+            if 1 <= n <= 8 and entry and entry[1] == n * 4:
+                cand = struct.unpack_from(f"<{n}I", self.v5_s3_payload(sid), 0)
+                if CTRL_CCT in cand:
+                    ctrl_sid = sid
+                    ctrls = cand
+                    break
+        if ctrl_sid is None:
+            return (), []
+        trig_sid = None
+        for val in us:
+            entry = self.v5_s3.get(val)
+            if val != ctrl_sid and entry and entry[1] >= 24 and entry[1] % 24 == 0:
+                trig_sid = val
+        if trig_sid is None:
+            nxt = self.v5_s3.get(ctrl_sid + 1)
+            if nxt and nxt[1] >= 24 and nxt[1] % 24 == 0:
+                trig_sid = ctrl_sid + 1
+        if trig_sid is None:
+            return ctrls, []
+        leaves = []
+
+        def recurse(tid: int, depth: int, path: tuple):
+            tblob = self.v5_s3_payload(tid)
+            if len(tblob) < 24 or len(tblob) % 24 != 0:
+                return
+            ctype = ctrls[depth] if depth < len(ctrls) else -1
+            for off in range(0, len(tblob), 24):
+                start, end, c_cnt, c_id, r_cnt, r_id = struct.unpack_from("<ffIIII", tblob, off)
+                cur = path + ((ctype, start, end),)
+                if c_cnt > 0 and c_id in self.v5_s3 and self.v5_s3[c_id][1] > 0:
+                    recurse(c_id, depth + 1, cur)
+                if r_cnt > 0 and r_id in self.v5_s3 and self.v5_s3[r_id][1] > 0:
+                    leaves.append((cur, r_id))
+
+        recurse(trig_sid, 0, ())
+        return ctrls, leaves
+
+    def walk_named_module(self, mod_rid: int):
+        if self.format == "v5":
+            return self.v5_walk_trigger_module(mod_rid), self.v5_s3_payload
+        return self.v3_walk_trigger_module(mod_rid), self.v3_payload
 
     # --- V6 helpers ---
 
@@ -302,15 +389,19 @@ def _choose_bright_branch(leaves, validate_fn, min_distinct_fn=None):
         sub_unit = 1 if any(ct == 1001 and e < 1.0 for ct, s, e in key) else 0
         distinct = min_distinct_fn(entries) if min_distinct_fn else len(entries)
         cts = [0.5 * (s + e) if (s >= 1000.0 and e < 9000.0) else (e if s < 1000.0 else s) for s, e, _ in entries]
-        cct_span = (max(cts) - min(cts)) if len(cts) >= 2 else 0.0
-        # Prefer a wide-CCT branch (e.g. 2400..6500 K across >=3 matrices) over
-        # an outdoor-only 2-CCT daylight branch (e.g. 5200..5800 K).
-        if distinct >= 3 and cct_span >= 2000.0:
+        min_ct = min(cts) if cts else 0.0
+        max_ct = max(cts) if cts else 0.0
+        cct_span = max_ct - min_ct
+        # Prefer a branch covering both warm indoor (<= 3500 K) and daylight
+        # (>= 4800 K) across >= 3 matrices over narrow daylight-only branches.
+        if distinct >= 3 and min_ct <= 3500.0 and max_ct >= 4800.0:
             coverage = 0
-        elif distinct >= 2:
+        elif distinct >= 3 and cct_span >= 2000.0:
             coverage = 1
-        else:
+        elif distinct >= 2:
             coverage = 2
+        else:
+            coverage = 3
         return (coverage, sub_unit, lux[0], lux[1], -distinct)
 
     best_key, best_entries = min(branches.items(), key=score)
@@ -517,10 +608,10 @@ def extract_ccm(cb: ChromatixBin, module_name: str | None = None):
         candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
 
     for rec in candidates:
-        _, leaves = cb.v3_walk_trigger_module(rec[0])
+        (_, leaves), pay_fn = cb.walk_named_module(rec[0])
         if not leaves:
             continue
-        by_ct = _extract_ccm_from_leaves(leaves, cb.v3_payload)
+        by_ct = _extract_ccm_from_leaves(leaves, pay_fn)
         if by_ct:
             return rec[1], by_ct
     raise ValueError("no non-identity CCM module (cc*_*_v*) found")
@@ -584,10 +675,10 @@ def extract_shading(
         candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
 
     for rec in candidates:
-        _, leaves = cb.v3_walk_trigger_module(rec[0])
+        (_, leaves), pay_fn = cb.walk_named_module(rec[0])
         if not leaves:
             continue
-        maps = _extract_lsc_from_leaves(leaves, cb.v3_payload, hflip, vflip)
+        maps = _extract_lsc_from_leaves(leaves, pay_fn, hflip, vflip)
         if maps:
             return rec[1], maps
     raise ValueError("no valid 17x13 LSC module (lsc*_*_v*) found")
@@ -666,7 +757,7 @@ def inspect_binary(cb: ChromatixBin):
             if hits:
                 print(f"  {label:<6s} ({target:#018x}): {len(hits)} instances, first modes={[m[3] for m in hits[:6]]}")
         return
-    print(f"records: {len(cb.records)}")
+    print(f"records: {len(cb.records)}" + (f", descriptors(s3): {len(cb.v5_s3)}" if cb.format == "v5" else ""))
     print("interesting top-level modules (first occurrence per name):")
     seen = set()
     for r in cb.v3_top_modules():
@@ -676,7 +767,7 @@ def inspect_binary(cb: ChromatixBin):
         if name in seen:
             continue
         seen.add(name)
-        ctrls, leaves = cb.v3_walk_trigger_module(r[0])
+        (ctrls, leaves), _ = cb.walk_named_module(r[0])
         print(f"  [{r[0]:6d}] mode={r[4]:<5d} {name:<28s} len={r[6]:<5d} ctrls={ctrls} leaves={len(leaves)}")
 
 
