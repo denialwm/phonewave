@@ -138,12 +138,12 @@ Denial set, so the kernel release alone names the build.
 
 Camera: braun (services/camera/braun), in every image, finds the IMX890
 main camera, the IMX355 ultrawide and the S5K3P9 front camera, and develops
-the Camera app's photos. The tail carries `braun/imx890.toml` and
-`s5k3p9.toml`: the IMX890's role, its rotation
-(270, where the device tree says 90) and focus travel, and for both the
-stock tuning's illuminant locus, colour matrices and lens shading.
-`imx355.toml` names the IMX355 the ultrawide, at the main camera's 0.6x
-(112 against 84 degrees across the diagonal); it has no colour tuning yet.
+the Camera app's photos. The tail carries `braun/imx890.toml`,
+`imx355.toml` and `s5k3p9.toml`: each camera's role, rotation overrides
+(270 for IMX890 and IMX355, where the device tree says 90), the IMX355's
+ultrawide zoom (0.6x, 112 against 84 degrees across the diagonal), the
+IMX890's focus travel, and stock Chromatix colour calibrations (illuminant
+locus, colour matrices and 17x13 lens shading from `odm_b`) for all three.
 
 Always-on display: the AA551 slows a still frame down to 1 Hz in normal
 mode, so from devices77 the driver's always-on blank keeps the panel lit at
