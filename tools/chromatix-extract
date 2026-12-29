@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""Extract braun camera calibration (AWB locus, CCM, 17x13 LSC) from a Qualcomm
+Chromatix tuning binary (`com.qti.tuned.*.bin`).
+
+Parses Qualcomm Parameter Parser binaries (`QTI Chromatix Header`) generically
+across ISP generations (BPS/IFE/IPE/SFE/TFE/OFE: cc12..cc16, lsc34..lsc50,
+refPtV1/V2).
+
+Examples:
+  chromatix-extract --inspect com.qti.tuned.qtech_imx890.bin
+  chromatix-extract com.qti.tuned.qtech_imx890.bin > imx890-colour.toml
+  chromatix-extract --flip-180 --into devices/pudding/boot/tail/braun/ovx9500.toml \
+      ssh://pudding/run/stock-firmware/odm/lib64/camera/com.qti.tuned.pudding_sunny_ovx9500_wide_i.bin
+"""
+
+import argparse
+import math
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SHADING_COLS = 17
+SHADING_ROWS = 13
+SHADING_NODES = SHADING_COLS * SHADING_ROWS
+
+# Standard Qualcomm AWBRefPtV1/V2 slot order -> (name, CCT in Kelvin, keep_on_locus).
+# Fluorescent slots (CW, TL84, F) sit off the blackbody/daylight locus and are
+# excluded from braun's Planckian locus curve.
+AWB_REF_SLOTS = [
+    ("High CCT", 10000.0, True),
+    ("D75", 7500.0, True),
+    ("D65", 6500.0, True),
+    ("D50", 5000.0, True),
+    ("CW", 4000.0, False),
+    ("TL84", 4000.0, False),
+    ("F", 3800.0, False),
+    ("A", 2850.0, True),
+    ("H", 2300.0, True),
+]
+
+# Known Qualcomm Chromatix trigger control_var_type codes.
+CTRL_LUX = 0
+CTRL_GAIN = 2
+CTRL_CCT = 6
+CTRL_LED_FLASH = 100
+
+
+class ChromatixBin:
+    """Reader for Qualcomm Parameter Parser (`QTI Chromatix Header`) binaries."""
+
+    def __init__(self, data: bytes):
+        if not data.startswith(b"QTI Chromatix Header\0"):
+            raise ValueError("not a QTI Chromatix binary (missing QTI Chromatix Header)")
+        self.data = data
+        self.parser_ver = data[0x28:0x58].split(b"\0", 1)[0].decode("ascii", "replace")
+        self.bin_name = data[0x58:0x98].split(b"\0", 1)[0].decode("ascii", "replace")
+
+        tab_off, tab_cnt = struct.unpack_from("<II", data, 0xA0)
+        if tab_cnt < 2 or tab_cnt > 16 or tab_off + tab_cnt * 12 > len(data):
+            raise ValueError(f"unexpected section table at {tab_off:#x} (count={tab_cnt})")
+        self.sections = {}
+        for i in range(tab_cnt):
+            sec_type, off, size = struct.unpack_from("<III", data, tab_off + i * 12)
+            if off + size > len(data):
+                raise ValueError(f"section {sec_type} exceeds file length")
+            self.sections[sec_type] = (off, size)
+
+        if 0 not in self.sections or 1 not in self.sections:
+            raise ValueError("Chromatix binary missing node table (0) or payload section (1)")
+        s0_off, s0_sz = self.sections[0]
+        s1_off, s1_sz = self.sections[1]
+        self.s1_off = s1_off
+        self.s1_sz = s1_sz
+
+        rec_size = self._detect_record_size(s0_off, s0_sz)
+        self.rec_size = rec_size
+        name_len = rec_size - 28  # 4 (rid) + name + 24 (f1, f2, f3, doff, dsz, rid2)
+        fmt = f"<I{name_len}sIIIIII"
+        self.records = []
+        self.by_id = {}
+        for pos in range(s0_off, s0_off + s0_sz, rec_size):
+            rid, raw_name, f1, f2, f3, doff, dsz, rid2 = struct.unpack_from(fmt, data, pos)
+            name = raw_name.split(b"\0", 1)[0].decode("ascii", "replace")
+            rec = (rid, name, f1, f2, f3, doff, dsz, rid2)
+            self.records.append(rec)
+            self.by_id[rid] = rec
+
+    def _detect_record_size(self, s0_off: int, s0_sz: int) -> int:
+        # Parameter Parser V3.x uses 60-byte records (32-byte name). Also check
+        # wider name fields (64, 68, 72, 76, 92) in case newer parsers expand names.
+        for cand in (60, 64, 68, 72, 76, 92):
+            if s0_sz % cand != 0 or s0_sz < cand * 2:
+                continue
+            r0 = struct.unpack_from("<I", self.data, s0_off)[0]
+            r0_tail = struct.unpack_from("<I", self.data, s0_off + cand - 4)[0]
+            r1 = struct.unpack_from("<I", self.data, s0_off + cand)[0]
+            r1_tail = struct.unpack_from("<I", self.data, s0_off + 2 * cand - 4)[0]
+            if r0 == r0_tail and r1 == r1_tail:
+                return cand
+        raise ValueError(f"could not determine section-0 record stride (size={s0_sz})")
+
+    def payload(self, rid: int) -> bytes:
+        _, _, _, _, _, doff, dsz, _ = self.by_id[rid]
+        if doff + dsz > self.s1_sz:
+            return b""
+        return self.data[self.s1_off + doff : self.s1_off + doff + dsz]
+
+    def top_modules(self):
+        """Return top-level module records (f3 != 0xffffffff) in binary order."""
+        return [r for r in self.records if r[4] != 0xFFFFFFFF]
+
+    def walk_trigger_module(self, mod_rid: int):
+        """Return (control_types, [(path, leaf_rid), ...]) for a trigger-tree module."""
+        blob = self.payload(mod_rid)
+        if len(blob) < 16:
+            return (), []
+        u32s = struct.unpack_from(f"<{len(blob) // 4}I", blob, 0)
+        ctrl_id = None
+        trig_id = None
+        for val in u32s:
+            rec = self.by_id.get(val)
+            if not rec:
+                continue
+            if rec[1] == "control_var_type" and ctrl_id is None:
+                ctrl_id = val
+            elif "trigger_data" in rec[1] and trig_id is None:
+                trig_id = val
+        if ctrl_id is None or trig_id is None:
+            return (), []
+        ctrl_blob = self.payload(ctrl_id)
+        ctrls = struct.unpack_from(f"<{len(ctrl_blob) // 4}I", ctrl_blob, 0)
+        leaves = []
+
+        def recurse(tid: int, depth: int, path: tuple):
+            tblob = self.payload(tid)
+            if len(tblob) < 24 or len(tblob) % 24 != 0:
+                return
+            ctype = ctrls[depth] if depth < len(ctrls) else -1
+            for off in range(0, len(tblob), 24):
+                start, end, c_cnt, c_id, r_cnt, r_id = struct.unpack_from("<ffIIII", tblob, off)
+                cur = path + ((ctype, start, end),)
+                if c_cnt > 0 and c_id in self.by_id and len(self.payload(c_id)) > 0:
+                    recurse(c_id, depth + 1, cur)
+                if r_cnt > 0 and r_id in self.by_id and len(self.payload(r_id)) > 0:
+                    leaves.append((cur, r_id))
+
+        recurse(trig_id, 0, ())
+        return ctrls, leaves
+
+
+def extract_locus(cb: ChromatixBin, module_name: str | None = None):
+    """Extract sorted Planckian/daylight AWB locus points `[(ct, rg, bg, label)]`."""
+    candidates = [
+        r for r in cb.top_modules()
+        if (r[1] == module_name if module_name else r[1].lower().startswith("refpt"))
+    ]
+    if not candidates:
+        raise ValueError("no AWB reference point module (refPtV*) found")
+    for rec in candidates:
+        blob = cb.payload(rec[0])
+        if len(blob) < 24 + len(AWB_REF_SLOTS) * 8:
+            continue
+        # Header is 6 u32s (24 bytes), followed by (rg, bg) float32 pairs.
+        n_floats = len(blob) // 4
+        fs = struct.unpack_from(f"<{n_floats}f", blob, 0)
+        pts = []
+        for idx, (label, ct, keep) in enumerate(AWB_REF_SLOTS):
+            if not keep:
+                continue
+            rg = fs[6 + idx * 2]
+            bg = fs[6 + idx * 2 + 1]
+            if (
+                math.isfinite(rg)
+                and math.isfinite(bg)
+                and 0.05 < rg < 4.0
+                and 0.05 < bg < 4.0
+            ):
+                pts.append((ct, rg, bg, label))
+        if len(pts) >= 3:
+            pts.sort(key=lambda p: p[0])
+            return rec[1], pts
+    raise ValueError("refPt module found, but no valid (rg, bg) pairs decoded")
+
+
+def _is_non_flash(path) -> bool:
+    for ctype, start, end in path:
+        if ctype == CTRL_LED_FLASH and (start > 0.5 or end > 0.5):
+            return False
+    return True
+
+
+def _lux_key(path):
+    for ctype, start, end in path:
+        if ctype == CTRL_LUX:
+            return (start, end)
+    return (0.0, 0.0)
+
+
+def _non_cct_key(path):
+    return tuple((ct, round(s, 3), round(e, 3)) for ct, s, e in path if ct != CTRL_CCT)
+
+
+def _cct_range(path):
+    for ctype, start, end in path:
+        if ctype == CTRL_CCT:
+            return (start, end)
+    return None
+
+
+def _valid_ccm(vals) -> bool:
+    if len(vals) < 9:
+        return False
+    m = vals[:9]
+    if not all(math.isfinite(x) and -4.0 <= x <= 5.0 for x in m):
+        return False
+    for row in (m[0:3], m[3:6], m[6:9]):
+        if abs(sum(row) - 1.0) > 0.25:
+            return False
+    # Diagonal entries should dominate for a physical RGB CCM.
+    return m[0] > 0.5 and m[4] > 0.5 and m[8] > 0.5
+
+
+def _is_identity_ccm(m) -> bool:
+    ident = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    return all(abs(a - b) < 1e-4 for a, b in zip(m, ident))
+
+
+def _choose_bright_branch(leaves, validate_fn):
+    """Pick the brightest non-flash branch with the richest CCT coverage."""
+    branches = {}
+    for path, rid in leaves:
+        if not _is_non_flash(path):
+            continue
+        cct = _cct_range(path)
+        if cct is None:
+            continue
+        if not validate_fn(rid):
+            continue
+        key = _non_cct_key(path)
+        branches.setdefault(key, []).append((cct[0], cct[1], rid))
+
+    if not branches:
+        return None, []
+    # Prefer branches that have >= 2 distinct CCT entries and lowest lux range.
+    def score(item):
+        key, entries = item
+        lux = next(((s, e) for ct, s, e in key if ct == CTRL_LUX), (0.0, 0.0))
+        multi = 0 if len(entries) >= 2 else 1
+        return (multi, lux[0], lux[1], -len(entries))
+
+    best_key, best_entries = min(branches.items(), key=score)
+    best_entries.sort(key=lambda e: (e[0], e[1]))
+    return best_key, best_entries
+
+
+def extract_ccm(cb: ChromatixBin, module_name: str | None = None):
+    """Extract sorted bright-light non-flash CCM entries `[(ct, [9 floats])]`."""
+    ccm_re = re.compile(r"^cc\d+_(bps|ipe|ofe|ife|tfe)_v\d+$", re.IGNORECASE)
+    if module_name:
+        candidates = [r for r in cb.top_modules() if r[1] == module_name]
+    else:
+        # Prefer BPS/OFE/IFE/IPE in order (default mode first in top_modules).
+        pref = {"bps": 0, "ofe": 1, "ife": 2, "ipe": 3, "tfe": 4}
+        candidates = [r for r in cb.top_modules() if ccm_re.match(r[1])]
+        candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
+
+    for rec in candidates:
+        _, leaves = cb.walk_trigger_module(rec[0])
+        if not leaves:
+            continue
+
+        def is_valid_leaf(rid: int) -> bool:
+            blob = cb.payload(rid)
+            if len(blob) < 36:
+                return False
+            fs = struct.unpack_from("<9f", blob, 0)
+            return _valid_ccm(fs)
+
+        _, entries = _choose_bright_branch(leaves, is_valid_leaf)
+        if not entries:
+            continue
+        raw_ccms = []
+        for start, end, rid in entries:
+            m = list(struct.unpack_from("<9f", cb.payload(rid), 0))
+            ct = start if start >= 1000.0 else (end if end >= 1000.0 else None)
+            if ct is None:
+                continue
+            raw_ccms.append((ct, m))
+        # Deduplicate strictly ascending CCTs and collapse identical leading/trailing entries.
+        by_ct = []
+        for ct, m in raw_ccms:
+            if by_ct and abs(by_ct[-1][0] - ct) < 1.0:
+                continue
+            by_ct.append((ct, m))
+        # Drop a trailing clamp duplicate (e.g. 7400 K and 7600 K identical).
+        if len(by_ct) >= 2 and all(abs(a - b) < 1e-5 for a, b in zip(by_ct[-1][1], by_ct[-2][1])):
+            by_ct.pop()
+        if by_ct and not all(_is_identity_ccm(m) for _, m in by_ct):
+            return rec[1], by_ct
+    raise ValueError("no non-identity CCM module (cc*_*_v*) found")
+
+
+def _parse_lsc_planes(blob: bytes):
+    """Parse 4 contiguous 17x13 (221-float) [R, Gr, Gb, B] gain planes."""
+    if len(blob) < SHADING_NODES * 4 * 4:
+        return None
+    # Standard Chromatix lsc34..lsc42+ places R, Gr, Gb, B right at offset 0.
+    # Also scan small aligned headers (0..64 bytes) if needed for newer ISPs.
+    for hdr_bytes in range(0, min(68, len(blob) - SHADING_NODES * 16 + 1), 4):
+        fs = struct.unpack_from(f"<{SHADING_NODES * 4}f", blob, hdr_bytes)
+        r = fs[0:SHADING_NODES]
+        gr = fs[SHADING_NODES : 2 * SHADING_NODES]
+        gb = fs[2 * SHADING_NODES : 3 * SHADING_NODES]
+        b = fs[3 * SHADING_NODES : 4 * SHADING_NODES]
+        mid = SHADING_NODES // 2
+        if not all(math.isfinite(x) and 0.5 <= x <= 16.0 for x in (r[0], r[mid], gr[mid], b[0], b[mid])):
+            continue
+        if not (0.85 <= r[mid] <= 1.25 and 0.85 <= gr[mid] <= 1.25 and 0.85 <= b[mid] <= 1.25):
+            continue
+        if not all(math.isfinite(x) and 0.5 <= x <= 20.0 for x in fs):
+            continue
+        g = [0.5 * (a + c) for a, c in zip(gr, gb)]
+        return list(r), g, list(b)
+    return None
+
+
+def _flip_grid(grid, hflip: bool, vflip: bool):
+    if not hflip and not vflip:
+        return grid
+    out = [0.0] * SHADING_NODES
+    for y in range(SHADING_ROWS):
+        sy = (SHADING_ROWS - 1 - y) if vflip else y
+        for x in range(SHADING_COLS):
+            sx = (SHADING_COLS - 1 - x) if hflip else x
+            out[y * SHADING_COLS + x] = grid[sy * SHADING_COLS + sx]
+    return out
+
+
+def extract_shading(
+    cb: ChromatixBin,
+    module_name: str | None = None,
+    hflip: bool = False,
+    vflip: bool = False,
+):
+    """Extract sorted bright-light non-flash 17x13 LSC maps `[(ct, label, r, g, b)]`."""
+    lsc_re = re.compile(r"^lsc\d+_(bps|ofe|ife|tfe|sfe)_v\d+$", re.IGNORECASE)
+    if module_name:
+        candidates = [r for r in cb.top_modules() if r[1] == module_name]
+    else:
+        pref = {"bps": 0, "ofe": 1, "ife": 2, "tfe": 3, "sfe": 4}
+        candidates = [r for r in cb.top_modules() if lsc_re.match(r[1])]
+        candidates.sort(key=lambda r: (r[4], pref.get(r[1].split("_")[1].lower(), 9)))
+
+    for rec in candidates:
+        _, leaves = cb.walk_trigger_module(rec[0])
+        if not leaves:
+            continue
+
+        def is_valid_leaf(rid: int) -> bool:
+            return _parse_lsc_planes(cb.payload(rid)) is not None
+
+        _, entries = _choose_bright_branch(leaves, is_valid_leaf)
+        if not entries:
+            continue
+        maps = []
+        for start, end, rid in entries:
+            planes = _parse_lsc_planes(cb.payload(rid))
+            if planes is None:
+                continue
+            r, g, b = planes
+            r = _flip_grid(r, hflip, vflip)
+            g = _flip_grid(g, hflip, vflip)
+            b = _flip_grid(b, hflip, vflip)
+            # Key each map to the midpoint of its CCT trigger, or `start` for
+            # open-ended daylight triggers (e.g. 4800..10000 K) so daylight
+            # scenes immediately reach the full daylight shading map.
+            if end >= 9000.0 and start >= 3500.0:
+                ct = round(start, 1)
+            elif start < 1000.0 and end >= 1000.0:
+                ct = round(end, 1)
+            else:
+                ct = round(0.5 * (start + end), 1)
+            label = f"{int(round(start))} to {int(round(end))} K"
+            if maps and ct <= maps[-1][0]:
+                ct = maps[-1][0] + 100.0
+            maps.append((ct, label, r, g, b))
+        if maps:
+            return rec[1], maps
+    raise ValueError("no valid 17x13 LSC module (lsc*_*_v*) found")
+
+
+def format_grid(name: str, values) -> str:
+    lines = [f"{name} = ["]
+    for row in range(SHADING_ROWS):
+        chunk = values[row * SHADING_COLS : (row + 1) * SHADING_COLS]
+        lines.append("    " + ", ".join(f"{v:.3f}" for v in chunk) + ",")
+    lines.append("]")
+    return "\n".join(lines)
+
+
+def format_toml(locus_mod, locus_pts, ccm_mod, ccms, lsc_mod, lsc_maps, bin_name: str, flip_note: str) -> str:
+    out = []
+    out.append(f"# Stock AWB reference points from {bin_name} ({locus_mod}).")
+    for ct, rg, bg, label in locus_pts:
+        out.append(f"# {label}")
+        out.append("[[locus]]")
+        out.append(f"ct = {ct:.1f}")
+        out.append(f"rg = {rg:.4f}")
+        out.append(f"bg = {bg:.4f}")
+        out.append("")
+
+    out.append(f"# Bright non-flash colour matrices from {ccm_mod}.")
+    for ct, m in ccms:
+        out.append("[[ccm]]")
+        out.append(f"ct = {ct:.1f}")
+        out.append("m = [" + ", ".join(f"{v:.5f}" for v in m) + "]")
+        out.append("")
+
+    out.append(
+        f"# 17x13 lens shading tables from {lsc_mod} (bright non-flash leaves; "
+        f"green = mean of Gr/Gb{flip_note})."
+    )
+    for ct, label, r, g, b in lsc_maps:
+        out.append("[[shading]]")
+        out.append(f"# {label}")
+        out.append(f"ct = {ct:.1f}")
+        out.append(format_grid("red", r))
+        out.append(format_grid("green", g))
+        out.append(format_grid("blue", b))
+        out.append("")
+    return "\n".join(out)
+
+
+def read_input(spec: str) -> bytes:
+    if spec.startswith("ssh://"):
+        rest = spec[len("ssh://") :]
+        host, sep, remote_path = rest.partition("/")
+        if not sep:
+            raise ValueError(f"invalid ssh:// URL: {spec}")
+        remote_path = "/" + remote_path
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", host, "cat", "--", remote_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or f"ssh failed ({proc.returncode})")
+        return proc.stdout
+    return Path(spec).read_bytes()
+
+
+def inspect_binary(cb: ChromatixBin):
+    print(f"binary:  {cb.bin_name}")
+    print(f"parser:  {cb.parser_ver}")
+    print(f"records: {len(cb.records)} (stride={cb.rec_size} bytes)")
+    print("interesting top-level modules (first occurrence per name):")
+    seen = set()
+    for r in cb.top_modules():
+        name = r[1]
+        low = name.lower()
+        if not (low.startswith(("refpt", "sensorcal", "cc", "lsc"))):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        ctrls, leaves = cb.walk_trigger_module(r[0])
+        print(f"  [{r[0]:6d}] mode={r[4]:<5d} {name:<28s} len={r[6]:<5d} ctrls={ctrls} leaves={len(leaves)}")
+
+
+def merge_into_toml(path: Path, colour_toml: str):
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    # Strip any prior [[locus]], [[ccm]], [[shading]] blocks (and comments right above them).
+    lines = existing.splitlines()
+    cut = len(lines)
+    for idx, line in enumerate(lines):
+        if line.strip() in ("[[locus]]", "[[ccm]]", "[[shading]]"):
+            cut = idx
+            while cut > 0 and (lines[cut - 1].strip() == "" or lines[cut - 1].lstrip().startswith("#")):
+                cut -= 1
+            break
+    head = "\n".join(lines[:cut]).rstrip()
+    merged = (head + "\n\n" + colour_toml) if head else colour_toml
+    path.write_text(merged, encoding="utf-8")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("binary", help="path to com.qti.tuned.*.bin or ssh://HOST/path/to/file.bin")
+    ap.add_argument("--inspect", action="store_true", help="list detected AWB/CCM/LSC modules and exit")
+    ap.add_argument("--locus-module", help="explicit AWB reference point module name")
+    ap.add_argument("--ccm-module", help="explicit CCM module name (e.g. cc13_bps_v2)")
+    ap.add_argument("--lsc-module", help="explicit LSC module name (e.g. lsc42_bps_v2)")
+    ap.add_argument("--hflip", action="store_true", help="horizontally flip 17x13 LSC grids")
+    ap.add_argument("--vflip", action="store_true", help="vertically flip 17x13 LSC grids")
+    ap.add_argument("--flip-180", action="store_true", help="flip 17x13 LSC grids 180 degrees (both axes)")
+    ap.add_argument("--into", type=Path, help="update an existing braun calibration TOML in place")
+    args = ap.parse_args()
+
+    data = read_input(args.binary)
+    cb = ChromatixBin(data)
+    if args.inspect:
+        inspect_binary(cb)
+        return
+
+    hflip = args.hflip or args.flip_180
+    vflip = args.vflip or args.flip_180
+    flip_note = ""
+    if hflip and vflip:
+        flip_note = ", flipped 180 deg to unflipped sensor readout"
+    elif hflip:
+        flip_note = ", flipped horizontally"
+    elif vflip:
+        flip_note = ", flipped vertically"
+
+    locus_mod, locus_pts = extract_locus(cb, args.locus_module)
+    ccm_mod, ccms = extract_ccm(cb, args.ccm_module)
+    lsc_mod, lsc_maps = extract_shading(cb, args.lsc_module, hflip=hflip, vflip=vflip)
+
+    toml_text = format_toml(locus_mod, locus_pts, ccm_mod, ccms, lsc_mod, lsc_maps, cb.bin_name, flip_note)
+    if args.into:
+        merge_into_toml(args.into, toml_text)
+        print(
+            f"chromatix-extract: updated {args.into} ({len(locus_pts)} locus, {len(ccms)} ccm, {len(lsc_maps)} shading)",
+            file=sys.stderr,
+        )
+    else:
+        sys.stdout.write(toml_text)
+
+
+if __name__ == "__main__":
+    main()
