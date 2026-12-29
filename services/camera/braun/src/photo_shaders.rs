@@ -1213,13 +1213,13 @@ fn fold_i(idx: i32, length: i32) -> u32 {
     return u32(clamp(f, 0, length - 1));
 }
 
-fn lift_v(v: f32, digital: f32) -> f32 {
+fn lift_gain(peak: f32, digital: f32) -> f32 {
     if digital <= 1.0 {
-        return v * digital;
+        return digital;
     }
-    let l = max(v, 0.0);
+    let p = max(peak, 0.0);
     let k = max(digital / 2.40 - 1.0, 0.0);
-    return (l * digital) / (1.0 + k * l);
+    return digital / (1.0 + k * p);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -1310,9 +1310,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let r = lift_v(rl, digital);
-    let g = lift_v(gl, digital);
-    let b = lift_v(bl, digital);
+    let peak = max(max(rl, gl), bl);
+    let lg = lift_gain(peak, digital);
+    let r = max(rl, 0.0) * lg;
+    let g = max(gl, 0.0) * lg;
+    let b = max(bl, 0.0) * lg;
 
     let sr = sqrt(max(r, 0.0));
     let sg = sqrt(max(g, 0.0));
@@ -1326,11 +1328,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 pub(super) const DENOISE_WGSL: &str = r#"
 struct Params {
-    // [width, height, stride, do_luma]
+    // [width, height, stride, is_final]
     dims: vec4<u32>,
     // [inv_2sc2, inv_2syg2, inv_2sy2, chroma_blend]
     cfg0: vec4<f32>,
-    // [luma_blend, 0, 0, 0]
+    // [luma_blend, shadow_chroma_floor, 0, 0]
     cfg1: vec4<f32>,
 }
 
@@ -1358,7 +1360,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_idx = y * width + x;
     let center = load_ycocg(c_idx);
     let step = i32(p.dims.z);
-    let do_luma = p.dims.w != 0u && p.cfg1.x > 0.01;
+    let is_final = p.dims.w != 0u;
+    let do_luma = p.cfg1.x > 0.01;
     let w_max = i32(width) - 1;
     let h_max = i32(height) - 1;
 
@@ -1403,13 +1406,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let filt_y = sum_y / max(sum_wy, 1e-6);
         out_y = mix(center.x, filt_y, p.cfg1.x);
     }
-    if p.dims.w == 0u && out_cg < -0.04 && max_ny > 0.78 && (max_ny - out_y) > 0.22 {
+    if is_final && out_cg < -0.04 && max_ny > 0.78 && (max_ny - out_y) > 0.22 {
         let purity = clamp(1.0 - abs(out_co) / max(-out_cg * 1.6, 1e-4), 0.0, 1.0);
         let edge_str = clamp((max_ny - out_y - 0.22) / 0.35, 0.0, 1.0);
         let hi_str = clamp((max_ny - 0.78) / 0.25, 0.0, 1.0);
         out_cg = out_cg * (1.0 - 0.65 * purity * edge_str * hi_str);
     }
-    if p.dims.w == 0u && p.cfg1.y > 0.001 {
+    if is_final && p.cfg1.y > 0.001 {
         let t = clamp(out_y / p.cfg1.y, 0.0, 1.0);
         let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
         out_co = out_co * keep;
@@ -1562,8 +1565,10 @@ struct Params {
     dims: vec4<u32>,
     // [ltm_flags (bit0=guided, bit1=dro_fallback), 0, 0, 0]
     flags: vec4<u32>,
-    // [shadow_lift_stops, highlight_pull, 0, 0]
+    // [shadow_lift_stops, highlight_pull, clarity, shadow_knee]
     ltm: vec4<f32>,
+    // [hi_knee, hi_softness, 0, 0]
+    ltm2: vec4<f32>,
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
     ccm2: vec4<f32>,
@@ -1645,10 +1650,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let base_l = ab.x * l_log + ab.y;
         let detail = l_log - base_l;
         let detail_adj = detail * (1.0 + p.ltm.z / (1.0 + detail * detail));
-        let s = max(-1.5 - base_l, 0.0);
+        let s = max(p.ltm.w - base_l, 0.0);
         let lift_s = p.ltm.x * (1.0 - exp(-s / 2.2)) * (s / (s + 0.8));
-        let h = max(base_l + 0.4, 0.0);
-        let pull_s = p.ltm.y * h * (h / (h + 1.2));
+        let h = max(base_l - p.ltm2.x, 0.0);
+        let pull_s = p.ltm.y * h * (h / (h + p.ltm2.y));
         let mapped_base = base_l + lift_s - pull_s;
         let delta = clamp(mapped_base + detail_adj - l_log, -2.5, 2.5);
         rgb = rgb * exp2(delta);

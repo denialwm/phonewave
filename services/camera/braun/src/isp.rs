@@ -1319,6 +1319,83 @@ fn exposure_step(stats: &Stats, ev: f32, spot_luma: Option<f32>) -> Option<f32> 
     Some(wanted.sqrt().clamp(1.0 / AE_STEP, AE_STEP))
 }
 
+/// How much brighter the metered subject still needs to be to reach the
+/// target exposure (`TARGET_MEAN * 2^ev`), ignoring highlight-ceiling clamps.
+/// Returns `1.0` when the subject is already at or above target, up to `8.0`
+/// in pitch-dark scenes where preview auto-exposure hit its ceiling or was
+/// held down by a small bright screen or lamp.
+pub fn unmet_demand(
+    stats: &Stats,
+    wb: [f32; 3],
+    digital: f32,
+    ev: f32,
+    spot_luma: Option<f32>,
+) -> f32 {
+    let ev_scale = if ev.is_finite() {
+        2f32.powf(ev.clamp(-3.0, 3.0))
+    } else {
+        1.0
+    };
+    let target_mean = TARGET_MEAN * ev_scale;
+    let spot = spot_luma.filter(|luma| luma.is_finite() && *luma >= 0.0);
+
+    let zone_subject = if stats.zones.len() >= ZONES_X * ZONES_Y
+        && stats.counts.len() >= ZONES_X * ZONES_Y
+        && stats.counts.iter().any(|&c| c > 0)
+    {
+        let [wr, wg, wb_g] = wb;
+        let mut all = [0.0f32; ZONES_X * ZONES_Y];
+        let mut centre_sum = 0.0f32;
+        let mut centre_n = 0u32;
+        let x0 = ZONES_X / 4;
+        let x1 = ZONES_X - x0;
+        let y0 = ZONES_Y / 4;
+        let y1 = ZONES_Y - y0;
+        for zy in 0..ZONES_Y {
+            for zx in 0..ZONES_X {
+                let idx = zy * ZONES_X + zx;
+                let count = stats.counts[idx];
+                let luma = if count > 0 {
+                    let inv = 1.0 / count as f64;
+                    let zone = stats.zones[idx];
+                    let r = lift((zone[0] * inv) as f32 * wr, digital);
+                    let g = lift((zone[1] * inv) as f32 * wg, digital);
+                    let b = lift((zone[2] * inv) as f32 * wb_g, digital);
+                    (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                all[idx] = luma;
+                if zx >= x0 && zx < x1 && zy >= y0 && zy < y1 {
+                    centre_sum += luma.min(0.50);
+                    centre_n += 1;
+                }
+            }
+        }
+        all.sort_by(f32::total_cmp);
+        let median = all[all.len() / 2];
+        let centre = centre_sum / centre_n.max(1) as f32;
+        Some(0.70 * centre + 0.30 * median)
+    } else {
+        None
+    };
+
+    let subject_luma = if let Some(luma) = spot {
+        let base = zone_subject
+            .or_else(|| stats.centre.map(|(c, _)| c))
+            .unwrap_or(stats.mean);
+        0.75 * luma + 0.25 * base
+    } else if let Some(z) = zone_subject {
+        z
+    } else if let Some((centre, _)) = stats.centre {
+        0.75 * centre + 0.25 * stats.mean
+    } else {
+        stats.mean
+    };
+
+    (target_mean / subject_luma.max(2e-3)).clamp(1.0, 8.0)
+}
+
 /// The exposure the meter asks for after `stats` were taken at `current`.
 pub fn meter(stats: &Stats, current: Exposure, camera: &Camera) -> Option<Exposure> {
     meter_with_ev(stats, current, camera, 0.0, None)
@@ -2223,5 +2300,52 @@ mod metering_tests {
         assert!(exposure_step(&even).is_none());
         assert!(super::exposure_step(&even, 1.0, None).unwrap() > 1.0);
         assert!(super::exposure_step(&even, -1.0, None).unwrap() < 1.0);
+    }
+
+    #[test]
+    fn unmet_demand_sees_dark_subject_beside_bright_monitor() {
+        let n = super::ZONES_X * super::ZONES_Y;
+        let mut zones = vec![[0.0; 3]; n];
+        let mut counts = vec![100u32; n];
+        // Top 3 rows: glowing PC monitor; rest of room + centre subject: pitch dark.
+        for zy in 0..super::ZONES_Y {
+            for zx in 0..super::ZONES_X {
+                let idx = zy * super::ZONES_X + zx;
+                if zy < 3 {
+                    zones[idx] = [60.0, 80.0, 90.0];
+                } else {
+                    zones[idx] = [0.20, 0.20, 0.20];
+                }
+            }
+        }
+        // One clipped bright zone in the top row.
+        counts[4] = 0;
+        let dark_with_monitor = super::Stats {
+            mean: 0.16,
+            high: 0.92,
+            peak_high: 0.95,
+            centre: None,
+            zones,
+            counts,
+        };
+        let demand = super::unmet_demand(&dark_with_monitor, [1.0, 1.0, 1.0], 12.0, 0.0, None);
+        assert!(
+            demand > 4.0,
+            "expected high unmet demand for dark subject beside monitor, got {demand}"
+        );
+
+        // Well-lit 18% grey scene has no unmet demand.
+        let lit = super::Stats {
+            mean: 0.20,
+            high: 0.40,
+            peak_high: 0.50,
+            centre: None,
+            zones: vec![[20.0, 20.0, 20.0]; n],
+            counts: vec![100u32; n],
+        };
+        assert_eq!(
+            super::unmet_demand(&lit, [1.0, 1.0, 1.0], 1.0, 0.0, None),
+            1.0
+        );
     }
 }

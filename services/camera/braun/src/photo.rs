@@ -46,6 +46,9 @@ pub struct DevelopOptions {
     pub quality: u8,
     pub mirror: bool,
     pub dro: bool,
+    /// Stronger halo-free shadow lifting and highlight compression for
+    /// brightened low-light captures.
+    pub brighten_low_light: bool,
     pub exif: Option<crate::exif::ExifMetadata>,
     /// Sensor analogue gain at the preview exposure (1.0 = base ISO).
     pub sensor_gain: f32,
@@ -59,6 +62,7 @@ impl std::fmt::Debug for DevelopOptions {
             .field("quality", &self.quality)
             .field("mirror", &self.mirror)
             .field("dro", &self.dro)
+            .field("brighten_low_light", &self.brighten_low_light)
             .field("exif", &self.exif)
             .field("sensor_gain", &self.sensor_gain)
             .field("gpu", &self.gpu.as_ref().map(|g| g.device_name()))
@@ -72,6 +76,7 @@ impl Default for DevelopOptions {
             quality: QUALITY,
             mirror: false,
             dro: false,
+            brighten_low_light: false,
             exif: None,
             sensor_gain: 1.0,
             gpu: None,
@@ -91,8 +96,11 @@ pub(crate) struct NoiseProfile {
     pub sigma_luma_guide: f32,
     /// Variance-stabilized luma bilateral range sigma.
     pub sigma_luma: f32,
-    /// Blend weight for spatial luma denoise (`0.0..=0.70`).
+    /// Blend weight for pass-1 spatial luma denoise (`0.0..=0.70`).
     pub luma_blend: f32,
+    /// Blend weight for pass-2 (stride 2) medium-scale luma denoise in dark
+    /// high-ISO scenes (`0.0` below `eff_iso == 5.0`, up to `0.42`).
+    pub luma_blend_pass2: f32,
     /// Blend weight for spatial chroma denoise (`0.0..=1.0`).
     pub chroma_blend: f32,
     /// Shadow luminance floor (in sqrt-linear Y) below which residual chroma
@@ -110,6 +118,7 @@ impl NoiseProfile {
         digital: f32,
         effective_frames: f32,
         extra_denoise: bool,
+        brighten: bool,
     ) -> Self {
         let base_iso = (sensor_gain.max(1.0) * digital.max(1.0)) / effective_frames.max(1.0).sqrt();
         let eff_iso = if extra_denoise {
@@ -126,19 +135,36 @@ impl NoiseProfile {
         let sigma_luma = (0.025 + 0.028 * sqrt_iso).clamp(0.02, 0.22);
         let chroma_blend = ((eff_iso - 0.15) / (eff_iso + 0.85)).clamp(0.0, 0.96);
         let luma_blend = ((eff_iso - 0.80) / (eff_iso + 4.5)).clamp(0.0, 0.68);
+        let luma_blend_pass2 = if eff_iso > 5.0 {
+            ((eff_iso - 5.0) / (eff_iso + 14.0)).clamp(0.0, 0.42)
+        } else {
+            0.0
+        };
         let shadow_chroma_floor = if eff_iso > 1.5 {
             (0.03 + 0.028 * (eff_iso - 1.5).sqrt()).clamp(0.0, 0.18)
         } else {
             0.0
         };
-        let sharpen_amount = (0.42 / (1.0 + 0.42 * eff_iso)).clamp(0.06, 0.42);
-        let sharpen_coring = (0.012 + 0.005 * sqrt_iso).clamp(0.012, 0.045);
+        let (sharpen_amount, sharpen_coring) = if brighten && effective_frames >= 4.0 {
+            // Multi-frame denoise leaves flat shadows clean while coring
+            // keeps residual noise untouched, so real edges can stay crisp.
+            (
+                (0.42 / (1.0 + 0.16 * eff_iso)).clamp(0.16, 0.42),
+                (0.014 + 0.005 * sqrt_iso).clamp(0.014, 0.045),
+            )
+        } else {
+            (
+                (0.42 / (1.0 + 0.42 * eff_iso)).clamp(0.06, 0.42),
+                (0.012 + 0.005 * sqrt_iso).clamp(0.012, 0.045),
+            )
+        };
         Self {
             eff_iso,
             sigma_chroma,
             sigma_luma_guide,
             sigma_luma,
             luma_blend,
+            luma_blend_pass2,
             chroma_blend,
             shadow_chroma_floor,
             sharpen_amount,
@@ -157,19 +183,19 @@ pub(crate) fn raw_sigma(val: f32, gain: f32) -> f32 {
     (read * read + shot).sqrt()
 }
 
-/// Still-photo digital gain lift: linear gain `digital` in shadows/midtones,
-/// rolling off smoothly toward `2.40` as raw approaches sensor clipping so dim
-/// indoor walls and labels reach bright white even at fast 33-50 ms shutters,
-/// while saturated clipped lights retain colour headroom below `TONE_RANGE`.
+/// Hue-preserving scalar gain for still-photo digital lift: linear `digital`
+/// in shadows and midtones, rolling off smoothly based on the pixel's peak
+/// channel so HDR-recovered screens, LEDs, and lamps keep vivid colour ratios
+/// instead of washing out toward white.
 #[inline]
-pub(crate) fn photo_lift(light: f32, digital: f32) -> f32 {
+pub(crate) fn photo_lift_gain(peak: f32, digital: f32) -> f32 {
     if digital <= 1.0 {
-        return light * digital;
+        return digital;
     }
-    let l = light.max(0.0);
+    let p = peak.max(0.0);
     let cap = 2.40f32;
     let k = (digital / cap - 1.0).max(0.0);
-    (l * digital) / (1.0 + k * l)
+    digital / (1.0 + k * p)
 }
 
 /// Estimates a bracket group's analogue gain relative to the preview exposure.
@@ -209,6 +235,12 @@ pub(crate) struct LtmParams {
     /// Subtle edge-preserving local micro-contrast ("clarity") boost on small
     /// detail amplitudes, automatically fading to 0 at high ISO.
     pub clarity: f32,
+    /// Base log2 luminance knee below which shadow lifting starts.
+    pub shadow_knee: f32,
+    /// Base log2 luminance knee above which highlight compression starts.
+    pub hi_knee: f32,
+    /// Smooth roll-in width for highlight compression.
+    pub hi_softness: f32,
     /// Whether local tone mapping is active for this frame.
     pub enabled: bool,
 }
@@ -219,6 +251,7 @@ impl LtmParams {
     pub(crate) fn from_histogram(
         hist: &[u32; 256],
         dro: bool,
+        brighten: bool,
         eff_iso: f32,
         multi_exposure: bool,
     ) -> Self {
@@ -228,6 +261,9 @@ impl LtmParams {
                 shadow_lift_stops: 0.0,
                 highlight_pull: 0.0,
                 clarity: 0.0,
+                shadow_knee: -1.5,
+                hi_knee: -0.4,
+                hi_softness: 1.2,
                 enabled: false,
             };
         }
@@ -247,6 +283,47 @@ impl LtmParams {
         let l50 = percentile(0.50);
         let l99 = percentile(0.99);
         let span = (l99 - l05).max(0.0);
+
+        if brighten {
+            // Optional low-light brightening: lift dark shadows and dark
+            // midtones into readable tones while strongly compressing bright
+            // HDR highlights (screens, lamps) without halos.
+            let iso_atten = 1.0 / (1.0 + 0.035 * eff_iso.max(0.0).sqrt());
+            // 18% grey sits at log2(0.18) = -2.47 stops; only treat midtones
+            // as dark when l50 sits clearly below that.
+            let shadow_gap = (-3.0 - l05).max(0.0)
+                + (-2.6 - l50).max(0.0) * 0.9
+                + (l50 - l05 - 2.4).max(0.0) * 0.45;
+            let mut shadow_need = (shadow_gap / 3.0).clamp(0.0, 1.0);
+            if multi_exposure && span > 4.5 {
+                shadow_need = shadow_need.max(((span - 4.5) / 3.5).clamp(0.0, 0.85));
+            }
+            if dro {
+                shadow_need = shadow_need.max(0.85);
+            }
+            let mut hi_need = ((l99 - (-0.5)) / 1.8).clamp(0.0, 1.0);
+            if multi_exposure && l99 > -0.3 {
+                hi_need = hi_need.max(0.70);
+            }
+            if dro {
+                hi_need = hi_need.max(0.65);
+            }
+            let max_shadow = 1.55;
+            let max_hi = if multi_exposure { 0.78 } else { 0.55 };
+            let shadow_lift_stops = max_shadow * shadow_need * iso_atten;
+            let highlight_pull = max_hi * hi_need;
+            let clarity = (0.16 / (1.0 + 0.12 * eff_iso.max(0.0))).clamp(0.0, 0.16);
+            let enabled = shadow_lift_stops > 0.02 || highlight_pull > 0.02 || clarity > 0.02;
+            return Self {
+                shadow_lift_stops,
+                highlight_pull,
+                clarity,
+                shadow_knee: -0.85,
+                hi_knee: -0.80,
+                hi_softness: 0.65,
+                enabled,
+            };
+        }
 
         // Only engage shadow lift when shadows are truly deep relative to
         // midtones/highlights, gently moderating at extreme ISO so dark skies stay clean.
@@ -273,19 +350,22 @@ impl LtmParams {
             shadow_lift_stops,
             highlight_pull,
             clarity,
+            shadow_knee: -1.5,
+            hi_knee: -0.4,
+            hi_softness: 1.2,
             enabled,
         }
     }
 
-    /// Maps base-layer log2 luminance `b` smoothly: lifts deep shadows below
-    /// -1.5 stops, pulls bright HDR highlights above -0.4 stops, and leaves
-    /// normal midtones untouched.
+    /// Maps base-layer log2 luminance `b` smoothly: lifts shadows below
+    /// `shadow_knee`, pulls bright highlights above `hi_knee`, and keeps
+    /// normal midtones monotonic and natural.
     #[inline]
     pub(crate) fn map_base(&self, b: f32) -> f32 {
-        let s = (-1.5 - b).max(0.0);
+        let s = (self.shadow_knee - b).max(0.0);
         let lift = self.shadow_lift_stops * (1.0 - (-s / 2.2).exp()) * (s / (s + 0.8));
-        let h = (b + 0.4).max(0.0);
-        let pull = self.highlight_pull * h * (h / (h + 1.2));
+        let h = (b - self.hi_knee).max(0.0);
+        let pull = self.highlight_pull * h * (h / (h + self.hi_softness));
         b + lift - pull
     }
 }
@@ -1590,9 +1670,11 @@ fn apply_wb_and_lift(rgb: &mut Rgb, wb: [f32; 3], scale: f32, digital: f32, sat:
                         bc[i] * wb_g * scale,
                         sat,
                     );
-                    rc[i] = photo_lift(r, digital);
-                    gc[i] = photo_lift(g, digital);
-                    bc[i] = photo_lift(b, digital);
+                    let peak = r.max(g).max(b);
+                    let lg = photo_lift_gain(peak, digital);
+                    rc[i] = r.max(0.0) * lg;
+                    gc[i] = g.max(0.0) * lg;
+                    bc[i] = b.max(0.0) * lg;
                 }
             });
         }
@@ -1606,7 +1688,12 @@ fn apply_wb_and_lift(rgb: &mut Rgb, wb: [f32; 3], scale: f32, digital: f32, sat:
 fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
     let width = rgb[0].width;
     let height = rgb[0].height;
-    if width < 8 || height < 8 || (noise.chroma_blend <= 0.01 && noise.luma_blend <= 0.01) {
+    if width < 8
+        || height < 8
+        || (noise.chroma_blend <= 0.01
+            && noise.luma_blend <= 0.01
+            && noise.luma_blend_pass2 <= 0.01)
+    {
         return;
     }
 
@@ -1658,14 +1745,19 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
     let mut co_next = vec![0.0f32; len];
     let mut cg_next = vec![0.0f32; len];
 
-    // Two a-trous passes: stride 1 (fine grain + luma) and stride 2 (medium chroma blotches).
-    let passes: [(isize, bool); 2] = [(1, true), (2, false)];
+    // Two a-trous passes: stride 1 (fine grain + luma) and stride 2 (medium
+    // chroma blotches, plus gentle medium-scale luma denoise at high ISO).
+    let passes: [(isize, f32, bool); 2] = [
+        (1, noise.luma_blend, false),
+        (2, noise.luma_blend_pass2, true),
+    ];
     let spatial: [f32; 9] = [0.25, 0.5, 0.25, 0.5, 1.0, 0.5, 0.25, 0.5, 0.25];
     let inv_2sc2 = 0.5 / (noise.sigma_chroma * noise.sigma_chroma);
     let inv_2syg2 = 0.5 / (noise.sigma_luma_guide * noise.sigma_luma_guide);
     let inv_2sy2 = 0.5 / (noise.sigma_luma * noise.sigma_luma);
 
-    for (stride, do_luma) in passes {
+    for (stride, luma_blend, is_final) in passes {
+        let do_luma = luma_blend > 0.01;
         std::thread::scope(|scope| {
             let y_in = y_buf.as_slice();
             let co_in = co_buf.as_slice();
@@ -1733,7 +1825,7 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
                                     sum_co += co_in[idx] * wc;
                                     sum_cg += cg_in[idx] * wc;
                                     sum_wc += wc;
-                                    if do_luma && noise.luma_blend > 0.01 {
+                                    if do_luma {
                                         let wy = sw * (-(dy2 * inv_2sy2)).exp();
                                         sum_y += ny * wy;
                                         sum_wy += wy;
@@ -1744,16 +1836,16 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
                             let filt_cg = sum_cg / sum_wc.max(1e-6);
                             let mut out_co = co_c + (filt_co - co_c) * noise.chroma_blend;
                             let mut out_cg = cg_c + (filt_cg - cg_c) * noise.chroma_blend;
-                            let out_y = if do_luma && noise.luma_blend > 0.01 {
+                            let out_y = if do_luma {
                                 let filt_y = sum_y / sum_wy.max(1e-6);
-                                y_c + (filt_y - y_c) * noise.luma_blend
+                                y_c + (filt_y - y_c) * luma_blend
                             } else {
                                 y_c
                             };
                             // Backlit purple-fringe (axial CA) suppression strictly gated
                             // to steep high-brightness highlight borders so genuine purple
                             // subjects in normal light stay untouched.
-                            if !do_luma
+                            if is_final
                                 && out_cg < -0.04
                                 && max_ny > 0.78
                                 && (max_ny - out_y) > 0.22
@@ -1764,7 +1856,7 @@ fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
                                 let hi_str = ((max_ny - 0.78) / 0.25).clamp(0.0, 1.0);
                                 out_cg *= 1.0 - 0.65 * purity * edge_str * hi_str;
                             }
-                            if !do_luma && noise.shadow_chroma_floor > 0.001 {
+                            if is_final && noise.shadow_chroma_floor > 0.001 {
                                 let t = (out_y / noise.shadow_chroma_floor).clamp(0.0, 1.0);
                                 let keep = 0.20 + 0.80 * (t * t * (3.0 - 2.0 * t));
                                 out_co *= keep;
@@ -1870,7 +1962,13 @@ fn box_filter(src: &Plane, r: usize) -> Plane {
 /// Halo-free guided-filter local tone mapping on linear white-balanced RGB.
 /// For tiny images (< 64 px), falls back to the monotonic `dro_scale` when
 /// `dro` is set.
-fn apply_local_tone_map(rgb: &mut Rgb, dro: bool, eff_iso: f32, multi_exposure: bool) {
+fn apply_local_tone_map(
+    rgb: &mut Rgb,
+    dro: bool,
+    brighten: bool,
+    eff_iso: f32,
+    multi_exposure: bool,
+) {
     let width = rgb[0].width;
     let height = rgb[0].height;
     if width < 64 || height < 64 {
@@ -1924,7 +2022,7 @@ fn apply_local_tone_map(rgb: &mut Rgb, dro: bool, eff_iso: f32, multi_exposure: 
         }
     }
 
-    let params = LtmParams::from_histogram(&hist, dro, eff_iso, multi_exposure);
+    let params = LtmParams::from_histogram(&hist, dro, brighten, eff_iso, multi_exposure);
     if !params.enabled {
         return;
     }
@@ -2397,6 +2495,7 @@ pub(crate) fn develop_to_rgb_cpu(
         digital,
         effective_frames,
         rendering.processing.denoise,
+        options.brighten_low_light,
     );
 
     // Stage 2: Bayer bad-pixel correction + 17x13 lens shading.
@@ -2420,7 +2519,13 @@ pub(crate) fn develop_to_rgb_cpu(
     denoise_rgb(&mut rgb, &noise);
 
     // Stage 5: Halo-free guided-filter local tone mapping.
-    apply_local_tone_map(&mut rgb, options.dro, noise.eff_iso, multi_exposure);
+    apply_local_tone_map(
+        &mut rgb,
+        options.dro,
+        options.brighten_low_light,
+        noise.eff_iso,
+        multi_exposure,
+    );
 
     // Stage 6: Colour matrix, smooth highlight clip rolloff, filmic tone LUT,
     // and rotation/mirror into upright RGB8.
@@ -2913,7 +3018,7 @@ mod tests {
             (sum / n as f32).sqrt()
         };
         let before = chroma_var(&rgb);
-        let noise_prof = NoiseProfile::compute(8.0, 1.0, 1.0, true);
+        let noise_prof = NoiseProfile::compute(8.0, 1.0, 1.0, true, false);
         denoise_rgb(&mut rgb, &noise_prof);
         let after = chroma_var(&rgb);
         assert!(
@@ -2942,11 +3047,35 @@ mod tests {
                 rgb[2].data[i] = v;
             }
         }
-        apply_local_tone_map(&mut rgb, false, 0.5, true);
+        apply_local_tone_map(&mut rgb, false, false, 0.5, true);
         let shadow = rgb[1].at(16, 48);
         let hi = rgb[1].at(80, 48);
         assert!(shadow > 0.020, "shadows were not lifted: {shadow}");
         assert!(hi < 2.1, "HDR highlights were not compressed: {hi}");
+
+        // With low-light brightening enabled on the same dark+HDR scene,
+        // shadows brighten further and highlights pull down more strongly.
+        let mut bright_rgb = [Plane::new(w, h), Plane::new(w, h), Plane::new(w, h)];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 0.015 } else { 2.4 };
+                let i = y * w + x;
+                bright_rgb[0].data[i] = v;
+                bright_rgb[1].data[i] = v;
+                bright_rgb[2].data[i] = v;
+            }
+        }
+        apply_local_tone_map(&mut bright_rgb, false, true, 16.0, true);
+        let bright_shadow = bright_rgb[1].at(16, 48);
+        let bright_hi = bright_rgb[1].at(80, 48);
+        assert!(
+            bright_shadow > shadow * 1.25,
+            "brightened LTM should lift dark shadows more: normal={shadow} bright={bright_shadow}"
+        );
+        assert!(
+            bright_hi < hi * 0.85,
+            "brightened LTM should compress HDR highlights more: normal={hi} bright={bright_hi}"
+        );
     }
 
     #[test]

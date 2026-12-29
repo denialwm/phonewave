@@ -109,6 +109,9 @@ pub struct CaptureConfig {
     pub mirror_photo: bool,
     pub flash: FlashMode,
     pub gps: Option<GpsTag>,
+    /// Actively brighten dim/dark scenes using longer real optical exposure,
+    /// multi-stop highlight recovery, and stronger local shadow lifting.
+    pub brighten_low_light: bool,
 }
 
 impl Default for CaptureConfig {
@@ -119,6 +122,7 @@ impl Default for CaptureConfig {
             mirror_photo: false,
             flash: FlashMode::Off,
             gps: None,
+            brighten_low_light: false,
         }
     }
 }
@@ -390,6 +394,7 @@ impl Request {
                         out.extend_from_slice(&gps.timestamp.to_le_bytes());
                     }
                 }
+                out.push(config.brighten_low_light as u8);
             }
             Request::SetOrientation(mode) => {
                 out.push(14);
@@ -512,12 +517,14 @@ impl Request {
                     }
                     _ => return None,
                 };
+                let brighten_low_light = reader.bool().unwrap_or(false);
                 Request::SetCapture(CaptureConfig {
                     mode,
                     jpeg_quality,
                     mirror_photo,
                     flash,
                     gps,
+                    brighten_low_light,
                 })
             }
             14 => {
@@ -943,6 +950,7 @@ mod tests {
                     altitude: None,
                     timestamp: 1_760_000_000,
                 }),
+                brighten_low_light: false,
             }),
             Request::SetCapture(CaptureConfig {
                 mode: CaptureMode::Night,
@@ -955,6 +963,7 @@ mod tests {
                     altitude: Some(42.5),
                     timestamp: 1_760_000_123,
                 }),
+                brighten_low_light: true,
             }),
             Request::SetCapture(CaptureConfig {
                 mode: CaptureMode::Dro,
@@ -962,6 +971,7 @@ mod tests {
                 mirror_photo: false,
                 flash: FlashMode::Torch,
                 gps: None,
+                brighten_low_light: true,
             }),
             Request::SetOrientation(OrientationMode::Device),
             Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 0 }),
@@ -1014,6 +1024,15 @@ mod tests {
         assert_eq!(Request::decode(&[11, 9]), None);
         assert_eq!(Request::decode(&[12, 9]), None);
         assert_eq!(Request::decode(&[13, 9, 92, 0, 0, 0]), None);
+        // Legacy SetCapture without trailing brighten_low_light byte decodes as false.
+        assert_eq!(
+            Request::decode(&[13, 2, 92, 0, 0, 0]),
+            Some(Request::SetCapture(CaptureConfig {
+                mode: CaptureMode::Night,
+                brighten_low_light: false,
+                ..CaptureConfig::default()
+            }))
+        );
         assert_eq!(Request::decode(&[14, 9]), None);
         assert_eq!(Request::decode(&[14, 1, 0]), None);
         assert_eq!(Reply::decode(&[6, 0, 0]), None);

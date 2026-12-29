@@ -370,20 +370,28 @@ impl Device {
     ///
     /// Normal HDR/DRO bursts stay at the 30 fps preview cap (`<= 33 ms`) to
     /// freeze hand shake and avoid multi-second capture holds. Night mode
-    /// gently extends `V4L2_CID_VBLANK` up to 50 ms (1/20 s) when hardware OIS
-    /// is present, keeping handheld bursts sharp and under ~0.7 s.
-    pub fn max_burst_lines(&self, night: bool) -> u32 {
-        if !night {
+    /// extends `V4L2_CID_VBLANK` up to 150 ms with hardware OIS (200 ms when
+    /// low-light brightening is active) and up to 100 ms without OIS so dark
+    /// scenes collect real optical photons instead of heavy digital gain.
+    /// Outside Night mode, low-light brightening extends shutters gently up to
+    /// 100 ms with OIS (50 ms without OIS).
+    pub fn max_burst_lines(&self, night: bool, brighten: bool) -> u32 {
+        if !night && !brighten {
             return self.camera.max_lines;
         }
         let Some(max_vb) = self.vblank_max else {
             return self.camera.max_lines;
         };
         let has_ois = self.ois.is_some() || self.camera.ois.is_some();
-        if !has_ois {
-            return self.camera.max_lines;
-        }
-        let want = (50_000.0 / self.camera.line_us.max(1e-6)) as u32;
+        let target_us = match (night, brighten, has_ois) {
+            (true, true, true) => 200_000.0,
+            (true, false, true) => 150_000.0,
+            (true, _, false) => 100_000.0,
+            (false, true, true) => 100_000.0,
+            (false, true, false) => 50_000.0,
+            (false, false, _) => return self.camera.max_lines,
+        };
+        let want = (target_us / self.camera.line_us.max(1e-6)) as u32;
         let hw_max = (self.camera.height as i64 + max_vb as i64 - self.vblank_margin as i64)
             .max(self.camera.max_lines as i64) as u32;
         let step = self.camera.line_step.max(1);

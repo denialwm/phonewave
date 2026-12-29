@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   braunctl shot ID FILE                  a photo, as a JPEG
   braunctl shot-raw ID JPEG RAW NOTES    a photo plus raw sensor dump and notes
   braunctl develop RAW NOTES OUT [OPTS]  develop a saved raw frame offline
-    options: --cpu  --dro  --denoise  --calibration FILE.toml  --rotation DEG";
+    options: --cpu  --dro  --brighten  --denoise  --calibration FILE.toml  --rotation DEG";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -266,6 +266,7 @@ struct RawNotes {
     rotation: u32,
     is_mtk: bool,
     mode: Option<String>,
+    brighten: bool,
     base_exposure: Option<f32>,
     gain: f32,
     digital: f32,
@@ -291,6 +292,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
     let mut rotation = 0u32;
     let mut pipeline_mtk: Option<bool> = None;
     let mut mode = None;
+    let mut brighten = false;
     let mut base_exposure = None;
     let mut gain = 1.0f32;
     let mut digital = 1.0f32;
@@ -331,6 +333,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
             "rotation" => rotation = val.parse().map_err(|_| bad("bad rotation"))?,
             "pipeline" => pipeline_mtk = Some(val.eq_ignore_ascii_case("mtk")),
             "mode" => mode = Some(val.to_ascii_lowercase()),
+            "brighten" => brighten = val == "1" || val.eq_ignore_ascii_case("true"),
             "base_exposure" => {
                 base_exposure = Some(val.parse().map_err(|_| bad("bad base_exposure"))?)
             }
@@ -394,6 +397,7 @@ fn parse_notes(text: &str) -> Result<RawNotes, String> {
         rotation,
         is_mtk,
         mode,
+        brighten,
         base_exposure,
         gain: gain.max(1.0),
         digital: digital.max(1.0),
@@ -414,6 +418,7 @@ fn develop_offline(
 ) -> Result<(), String> {
     let mut force_cpu = false;
     let mut dro = false;
+    let mut brighten = false;
     let mut denoise = false;
     let mut cal_path: Option<PathBuf> = None;
     let mut rot_override: Option<u32> = None;
@@ -423,6 +428,7 @@ fn develop_offline(
         match opts[i] {
             "--cpu" => force_cpu = true,
             "--dro" => dro = true,
+            "--brighten" => brighten = true,
             "--denoise" => denoise = true,
             "--calibration" => {
                 i += 1;
@@ -572,10 +578,12 @@ fn develop_offline(
     };
     let n_frames: usize = groups.iter().map(|g| g.frames.len()).sum();
     let dro = dro || notes.mode.as_deref() == Some("dro");
+    let brighten_low_light = brighten || notes.brighten;
     let dev_opts = DevelopOptions {
         quality: 94,
         mirror: false,
         dro,
+        brighten_low_light,
         exif: None,
         sensor_gain: notes.gain,
         gpu,

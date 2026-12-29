@@ -783,6 +783,7 @@ struct TonemapUniform {
     dims: [u32; 4],
     flags: [u32; 4],
     ltm: [f32; 4],
+    ltm2: [f32; 4],
     ccm0: [f32; 4],
     ccm1: [f32; 4],
     ccm2: [f32; 4],
@@ -1481,6 +1482,7 @@ pub(crate) fn develop_to_rgb_gpu(
         digital,
         effective_frames,
         rendering.processing.denoise,
+        options.brighten_low_light,
     );
     let gx = (width as u32).div_ceil(16);
     let gy = (height as u32).div_ceil(16);
@@ -1555,20 +1557,21 @@ pub(crate) fn develop_to_rgb_gpu(
         ],
     };
 
-    let do_denoise =
-        width >= 8 && height >= 8 && (noise.chroma_blend > 0.01 || noise.luma_blend > 0.01);
+    let do_denoise = width >= 8
+        && height >= 8
+        && (noise.chroma_blend > 0.01 || noise.luma_blend > 0.01 || noise.luma_blend_pass2 > 0.01);
     let inv_2sc2 = 0.5 / (noise.sigma_chroma * noise.sigma_chroma);
     let inv_2syg2 = 0.5 / (noise.sigma_luma_guide * noise.sigma_luma_guide);
     let inv_2sy2 = 0.5 / (noise.sigma_luma * noise.sigma_luma);
     let denoise1_u = DenoiseUniform {
-        dims: [width as u32, height as u32, 1, 1],
+        dims: [width as u32, height as u32, 1, 0],
         cfg0: [inv_2sc2, inv_2syg2, inv_2sy2, noise.chroma_blend],
         cfg1: [noise.luma_blend, 0.0, 0.0, 0.0],
     };
     let denoise2_u = DenoiseUniform {
-        dims: [width as u32, height as u32, 2, 0],
+        dims: [width as u32, height as u32, 2, 1],
         cfg0: [inv_2sc2, inv_2syg2, inv_2sy2, noise.chroma_blend],
-        cfg1: [0.0, noise.shadow_chroma_floor, 0.0, 0.0],
+        cfg1: [noise.luma_blend_pass2, noise.shadow_chroma_floor, 0.0, 0.0],
     };
     let do_guided = width >= 64 && height >= 64;
     let ltm_ds_u = LtmDsUniform {
@@ -1651,12 +1654,21 @@ pub(crate) fn develop_to_rgb_gpu(
         let hist_slice =
             unsafe { std::slice::from_raw_parts(ltm_hist.raw().ptr.cast::<u32>(), 256) };
         let hist_arr: [u32; 256] = hist_slice.try_into().unwrap();
-        LtmParams::from_histogram(&hist_arr, options.dro, noise.eff_iso, multi_exposure)
+        LtmParams::from_histogram(
+            &hist_arr,
+            options.dro,
+            options.brighten_low_light,
+            noise.eff_iso,
+            multi_exposure,
+        )
     } else {
         LtmParams {
             shadow_lift_stops: 0.0,
             highlight_pull: 0.0,
             clarity: 0.0,
+            shadow_knee: -1.5,
+            hi_knee: -0.4,
+            hi_softness: 1.2,
             enabled: false,
         }
     };
@@ -1688,8 +1700,9 @@ pub(crate) fn develop_to_rgb_gpu(
             ltm_params.shadow_lift_stops,
             ltm_params.highlight_pull,
             ltm_params.clarity,
-            0.0,
+            ltm_params.shadow_knee,
         ],
+        ltm2: [ltm_params.hi_knee, ltm_params.hi_softness, 0.0, 0.0],
         ccm0: [m[0], m[1], m[2], 0.0],
         ccm1: [m[3], m[4], m[5], 0.0],
         ccm2: [m[6], m[7], m[8], 0.0],
@@ -1965,6 +1978,7 @@ mod tests {
                 quality: 92,
                 mirror,
                 dro: false,
+                brighten_low_light: false,
                 exif: None,
                 sensor_gain: 2.0,
                 gpu: Some(gpu.clone()),
@@ -2098,6 +2112,84 @@ mod tests {
         assert!(
             mtk_mad < 1.0,
             "GPU MTK single-frame mismatch: MAD={mtk_mad:.3}"
+        );
+
+        // High-ISO brightened night HDR burst exercises pass-2 luma bilateral,
+        // hue-preserving digital lift, and widened shadow/highlight LTM knees.
+        let night_groups = vec![
+            Group {
+                exposure: 200_000.0,
+                frames: vec![
+                    make_raw10(w, h, |x, y| {
+                        let base = if x < 84 {
+                            18.0 + (y % 12) as f32
+                        } else {
+                            960.0
+                        };
+                        (64.0 + base).clamp(0.0, 1023.0) as u16
+                    }),
+                    make_raw10(w, h, |x, y| {
+                        let base = if x < 84 {
+                            20.0 + (y % 12) as f32
+                        } else {
+                            960.0
+                        };
+                        (64.0 + base).clamp(0.0, 1023.0) as u16
+                    }),
+                ],
+            },
+            Group {
+                exposure: 12_500.0,
+                frames: vec![make_raw10(w, h, |x, y| {
+                    let base = if x < 84 {
+                        1.5
+                    } else {
+                        420.0 + (y % 16) as f32 * 4.0
+                    };
+                    (64.0 + base).clamp(0.0, 1023.0) as u16
+                })],
+            },
+        ];
+        let night_opts = DevelopOptions {
+            sensor_gain: 15.9,
+            brighten_low_light: true,
+            gpu: Some(gpu.clone()),
+            ..DevelopOptions::default()
+        };
+        let (nc, _, _, _) = develop_to_rgb_cpu(
+            &night_groups,
+            &cam,
+            stride,
+            200_000.0,
+            6.0,
+            1.0,
+            None,
+            &rendering,
+            &night_opts,
+        )
+        .unwrap();
+        let (ng, _, _, _) = develop_to_rgb_gpu(
+            &gpu,
+            &night_groups,
+            &cam,
+            stride,
+            200_000.0,
+            6.0,
+            1.0,
+            None,
+            &rendering,
+            &night_opts,
+        )
+        .unwrap();
+        let night_mad = nc
+            .iter()
+            .zip(&ng)
+            .map(|(&a, &b)| a.abs_diff(b) as f64)
+            .sum::<f64>()
+            / nc.len() as f64;
+        assert!(
+            night_mad < 1.0,
+            "GPU brightened high-ISO night mismatch vs CPU: MAD={night_mad:.3}"
         );
     }
 
