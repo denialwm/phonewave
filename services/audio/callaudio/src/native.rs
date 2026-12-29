@@ -42,6 +42,14 @@ unsafe extern "C" {
         previous: *mut c_char,
         previous_len: usize,
     ) -> c_int;
+    fn callaudio_pw_tone_start(
+        burst: *const i16,
+        burst_frames: usize,
+        cycle_frames: usize,
+        sample_rate: u32,
+        handle: *mut *mut c_void,
+    ) -> c_int;
+    fn callaudio_pw_tone_stop(handle: *mut c_void);
 }
 
 fn check(ret: c_int) -> io::Result<()> {
@@ -187,6 +195,35 @@ impl Drop for CallHold {
 // As Hold: the handle is only used to close it.
 unsafe impl Send for CallHold {}
 unsafe impl Sync for CallHold {}
+
+/// A repeating PipeWire playback tone (outgoing ringback), stopped on drop.
+pub struct RingbackTone(*mut c_void);
+
+impl RingbackTone {
+    pub fn start(burst: &[i16], cycle_frames: usize, sample_rate: u32) -> io::Result<Self> {
+        let mut handle = std::ptr::null_mut();
+        check(unsafe {
+            callaudio_pw_tone_start(
+                burst.as_ptr(),
+                burst.len(),
+                cycle_frames,
+                sample_rate,
+                &mut handle,
+            )
+        })?;
+        Ok(RingbackTone(handle))
+    }
+}
+
+impl Drop for RingbackTone {
+    fn drop(&mut self) {
+        unsafe { callaudio_pw_tone_stop(self.0) }
+    }
+}
+
+// The PipeWire thread loop is stopped and freed cleanly on whichever thread drops it.
+unsafe impl Send for RingbackTone {}
+unsafe impl Sync for RingbackTone {}
 
 /// Puts the card's PipeWire device on `profile` for now, without making it
 /// the stored choice. Returns the profile it had.

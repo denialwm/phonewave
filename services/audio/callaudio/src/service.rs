@@ -3,9 +3,16 @@
 use zbus::fdo;
 
 use crate::native::{self, Card};
+use crate::ringback::{self, AudioMode};
 
 /// The UCM verb a card plays calls with.
 pub const VERB: &str = "Voice Call";
+
+/// The normal UCM verb, used to route local ringback to the earpiece.
+const HIFI: &str = "HiFi";
+
+/// The UCM device of the earpiece, by the UCM's naming rules.
+const EARPIECE: &str = "Earpiece";
 
 /// The UCM device of the loudspeaker, by the UCM's naming rules.
 const SPEAKER: &str = "Speaker";
@@ -33,6 +40,10 @@ pub struct CallAudio {
     hold: Option<native::Hold>,
     /// The verb's `CallPCM`, while call audio runs.
     call: Option<native::CallHold>,
+    /// The profile replaced by `HiFi` (`Earpiece`) while local ringback plays.
+    ringback_previous: Option<String>,
+    /// Local ringback tone while an outgoing call alerts without early media.
+    ringback: Option<native::RingbackTone>,
 }
 
 impl CallAudio {
@@ -43,6 +54,8 @@ impl CallAudio {
             speaker: false,
             hold: None,
             call: None,
+            ringback_previous: None,
+            ringback: None,
         }
     }
 
@@ -50,24 +63,52 @@ impl CallAudio {
         self.previous.is_some()
     }
 
-    /// Starts or stops call audio; true when it changed.
-    pub fn follow(&mut self, call: bool) -> bool {
-        match (call, self.previous.take()) {
-            (true, None) => match native::set_profile(self.card.index, VERB) {
-                Ok(previous) => {
-                    eprintln!(
-                        "call audio on, card {} was on \"{previous}\"",
-                        self.card.index
-                    );
-                    self.previous = Some(previous);
-                    self.call = self.hold_call();
-                    true
+    /// Restores the profile that local ringback temporarily replaced.
+    fn restore_ringback_profile(&mut self) {
+        let Some(previous) = self.ringback_previous.take() else {
+            return;
+        };
+        if is_voice_profile(&previous) {
+            return;
+        }
+        if let Err(e) = native::set_profile(self.card.index, &previous) {
+            eprintln!("cannot switch card back to \"{previous}\" after ringback: {e}");
+        } else {
+            eprintln!("local ringback off, card back on \"{previous}\"");
+        }
+    }
+
+    /// Applies the requested audio mode (idle, local ringback, or Voice Call);
+    /// returns true when `Active` changed.
+    pub fn follow(&mut self, mode: AudioMode, mcc: Option<u16>) -> bool {
+        // Release local ringback before switching profiles so HiFi closes cleanly.
+        if mode != AudioMode::LocalRingback && self.ringback.take().is_some() {
+            eprintln!("local ringback tone off");
+        }
+
+        let want_voice = mode == AudioMode::VoiceCall;
+        let changed = match (want_voice, self.previous.take()) {
+            (true, None) => {
+                let before_ringback = self.ringback_previous.take();
+                match native::set_profile(self.card.index, VERB) {
+                    Ok(previous) => {
+                        let restore = before_ringback.unwrap_or(previous);
+                        eprintln!(
+                            "call audio on, card {} was on \"{restore}\"",
+                            self.card.index
+                        );
+                        self.previous = Some(restore);
+                        self.call = self.hold_call();
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("cannot switch card {} to \"{VERB}\": {e}", self.card.index);
+                        self.ringback_previous = before_ringback;
+                        self.restore_ringback_profile();
+                        false
+                    }
                 }
-                Err(e) => {
-                    eprintln!("cannot switch card {} to \"{VERB}\": {e}", self.card.index);
-                    false
-                }
-            },
+            }
             (false, Some(previous)) => {
                 // The next call starts on the earpiece.
                 self.speaker = false;
@@ -93,7 +134,46 @@ impl CallAudio {
                 self.previous = previous;
                 false
             }
+        };
+
+        if mode == AudioMode::Idle {
+            self.restore_ringback_profile();
         }
+
+        if mode == AudioMode::LocalRingback && !self.active() && self.ringback.is_none() {
+            if self.ringback_previous.is_none() {
+                match native::set_profile_with(self.card.index, HIFI, EARPIECE) {
+                    Ok(previous) => {
+                        eprintln!(
+                            "local ringback on \"{HIFI}\" ({EARPIECE}), card {} was on \"{previous}\"",
+                            self.card.index
+                        );
+                        self.ringback_previous = Some(previous);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "cannot switch card {} to \"{HIFI}\" with \"{EARPIECE}\": {e}",
+                            self.card.index
+                        );
+                    }
+                }
+            }
+
+            let spec = ringback::tone_for_mcc(mcc);
+            let (burst, cycle) = ringback::render_tone(spec);
+            match native::RingbackTone::start(&burst, cycle, ringback::SAMPLE_RATE) {
+                Ok(tone) => {
+                    eprintln!("local ringback tone on ({})", spec.label);
+                    self.ringback = Some(tone);
+                }
+                Err(e) => {
+                    eprintln!("cannot start local ringback tone: {e}");
+                    self.restore_ringback_profile();
+                }
+            }
+        }
+
+        changed
     }
 
     /// Prepares the verb's `CallPCM`, if it names one. The kernel starts the

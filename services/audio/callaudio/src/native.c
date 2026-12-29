@@ -8,6 +8,7 @@
  */
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <alsa/asoundlib.h>
 #include <alsa/use-case.h>
 #include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
 #include <spa/param/profile.h>
 #include <spa/pod/builder.h>
 #include <spa/pod/parser.h>
@@ -566,4 +568,148 @@ context:
 loop:
 	pw_main_loop_destroy(state.loop);
 	return ret;
+}
+
+/*
+ * Plays a repeating mono S16_LE tone burst over PipeWire's default audio sink
+ * (for outgoing ringback when the network provides no early media). The caller
+ * supplies the pre-rendered burst (`burst_frames`) and total cycle length
+ * (`cycle_frames`, with silence filling the remainder).
+ */
+struct pw_tone {
+	struct pw_thread_loop *loop;
+	struct pw_stream *stream;
+	int16_t *burst;
+	size_t burst_frames;
+	size_t cycle_frames;
+	size_t frame_pos;
+};
+
+static void on_tone_process(void *userdata)
+{
+	struct pw_tone *tone = userdata;
+	struct pw_buffer *b = pw_stream_dequeue_buffer(tone->stream);
+
+	if (!b)
+		return;
+	struct spa_buffer *buf = b->buffer;
+	int16_t *dst = buf->datas[0].data;
+
+	if (!dst) {
+		pw_stream_queue_buffer(tone->stream, b);
+		return;
+	}
+	uint32_t stride = sizeof(int16_t);
+	uint32_t n_frames = buf->datas[0].maxsize / stride;
+
+	if (b->requested > 0 && b->requested < (uint64_t)n_frames)
+		n_frames = (uint32_t)b->requested;
+	for (uint32_t i = 0; i < n_frames; i++) {
+		size_t pos = tone->frame_pos;
+
+		dst[i] = pos < tone->burst_frames ? tone->burst[pos] : 0;
+		tone->frame_pos = (pos + 1 < tone->cycle_frames) ? (pos + 1) : 0;
+	}
+	buf->datas[0].chunk->offset = 0;
+	buf->datas[0].chunk->stride = (int32_t)stride;
+	buf->datas[0].chunk->size = n_frames * stride;
+	pw_stream_queue_buffer(tone->stream, b);
+}
+
+static const struct pw_stream_events tone_stream_events = {
+	PW_VERSION_STREAM_EVENTS,
+	.process = on_tone_process,
+};
+
+int callaudio_pw_tone_start(const int16_t *burst, size_t burst_frames,
+			    size_t cycle_frames, uint32_t sample_rate,
+			    void **handle)
+{
+	struct pw_tone *tone;
+	struct pw_properties *props;
+	uint8_t pod_buf[1024];
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+	struct spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT(
+		.format = SPA_AUDIO_FORMAT_S16_LE,
+		.channels = 1,
+		.rate = sample_rate);
+	const struct spa_pod *params[1];
+	int ret;
+
+	if (!burst || !burst_frames || cycle_frames < burst_frames || !sample_rate || !handle)
+		return -EINVAL;
+	tone = calloc(1, sizeof(*tone));
+	if (!tone)
+		return -ENOMEM;
+	tone->burst = malloc(burst_frames * sizeof(int16_t));
+	if (!tone->burst) {
+		free(tone);
+		return -ENOMEM;
+	}
+	memcpy(tone->burst, burst, burst_frames * sizeof(int16_t));
+	tone->burst_frames = burst_frames;
+	tone->cycle_frames = cycle_frames;
+
+	pw_init(NULL, NULL);
+	tone->loop = pw_thread_loop_new("callaudio-ringback", NULL);
+	if (!tone->loop) {
+		ret = errno ? -errno : -ENOMEM;
+		goto err_burst;
+	}
+	props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
+				  PW_KEY_MEDIA_CATEGORY, "Playback",
+				  PW_KEY_MEDIA_ROLE, "Phone",
+				  NULL);
+	if (!props) {
+		ret = -ENOMEM;
+		goto err_loop;
+	}
+	tone->stream = pw_stream_new_simple(pw_thread_loop_get_loop(tone->loop),
+					    "callaudio-ringback", props,
+					    &tone_stream_events, tone);
+	if (!tone->stream) {
+		ret = errno ? -errno : -EIO;
+		goto err_loop;
+	}
+	params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
+	if (!params[0]) {
+		ret = -ENOMEM;
+		goto err_stream;
+	}
+	ret = pw_stream_connect(tone->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+				PW_STREAM_FLAG_AUTOCONNECT |
+				PW_STREAM_FLAG_MAP_BUFFERS |
+				PW_STREAM_FLAG_RT_PROCESS,
+				params, 1);
+	if (ret < 0)
+		goto err_stream;
+	ret = pw_thread_loop_start(tone->loop);
+	if (ret < 0)
+		goto err_stream;
+
+	*handle = tone;
+	return 0;
+
+err_stream:
+	pw_stream_destroy(tone->stream);
+err_loop:
+	pw_thread_loop_destroy(tone->loop);
+err_burst:
+	free(tone->burst);
+	free(tone);
+	return ret;
+}
+
+void callaudio_pw_tone_stop(void *handle)
+{
+	struct pw_tone *tone = handle;
+
+	if (!tone)
+		return;
+	pw_thread_loop_stop(tone->loop);
+	pw_stream_disconnect(tone->stream);
+	pw_stream_destroy(tone->stream);
+	pw_thread_loop_destroy(tone->loop);
+	free(tone->burst);
+	free(tone);
 }

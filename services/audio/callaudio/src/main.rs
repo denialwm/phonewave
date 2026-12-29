@@ -4,6 +4,7 @@
 //! profile is PipeWire's, so callaudio runs in the user's session.
 
 mod native;
+mod ringback;
 mod service;
 
 use std::process::ExitCode;
@@ -15,22 +16,14 @@ use zbus::names::InterfaceName;
 use zbus::object_server::InterfaceRef;
 use zbus::proxy::CacheProperties;
 
+use ringback::{AudioMode, Call, desired_mode};
 use service::{CallAudio, VERB};
 
 const NAME: &str = "org.callaudio";
 const PATH: &str = "/org/callaudio";
 const DMAIL: &str = "org.dmail";
+const MODEM: &str = "org.dmail.Modem1";
 const VOICE: &str = "org.dmail.Voice1";
-
-type Call = (u8, String, String, String, i64);
-
-/// Speech flows from dialling on: the network plays the ringing tone. An
-/// incoming call rings through the speakers' normal profile until answered.
-fn needs_audio(calls: &[Call]) -> bool {
-    calls
-        .iter()
-        .any(|call| matches!(call.3.as_str(), "dialing" | "alerting" | "active" | "held"))
-}
 
 async fn calls(properties: &PropertiesProxy<'_>) -> Vec<Call> {
     let voice = InterfaceName::from_static_str_unchecked(VOICE);
@@ -41,8 +34,20 @@ async fn calls(properties: &PropertiesProxy<'_>) -> Vec<Call> {
     }
 }
 
-async fn follow(audio: &InterfaceRef<CallAudio>, call: bool) {
-    let changed = audio.get_mut().await.follow(call);
+async fn early_media(properties: &PropertiesProxy<'_>) -> Option<Vec<u8>> {
+    let voice = InterfaceName::from_static_str_unchecked(VOICE);
+    let value = properties.get(voice, "EarlyMedia").await.ok()?;
+    Vec::<u8>::try_from(value).ok()
+}
+
+async fn sim_mcc(properties: &PropertiesProxy<'_>) -> Option<u16> {
+    let modem = InterfaceName::from_static_str_unchecked(MODEM);
+    let value = properties.get(modem, "Mcc").await.ok()?;
+    u16::try_from(value).ok().filter(|&mcc| mcc != 0)
+}
+
+async fn follow(audio: &InterfaceRef<CallAudio>, mode: AudioMode, mcc: Option<u16>) {
+    let changed = audio.get_mut().await.follow(mode, mcc);
     if changed {
         let emitter = audio.signal_emitter();
         let audio = audio.get().await;
@@ -82,7 +87,19 @@ async fn run(card: native::Card) -> zbus::Result<()> {
     let mut signals = Signals::new([Signal::Term, Signal::Int])?;
 
     loop {
-        follow(&audio, needs_audio(&calls(&properties).await)).await;
+        let current = calls(&properties).await;
+        let inband = if current.is_empty() {
+            None
+        } else {
+            early_media(&properties).await
+        };
+        let mode = desired_mode(&current, inband.as_deref());
+        let mcc = if mode == AudioMode::LocalRingback {
+            sim_mcc(&properties).await
+        } else {
+            None
+        };
+        follow(&audio, mode, mcc).await;
         let event = future::or(
             async {
                 match changes.next().await {
@@ -108,7 +125,7 @@ async fn run(card: native::Card) -> zbus::Result<()> {
             break;
         }
     }
-    follow(&audio, false).await;
+    follow(&audio, AudioMode::Idle, None).await;
     Ok(())
 }
 
