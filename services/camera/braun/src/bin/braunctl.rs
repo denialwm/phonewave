@@ -146,6 +146,7 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
         .map_err(|error| error.to_string())?;
     let started = Instant::now();
     let mut frames = 0;
+    let mut target = SETTLE_FRAMES;
     loop {
         match session.next(true).map_err(|error| error.to_string())? {
             Some(Reply::Opened {
@@ -154,6 +155,9 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
                 lens,
                 ..
             }) => {
+                if lens {
+                    target = braun::session::FOCUS_PREVIEW_FRAMES as u32;
+                }
                 eprintln!(
                     "braunctl: {id} open after {:.2} s: {width}x{height}{}",
                     started.elapsed().as_secs_f32(),
@@ -171,7 +175,7 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
                     .send(&Request::Release(slot), &[])
                     .map_err(|error| error.to_string())?;
                 frames += 1;
-                if frames == SETTLE_FRAMES {
+                if frames == target {
                     eprintln!(
                         "braunctl: {frames} frames in {:.2} s",
                         started.elapsed().as_secs_f32()

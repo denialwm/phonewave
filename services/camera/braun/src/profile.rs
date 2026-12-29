@@ -1,4 +1,4 @@
-//! What the kernel does not say about a camera, from two kinds of file.
+//! What the kernel does not say about a camera, from profiles and calibration.
 //!
 //! A sensor profile holds the facts of a sensor model on any phone: its
 //! black and white level and how its analogue gain codes map to gain. They
@@ -87,6 +87,8 @@ pub struct Focus {
     pub travel: [u32; 2],
     /// Where the lens starts, before the first sweep ends.
     pub start: Option<u32>,
+    /// Frames to discard after a focus move on this camera module.
+    pub settle_frames: Option<u8>,
 }
 
 /// Which backend controls optical image stabilization for a camera.
@@ -268,6 +270,34 @@ impl Calibration {
 #[cfg(test)]
 mod tests {
     use super::{Calibration, SensorProfile};
+
+    #[test]
+    fn focus_delay_is_per_camera_and_optional() {
+        let pad: Calibration = toml::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../devices/liuqin/boot/tail/braun/s5kjn1.toml"
+        )))
+        .unwrap();
+        assert_eq!(pad.focus.unwrap().settle_frames, Some(2));
+        let other: Calibration = toml::from_str(
+            "[focus]
+travel = [0, 1023]
+",
+        )
+        .unwrap();
+        assert_eq!(other.focus.unwrap().settle_frames, None);
+        let no_focus: Calibration = toml::from_str("").unwrap();
+        assert!(no_focus.focus.is_none());
+        assert!(
+            toml::from_str::<Calibration>(
+                "[focus]
+travel = [0, 1023]
+settle_frames = -1
+"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn sensor_profiles_parse() {
