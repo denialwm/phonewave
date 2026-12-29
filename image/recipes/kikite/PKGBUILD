@@ -8,13 +8,13 @@
 # Build: image/pack kikite
 pkgname=kikite
 pkgver=0.0.99
-pkgrel=1
+pkgrel=2
 pkgdesc='Music player for OpenSubsonic, Onzoku and local folders'
 url=https://github.com/Pulsar-DT/kikite
 license=(GPL-3.0-only)
 arch=(aarch64)
 groups=(denial-featured)
-depends=(mpv wayland libxkbcommon libdrm fontconfig vulkan-icd-loader gcc-libs glibc
+depends=(mpv wayland libxkbcommon libdrm fontconfig vulkan-icd-loader libgcc libstdc++ glibc
          vulkan-driver xdg-desktop-portal xdg-utils
          # Its database asks xdg-user-dir for the Documents folder; without it nothing
          # Kikite saves is kept.

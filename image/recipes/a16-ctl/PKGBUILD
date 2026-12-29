@@ -4,7 +4,9 @@ pkgdesc='ASUS Zenbook A16 (UX3607OA) hardware control, telemetry, and daemon uti
 license=(MIT)
 _src=$startdir/../../../devices/ux3607oa/a16-ctl
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc)
 optdepends=('v4l-utils: the infrared camera for face unlock')
 
 _cc="aarch64-linux-gnu-gcc --sysroot=$sysroot -B$sysroot/usr/lib"

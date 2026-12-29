@@ -5,7 +5,9 @@ pkgdesc='Plays a video as the wallpaper, decoded in hardware'
 license=(MIT)
 _src=$startdir/../../../services/wallpaper/video-wallpaper
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs denial)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc denial)
 
 build() {
   # Its rust-toolchain.toml picks the toolchain.

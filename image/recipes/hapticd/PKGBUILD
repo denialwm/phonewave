@@ -4,7 +4,9 @@ pkgdesc='D-Bus service for evdev force-feedback and sysfs vibrators'
 license=(MIT)
 _src=$startdir/../../../services/haptics/hapticd
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs systemd-libs dbus)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc systemd-libs dbus)
 
 build() {
   make -C "$_src" TARGET=$TARGET

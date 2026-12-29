@@ -4,7 +4,9 @@ pkgdesc='Session D-Bus weather provider for Denial using Open-Meteo'
 license=(MIT)
 _src=$startdir/../../../services/weather/weatherd
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs dbus)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc dbus)
 
 build() {
   make -C "$_src" TARGET=$TARGET

@@ -4,7 +4,9 @@ pkgdesc='Cuts the wallpaper subject out so the lock screen clock sits behind it'
 license=(MIT)
 _src=$startdir/../../../services/wallpaper/wallpaper-depth
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs vulkan-icd-loader)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc vulkan-icd-loader)
 
 build() {
   make -C "$_src" TARGET=$TARGET

@@ -4,7 +4,9 @@ pkgdesc='Pairs docked Bluetooth accessories silently from the address the dock r
 license=(MIT)
 _src=$startdir/../../../services/radio/accessory-pair
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs systemd-libs dbus bluez)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc systemd-libs dbus bluez)
 
 build() {
   make -C "$_src" TARGET=$TARGET

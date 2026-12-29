@@ -4,7 +4,9 @@ pkgdesc='Puts the sound card on its voice call profile while the modem has a cal
 license=(MIT)
 _src=$startdir/../../../services/audio/callaudio
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs alsa-lib libpipewire)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc alsa-lib libpipewire)
 
 build() {
   make -C "$_src" TARGET=$TARGET

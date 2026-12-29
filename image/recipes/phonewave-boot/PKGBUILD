@@ -9,7 +9,7 @@ _src=$startdir/../../../services/boot/phonewave-boot
 # unpacks the images, and cp and mount keep the running kernel's files. The
 # key is phonewave-system's, which depends on phonewave-image and so on this:
 # named here it would make a cycle.
-depends=(glibc gcc-libs coreutils curl gnupg util-linux zstd)
+depends=(glibc libgcc coreutils curl gnupg util-linux zstd)
 
 build() {
   make -C "$_src" TARGET=$TARGET

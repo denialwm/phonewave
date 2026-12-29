@@ -8,9 +8,11 @@ license=(GPL-3.0-or-later MPL-2.0)
 _apps=$startdir/../../../../denial-apps
 _src=$_apps/apps/vector5
 . "$startdir/../recipe.sh"
+# 2: libgcc and libstdc++; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
 . "$_src/firefox/RELEASE"
 # The system's ffmpeg has the phone's video decoder.
-depends=(glibc gcc-libs libxkbcommon wayland vulkan-icd-loader fontconfig
+depends=(glibc libgcc libstdc++ libxkbcommon wayland vulkan-icd-loader fontconfig
          gtk3 dbus alsa-lib ffmpeg)
 # Its name before it had one.
 conflicts=(denial-app-browser)

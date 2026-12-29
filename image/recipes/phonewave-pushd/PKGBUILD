@@ -4,7 +4,9 @@ pkgdesc='UnifiedPush v2 session D-Bus distributor for Phonewave'
 license=(MIT)
 _src=$startdir/../../../services/push/pushd
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs dbus ca-certificates)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc dbus ca-certificates)
 
 build() {
   make -C "$_src" TARGET=$TARGET

@@ -5,7 +5,9 @@ pkgdesc="The key of the phone's encrypted folders, released by the lock PIN"
 license=(MIT)
 _src=$startdir/../../../services/encryption/phonewave-encryption
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs coreutils util-linux)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc coreutils util-linux)
 
 build() {
   make -C "$_src" TARGET=$TARGET

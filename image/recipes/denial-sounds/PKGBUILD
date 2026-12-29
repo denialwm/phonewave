@@ -4,7 +4,7 @@ pkgdesc="Denial's ringtones, notification sounds and alarms, as code, and their 
 license=(MIT)
 _src=$startdir/../../../services/audio/sounds
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs libpulse)
+depends=(glibc libgcc libpulse)
 
 build() {
   make -C "$_src" TARGET=$TARGET

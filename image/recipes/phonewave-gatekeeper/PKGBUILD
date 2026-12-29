@@ -5,7 +5,9 @@ pkgdesc='The lock PIN behind root, for phones without a hardware PIN provider'
 license=(MIT)
 _src=$startdir/../../../services/pin/phonewave-gatekeeper
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc)
 
 build() {
   make -C "$_src" TARGET=$TARGET

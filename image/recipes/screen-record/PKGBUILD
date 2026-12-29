@@ -5,7 +5,9 @@ pkgdesc='Records the screen through Denial, scaled on the GPU, to H.264 video'
 license=(MIT)
 _src=$startdir/../../../services/screen/screen-record
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs mesa denial)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc mesa denial)
 
 build() {
   # Its rust-toolchain.toml picks the toolchain.

@@ -4,7 +4,9 @@ pkgdesc='Battery statistics by phone state'
 license=(MIT)
 _src=$startdir/../../../services/power/battery-stats
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs dbus)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc dbus)
 
 build() {
   make -C "$_src" TARGET=$TARGET

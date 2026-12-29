@@ -4,7 +4,9 @@ pkgdesc='Sensor service'
 license=('MIT AND GPL-3.0-or-later')
 _src=$startdir/../../../services/sensors/steinerd
 . "$startdir/../recipe.sh"
-depends=(glibc gcc-libs dbus)
+# 2: libgcc; 1 depended on gcc-libs, which Arch drops.
+pkgrel=2
+depends=(glibc libgcc dbus)
 
 build() {
   make -C "$_src" TARGET=$TARGET
