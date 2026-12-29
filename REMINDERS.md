@@ -3,13 +3,6 @@
 Open work, kept until it is done. A reminder says where it was seen; it is
 not part of any device's configuration.
 
-- **Always-on brightness ranges wait for the next Denial release.** Denial
-  0.7.12 rejects an `ambient-display.json` with a field it does not know, so
-  the always-on display would stop working; Denial `dev` 719c8827 reads
-  `brightness_range`. The Xiaomi 17's is out for its first published boot
-  image: put `"brightness_range": [15, 412]` back in
-  `devices/pudding/boot/tail/denial/ambient-display.json` once that release
-  is out. The 12R's still has it: no new boot image for the 12R before then.
 - **After a sleep, the power controller sometimes does not answer.** The
   first bandwidth request fails after 10 s (`rpmh_write_batch`, `Error
   sending AMC RPMH requests (-110)`) and what waits on it hangs. Edge 70 on
