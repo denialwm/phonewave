@@ -765,6 +765,7 @@ impl Session {
                     frame.data,
                     &view,
                     &rendering,
+                    exposure.gain,
                     exposure.digital,
                     self.zoom,
                 ) {
@@ -780,6 +781,7 @@ impl Session {
                             frame.stride,
                             &view,
                             &rendering,
+                            exposure.gain,
                             exposure.digital,
                             self.zoom,
                             &tone,
@@ -795,6 +797,7 @@ impl Session {
                     frame.stride,
                     &view,
                     &rendering,
+                    exposure.gain,
                     exposure.digital,
                     self.zoom,
                     &tone,
@@ -1057,6 +1060,8 @@ impl Session {
             mirror: camera.mirror && self.capture_config.mirror_photo,
             dro: self.capture_config.mode == CaptureMode::Dro,
             exif: Some(meta.clone()),
+            sensor_gain: exposure.gain,
+            gpu: gpu(),
         };
         std::thread::spawn(move || {
             let result: Result<(), String> = (|| {
@@ -1202,14 +1207,21 @@ fn write_raw_dump(
     rendering: &Rendering,
 ) -> std::io::Result<()> {
     raw.write_all(frame_data)?;
+    let pipeline = match camera.pipeline {
+        crate::camera::Pipeline::QcomCamss => "qcom",
+        crate::camera::Pipeline::MtkSeninf { .. } => "mtk",
+    };
     let text = format!(
-        "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
+        "sensor {}\nwidth {}\nheight {}\nstride {}\nbayer {:?}\nblack {}\nclip {}\nrotation {}\npipeline {}\nlines {}\ngain {}\ndigital {}\nexposure_us {}\nwb {} {} {}\nlight {}\nct {}\nccm {}\n",
         camera.name,
         camera.width,
         camera.height,
         stride,
         camera.bayer,
         camera.black,
+        camera.clip,
+        camera.rotation,
+        pipeline,
         exposure.lines,
         exposure.gain,
         exposure.digital,

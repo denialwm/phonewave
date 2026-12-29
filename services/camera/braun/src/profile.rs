@@ -191,6 +191,14 @@ pub fn calibration(id: &str) -> Result<Option<Calibration>, String> {
     calibration_path(&file).map_or(Ok(None), |path| load(&path))
 }
 
+/// Loads a calibration TOML directly from an arbitrary filesystem path (for
+/// offline development and tuning validation in `braunctl`).
+pub fn load_calibration(path: &Path) -> Result<Calibration, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 fn calibration_path(file: &Path) -> Option<std::path::PathBuf> {
     let etc = Path::new(CALIBRATION).join(file);
     if etc.exists() {

@@ -401,16 +401,117 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
+/// Preview denoise parameters `[chroma_blend, luma_blend, sigma_chroma]`
+/// shared between GPU (`preview.wgsl`) and CPU (`isp::preview`). Scales
+/// smoothly with combined analogue + digital gain so daylight previews stay
+/// crisp while dim previews clean colour speckle.
+pub(crate) fn preview_denoise_params(denoise: bool, gain: f32, digital: f32) -> [f32; 3] {
+    if !denoise {
+        return [0.0; 3];
+    }
+    let iso = (gain.max(1.0) * digital.max(1.0)).clamp(1.0, 64.0);
+    let t = (iso.log2() / 5.0).clamp(0.0, 1.0);
+    [0.40 + 0.48 * t, 0.10 + 0.34 * t, 0.065 + 0.095 * t]
+}
+
+/// Fast 3x3 edge-preserving YCoCg bilateral denoise on a BGRA8 preview buffer,
+/// matching the shared-memory pass in `preview.wgsl`.
+fn denoise_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f32; 3]) {
+    let [chroma_blend, luma_blend, sigma_chroma] = params;
+    if width < 4 || height < 4 || (chroma_blend <= 0.01 && luma_blend <= 0.01) {
+        return;
+    }
+    let src = bgra.to_vec();
+    let sc = sigma_chroma.max(0.02);
+    let sy = sc * 0.48;
+    let inv_2sc2 = 0.5 / (sc * sc);
+    let inv_2sy2 = 0.5 / (sy * sy);
+    let inv_2syg2 = 0.5 / ((sc * 1.1) * (sc * 1.1));
+    let w_max = width as isize - 1;
+    let h_max = height as isize - 1;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |c| c.get())
+        .clamp(1, 4)
+        .min(height.max(1));
+    let rows_per = height.div_ceil(workers);
+    let to_ycocg = |buf: &[u8], off: usize| -> (f32, f32, f32) {
+        let b = buf[off] as f32 * (1.0 / 255.0);
+        let g = buf[off + 1] as f32 * (1.0 / 255.0);
+        let r = buf[off + 2] as f32 * (1.0 / 255.0);
+        (0.25 * r + 0.5 * g + 0.25 * b, r - b, g - 0.5 * (r + b))
+    };
+    std::thread::scope(|scope| {
+        let mut rest = bgra;
+        let src_ref = src.as_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let (chunk, next) = rest.split_at_mut((y1 - y0) * width * 4);
+            rest = next;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let yi = y as isize;
+                    let out_row = ly * width * 4;
+                    let src_row = y * width * 4;
+                    for x in 0..width {
+                        let xi = x as isize;
+                        let (cy, cco, ccg) = to_ycocg(src_ref, src_row + x * 4);
+                        let (mut sum_y, mut sum_wy) = (0.0f32, 0.0f32);
+                        let (mut sum_co, mut sum_cg, mut sum_wc) = (0.0f32, 0.0f32, 0.0f32);
+                        for ky in -1..=1isize {
+                            let ny = (yi + ky).clamp(0, h_max) as usize * width * 4;
+                            let wy_s = if ky == 0 { 1.0f32 } else { 0.5 };
+                            for kx in -1..=1isize {
+                                let nx = (xi + kx).clamp(0, w_max) as usize * 4;
+                                let sw = wy_s * if kx == 0 { 1.0f32 } else { 0.5 };
+                                let (ny_v, nco, ncg) = to_ycocg(src_ref, ny + nx);
+                                let dy = ny_v - cy;
+                                let dco = nco - cco;
+                                let dcg = ncg - ccg;
+                                let dy2 = dy * dy;
+                                let dc2 = dco * dco + dcg * dcg;
+                                let wc = sw * (-(dy2 * inv_2syg2 + dc2 * inv_2sc2)).exp();
+                                let wy = sw * (-(dy2 * inv_2sy2)).exp();
+                                sum_co += nco * wc;
+                                sum_cg += ncg * wc;
+                                sum_wc += wc;
+                                sum_y += ny_v * wy;
+                                sum_wy += wy;
+                            }
+                        }
+                        let oy = cy + (sum_y / sum_wy.max(1e-6) - cy) * luma_blend;
+                        let oco = cco + (sum_co / sum_wc.max(1e-6) - cco) * chroma_blend;
+                        let ocg = ccg + (sum_cg / sum_wc.max(1e-6) - ccg) * chroma_blend;
+                        let t = oy - 0.5 * ocg;
+                        let r = ((t + 0.5 * oco) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let g = ((oy + 0.5 * ocg) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let b = ((t - 0.5 * oco) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let off = out_row + x * 4;
+                        chunk[off] = b;
+                        chunk[off + 1] = g;
+                        chunk[off + 2] = r;
+                        chunk[off + 3] = 255;
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Renders frame `data` (`stride` bytes a row) of `camera` to an
-/// upright preview with `rendering` and `digital` gain, and gathers its
-/// statistics. `zoom` crops the middle of the frame: the preview and the
-/// statistics see only what the photo will.
+/// upright preview with `rendering`, sensor `gain`, and `digital` gain, and
+/// gathers its statistics. `zoom` crops the middle of the frame: the preview
+/// and the statistics see only what the photo will.
 #[allow(clippy::too_many_arguments)]
 pub fn preview(
     data: &[u8],
     stride: usize,
     camera: &Camera,
     rendering: &Rendering,
+    gain: f32,
     digital: f32,
     zoom: f32,
     tone: &Tone,
@@ -725,6 +826,10 @@ pub fn preview(
 
     let cells = (width * height) as u32;
     let stats = stats_from_raw(&histogram, zones, counts, luminance, cells, &middle);
+    if rendering.processing.denoise {
+        let params = preview_denoise_params(true, gain, digital);
+        denoise_preview_bgra(&mut bgra, out_width, out_height, params);
+    }
     (
         Preview {
             width: out_width,

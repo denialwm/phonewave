@@ -1,30 +1,69 @@
-//! A photo from a bracketed raw burst at the sensor's full output: every
-//! frame aligned to one reference, merged by exposure in linear radiance on
-//! the raw mosaic with clipped cells left out, lens shading undone,
-//! demosaiced, white balanced and colour corrected, turned upright, and shown through the preview's tone (`isp::Tone`) at the
-//! preview's exposure, so the photo looks like the preview with less noise
-//! and more detail.
+//! Computational still-photo ISP for braun.
+//!
+//! Takes a single frame or a bracketed raw burst and develops it at the
+//! sensor's full resolution through a physically grounded pipeline:
+//!
+//! 1. Lucky reference frame selection (sharpest frame in the reference group)
+//!    and coarse-to-fine per-tile motion alignment on log radiance.
+//! 2. Noise-model robust temporal merge within each exposure group and across
+//!    HDR brackets, rejecting moving subjects while smoothly rolling off
+//!    near-clipped highlights.
+//! 3. Same-color Bayer bad-pixel correction and bilinear 17x13 lens shading.
+//! 4. Edge-directed Hamilton-Adams green reconstruction and color-difference
+//!    (R-G, B-G) demosaicing.
+//! 5. White balance, digital gain lift, and gain-adaptive variance-stabilized
+//!    a-trous bilateral chroma and luma denoising.
+//! 6. Halo-free guided-filter local tone mapping (shadow lift and highlight
+//!    recovery adapted to the scene's actual dynamic range and ISO).
+//! 7. Colour matrix, filmic tone LUT, noise-gated halo-free luminance
+//!    sharpening, rotation/mirror/crop, and JPEG + EXIF encoding.
+//!
+//! When `DevelopOptions::gpu` is supplied, stages 1 through 7 run on Vulkan
+//! compute shaders (`crate::photo_gpu`) and fall back transparently to this
+//! multi-threaded CPU implementation on error.
 
 use std::fs::File;
 use std::io::Write;
+use std::sync::Arc;
 
 use crate::camera::{Camera, place, turned};
+use crate::gpu::Gpu;
 use crate::isp::{self, Rendering, Shader, TONE_RANGE, Tone, lift};
 
-/// Frames are aligned by up to this many cells (2x2 sensor pixels).
-const MAX_SHIFT: i32 = 64;
-/// A shift is taken when it leaves at most this share of the unlikeness of
-/// no shift.
+/// Maximum global alignment search radius in 2x2 Bayer cells.
+pub(crate) const MAX_SHIFT: i32 = 64;
+/// A global shift is accepted only when it clearly lowers unlikeness.
 const SHIFT_WORTH: f32 = 0.9;
+/// Tile size in 2x2 Bayer cells (16 cells = 32x32 sensor pixels).
+pub(crate) const TILE_CELLS: usize = 16;
+/// Smooth highlight weight taper width below `camera.clip` (in 10-bit ADU).
+pub(crate) const CLIP_TAPER: f32 = 32.0;
 const QUALITY: u8 = 92;
 
 /// Options controlling still JPEG development.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DevelopOptions {
     pub quality: u8,
     pub mirror: bool,
     pub dro: bool,
     pub exif: Option<crate::exif::ExifMetadata>,
+    /// Sensor analogue gain at the preview exposure (1.0 = base ISO).
+    pub sensor_gain: f32,
+    /// Optional shared Vulkan device for GPU compute photo development.
+    pub gpu: Option<Arc<Gpu>>,
+}
+
+impl std::fmt::Debug for DevelopOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevelopOptions")
+            .field("quality", &self.quality)
+            .field("mirror", &self.mirror)
+            .field("dro", &self.dro)
+            .field("exif", &self.exif)
+            .field("sensor_gain", &self.sensor_gain)
+            .field("gpu", &self.gpu.as_ref().map(|g| g.device_name()))
+            .finish()
+    }
 }
 
 impl Default for DevelopOptions {
@@ -34,12 +73,183 @@ impl Default for DevelopOptions {
             mirror: false,
             dro: false,
             exif: None,
+            sensor_gain: 1.0,
+            gpu: None,
         }
     }
 }
 
+/// Physical noise and post-processing tuning derived from gain, burst depth,
+/// and per-camera `.isp` settings. Shared identically by CPU and Vulkan paths.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NoiseProfile {
+    /// Effective post-merge ISO multiplier: `(gain * digital) / sqrt(frames)`.
+    pub eff_iso: f32,
+    /// Variance-stabilized chroma bilateral range sigma (in sqrt-linear units).
+    pub sigma_chroma: f32,
+    /// Variance-stabilized luma guide sigma for chroma denoising.
+    pub sigma_luma_guide: f32,
+    /// Variance-stabilized luma bilateral range sigma.
+    pub sigma_luma: f32,
+    /// Blend weight for spatial luma denoise (`0.0..=0.70`).
+    pub luma_blend: f32,
+    /// Blend weight for spatial chroma denoise (`0.0..=1.0`).
+    pub chroma_blend: f32,
+    /// Unsharp mask strength (in sRGB luminance units).
+    pub sharpen_amount: f32,
+    /// Unsharp mask noise coring threshold (in sRGB luminance units).
+    pub sharpen_coring: f32,
+}
+
+impl NoiseProfile {
+    pub(crate) fn compute(
+        sensor_gain: f32,
+        digital: f32,
+        effective_frames: f32,
+        extra_denoise: bool,
+    ) -> Self {
+        let base_iso = (sensor_gain.max(1.0) * digital.max(1.0)) / effective_frames.max(1.0).sqrt();
+        let eff_iso = if extra_denoise {
+            base_iso * 1.35
+        } else {
+            base_iso
+        };
+        let sqrt_iso = eff_iso.sqrt();
+        // Chroma noise is perceptually much more offensive than luma grain;
+        // scale smoothly from gentle cleanup at base ISO to strong blotch
+        // suppression in dark high-ISO scenes.
+        let sigma_chroma = (0.045 + 0.042 * sqrt_iso).clamp(0.04, 0.34);
+        let sigma_luma_guide = (0.065 + 0.032 * sqrt_iso).clamp(0.06, 0.28);
+        let sigma_luma = (0.025 + 0.028 * sqrt_iso).clamp(0.02, 0.22);
+        let chroma_blend = ((eff_iso - 0.15) / (eff_iso + 0.85)).clamp(0.0, 0.96);
+        let luma_blend = ((eff_iso - 0.80) / (eff_iso + 4.5)).clamp(0.0, 0.68);
+        let sharpen_amount = (0.32 / (1.0 + 0.45 * eff_iso)).clamp(0.06, 0.32);
+        let sharpen_coring = (0.012 + 0.005 * sqrt_iso).clamp(0.012, 0.045);
+        Self {
+            eff_iso,
+            sigma_chroma,
+            sigma_luma_guide,
+            sigma_luma,
+            luma_blend,
+            chroma_blend,
+            sharpen_amount,
+            sharpen_coring,
+        }
+    }
+}
+
+/// Raw ADU noise standard deviation for a 10-bit sensor sample `val` above black
+/// captured at approximate analogue gain `gain`.
+#[inline]
+pub(crate) fn raw_sigma(val: f32, gain: f32) -> f32 {
+    let g = gain.max(1.0);
+    let read = 1.8 * g;
+    let shot = 0.14 * g * val.max(0.0);
+    (read * read + shot).sqrt()
+}
+
+/// Estimates a bracket group's analogue gain relative to the preview exposure.
+#[inline]
+pub(crate) fn estimate_group_gain(group_exp: f32, base_exp: f32, base_gain: f32) -> f32 {
+    let ratio = (group_exp / base_exp.max(1.0)).clamp(0.05, 4.0);
+    if ratio < 1.0 {
+        (base_gain.max(1.0) * ratio).max(1.0)
+    } else {
+        base_gain.max(1.0)
+    }
+}
+
+/// Scene-adaptive parameters for halo-free guided-filter local tone mapping.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LtmParams {
+    /// Maximum shadow lift in stops applied to deep base-layer shadows.
+    pub shadow_lift_stops: f32,
+    /// Highlight compression factor applied to bright base-layer regions.
+    pub highlight_pull: f32,
+    /// Whether local tone mapping is active for this frame.
+    pub enabled: bool,
+}
+
+impl LtmParams {
+    /// Computes natural, scene-adaptive LTM parameters from a 256-bin log2
+    /// luminance histogram covering `[LTM_HIST_MIN, LTM_HIST_MAX]` stops.
+    pub(crate) fn from_histogram(
+        hist: &[u32; 256],
+        dro: bool,
+        eff_iso: f32,
+        multi_exposure: bool,
+    ) -> Self {
+        let total: u64 = hist.iter().map(|&c| c as u64).sum();
+        if total == 0 {
+            return Self {
+                shadow_lift_stops: 0.0,
+                highlight_pull: 0.0,
+                enabled: false,
+            };
+        }
+        let percentile = |p: f64| -> f32 {
+            let target = (total as f64 * p) as u64;
+            let mut acc = 0u64;
+            for (idx, &count) in hist.iter().enumerate() {
+                acc += count as u64;
+                if acc >= target {
+                    let frac = (idx as f32 + 0.5) / 256.0;
+                    return LTM_HIST_MIN + frac * (LTM_HIST_MAX - LTM_HIST_MIN);
+                }
+            }
+            LTM_HIST_MAX
+        };
+        let l05 = percentile(0.05);
+        let l50 = percentile(0.50);
+        let l99 = percentile(0.99);
+        let span = (l99 - l05).max(0.0);
+
+        // Only engage shadow lift when shadows are truly deep relative to
+        // midtones/highlights, and back off at high ISO to keep night skies clean.
+        let iso_atten = 1.0 / (1.0 + 0.14 * eff_iso.max(0.0));
+        let shadow_gap = (-3.2 - l05).max(0.0) + (l50 - l05 - 2.6).max(0.0) * 0.5;
+        let mut shadow_need = (shadow_gap / 3.0).clamp(0.0, 1.0);
+        let mut hi_need = ((l99 - (-0.1)) / 2.0).clamp(0.0, 1.0);
+
+        if multi_exposure && span > 5.0 {
+            shadow_need = shadow_need.max(((span - 5.0) / 4.0).clamp(0.0, 0.7));
+        }
+        if dro {
+            shadow_need = shadow_need.max(0.78);
+            hi_need = hi_need.max(0.65);
+        }
+
+        let max_shadow = if dro { 1.35 } else { 0.85 };
+        let max_hi = if dro { 0.42 } else { 0.34 };
+        let shadow_lift_stops = max_shadow * shadow_need * iso_atten;
+        let highlight_pull = max_hi * hi_need;
+        let enabled = shadow_lift_stops > 0.02 || highlight_pull > 0.02;
+        Self {
+            shadow_lift_stops,
+            highlight_pull,
+            enabled,
+        }
+    }
+
+    /// Maps base-layer log2 luminance `b` smoothly: lifts deep shadows below
+    /// -1.5 stops, pulls bright HDR highlights above -0.4 stops, and leaves
+    /// normal midtones untouched.
+    #[inline]
+    pub(crate) fn map_base(&self, b: f32) -> f32 {
+        let s = (-1.5 - b).max(0.0);
+        let lift = self.shadow_lift_stops * (1.0 - (-s / 2.2).exp()) * (s / (s + 0.8));
+        let h = (b + 0.4).max(0.0);
+        let pull = self.highlight_pull * h * (h / (h + 1.2));
+        b + lift - pull
+    }
+}
+
+pub(crate) const LTM_HIST_MIN: f32 = -10.0;
+pub(crate) const LTM_HIST_MAX: f32 = 4.0;
+pub(crate) const GUIDED_EPS: f32 = 0.22;
+
 /// Dynamic range optimization gain on scene-linear luminance: gently lifts
-/// shadows while softly rolling off highlights.
+/// shadows while softly rolling off highlights (kept for small frames and tests).
 fn dro_scale(lum: f32) -> f32 {
     let l = lum.max(0.0);
     let shadow_lift = 1.0 + 0.75 / (1.0 + (l / 0.08).powf(1.3));
@@ -71,6 +281,7 @@ impl Plane {
         }
     }
 
+    #[inline]
     fn at(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.width + x]
     }
@@ -78,46 +289,128 @@ impl Plane {
 
 type Rgb = [Plane; 3];
 
-/// A frame's green per cell over black, which frames are aligned on, and
-/// the cells where any sample clipped.
-fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
-    let (width, height) = (camera.width as usize / 2, camera.height as usize / 2);
-    let mut plane = Plane::new(width, height);
-    let mut clipped = vec![false; width * height];
-    let cell = camera.bayer.cell();
-    for y in 0..height {
-        let rows = [
-            &data[2 * y * stride..][..stride],
-            &data[(2 * y + 1) * stride..][..stride],
-        ];
-        for x in 0..width {
-            let raw = cell.map(|(dx, dy)| camera.sample(rows[dy], 2 * x + dx));
-            let at = y * width + x;
-            clipped[at] = raw.iter().any(|&value| value >= camera.clip);
-            plane.data[at] = (raw[1] + raw[2]) * 0.5 - camera.black;
-        }
+/// Worker thread count for parallel CPU stages.
+fn worker_count(height: usize) -> usize {
+    if height < 64 {
+        return 1;
     }
-    (plane, clipped)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
 }
 
-/// Log radiance of the green.
+/// Smooth highlight validity weight: 1.0 well below `clip`, ramping linearly
+/// down to 0.0 at `clip`.
+#[inline]
+fn clip_weight(peak: f32, clip: f32) -> f32 {
+    ((clip - peak) / CLIP_TAPER).clamp(0.0, 1.0)
+}
+
+/// A frame's green per 2x2 cell over black (for alignment) and its peak
+/// sample per cell (for smooth per-frame clip weighting).
+fn green_and_peak(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Plane) {
+    let (width, height) = (camera.width as usize / 2, camera.height as usize / 2);
+    let mut plane = Plane::new(width, height);
+    let mut peak = Plane::new(width, height);
+    let cell = camera.bayer.cell();
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut g_rest = plane.data.as_mut_slice();
+        let mut p_rest = peak.data.as_mut_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let len = (y1 - y0) * width;
+            let (g_chunk, g_next) = g_rest.split_at_mut(len);
+            let (p_chunk, p_next) = p_rest.split_at_mut(len);
+            g_rest = g_next;
+            p_rest = p_next;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let rows = [
+                        &data[2 * y * stride..][..stride],
+                        &data[(2 * y + 1) * stride..][..stride],
+                    ];
+                    let base = ly * width;
+                    for x in 0..width {
+                        let raw = cell.map(|(dx, dy)| camera.sample(rows[dy], 2 * x + dx));
+                        p_chunk[base + x] = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
+                        g_chunk[base + x] = (raw[1] + raw[2]) * 0.5 - camera.black;
+                    }
+                }
+            });
+        }
+    });
+    (plane, peak)
+}
+
+/// Sharpness score of a green plane for lucky reference frame selection:
+/// mean absolute gradient on the inner 60% of the frame (higher = sharper).
+fn frame_sharpness(plane: &Plane) -> f32 {
+    if plane.width < 8 || plane.height < 8 {
+        return 0.0;
+    }
+    let x0 = plane.width / 5;
+    let x1 = plane.width - x0 - 1;
+    let y0 = plane.height / 5;
+    let y1 = plane.height - y0 - 1;
+    let step = (plane.width / 256).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for y in (y0..y1).step_by(step) {
+        let row = y * plane.width;
+        let next = (y + 1) * plane.width;
+        for x in (x0..x1).step_by(step) {
+            let c = plane.data[row + x];
+            let dx = (plane.data[row + x + 1] - c).abs();
+            let dy = (plane.data[next + x] - c).abs();
+            sum += (dx + dy) as f64;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
+/// Picks the sharpest frame index in a group ("lucky imaging").
+fn sharpest_index(guides: &[Plane]) -> usize {
+    guides
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| frame_sharpness(a).total_cmp(&frame_sharpness(b)))
+        .map_or(0, |(idx, _)| idx)
+}
+
+/// Log radiance of the green channel (exposure-normalized).
 fn guide(green: &Plane, exposure: f32) -> Plane {
     let mut plane = Plane::new(green.width, green.height);
+    let inv = 1e4 / exposure.max(1e-6);
     for (out, &value) in plane.data.iter_mut().zip(&green.data) {
-        *out = (1.0 + value.max(0.0) / exposure * 1e4).ln();
+        *out = (1.0 + value.max(0.0) * inv).ln();
     }
     plane
 }
 
 fn halve(plane: &Plane) -> Plane {
-    let mut out = Plane::new(plane.width / 2, plane.height / 2);
-    for y in 0..out.height {
-        for x in 0..out.width {
-            out.data[y * out.width + x] = 0.25
-                * (plane.at(2 * x, 2 * y)
-                    + plane.at(2 * x + 1, 2 * y)
-                    + plane.at(2 * x, 2 * y + 1)
-                    + plane.at(2 * x + 1, 2 * y + 1));
+    let out_w = (plane.width / 2).max(1);
+    let out_h = (plane.height / 2).max(1);
+    let mut out = Plane::new(out_w, out_h);
+    for y in 0..out_h {
+        let y0 = (2 * y).min(plane.height - 1);
+        let y1 = (2 * y + 1).min(plane.height - 1);
+        for x in 0..out_w {
+            let x0 = (2 * x).min(plane.width - 1);
+            let x1 = (2 * x + 1).min(plane.width - 1);
+            out.data[y * out_w + x] =
+                0.25 * (plane.at(x0, y0) + plane.at(x1, y0) + plane.at(x0, y1) + plane.at(x1, y1));
         }
     }
     out
@@ -126,17 +419,17 @@ fn halve(plane: &Plane) -> Plane {
 fn pyramid(plane: Plane, levels: usize) -> Vec<Plane> {
     let mut out = vec![plane];
     for _ in 1..levels {
-        let next = halve(out.last().unwrap());
-        out.push(next);
+        let last = out.last().unwrap();
+        if last.width < 4 || last.height < 4 {
+            break;
+        }
+        out.push(halve(last));
     }
     out
 }
 
 /// How unlike `a` and `b` shifted by (`dx`, `dy`) are over the middle of
-/// the image: one minus their correlation, 0 for the same picture. Frames
-/// of different brackets differ in brightness and contrast wherever their
-/// exposures are off from what was asked; correlation leaves both out, so
-/// a shift is not taken to make up for them.
+/// the image: one minus their correlation, 0 for the same picture.
 fn unlikeness(a: &Plane, b: &Plane, dx: i32, dy: i32, margin: usize) -> f32 {
     let step = (a.width / 256).max(1);
     let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
@@ -161,10 +454,7 @@ fn unlikeness(a: &Plane, b: &Plane, dx: i32, dy: i32, margin: usize) -> f32 {
     (1.0 - covariance / spread) as f32
 }
 
-/// The shift in cells that lays `frame` on `reference`, coarse to fine; no
-/// shift unless it makes the two clearly more alike. A frame of noise, as
-/// a short exposure in the dark gives, fits some shift a little better by
-/// chance, and taking it would smear the photo and bring the edge in.
+/// Global shift in 2x2 cells that lays `frame` on `reference`, coarse to fine.
 fn align(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
     let found = search(reference, frame);
     if found == (0, 0) {
@@ -185,7 +475,7 @@ fn align(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
 }
 
 fn search(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
-    let levels = reference.len();
+    let levels = reference.len().min(frame.len());
     let (mut dx, mut dy) = (0, 0);
     for level in (0..levels).rev() {
         dx *= 2;
@@ -218,8 +508,177 @@ fn search(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
     (dx, dy)
 }
 
-/// `index` folded back into 0..`length` by whole cells, so a sample keeps
-/// its colour.
+/// Per-tile integer cell motion field (`TILE_CELLS x TILE_CELLS` tiles).
+pub(crate) struct TileField {
+    pub tiles_x: usize,
+    pub tiles_y: usize,
+    /// `(dx, dy)` in 2x2 Bayer cells for each tile.
+    pub shifts: Vec<(i32, i32)>,
+}
+
+impl TileField {
+    pub(crate) fn uniform(cells_x: usize, cells_y: usize, shift: (i32, i32)) -> Self {
+        let tiles_x = cells_x.div_ceil(TILE_CELLS).max(1);
+        let tiles_y = cells_y.div_ceil(TILE_CELLS).max(1);
+        Self {
+            tiles_x,
+            tiles_y,
+            shifts: vec![shift; tiles_x * tiles_y],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn at_cell(&self, cx: usize, cy: usize) -> (i32, i32) {
+        let tx = (cx / TILE_CELLS).min(self.tiles_x - 1);
+        let ty = (cy / TILE_CELLS).min(self.tiles_y - 1);
+        self.shifts[ty * self.tiles_x + tx]
+    }
+}
+
+/// Zero-mean L1 patch distance over `[x0..x1) x [y0..y1)` shifted by `(dx, dy)`
+/// in `b`. Mean subtraction keeps matching invariant to bracket exposure offset.
+#[allow(clippy::too_many_arguments)]
+fn tile_zm_l1(
+    a: &Plane,
+    b: &Plane,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    dx: i32,
+    dy: i32,
+) -> f32 {
+    let bw = b.width as i32;
+    let bh = b.height as i32;
+    let mut sum_a = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut count = 0u32;
+    for y in y0..y1 {
+        let by = (y as i32 + dy).clamp(0, bh - 1) as usize;
+        let a_row = y * a.width;
+        let b_row = by * b.width;
+        for x in x0..x1 {
+            let bx = (x as i32 + dx).clamp(0, bw - 1) as usize;
+            sum_a += a.data[a_row + x];
+            sum_b += b.data[b_row + bx];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return f32::MAX;
+    }
+    let delta_mean = (sum_a - sum_b) / count as f32;
+    let mut sad = 0.0f32;
+    for y in y0..y1 {
+        let by = (y as i32 + dy).clamp(0, bh - 1) as usize;
+        let a_row = y * a.width;
+        let b_row = by * b.width;
+        for x in x0..x1 {
+            let bx = (x as i32 + dx).clamp(0, bw - 1) as usize;
+            sad += (a.data[a_row + x] - b.data[b_row + bx] - delta_mean).abs();
+        }
+    }
+    sad / count as f32
+}
+
+/// Computes coarse-to-fine per-tile motion vectors seeded by the global shift.
+/// Handles local camera roll, parallax, and OIS drift while keeping flat or
+/// noisy regions anchored to the global shift.
+fn align_tiles(reference: &[Plane], frame: &[Plane], global: (i32, i32)) -> TileField {
+    let (a0, b0) = (&reference[0], &frame[0]);
+    let tiles_x = a0.width.div_ceil(TILE_CELLS).max(1);
+    let tiles_y = a0.height.div_ceil(TILE_CELLS).max(1);
+    if a0.width < TILE_CELLS * 2 || a0.height < TILE_CELLS * 2 || reference.len() < 2 {
+        return TileField::uniform(a0.width, a0.height, global);
+    }
+    let (a1, b1) = (&reference[1], &frame[1]);
+    let mut shifts = vec![global; tiles_x * tiles_y];
+    let workers = worker_count(tiles_y);
+    let rows_per = tiles_y.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest = shifts.as_mut_slice();
+        for w in 0..workers {
+            let ty0 = w * rows_per;
+            if ty0 >= tiles_y {
+                break;
+            }
+            let ty1 = (ty0 + rows_per).min(tiles_y);
+            let (chunk, next) = rest.split_at_mut((ty1 - ty0) * tiles_x);
+            rest = next;
+            scope.spawn(move || {
+                for (lty, ty) in (ty0..ty1).enumerate() {
+                    let y0 = ty * TILE_CELLS;
+                    let y1 = (y0 + TILE_CELLS).min(a0.height);
+                    let hy0 = (y0 / 2).min(a1.height.saturating_sub(1));
+                    let hy1 = (y1.div_ceil(2)).min(a1.height).max(hy0 + 1);
+                    for tx in 0..tiles_x {
+                        let x0 = tx * TILE_CELLS;
+                        let x1 = (x0 + TILE_CELLS).min(a0.width);
+                        let hx0 = (x0 / 2).min(a1.width.saturating_sub(1));
+                        let hx1 = (x1.div_ceil(2)).min(a1.width).max(hx0 + 1);
+
+                        // Level-1 coarse local search: +-2 half-res cells (= +-4 cells).
+                        let g1x = global.0 / 2;
+                        let g1y = global.1 / 2;
+                        let mut best1 = (f32::MAX, g1x, g1y);
+                        for oy in -2..=2 {
+                            for ox in -2..=2 {
+                                let cx = g1x + ox;
+                                let cy = g1y + oy;
+                                let d2 = (ox * ox + oy * oy) as f32;
+                                let cost = tile_zm_l1(a1, b1, hx0, hy0, hx1, hy1, cx, cy)
+                                    * (1.0 + 0.005 * d2)
+                                    + 1e-4 * d2;
+                                if cost < best1.0 {
+                                    best1 = (cost, cx, cy);
+                                }
+                            }
+                        }
+
+                        // Level-0 fine search around level-1 winner: +-2 cells.
+                        let base_x = best1.1 * 2;
+                        let base_y = best1.2 * 2;
+                        let global_sad = tile_zm_l1(a0, b0, x0, y0, x1, y1, global.0, global.1);
+                        let mut best0 = (global_sad, global.0, global.1);
+                        for oy in -2..=2 {
+                            for ox in -2..=2 {
+                                let cx = base_x + ox;
+                                let cy = base_y + oy;
+                                let ddx = cx - global.0;
+                                let ddy = cy - global.1;
+                                if ddx.abs() > 8 || ddy.abs() > 8 {
+                                    continue;
+                                }
+                                let d2 = (ddx * ddx + ddy * ddy) as f32;
+                                let cost = tile_zm_l1(a0, b0, x0, y0, x1, y1, cx, cy)
+                                    * (1.0 + 0.0015 * d2)
+                                    + 2e-5 * d2;
+                                if cost < best0.0 {
+                                    best0 = (cost, cx, cy);
+                                }
+                            }
+                        }
+                        // Accept local shift only when it improves on global by >= 8%.
+                        let chosen = if best0.0 < global_sad * 0.92 {
+                            (best0.1, best0.2)
+                        } else {
+                            global
+                        };
+                        chunk[lty * tiles_x + tx] = chosen;
+                    }
+                }
+            });
+        }
+    });
+    TileField {
+        tiles_x,
+        tiles_y,
+        shifts,
+    }
+}
+
+/// `index` folded back into `0..length` by whole 2x2 cells, preserving Bayer phase.
+#[inline]
 fn fold(index: isize, length: usize) -> usize {
     let length = length as isize;
     let folded = if index < 0 {
@@ -232,66 +691,1258 @@ fn fold(index: isize, length: usize) -> usize {
     folded.clamp(0, length - 1) as usize
 }
 
-/// Malvar-He-Cutler demosaicing of a linear mosaic whose cells are laid
-/// out as `cell` (red, two greens, blue).
-fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
+/// Unpacks one raw frame aligned by `tiles` into a full-resolution linear Bayer
+/// plane (codes above black) and a cell-level clip weight plane.
+fn unpack_aligned(
+    frame: &[u8],
+    stride: usize,
+    camera: &Camera,
+    tiles: &TileField,
+) -> (Plane, Plane) {
+    let (width, height) = (camera.width as usize, camera.height as usize);
+    let (cells_x, cells_y) = (width / 2, height / 2);
+    let mut bayer = Plane::new(width, height);
+    let mut clip_w = Plane::new(cells_x, cells_y);
+    let workers = worker_count(cells_y);
+    let rows_per = cells_y.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut b_rest = bayer.data.as_mut_slice();
+        let mut c_rest = clip_w.data.as_mut_slice();
+        for w in 0..workers {
+            let cy0 = w * rows_per;
+            if cy0 >= cells_y {
+                break;
+            }
+            let cy1 = (cy0 + rows_per).min(cells_y);
+            let (b_chunk, b_next) = b_rest.split_at_mut((cy1 - cy0) * 2 * width);
+            let (c_chunk, c_next) = c_rest.split_at_mut((cy1 - cy0) * cells_x);
+            b_rest = b_next;
+            c_rest = c_next;
+            scope.spawn(move || {
+                for (lcy, cy) in (cy0..cy1).enumerate() {
+                    let dst0 = 2 * lcy * width;
+                    let dst1 = (2 * lcy + 1) * width;
+                    let c_base = lcy * cells_x;
+                    for cx in 0..cells_x {
+                        let (dx, dy) = tiles.at_cell(cx, cy);
+                        let sy0 = fold(2 * (cy as isize + dy as isize), height);
+                        let sy1 = fold(sy0 as isize + 1, height);
+                        let sx0 = fold(2 * (cx as isize + dx as isize), width);
+                        let sx1 = fold(sx0 as isize + 1, width);
+                        let r0 = &frame[sy0 * stride..][..stride];
+                        let r1 = &frame[sy1 * stride..][..stride];
+                        let s00 = camera.sample(r0, sx0);
+                        let s10 = camera.sample(r0, sx1);
+                        let s01 = camera.sample(r1, sx0);
+                        let s11 = camera.sample(r1, sx1);
+                        let peak = s00.max(s10).max(s01).max(s11);
+                        c_chunk[c_base + cx] = clip_weight(peak, camera.clip);
+                        b_chunk[dst0 + 2 * cx] = s00 - camera.black;
+                        b_chunk[dst0 + 2 * cx + 1] = s10 - camera.black;
+                        b_chunk[dst1 + 2 * cx] = s01 - camera.black;
+                        b_chunk[dst1 + 2 * cx + 1] = s11 - camera.black;
+                    }
+                }
+            });
+        }
+    });
+    (bayer, clip_w)
+}
+
+/// Robustly merges all frames within a single exposure group against the group's
+/// sharpest anchor frame (already aligned to the global reference). Returns
+/// `(mean_bayer_adu, sum_weights_per_cell, mean_clip_weight_per_cell)`.
+fn merge_group(
+    group: &Group,
+    stride: usize,
+    camera: &Camera,
+    ref_pyramid: &[Plane],
+    group_gain: f32,
+    is_ref_group: bool,
+    ref_sharp_idx: usize,
+) -> (Plane, Plane, Plane) {
+    let (width, height) = (camera.width as usize, camera.height as usize);
+    let (cells_x, cells_y) = (width / 2, height / 2);
+    let levels = 5;
+
+    // Build guides & pyramids for every frame in the group.
+    let mut frame_guides = Vec::with_capacity(group.frames.len());
+    for frame in &group.frames {
+        let (g, _) = green_and_peak(frame, stride, camera);
+        frame_guides.push(guide(&g, group.exposure));
+    }
+    let anchor_idx = if is_ref_group {
+        ref_sharp_idx
+    } else {
+        sharpest_index(&frame_guides)
+    };
+
+    // Align and unpack the group anchor first.
+    let anchor_tiles = if is_ref_group {
+        TileField::uniform(cells_x, cells_y, (0, 0))
+    } else {
+        let pyr = pyramid(frame_guides[anchor_idx].clone(), levels);
+        let gshift = align(ref_pyramid, &pyr);
+        align_tiles(ref_pyramid, &pyr, gshift)
+    };
+    let (anchor_bayer, anchor_cw) =
+        unpack_aligned(&group.frames[anchor_idx], stride, camera, &anchor_tiles);
+
+    if group.frames.len() == 1 {
+        return (anchor_bayer, anchor_cw.clone(), anchor_cw);
+    }
+
+    let mut accum = Plane::new(width, height);
+    let mut weight = Plane::new(cells_x, cells_y);
+    let mut clip_sum = Plane::new(cells_x, cells_y);
+
+    // Seed with anchor frame (weight = anchor_cw).
+    for cy in 0..cells_y {
+        let c_row = cy * cells_x;
+        let r0 = 2 * cy * width;
+        let r1 = (2 * cy + 1) * width;
+        for cx in 0..cells_x {
+            let cw = anchor_cw.data[c_row + cx];
+            weight.data[c_row + cx] = cw;
+            clip_sum.data[c_row + cx] = cw;
+            if cw > 0.0 {
+                accum.data[r0 + 2 * cx] = anchor_bayer.data[r0 + 2 * cx] * cw;
+                accum.data[r0 + 2 * cx + 1] = anchor_bayer.data[r0 + 2 * cx + 1] * cw;
+                accum.data[r1 + 2 * cx] = anchor_bayer.data[r1 + 2 * cx] * cw;
+                accum.data[r1 + 2 * cx + 1] = anchor_bayer.data[r1 + 2 * cx + 1] * cw;
+            }
+        }
+    }
+
+    // Align and noise-model-merge each remaining frame into the group.
+    for (idx, frame) in group.frames.iter().enumerate() {
+        if idx == anchor_idx {
+            continue;
+        }
+        let pyr = pyramid(frame_guides[idx].clone(), levels);
+        let gshift = align(ref_pyramid, &pyr);
+        let tiles = align_tiles(ref_pyramid, &pyr, gshift);
+        let (cur_bayer, cur_cw) = unpack_aligned(frame, stride, camera, &tiles);
+
+        let workers = worker_count(cells_y);
+        let rows_per = cells_y.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut a_rest = accum.data.as_mut_slice();
+            let mut w_rest = weight.data.as_mut_slice();
+            let mut cs_rest = clip_sum.data.as_mut_slice();
+            for w in 0..workers {
+                let cy0 = w * rows_per;
+                if cy0 >= cells_y {
+                    break;
+                }
+                let cy1 = (cy0 + rows_per).min(cells_y);
+                let (a_chunk, a_next) = a_rest.split_at_mut((cy1 - cy0) * 2 * width);
+                let (w_chunk, w_next) = w_rest.split_at_mut((cy1 - cy0) * cells_x);
+                let (cs_chunk, cs_next) = cs_rest.split_at_mut((cy1 - cy0) * cells_x);
+                a_rest = a_next;
+                w_rest = w_next;
+                cs_rest = cs_next;
+                let anchor_b = &anchor_bayer;
+                let anchor_c = &anchor_cw;
+                let cur_b = &cur_bayer;
+                let cur_c = &cur_cw;
+                scope.spawn(move || {
+                    for (lcy, cy) in (cy0..cy1).enumerate() {
+                        let c_src = cy * cells_x;
+                        let c_dst = lcy * cells_x;
+                        let r0_src = 2 * cy * width;
+                        let r1_src = (2 * cy + 1) * width;
+                        let r0_dst = 2 * lcy * width;
+                        let r1_dst = (2 * lcy + 1) * width;
+                        for cx in 0..cells_x {
+                            let cw = cur_c.data[c_src + cx];
+                            cs_chunk[c_dst + cx] += cw;
+                            if cw <= 0.0 {
+                                continue;
+                            }
+                            let x0 = 2 * cx;
+                            let x1 = x0 + 1;
+                            let c00 = cur_b.data[r0_src + x0];
+                            let c10 = cur_b.data[r0_src + x1];
+                            let c01 = cur_b.data[r1_src + x0];
+                            let c11 = cur_b.data[r1_src + x1];
+
+                            let acw = anchor_c.data[c_src + cx];
+                            let w_motion = if acw > 0.05 {
+                                let a00 = anchor_b.data[r0_src + x0];
+                                let a10 = anchor_b.data[r0_src + x1];
+                                let a01 = anchor_b.data[r1_src + x0];
+                                let a11 = anchor_b.data[r1_src + x1];
+                                let mean_a = 0.25 * (a00 + a10 + a01 + a11);
+                                let mean_c = 0.25 * (c00 + c10 + c01 + c11);
+                                // Average of 4 samples halves std dev; pair diff scales by sqrt(2).
+                                let diff = (mean_c - mean_a).abs();
+                                let sigma =
+                                    raw_sigma(mean_a, group_gain) * std::f32::consts::FRAC_1_SQRT_2;
+                                let ratio = diff / (3.2 * sigma).max(1.0);
+                                let r2 = ratio * ratio;
+                                1.0 / (1.0 + r2 * r2)
+                            } else {
+                                1.0
+                            };
+                            let w_total = cw * w_motion;
+                            w_chunk[c_dst + cx] += w_total;
+                            a_chunk[r0_dst + x0] += c00 * w_total;
+                            a_chunk[r0_dst + x1] += c10 * w_total;
+                            a_chunk[r1_dst + x0] += c01 * w_total;
+                            a_chunk[r1_dst + x1] += c11 * w_total;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // Normalize accumulated group sum into mean ADU per pixel.
+    let inv_n = 1.0 / group.frames.len() as f32;
+    for cy in 0..cells_y {
+        let c_row = cy * cells_x;
+        let r0 = 2 * cy * width;
+        let r1 = (2 * cy + 1) * width;
+        for cx in 0..cells_x {
+            let w = weight.data[c_row + cx];
+            clip_sum.data[c_row + cx] *= inv_n;
+            if w > 1e-6 {
+                let inv = 1.0 / w;
+                accum.data[r0 + 2 * cx] *= inv;
+                accum.data[r0 + 2 * cx + 1] *= inv;
+                accum.data[r1 + 2 * cx] *= inv;
+                accum.data[r1 + 2 * cx + 1] *= inv;
+            }
+        }
+    }
+    (accum, weight, clip_sum)
+}
+
+/// Same-color Bayer bad-pixel correction + bilinear 17x13 lens shading.
+/// Runs in place on the merged linear radiance mosaic.
+fn bpc_and_shading(mosaic: &mut Plane, camera: &Camera, rendering: &Rendering, sigma_floor: f32) {
+    let (width, height) = (mosaic.width, mosaic.height);
+    let (cells_x, cells_y) = (width / 2, height / 2);
+    let cell = camera.bayer.cell();
+    let mut channel_of = [[1usize; 2]; 2];
+    channel_of[cell[0].1][cell[0].0] = 0;
+    channel_of[cell[3].1][cell[3].0] = 2;
+
+    let src = if width >= 8 && height >= 8 {
+        Some(mosaic.data.clone())
+    } else {
+        None
+    };
+
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest = mosaic.data.as_mut_slice();
+        let src_ref = src.as_deref();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let (chunk, next) = rest.split_at_mut((y1 - y0) * width);
+            rest = next;
+            scope.spawn(move || {
+                let mut shader = Shader::new(cells_x);
+                for (ly, y) in (y0..y1).enumerate() {
+                    shader.row(&rendering.shading, y / 2, cells_y);
+                    let row_out = &mut chunk[ly * width..][..width];
+                    let ch_row = channel_of[y & 1];
+                    if let Some(s) = src_ref {
+                        let ym2 = fold(y as isize - 2, height) * width;
+                        let yc = y * width;
+                        let yp2 = fold(y as isize + 2, height) * width;
+                        for (x, out) in row_out.iter_mut().enumerate() {
+                            let xm2 = fold(x as isize - 2, width);
+                            let xp2 = fold(x as isize + 2, width);
+                            let n0 = s[ym2 + xm2];
+                            let n1 = s[ym2 + x];
+                            let n2 = s[ym2 + xp2];
+                            let n3 = s[yc + xm2];
+                            let n4 = s[yc + xp2];
+                            let n5 = s[yp2 + xm2];
+                            let n6 = s[yp2 + x];
+                            let n7 = s[yp2 + xp2];
+                            let min_n = n0.min(n1).min(n2).min(n3).min(n4).min(n5).min(n6).min(n7);
+                            let max_n = n0.max(n1).max(n2).max(n3).max(n4).max(n5).max(n6).max(n7);
+                            let val = s[yc + x];
+                            let tol = (0.28 * max_n.abs()).max(4.5 * sigma_floor);
+                            let clean = if val > max_n + tol {
+                                max_n
+                            } else if val < min_n - tol {
+                                min_n
+                            } else {
+                                val
+                            };
+                            let gain = shader.at(x / 2)[ch_row[x & 1]];
+                            *out = clean * gain;
+                        }
+                    } else {
+                        for (x, out) in row_out.iter_mut().enumerate() {
+                            let gain = shader.at(x / 2)[ch_row[x & 1]];
+                            *out *= gain;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Edge-directed Hamilton-Adams demosaic:
+/// 1. Directional gradient-weighted green reconstruction at R and B sites.
+/// 2. Smooth color-difference (R - G, B - G) interpolation with diagonal
+///    edge directionality at R/B sites.
+fn demosaic_edge_directed(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
     let (width, height) = (mosaic.width, mosaic.height);
     let mut colour_of = [[1usize; 2]; 2];
     colour_of[cell[0].1][cell[0].0] = 0;
     colour_of[cell[3].1][cell[3].0] = 2;
-    // The row of the cell red is on.
     let red_row = cell[0].1;
-    let mut rgb: Rgb = [
-        Plane::new(width, height),
-        Plane::new(width, height),
-        Plane::new(width, height),
-    ];
-    for y in 0..height {
-        let rows: [usize; 5] =
-            std::array::from_fn(|tap| fold(y as isize + tap as isize - 2, height) * width);
-        for x in 0..width {
-            let cols: [usize; 5] =
-                std::array::from_fn(|tap| fold(x as isize + tap as isize - 2, width));
-            let p = |dx: usize, dy: usize| mosaic.data[rows[dy] + cols[dx]];
-            let c = p(2, 2);
-            let cross = p(2, 1) + p(2, 3) + p(1, 2) + p(3, 2);
-            let far = p(2, 0) + p(2, 4) + p(0, 2) + p(4, 2);
-            let diagonal = p(1, 1) + p(3, 1) + p(1, 3) + p(3, 3);
-            let across = p(1, 2) + p(3, 2);
-            let down = p(2, 1) + p(2, 3);
-            let far_across = p(0, 2) + p(4, 2);
-            let far_down = p(2, 0) + p(2, 4);
-            let at = y * width + x;
-            let (r, g, b) = match colour_of[y % 2][x % 2] {
-                0 | 2 => {
-                    let green = (4.0 * c + 2.0 * cross - far) / 8.0;
-                    let other = (6.0 * c + 2.0 * diagonal - 1.5 * far) / 8.0;
-                    if colour_of[y % 2][x % 2] == 0 {
-                        (c, green, other)
-                    } else {
-                        (other, green, c)
+
+    // Pass 1: reconstruct full-resolution Green plane.
+    let mut green = Plane::new(width, height);
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut g_rest = green.data.as_mut_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let (g_chunk, g_next) = g_rest.split_at_mut((y1 - y0) * width);
+            g_rest = g_next;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let ym2 = fold(y as isize - 2, height) * width;
+                    let ym1 = fold(y as isize - 1, height) * width;
+                    let yc = y * width;
+                    let yp1 = fold(y as isize + 1, height) * width;
+                    let yp2 = fold(y as isize + 2, height) * width;
+                    let out_row = &mut g_chunk[ly * width..][..width];
+                    for (x, out) in out_row.iter_mut().enumerate() {
+                        if colour_of[y & 1][x & 1] == 1 {
+                            *out = mosaic.data[yc + x].max(0.0);
+                            continue;
+                        }
+                        let xm2 = fold(x as isize - 2, width);
+                        let xm1 = fold(x as isize - 1, width);
+                        let xp1 = fold(x as isize + 1, width);
+                        let xp2 = fold(x as isize + 2, width);
+
+                        let c = mosaic.data[yc + x];
+                        let gl = mosaic.data[yc + xm1];
+                        let gr = mosaic.data[yc + xp1];
+                        let gu = mosaic.data[ym1 + x];
+                        let gd = mosaic.data[yp1 + x];
+                        let cll = mosaic.data[yc + xm2];
+                        let crr = mosaic.data[yc + xp2];
+                        let cuu = mosaic.data[ym2 + x];
+                        let cdd = mosaic.data[yp2 + x];
+
+                        let lap_h = 2.0 * c - cll - crr;
+                        let lap_v = 2.0 * c - cuu - cdd;
+                        let dh = (gl - gr).abs() + lap_h.abs() + 1e-6;
+                        let dv = (gu - gd).abs() + lap_v.abs() + 1e-6;
+                        let gh = 0.5 * (gl + gr) + 0.25 * lap_h;
+                        let gv = 0.5 * (gu + gd) + 0.25 * lap_v;
+                        let wh = (dv * dv) / (dh * dh + dv * dv);
+                        let g_est = wh * gh + (1.0 - wh) * gv;
+                        let g_hi = gl.max(gr).max(gu).max(gd) * 1.35 + 1e-5;
+                        let g_lo = gl.min(gr).min(gu).min(gd) * 0.65;
+                        *out = g_est.clamp(g_lo.max(0.0), g_hi.max(0.0));
                     }
                 }
-                _ => {
-                    // Green: the colour of the row's neighbours, and the
-                    // colour of the column's.
-                    let by_row =
-                        (5.0 * c + 4.0 * across - diagonal - far_across + 0.5 * far_down) / 8.0;
-                    let by_column =
-                        (5.0 * c + 4.0 * down - diagonal - far_down + 0.5 * far_across) / 8.0;
-                    if y % 2 == red_row {
-                        (by_row, c, by_column)
-                    } else {
-                        (by_column, c, by_row)
+            });
+        }
+    });
+
+    // Pass 2: reconstruct R and B via colour-difference (R - G, B - G).
+    let mut red = Plane::new(width, height);
+    let mut blue = Plane::new(width, height);
+    std::thread::scope(|scope| {
+        let mut r_rest = red.data.as_mut_slice();
+        let mut b_rest = blue.data.as_mut_slice();
+        let green_ref = &green;
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let len = (y1 - y0) * width;
+            let (r_chunk, r_next) = r_rest.split_at_mut(len);
+            let (b_chunk, b_next) = b_rest.split_at_mut(len);
+            r_rest = r_next;
+            b_rest = b_next;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let ym1 = fold(y as isize - 1, height) * width;
+                    let yc = y * width;
+                    let yp1 = fold(y as isize + 1, height) * width;
+                    let base = ly * width;
+                    for x in 0..width {
+                        let xm1 = fold(x as isize - 1, width);
+                        let xp1 = fold(x as isize + 1, width);
+                        let gc = green_ref.data[yc + x];
+                        let (r, b) = match colour_of[y & 1][x & 1] {
+                            0 => {
+                                // R site: R known, B from diagonal colour differences.
+                                let r_val = mosaic.data[yc + x];
+                                let b_tl = mosaic.data[ym1 + xm1];
+                                let b_tr = mosaic.data[ym1 + xp1];
+                                let b_bl = mosaic.data[yp1 + xm1];
+                                let b_br = mosaic.data[yp1 + xp1];
+                                let g_tl = green_ref.data[ym1 + xm1];
+                                let g_tr = green_ref.data[ym1 + xp1];
+                                let g_bl = green_ref.data[yp1 + xm1];
+                                let g_br = green_ref.data[yp1 + xp1];
+                                let d1 =
+                                    (b_tl - b_br).abs() + (g_tl - 2.0 * gc + g_br).abs() + 1e-6;
+                                let d2 =
+                                    (b_tr - b_bl).abs() + (g_tr - 2.0 * gc + g_bl).abs() + 1e-6;
+                                let w1 = (d2 * d2) / (d1 * d1 + d2 * d2);
+                                let db1 = 0.5 * ((b_tl - g_tl) + (b_br - g_br));
+                                let db2 = 0.5 * ((b_tr - g_tr) + (b_bl - g_bl));
+                                let b_val = gc + w1 * db1 + (1.0 - w1) * db2;
+                                (r_val, b_val)
+                            }
+                            2 => {
+                                // B site: B known, R from diagonal colour differences.
+                                let b_val = mosaic.data[yc + x];
+                                let r_tl = mosaic.data[ym1 + xm1];
+                                let r_tr = mosaic.data[ym1 + xp1];
+                                let r_bl = mosaic.data[yp1 + xm1];
+                                let r_br = mosaic.data[yp1 + xp1];
+                                let g_tl = green_ref.data[ym1 + xm1];
+                                let g_tr = green_ref.data[ym1 + xp1];
+                                let g_bl = green_ref.data[yp1 + xm1];
+                                let g_br = green_ref.data[yp1 + xp1];
+                                let d1 =
+                                    (r_tl - r_br).abs() + (g_tl - 2.0 * gc + g_br).abs() + 1e-6;
+                                let d2 =
+                                    (r_tr - r_bl).abs() + (g_tr - 2.0 * gc + g_bl).abs() + 1e-6;
+                                let w1 = (d2 * d2) / (d1 * d1 + d2 * d2);
+                                let dr1 = 0.5 * ((r_tl - g_tl) + (r_br - g_br));
+                                let dr2 = 0.5 * ((r_tr - g_tr) + (r_bl - g_bl));
+                                let r_val = gc + w1 * dr1 + (1.0 - w1) * dr2;
+                                (r_val, b_val)
+                            }
+                            _ => {
+                                // G site: interpolate along row and column in colour-difference space.
+                                let dh_diff = 0.5
+                                    * ((mosaic.data[yc + xm1] - green_ref.data[yc + xm1])
+                                        + (mosaic.data[yc + xp1] - green_ref.data[yc + xp1]));
+                                let dv_diff = 0.5
+                                    * ((mosaic.data[ym1 + x] - green_ref.data[ym1 + x])
+                                        + (mosaic.data[yp1 + x] - green_ref.data[yp1 + x]));
+                                if (y & 1) == red_row {
+                                    (gc + dh_diff, gc + dv_diff)
+                                } else {
+                                    (gc + dv_diff, gc + dh_diff)
+                                }
+                            }
+                        };
+                        r_chunk[base + x] = r.max(0.0);
+                        b_chunk[base + x] = b.max(0.0);
                     }
                 }
-            };
-            rgb[0].data[at] = r;
-            rgb[1].data[at] = g;
-            rgb[2].data[at] = b;
+            });
+        }
+    });
+
+    [red, green, blue]
+}
+
+/// Applies white balance, exposure scaling, and digital gain lift in place.
+fn apply_wb_and_lift(rgb: &mut Rgb, wb: [f32; 3], scale: f32, digital: f32) {
+    let [wr, wg, wb_g] = wb;
+    let width = rgb[0].width;
+    let height = rgb[0].height;
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    let [r_plane, g_plane, b_plane] = rgb;
+    std::thread::scope(|scope| {
+        let mut r_rest = r_plane.data.as_mut_slice();
+        let mut g_rest = g_plane.data.as_mut_slice();
+        let mut b_rest = b_plane.data.as_mut_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let len = (y1 - y0) * width;
+            let (rc, rn) = r_rest.split_at_mut(len);
+            let (gc, gn) = g_rest.split_at_mut(len);
+            let (bc, bn) = b_rest.split_at_mut(len);
+            r_rest = rn;
+            g_rest = gn;
+            b_rest = bn;
+            scope.spawn(move || {
+                for i in 0..len {
+                    rc[i] = lift(rc[i] * wr * scale, digital);
+                    gc[i] = lift(gc[i] * wg * scale, digital);
+                    bc[i] = lift(bc[i] * wb_g * scale, digital);
+                }
+            });
+        }
+    });
+}
+
+/// Variance-stabilized edge-preserving a-trous bilateral chroma & luma denoise.
+/// Transforms linear RGB -> sqrt(RGB) -> orthogonal Y/Co/Cg, runs 2 a-trous
+/// passes (strides 1 and 2) on chroma guided by luma edges (and a gentle
+/// pass-1 luma bilateral when gain is high), then inverts back to linear RGB.
+fn denoise_rgb(rgb: &mut Rgb, noise: &NoiseProfile) {
+    let width = rgb[0].width;
+    let height = rgb[0].height;
+    if width < 8 || height < 8 || (noise.chroma_blend <= 0.01 && noise.luma_blend <= 0.01) {
+        return;
+    }
+
+    let len = width * height;
+    let mut y_buf = vec![0.0f32; len];
+    let mut co_buf = vec![0.0f32; len];
+    let mut cg_buf = vec![0.0f32; len];
+
+    // Forward transform: linear RGB -> sqrt(RGB) -> Y, Co, Cg.
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    {
+        let r_src = &rgb[0].data;
+        let g_src = &rgb[1].data;
+        let b_src = &rgb[2].data;
+        std::thread::scope(|scope| {
+            let mut y_rest = y_buf.as_mut_slice();
+            let mut co_rest = co_buf.as_mut_slice();
+            let mut cg_rest = cg_buf.as_mut_slice();
+            for w in 0..workers {
+                let y0 = w * rows_per;
+                if y0 >= height {
+                    break;
+                }
+                let y1 = (y0 + rows_per).min(height);
+                let chunk_len = (y1 - y0) * width;
+                let base = y0 * width;
+                let (yc, yn) = y_rest.split_at_mut(chunk_len);
+                let (coc, con) = co_rest.split_at_mut(chunk_len);
+                let (cgc, cgn) = cg_rest.split_at_mut(chunk_len);
+                y_rest = yn;
+                co_rest = con;
+                cg_rest = cgn;
+                scope.spawn(move || {
+                    for i in 0..chunk_len {
+                        let sr = r_src[base + i].max(0.0).sqrt();
+                        let sg = g_src[base + i].max(0.0).sqrt();
+                        let sb = b_src[base + i].max(0.0).sqrt();
+                        yc[i] = 0.25 * sr + 0.5 * sg + 0.25 * sb;
+                        coc[i] = sr - sb;
+                        cgc[i] = sg - 0.5 * (sr + sb);
+                    }
+                });
+            }
+        });
+    }
+
+    let mut y_next = vec![0.0f32; len];
+    let mut co_next = vec![0.0f32; len];
+    let mut cg_next = vec![0.0f32; len];
+
+    // Two a-trous passes: stride 1 (fine grain + luma) and stride 2 (medium chroma blotches).
+    let passes: [(isize, bool); 2] = [(1, true), (2, false)];
+    let spatial: [f32; 9] = [0.25, 0.5, 0.25, 0.5, 1.0, 0.5, 0.25, 0.5, 0.25];
+    let inv_2sc2 = 0.5 / (noise.sigma_chroma * noise.sigma_chroma);
+    let inv_2syg2 = 0.5 / (noise.sigma_luma_guide * noise.sigma_luma_guide);
+    let inv_2sy2 = 0.5 / (noise.sigma_luma * noise.sigma_luma);
+
+    for (stride, do_luma) in passes {
+        std::thread::scope(|scope| {
+            let y_in = y_buf.as_slice();
+            let co_in = co_buf.as_slice();
+            let cg_in = cg_buf.as_slice();
+            let mut y_out_rest = y_next.as_mut_slice();
+            let mut co_out_rest = co_next.as_mut_slice();
+            let mut cg_out_rest = cg_next.as_mut_slice();
+            for w in 0..workers {
+                let y0 = w * rows_per;
+                if y0 >= height {
+                    break;
+                }
+                let y1 = (y0 + rows_per).min(height);
+                let chunk_len = (y1 - y0) * width;
+                let (yo, yn) = y_out_rest.split_at_mut(chunk_len);
+                let (coo, con) = co_out_rest.split_at_mut(chunk_len);
+                let (cgo, cgn) = cg_out_rest.split_at_mut(chunk_len);
+                y_out_rest = yn;
+                co_out_rest = con;
+                cg_out_rest = cgn;
+                scope.spawn(move || {
+                    let h_max = height as isize - 1;
+                    let w_max = width as isize - 1;
+                    for (ly, y) in (y0..y1).enumerate() {
+                        let yi = y as isize;
+                        let rows = [
+                            (yi - stride).clamp(0, h_max) as usize * width,
+                            y * width,
+                            (yi + stride).clamp(0, h_max) as usize * width,
+                        ];
+                        let out_row = ly * width;
+                        let src_row = y * width;
+                        for x in 0..width {
+                            let xi = x as isize;
+                            let cols = [
+                                (xi - stride).clamp(0, w_max) as usize,
+                                x,
+                                (xi + stride).clamp(0, w_max) as usize,
+                            ];
+                            let y_c = y_in[src_row + x];
+                            let co_c = co_in[src_row + x];
+                            let cg_c = cg_in[src_row + x];
+
+                            let mut sum_co = 0.0f32;
+                            let mut sum_cg = 0.0f32;
+                            let mut sum_wc = 0.0f32;
+                            let mut sum_y = 0.0f32;
+                            let mut sum_wy = 0.0f32;
+
+                            let mut k = 0;
+                            for &nr in &rows {
+                                for &nc in &cols {
+                                    let sw = spatial[k];
+                                    k += 1;
+                                    let idx = nr + nc;
+                                    let dy = y_in[idx] - y_c;
+                                    let dco = co_in[idx] - co_c;
+                                    let dcg = cg_in[idx] - cg_c;
+                                    let dy2 = dy * dy;
+                                    let dc2 = dco * dco + dcg * dcg;
+                                    let wc = sw * (-(dy2 * inv_2syg2 + dc2 * inv_2sc2)).exp();
+                                    sum_co += co_in[idx] * wc;
+                                    sum_cg += cg_in[idx] * wc;
+                                    sum_wc += wc;
+                                    if do_luma && noise.luma_blend > 0.01 {
+                                        let wy = sw * (-(dy2 * inv_2sy2)).exp();
+                                        sum_y += y_in[idx] * wy;
+                                        sum_wy += wy;
+                                    }
+                                }
+                            }
+                            let filt_co = sum_co / sum_wc.max(1e-6);
+                            let filt_cg = sum_cg / sum_wc.max(1e-6);
+                            coo[out_row + x] = co_c + (filt_co - co_c) * noise.chroma_blend;
+                            cgo[out_row + x] = cg_c + (filt_cg - cg_c) * noise.chroma_blend;
+                            yo[out_row + x] = if do_luma && noise.luma_blend > 0.01 {
+                                let filt_y = sum_y / sum_wy.max(1e-6);
+                                y_c + (filt_y - y_c) * noise.luma_blend
+                            } else {
+                                y_c
+                            };
+                        }
+                    }
+                });
+            }
+        });
+        std::mem::swap(&mut y_buf, &mut y_next);
+        std::mem::swap(&mut co_buf, &mut co_next);
+        std::mem::swap(&mut cg_buf, &mut cg_next);
+    }
+
+    // Inverse transform: Y, Co, Cg -> sqrt(RGB) -> linear RGB.
+    let [r_plane, g_plane, b_plane] = rgb;
+    std::thread::scope(|scope| {
+        let mut r_rest = r_plane.data.as_mut_slice();
+        let mut g_rest = g_plane.data.as_mut_slice();
+        let mut b_rest = b_plane.data.as_mut_slice();
+        let y_src = y_buf.as_slice();
+        let co_src = co_buf.as_slice();
+        let cg_src = cg_buf.as_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let chunk_len = (y1 - y0) * width;
+            let base = y0 * width;
+            let (rc, rn) = r_rest.split_at_mut(chunk_len);
+            let (gc, gn) = g_rest.split_at_mut(chunk_len);
+            let (bc, bn) = b_rest.split_at_mut(chunk_len);
+            r_rest = rn;
+            g_rest = gn;
+            b_rest = bn;
+            scope.spawn(move || {
+                for i in 0..chunk_len {
+                    let y = y_src[base + i];
+                    let co = co_src[base + i];
+                    let cg = cg_src[base + i];
+                    let t = y - 0.5 * cg;
+                    let sr = (t + 0.5 * co).max(0.0);
+                    let sg = (y + 0.5 * cg).max(0.0);
+                    let sb = (t - 0.5 * co).max(0.0);
+                    rc[i] = sr * sr;
+                    gc[i] = sg * sg;
+                    bc[i] = sb * sb;
+                }
+            });
+        }
+    });
+}
+
+/// Fast separable box filter of radius `r` on a small 2D plane.
+fn box_filter(src: &Plane, r: usize) -> Plane {
+    let (w, h) = (src.width, src.height);
+    let mut tmp = Plane::new(w, h);
+    let mut out = Plane::new(w, h);
+    let r = r.max(1);
+    let diam = (2 * r + 1) as f32;
+
+    // Horizontal pass with sliding window.
+    for y in 0..h {
+        let row = y * w;
+        let mut acc = 0.0f32;
+        for dx in -(r as isize)..=(r as isize) {
+            let sx = dx.clamp(0, w as isize - 1) as usize;
+            acc += src.data[row + sx];
+        }
+        tmp.data[row] = acc / diam;
+        for x in 1..w {
+            let add_x = (x + r).min(w - 1);
+            let sub_x = x.saturating_sub(r + 1);
+            acc += src.data[row + add_x] - src.data[row + sub_x];
+            tmp.data[row + x] = acc / diam;
         }
     }
-    rgb
+
+    // Vertical pass with sliding window.
+    for x in 0..w {
+        let mut acc = 0.0f32;
+        for dy in -(r as isize)..=(r as isize) {
+            let sy = dy.clamp(0, h as isize - 1) as usize;
+            acc += tmp.data[sy * w + x];
+        }
+        out.data[x] = acc / diam;
+        for y in 1..h {
+            let add_y = (y + r).min(h - 1);
+            let sub_y = y.saturating_sub(r + 1);
+            acc += tmp.data[add_y * w + x] - tmp.data[sub_y * w + x];
+            out.data[y * w + x] = acc / diam;
+        }
+    }
+    out
+}
+
+/// Halo-free guided-filter local tone mapping on linear white-balanced RGB.
+/// For tiny images (< 64 px), falls back to the monotonic `dro_scale` when
+/// `dro` is set.
+fn apply_local_tone_map(rgb: &mut Rgb, dro: bool, eff_iso: f32, multi_exposure: bool) {
+    let width = rgb[0].width;
+    let height = rgb[0].height;
+    if width < 64 || height < 64 {
+        if dro {
+            for i in 0..width * height {
+                let lum =
+                    (0.2126 * rgb[0].data[i] + 0.7152 * rgb[1].data[i] + 0.0722 * rgb[2].data[i])
+                        .max(0.0);
+                let gain = dro_scale(lum);
+                rgb[0].data[i] *= gain;
+                rgb[1].data[i] *= gain;
+                rgb[2].data[i] *= gain;
+            }
+        }
+        return;
+    }
+
+    // Build 4x downsampled log2 luminance plane and 256-bin scene histogram.
+    let ds = 4usize;
+    let dw = (width / ds).max(1);
+    let dh = (height / ds).max(1);
+    let mut l_ds = Plane::new(dw, dh);
+    let mut hist = [0u32; 256];
+    let hist_scale = 255.0 / (LTM_HIST_MAX - LTM_HIST_MIN);
+    for dy in 0..dh {
+        let y0 = dy * ds;
+        let y1 = (y0 + ds).min(height);
+        for dx in 0..dw {
+            let x0 = dx * ds;
+            let x1 = (x0 + ds).min(width);
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                let row = y * width;
+                for x in x0..x1 {
+                    let i = row + x;
+                    let lum = (0.2126 * rgb[0].data[i]
+                        + 0.7152 * rgb[1].data[i]
+                        + 0.0722 * rgb[2].data[i])
+                        .max(1e-4);
+                    sum += lum.log2();
+                    cnt += 1;
+                }
+            }
+            let l_val = sum / cnt as f32;
+            l_ds.data[dy * dw + dx] = l_val;
+            let bin = ((l_val - LTM_HIST_MIN) * hist_scale)
+                .round()
+                .clamp(0.0, 255.0) as usize;
+            hist[bin] += 1;
+        }
+    }
+
+    let params = LtmParams::from_histogram(&hist, dro, eff_iso, multi_exposure);
+    if !params.enabled {
+        return;
+    }
+
+    // Fast guided filter on the 4x downsampled log2 luminance grid.
+    let radius = (dw.min(dh) / 24).clamp(4, 24);
+    let mut l_sq = Plane::new(dw, dh);
+    for (o, &v) in l_sq.data.iter_mut().zip(&l_ds.data) {
+        *o = v * v;
+    }
+    let mean_i = box_filter(&l_ds, radius);
+    let mean_ii = box_filter(&l_sq, radius);
+    let mut a = Plane::new(dw, dh);
+    let mut b = Plane::new(dw, dh);
+    for i in 0..dw * dh {
+        let mi = mean_i.data[i];
+        let var = (mean_ii.data[i] - mi * mi).max(0.0);
+        let ai = var / (var + GUIDED_EPS);
+        a.data[i] = ai;
+        b.data[i] = mi - ai * mi;
+    }
+    let mean_a = box_filter(&a, radius);
+    let mean_b = box_filter(&b, radius);
+
+    // Apply base/detail compression at full resolution in parallel.
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    let [r_plane, g_plane, b_plane] = rgb;
+    std::thread::scope(|scope| {
+        let mut r_rest = r_plane.data.as_mut_slice();
+        let mut g_rest = g_plane.data.as_mut_slice();
+        let mut b_rest = b_plane.data.as_mut_slice();
+        let ma = &mean_a;
+        let mb = &mean_b;
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let chunk_len = (y1 - y0) * width;
+            let (rc, rn) = r_rest.split_at_mut(chunk_len);
+            let (gc, gn) = g_rest.split_at_mut(chunk_len);
+            let (bc, bn) = b_rest.split_at_mut(chunk_len);
+            r_rest = rn;
+            g_rest = gn;
+            b_rest = bn;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let v = ((y as f32 + 0.5) / ds as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
+                    let ty = (v as usize).min(dh - 1);
+                    let ty1 = (ty + 1).min(dh - 1);
+                    let fy = v - ty as f32;
+                    let row_base = ly * width;
+                    for x in 0..width {
+                        let u = ((x as f32 + 0.5) / ds as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
+                        let lx = (u as usize).min(dw - 1);
+                        let lx1 = (lx + 1).min(dw - 1);
+                        let fx = u - lx as f32;
+
+                        let i00 = ty * dw + lx;
+                        let i10 = ty * dw + lx1;
+                        let i01 = ty1 * dw + lx;
+                        let i11 = ty1 * dw + lx1;
+                        let a_val = (ma.data[i00] * (1.0 - fx) + ma.data[i10] * fx) * (1.0 - fy)
+                            + (ma.data[i01] * (1.0 - fx) + ma.data[i11] * fx) * fy;
+                        let b_val = (mb.data[i00] * (1.0 - fx) + mb.data[i10] * fx) * (1.0 - fy)
+                            + (mb.data[i01] * (1.0 - fx) + mb.data[i11] * fx) * fy;
+
+                        let idx = row_base + x;
+                        let r = rc[idx];
+                        let g = gc[idx];
+                        let bl = bc[idx];
+                        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl).max(1e-4);
+                        let l_log = lum.log2();
+                        let base_l = a_val * l_log + b_val;
+                        let detail = l_log - base_l;
+                        let mapped_base = params.map_base(base_l);
+                        let delta = (mapped_base + detail - l_log).clamp(-2.5, 2.5);
+                        let gain = delta.exp2();
+                        rc[idx] = r * gain;
+                        gc[idx] = g * gain;
+                        bc[idx] = bl * gain;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Noise-gated halo-free luminance unsharp mask on a display sRGB image
+/// (`width x height` packed RGB8).
+fn sharpen_srgb(pixels: &mut [u8], width: usize, height: usize, noise: &NoiseProfile) {
+    if width < 32 || height < 32 || noise.sharpen_amount <= 0.01 {
+        return;
+    }
+    let len = width * height;
+    let mut luma = vec![0.0f32; len];
+    for (dst, px) in luma.iter_mut().zip(pixels.chunks_exact(3)) {
+        *dst =
+            (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) * (1.0 / 255.0);
+    }
+
+    let amount = noise.sharpen_amount;
+    let coring = noise.sharpen_coring;
+    let max_delta = 0.075f32;
+    let workers = worker_count(height);
+    let rows_per = height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest = pixels;
+        let luma_ref = luma.as_slice();
+        for w in 0..workers {
+            let y0 = w * rows_per;
+            if y0 >= height {
+                break;
+            }
+            let y1 = (y0 + rows_per).min(height);
+            let (chunk, next) = rest.split_at_mut((y1 - y0) * width * 3);
+            rest = next;
+            scope.spawn(move || {
+                for (ly, y) in (y0..y1).enumerate() {
+                    let ym = y.saturating_sub(1) * width;
+                    let yc = y * width;
+                    let yp = (y + 1).min(height - 1) * width;
+                    let out_row = ly * width * 3;
+                    for x in 0..width {
+                        let xm = x.saturating_sub(1);
+                        let xp = (x + 1).min(width - 1);
+                        let blur = (luma_ref[ym + xm]
+                            + 2.0 * luma_ref[ym + x]
+                            + luma_ref[ym + xp]
+                            + 2.0 * luma_ref[yc + xm]
+                            + 4.0 * luma_ref[yc + x]
+                            + 2.0 * luma_ref[yc + xp]
+                            + luma_ref[yp + xm]
+                            + 2.0 * luma_ref[yp + x]
+                            + luma_ref[yp + xp])
+                            * (1.0 / 16.0);
+                        let hp = luma_ref[yc + x] - blur;
+                        let mag = hp.abs();
+                        if mag <= coring {
+                            continue;
+                        }
+                        let cored = hp.signum() * (mag - coring);
+                        let delta = (cored * amount).clamp(-max_delta, max_delta) * 255.0;
+                        let p = out_row + x * 3;
+                        chunk[p] = (chunk[p] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+                        chunk[p + 1] =
+                            (chunk[p + 1] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+                        chunk[p + 2] =
+                            (chunk[p + 2] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Runs the full CPU computational still-photo ISP and returns upright,
+/// cropped/fitted RGB8 pixels plus `(width, height)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn develop_to_rgb_cpu(
+    groups: &[Group],
+    camera: &Camera,
+    stride: usize,
+    base: f32,
+    digital: f32,
+    zoom: f32,
+    size: Option<(u32, u32)>,
+    rendering: &Rendering,
+    options: &DevelopOptions,
+) -> std::io::Result<(Vec<u8>, usize, usize, std::time::Duration)> {
+    let total_frames: usize = groups.iter().map(|group| group.frames.len()).sum();
+    if groups.is_empty() || total_frames == 0 {
+        return Err(std::io::Error::other("no frames to develop"));
+    }
+    let started = std::time::Instant::now();
+    let (width, height) = (camera.width as usize, camera.height as usize);
+    let (cells_x, cells_y) = (width / 2, height / 2);
+    let non_empty_groups = groups.iter().filter(|g| !g.frames.is_empty()).count();
+    let multi_exposure = non_empty_groups > 1;
+
+    let (mut mosaic, shortest_clipped, effective_frames) = if groups.len() == 1
+        && groups[0].frames.len() == 1
+    {
+        // Fast single-frame path: unpacks directly with smooth clip weighting.
+        let group = &groups[0];
+        let exposure = group.exposure.max(1e-6);
+        let inv_exp = 1.0 / exposure;
+        let level = (camera.clip - camera.black) * inv_exp;
+        let tiles = TileField::uniform(cells_x, cells_y, (0, 0));
+        let (mut bayer, cw) = unpack_aligned(&group.frames[0], stride, camera, &tiles);
+        let mut short_clip = vec![0.0f32; cells_x * cells_y];
+        for cy in 0..cells_y {
+            let c_row = cy * cells_x;
+            let r0 = 2 * cy * width;
+            let r1 = (2 * cy + 1) * width;
+            for cx in 0..cells_x {
+                let w = cw.data[c_row + cx];
+                short_clip[c_row + cx] = (1.0 - w).clamp(0.0, 1.0);
+                if w <= 1e-4 {
+                    bayer.data[r0 + 2 * cx] = level;
+                    bayer.data[r0 + 2 * cx + 1] = level;
+                    bayer.data[r1 + 2 * cx] = level;
+                    bayer.data[r1 + 2 * cx + 1] = level;
+                } else {
+                    bayer.data[r0 + 2 * cx] *= inv_exp;
+                    bayer.data[r0 + 2 * cx + 1] *= inv_exp;
+                    bayer.data[r1 + 2 * cx] *= inv_exp;
+                    bayer.data[r1 + 2 * cx + 1] *= inv_exp;
+                }
+            }
+        }
+        (bayer, short_clip, 1.0f32)
+    } else {
+        let levels = 5;
+        let ref_group_idx = {
+            let mid = groups.len() / 2;
+            if !groups[mid].frames.is_empty() {
+                mid
+            } else {
+                groups
+                    .iter()
+                    .position(|g| !g.frames.is_empty())
+                    .unwrap_or(0)
+            }
+        };
+        let ref_group = &groups[ref_group_idx];
+        let ref_guides: Vec<Plane> = ref_group
+            .frames
+            .iter()
+            .map(|f| guide(&green_and_peak(f, stride, camera).0, ref_group.exposure))
+            .collect();
+        let ref_sharp_idx = sharpest_index(&ref_guides);
+        let reference = pyramid(ref_guides[ref_sharp_idx].clone(), levels);
+
+        // Merge the reference group first so we have a clean radiance baseline
+        // for inter-group HDR ghost rejection.
+        let ref_gain = estimate_group_gain(ref_group.exposure, base, options.sensor_gain);
+        let (ref_mean, ref_weight, ref_clip) = merge_group(
+            ref_group,
+            stride,
+            camera,
+            &reference,
+            ref_gain,
+            true,
+            ref_sharp_idx,
+        );
+
+        let mut hdr_num = Plane::new(width, height);
+        let mut hdr_w = vec![0.0f32; cells_x * cells_y];
+        let mut short_clip = vec![0.0f32; cells_x * cells_y];
+        let shortest = groups
+            .iter()
+            .filter(|g| !g.frames.is_empty())
+            .map(|g| g.exposure)
+            .fold(f32::MAX, f32::min);
+
+        // Accumulate reference group into HDR radiance buffers.
+        let ref_exp = ref_group.exposure.max(1e-6);
+        for cy in 0..cells_y {
+            let c_row = cy * cells_x;
+            let r0 = 2 * cy * width;
+            let r1 = (2 * cy + 1) * width;
+            for cx in 0..cells_x {
+                let w_cells = ref_weight.data[c_row + cx];
+                if w_cells > 1e-5 {
+                    let w_rad = w_cells * ref_exp;
+                    hdr_w[c_row + cx] += w_rad;
+                    // mean_adu / ref_exp * (w_cells * ref_exp) == mean_adu * w_cells
+                    hdr_num.data[r0 + 2 * cx] += ref_mean.data[r0 + 2 * cx] * w_cells;
+                    hdr_num.data[r0 + 2 * cx + 1] += ref_mean.data[r0 + 2 * cx + 1] * w_cells;
+                    hdr_num.data[r1 + 2 * cx] += ref_mean.data[r1 + 2 * cx] * w_cells;
+                    hdr_num.data[r1 + 2 * cx + 1] += ref_mean.data[r1 + 2 * cx + 1] * w_cells;
+                }
+                if (ref_group.exposure - shortest).abs() < 1e-3 {
+                    short_clip[c_row + cx] = (1.0 - ref_clip.data[c_row + cx]).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        // Merge every other exposure group with inter-group ghost rejection.
+        for (g_idx, group) in groups.iter().enumerate() {
+            if g_idx == ref_group_idx || group.frames.is_empty() {
+                continue;
+            }
+            let g_gain = estimate_group_gain(group.exposure, base, options.sensor_gain);
+            let (g_mean, g_weight, g_clip) =
+                merge_group(group, stride, camera, &reference, g_gain, false, 0);
+            let g_exp = group.exposure.max(1e-6);
+            for cy in 0..cells_y {
+                let c_row = cy * cells_x;
+                let r0 = 2 * cy * width;
+                let r1 = (2 * cy + 1) * width;
+                for cx in 0..cells_x {
+                    let w_cells = g_weight.data[c_row + cx];
+                    if (group.exposure - shortest).abs() < 1e-3 {
+                        short_clip[c_row + cx] = (1.0 - g_clip.data[c_row + cx]).clamp(0.0, 1.0);
+                    }
+                    if w_cells <= 1e-5 {
+                        continue;
+                    }
+                    let x0 = 2 * cx;
+                    let x1 = x0 + 1;
+                    let g00 = g_mean.data[r0 + x0];
+                    let g10 = g_mean.data[r0 + x1];
+                    let g01 = g_mean.data[r1 + x0];
+                    let g11 = g_mean.data[r1 + x1];
+
+                    // Inter-group HDR ghost check where the reference group is well-exposed.
+                    let rw = ref_weight.data[c_row + cx];
+                    let rcw = ref_clip.data[c_row + cx];
+                    let w_ghost = if rw > 0.5 && rcw > 0.25 {
+                        let a_ref = 0.25
+                            * (ref_mean.data[r0 + x0]
+                                + ref_mean.data[r0 + x1]
+                                + ref_mean.data[r1 + x0]
+                                + ref_mean.data[r1 + x1]);
+                        let a_g = 0.25 * (g00 + g10 + g01 + g11);
+                        let rad_ref = a_ref / ref_exp;
+                        let rad_g = a_g / g_exp;
+                        let sig_ref = raw_sigma(a_ref, ref_gain) / (ref_exp * rw.sqrt());
+                        let sig_g = raw_sigma(a_g, g_gain) / (g_exp * w_cells.sqrt());
+                        let sig_comb = (sig_ref * sig_ref + sig_g * sig_g).sqrt();
+                        // Only check ghosting when signal is well above noise floor.
+                        if a_ref > 20.0 && a_g > 20.0 {
+                            let ratio = (rad_g - rad_ref).abs() / (4.5 * sig_comb).max(1e-7);
+                            let r2 = ratio * ratio;
+                            1.0 / (1.0 + r2 * r2)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+
+                    let eff_cells = w_cells * w_ghost;
+                    let w_rad = eff_cells * g_exp;
+                    hdr_w[c_row + cx] += w_rad;
+                    hdr_num.data[r0 + x0] += g00 * eff_cells;
+                    hdr_num.data[r0 + x1] += g10 * eff_cells;
+                    hdr_num.data[r1 + x0] += g01 * eff_cells;
+                    hdr_num.data[r1 + x1] += g11 * eff_cells;
+                }
+            }
+        }
+
+        // Finalize HDR linear radiance mosaic.
+        let level = (camera.clip - camera.black) / shortest.max(1e-6);
+        for cy in 0..cells_y {
+            let c_row = cy * cells_x;
+            let r0 = 2 * cy * width;
+            let r1 = (2 * cy + 1) * width;
+            for cx in 0..cells_x {
+                let w = hdr_w[c_row + cx];
+                let x0 = 2 * cx;
+                let x1 = x0 + 1;
+                if w > 1e-6 {
+                    let inv = 1.0 / w;
+                    hdr_num.data[r0 + x0] *= inv;
+                    hdr_num.data[r0 + x1] *= inv;
+                    hdr_num.data[r1 + x0] *= inv;
+                    hdr_num.data[r1 + x1] *= inv;
+                } else {
+                    hdr_num.data[r0 + x0] = level;
+                    hdr_num.data[r0 + x1] = level;
+                    hdr_num.data[r1 + x0] = level;
+                    hdr_num.data[r1 + x1] = level;
+                }
+            }
+        }
+
+        // Effective photon-equivalent frame count relative to `base`.
+        let eff_frames: f32 = groups
+            .iter()
+            .map(|g| g.frames.len() as f32 * (g.exposure / base.max(1.0)).clamp(0.1, 3.0))
+            .sum();
+        (hdr_num, short_clip, eff_frames.max(1.0))
+    };
+
+    let noise = NoiseProfile::compute(
+        options.sensor_gain,
+        digital,
+        effective_frames,
+        rendering.processing.denoise,
+    );
+
+    // Stage 2: Bayer bad-pixel correction + 17x13 lens shading.
+    let sigma_floor = 2.0 * options.sensor_gain.max(1.0) / base.max(1.0);
+    bpc_and_shading(&mut mosaic, camera, rendering, sigma_floor);
+
+    // Stage 3: Edge-directed Hamilton-Adams demosaicing.
+    let mut rgb = demosaic_edge_directed(&mosaic, camera.bayer.cell());
+    drop(mosaic);
+    let merged = started.elapsed();
+
+    // Stage 4: White balance + digital lift + gain-adaptive chroma/luma denoise.
+    let scale = base / (1023.0 - camera.black);
+    apply_wb_and_lift(&mut rgb, rendering.wb, scale, digital);
+    denoise_rgb(&mut rgb, &noise);
+
+    // Stage 5: Halo-free guided-filter local tone mapping.
+    apply_local_tone_map(&mut rgb, options.dro, noise.eff_iso, multi_exposure);
+
+    // Stage 6: Colour matrix, smooth highlight clip rolloff, filmic tone LUT,
+    // and rotation/mirror into upright RGB8.
+    let m = rendering.ccm;
+    let tone = Tone::new();
+    let (out_width, out_height) = turned(width, height, camera.rotation);
+    let mut pixels = vec![0u8; out_width * out_height * 3];
+    for y in 0..height {
+        let row = y * width;
+        let cy_row = (y / 2) * cells_x;
+        for x in 0..width {
+            let at = row + x;
+            let r = rgb[0].data[at];
+            let g = rgb[1].data[at];
+            let b = rgb[2].data[at];
+            let mut colour = [
+                m[0] * r + m[1] * g + m[2] * b,
+                m[3] * r + m[4] * g + m[5] * b,
+                m[6] * r + m[7] * g + m[8] * b,
+            ];
+            let clip_blend = shortest_clipped[cy_row + x / 2];
+            if clip_blend > 0.0 {
+                for ch in &mut colour {
+                    *ch += (TONE_RANGE - *ch) * clip_blend;
+                }
+            }
+            let (ox, oy) = place(x, y, width, height, camera.rotation, options.mirror);
+            let pixel = (oy * out_width + ox) * 3;
+            pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
+        }
+    }
+    drop(rgb);
+
+    // Stage 7: Noise-gated halo-free luminance sharpening.
+    sharpen_srgb(&mut pixels, out_width, out_height, &noise);
+
+    let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
+    let (pixels, out_width, out_height) = match size {
+        Some(size) => fit(pixels, out_width, out_height, size),
+        None => (pixels, out_width, out_height),
+    };
+    Ok((pixels, out_width, out_height, merged))
 }
 
 /// Develops the burst into a JPEG written to `out`. `rendering` is the white
@@ -326,7 +1977,8 @@ pub fn develop(
 }
 
 /// Develops the burst into a JPEG written to `out` with configurable quality,
-/// selfie mirroring, dynamic range optimization, and EXIF metadata injection.
+/// selfie mirroring, dynamic range optimization, GPU acceleration, and EXIF
+/// metadata injection.
 #[allow(clippy::too_many_arguments)]
 pub fn develop_with_options(
     groups: &[Group],
@@ -345,198 +1997,30 @@ pub fn develop_with_options(
         return Err(std::io::Error::other("no frames to develop"));
     }
     let started = std::time::Instant::now();
-    let (width, height) = (camera.width as usize, camera.height as usize);
-    let (cells_x, cells_y) = (width / 2, height / 2);
-    let cell = camera.bayer.cell();
-    let mut channel_of = [[1usize; 2]; 2];
-    channel_of[cell[0].1][cell[0].0] = 0;
-    channel_of[cell[3].1][cell[3].0] = 2;
-
-    let (numerator, shortest_clipped) = if groups.len() == 1 && groups[0].frames.len() == 1 {
-        // Fast single-frame path: skips alignment pyramids and radiance merge.
-        let group = &groups[0];
-        let frame = &group.frames[0];
-        let exposure = group.exposure.max(1e-6);
-        let inv_exp = 1.0 / exposure;
-        let level = (camera.clip - camera.black) * inv_exp;
-        let mut numerator = Plane::new(width, height);
-        let mut shortest_clipped = vec![false; cells_x * cells_y];
-        let mut shader = Shader::new(cells_x);
-        for cy in 0..cells_y {
-            shader.row(&rendering.shading, cy, cells_y);
-            let r0 = &frame[2 * cy * stride..][..stride];
-            let r1 = &frame[(2 * cy + 1) * stride..][..stride];
-            let dst0 = (2 * cy) * width;
-            let dst1 = (2 * cy + 1) * width;
-            for cx in 0..cells_x {
-                let s00 = camera.sample(r0, 2 * cx);
-                let s10 = camera.sample(r0, 2 * cx + 1);
-                let s01 = camera.sample(r1, 2 * cx);
-                let s11 = camera.sample(r1, 2 * cx + 1);
-                let clipped = s00 >= camera.clip
-                    || s10 >= camera.clip
-                    || s01 >= camera.clip
-                    || s11 >= camera.clip;
-                shortest_clipped[cy * cells_x + cx] = clipped;
-                if clipped {
-                    numerator.data[dst0 + 2 * cx] = level;
-                    numerator.data[dst0 + 2 * cx + 1] = level;
-                    numerator.data[dst1 + 2 * cx] = level;
-                    numerator.data[dst1 + 2 * cx + 1] = level;
-                } else {
-                    let gains = shader.at(cx);
-                    numerator.data[dst0 + 2 * cx] =
-                        (s00 - camera.black) * inv_exp * gains[channel_of[0][0]];
-                    numerator.data[dst0 + 2 * cx + 1] =
-                        (s10 - camera.black) * inv_exp * gains[channel_of[0][1]];
-                    numerator.data[dst1 + 2 * cx] =
-                        (s01 - camera.black) * inv_exp * gains[channel_of[1][0]];
-                    numerator.data[dst1 + 2 * cx + 1] =
-                        (s11 - camera.black) * inv_exp * gains[channel_of[1][1]];
-                }
-            }
-        }
-        (numerator, shortest_clipped)
-    } else {
-        let levels = 5;
-        // The reference: the first frame of the middle group, taken in the
-        // middle of the burst.
-        let middle = &groups[groups.len() / 2];
-        let reference = pyramid(
-            guide(&green(&middle.frames[0], stride, camera).0, middle.exposure),
-            levels,
-        );
-
-        // Radiance on the mosaic, and the weight of each cell.
-        let mut numerator = Plane::new(width, height);
-        let mut weights = vec![0f32; cells_x * cells_y];
-        let mut shortest_clipped = vec![false; cells_x * cells_y];
-        let shortest = groups
-            .iter()
-            .filter(|group| !group.frames.is_empty())
-            .map(|group| group.exposure)
-            .fold(f32::MAX, f32::min);
-        for group in groups {
-            if group.frames.is_empty() {
-                continue;
-            }
-            let mut sum = Plane::new(width, height);
-            let mut clipped = vec![false; cells_x * cells_y];
-            for frame in &group.frames {
-                let (frame_green, clip) = green(frame, stride, camera);
-                let (dx, dy) = align(
-                    &reference,
-                    &pyramid(guide(&frame_green, group.exposure), levels),
+    let (pixels, out_width, out_height, merged, backend) = match &options.gpu {
+        Some(gpu) => match crate::photo_gpu::develop_to_rgb_gpu(
+            gpu, groups, camera, stride, base, digital, zoom, size, rendering, options,
+        ) {
+            Ok((px, w, h, m)) => (px, w, h, m, "gpu"),
+            Err(err) => {
+                eprintln!(
+                    "braun: {} GPU photo failed ({err}); falling back to CPU",
+                    camera.name
                 );
-                for y in 0..height {
-                    let sy = fold(y as isize + 2 * dy as isize, height);
-                    let row = &frame[sy * stride..][..stride];
-                    let out = &mut sum.data[y * width..][..width];
-                    for (x, value) in out.iter_mut().enumerate() {
-                        *value += camera.sample(row, fold(x as isize + 2 * dx as isize, width))
-                            - camera.black;
-                    }
-                }
-                for y in 0..cells_y {
-                    let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
-                    for x in 0..cells_x {
-                        let sx = (x as i32 + dx).clamp(0, cells_x as i32 - 1) as usize;
-                        clipped[y * cells_x + x] |= clip[sy * cells_x + sx];
-                    }
-                }
+                let (px, w, h, m) = develop_to_rgb_cpu(
+                    groups, camera, stride, base, digital, zoom, size, rendering, options,
+                )?;
+                (px, w, h, m, "cpu")
             }
-            // Each group in the same radiance units; longer exposures count
-            // more where they hold (better signal to noise), none where clipped.
-            let count = group.frames.len() as f32;
-            let weight = group.exposure * count;
-            for y in 0..height {
-                for x in 0..width {
-                    if clipped[y / 2 * cells_x + x / 2] {
-                        continue;
-                    }
-                    let at = y * width + x;
-                    numerator.data[at] += sum.data[at] / (count * group.exposure) * weight;
-                }
-            }
-            for (cell, &clip) in weights.iter_mut().zip(&clipped) {
-                if !clip {
-                    *cell += weight;
-                }
-            }
-            if group.exposure == shortest {
-                shortest_clipped = clipped;
-            }
+        },
+        None => {
+            let (px, w, h, m) = develop_to_rgb_cpu(
+                groups, camera, stride, base, digital, zoom, size, rendering, options,
+            )?;
+            (px, w, h, m, "cpu")
         }
-        // Clipped in every group: at least the shortest group's clip level.
-        // The rest is lifted by the lens shading of its colour.
-        let level = (camera.clip - camera.black) / shortest;
-        let mut shader = Shader::new(cells_x);
-        for y in 0..height {
-            if y % 2 == 0 {
-                shader.row(&rendering.shading, y / 2, cells_y);
-            }
-            for x in 0..width {
-                let weight = weights[y / 2 * cells_x + x / 2];
-                let value = &mut numerator.data[y * width + x];
-                *value = if weight > 0.0 {
-                    *value / weight * shader.at(x / 2)[channel_of[y % 2][x % 2]]
-                } else {
-                    level
-                };
-            }
-        }
-        (numerator, shortest_clipped)
     };
-    let rgb = demosaic(&numerator, camera.bayer.cell());
-    drop(numerator);
-    let merged = started.elapsed();
 
-    // White balance, the preview's digital gain, optional DRO, the matrix,
-    // the tone the preview shows, and light sources held white. Radiance is
-    // raw codes per exposure; the tone takes light relative to clipping at
-    // the preview's exposure `base`.
-    let [wr, wg, wb] = rendering.wb;
-    let m = rendering.ccm;
-    let scale = base / (1023.0 - camera.black);
-    let tone = Tone::new();
-    let (out_width, out_height) = turned(width, height, camera.rotation);
-    let mut pixels = vec![0u8; out_width * out_height * 3];
-    for y in 0..height {
-        for x in 0..width {
-            let at = y * width + x;
-            let [mut r, mut g, mut b] = [
-                rgb[0].data[at] * wr,
-                rgb[1].data[at] * wg,
-                rgb[2].data[at] * wb,
-            ]
-            .map(|value| lift(value * scale, digital));
-            if options.dro {
-                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
-                let gain = dro_scale(lum);
-                r *= gain;
-                g *= gain;
-                b *= gain;
-            }
-            let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
-                [TONE_RANGE; 3]
-            } else {
-                [
-                    m[0] * r + m[1] * g + m[2] * b,
-                    m[3] * r + m[4] * g + m[5] * b,
-                    m[6] * r + m[7] * g + m[8] * b,
-                ]
-            };
-            let (ox, oy) = place(x, y, width, height, camera.rotation, options.mirror);
-            let pixel = (oy * out_width + ox) * 3;
-            pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
-        }
-    }
-    drop(rgb);
-    let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
-    let (pixels, out_width, out_height) = match size {
-        Some(size) => fit(pixels, out_width, out_height, size),
-        None => (pixels, out_width, out_height),
-    };
     let quality = options.quality.clamp(50, 100);
     let mut encoded = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
@@ -560,7 +2044,7 @@ pub fn develop_with_options(
     file.write_all(&final_bytes)?;
     file.flush()?;
     eprintln!(
-        "braun: {} photo ({out_width}x{out_height}) from {total_frames} frames: merged {:.1} s, done {:.1} s",
+        "braun: {} photo ({out_width}x{out_height}, {backend}) from {total_frames} frames: isp {:.2} s, done {:.2} s",
         camera.name,
         merged.as_secs_f32(),
         started.elapsed().as_secs_f32()
@@ -569,7 +2053,12 @@ pub fn develop_with_options(
 }
 
 /// The middle `1 / zoom` of an RGB image, as the preview showed it.
-fn crop(image: Vec<u8>, width: usize, height: usize, zoom: f32) -> (Vec<u8>, usize, usize) {
+pub(crate) fn crop(
+    image: Vec<u8>,
+    width: usize,
+    height: usize,
+    zoom: f32,
+) -> (Vec<u8>, usize, usize) {
     let (seen_x, seen_y) = isp::cropped(width, height, zoom);
     (middle(image, width, height, seen_x, seen_y), seen_x, seen_y)
 }
@@ -588,7 +2077,12 @@ fn middle(image: Vec<u8>, width: usize, height: usize, seen_x: usize, seen_y: us
 }
 
 /// The middle of an RGB `image` at the aspect ratio of `size`, scaled to it.
-fn fit(image: Vec<u8>, width: usize, height: usize, size: (u32, u32)) -> (Vec<u8>, usize, usize) {
+pub(crate) fn fit(
+    image: Vec<u8>,
+    width: usize,
+    height: usize,
+    size: (u32, u32),
+) -> (Vec<u8>, usize, usize) {
     let (out_width, out_height) = (size.0 as usize, size.1 as usize);
     let (seen_x, seen_y) = if width * out_height > height * out_width {
         (height * out_width / out_height, height)
@@ -609,6 +2103,7 @@ fn fit(image: Vec<u8>, width: usize, height: usize, size: (u32, u32)) -> (Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
 
     /// An RGB image whose red is the column and green the row.
     fn ramp(width: usize, height: usize) -> Vec<u8> {
@@ -659,14 +2154,64 @@ mod tests {
             .sum()
     }
 
+    fn test_camera(width: u32, height: u32, bayer: Bayer, rotation: u32) -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: "test".into(),
+            media: std::path::PathBuf::new(),
+            phy: "phy0".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Front,
+            role: None,
+            zoom: None,
+            width,
+            height,
+            bayer,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 1000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 16.0,
+            rotation,
+            mirror: true,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    fn pack_raw10(width: usize, height: usize, sample_at: impl Fn(usize, usize) -> u16) -> Vec<u8> {
+        let stride = width * 5 / 4;
+        let mut frame = vec![0u8; stride * height];
+        for y in 0..height {
+            let row = &mut frame[y * stride..][..stride];
+            for group in 0..width / 4 {
+                let mut lsb = 0u8;
+                for sub in 0..4 {
+                    let v = sample_at(group * 4 + sub, y).min(1023);
+                    row[group * 5 + sub] = (v >> 2) as u8;
+                    lsb |= ((v & 3) as u8) << (sub * 2);
+                }
+                row[group * 5 + 4] = lsb;
+            }
+        }
+        frame
+    }
+
     const W: usize = 640;
     const H: usize = 480;
 
     #[test]
     fn align_finds_a_shift_through_a_different_exposure() {
         let reference = plane(W, H, |x, y| scene(x + 20, y + 20) + 0.05 * noise(1, x, y));
-        // The same scene moved by (7, -5) cells, at half the contrast and
-        // brighter, as a bracket whose exposure is off.
         let frame = plane(W, H, |x, y| {
             0.5 * scene(x + 13, y + 25) + 2.0 + 0.05 * noise(2, x, y)
         });
@@ -675,8 +2220,6 @@ mod tests {
 
     #[test]
     fn align_keeps_noise_where_it_is() {
-        // Nothing but noise, as a lens on the table or a short exposure in
-        // the dark.
         for seed in 0..8 {
             let reference = plane(W, H, |x, y| noise(seed, x, y));
             let frame = plane(W, H, |x, y| noise(seed + 100, x, y));
@@ -685,16 +2228,210 @@ mod tests {
     }
 
     #[test]
+    fn lucky_reference_picks_sharpest_frame() {
+        let sharp = plane(
+            128,
+            96,
+            |x, y| if (x / 4 + y / 4) % 2 == 0 { 1.0 } else { 0.0 },
+        );
+        let mut blurry = Plane::new(128, 96);
+        for y in 0..96 {
+            for x in 0..128 {
+                let mut s = 0.0;
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let sx = (x as isize + dx).clamp(0, 127) as usize;
+                        let sy = (y as isize + dy).clamp(0, 95) as usize;
+                        s += sharp.at(sx, sy);
+                    }
+                }
+                blurry.data[y * 128 + x] = s / 25.0;
+            }
+        }
+        assert_eq!(sharpest_index(&[blurry.clone(), sharp, blurry]), 1);
+    }
+
+    #[test]
+    fn tile_align_tracks_local_motion() {
+        // Right half shifted by (+3, -2) cells relative to left half.
+        let reference = plane(128, 96, |x, y| scene(x + 20, y + 20));
+        let frame = plane(128, 96, |x, y| {
+            if x >= 64 {
+                scene(x + 17, y + 22)
+            } else {
+                scene(x + 20, y + 20)
+            }
+        });
+        let field = align_tiles(&pyramid(reference, 4), &pyramid(frame, 4), (0, 0));
+        assert_eq!(field.at_cell(16, 48), (0, 0));
+        assert_eq!(field.at_cell(96, 48), (3, -2));
+    }
+
+    #[test]
+    fn robust_merge_averages_noise_and_rejects_moving_ghost() {
+        let (w, h) = (96usize, 64usize);
+        let stride = w * 5 / 4;
+        let camera = test_camera(w as u32, h as u32, Bayer::Rggb, 0);
+        // 6 frames of a static grey background with Gaussian-like noise, plus a
+        // bright moving bar that jumps across the frame in frames 1..5.
+        let frames: Vec<Vec<u8>> = (0..6)
+            .map(|f| {
+                pack_raw10(w, h, |x, y| {
+                    let n = (noise(f as u64 + 10, x, y) - 0.5) * 24.0;
+                    let mut val = 300.0 + n;
+                    if f > 0 && (40..56).contains(&x) && (20..44).contains(&y) {
+                        val = 820.0; // Moving ghost absent from reference frame 0.
+                    }
+                    val.round().clamp(0.0, 1023.0) as u16
+                })
+            })
+            .collect();
+        let group = Group {
+            exposure: 10_000.0,
+            frames,
+        };
+        let ref_g = guide(
+            &green_and_peak(&group.frames[0], stride, &camera).0,
+            group.exposure,
+        );
+        let ref_pyr = pyramid(ref_g, 4);
+        let (merged, _, _) = merge_group(&group, stride, &camera, &ref_pyr, 1.0, true, 0);
+
+        let m = &merged;
+        // Inside the moving-object zone, the ghost must be rejected (~236 ADU above black).
+        let ghost_mean: f32 = (22..42)
+            .flat_map(|y| (42..54).map(move |x| m.at(x, y)))
+            .sum::<f32>()
+            / (20 * 12) as f32;
+        assert!(
+            (ghost_mean - 236.0).abs() < 20.0,
+            "ghost leaked into merged frame: mean={ghost_mean}"
+        );
+
+        // Static region variance must drop markedly compared to a single frame.
+        let static_vals: Vec<f32> = (8..56)
+            .flat_map(|y| (4..32).map(move |x| m.at(x, y)))
+            .collect();
+        let mean = static_vals.iter().sum::<f32>() / static_vals.len() as f32;
+        let std = (static_vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>()
+            / static_vals.len() as f32)
+            .sqrt();
+        // Single-frame uniform [-12, 12] has std ~6.9; 6-frame merge should be < 3.6.
+        assert!(std < 3.8, "noise did not average down: std={std}");
+    }
+
+    #[test]
+    fn bpc_removes_isolated_hot_and_dead_pixels() {
+        let camera = test_camera(32, 32, Bayer::Rggb, 0);
+        let rendering = Rendering::neutral(&camera.colour);
+        let mut mosaic = plane(32, 32, |_, _| 0.5);
+        mosaic.data[16 * 32 + 16] = 5.0; // Hot pixel
+        mosaic.data[10 * 32 + 10] = 0.0; // Dead pixel
+        bpc_and_shading(&mut mosaic, &camera, &rendering, 0.005);
+        assert!((mosaic.at(16, 16) - 0.5).abs() < 1e-4);
+        assert!((mosaic.at(10, 10) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn edge_directed_demosaic_reconstructs_sharp_vertical_edge_without_false_colour() {
+        // Pure neutral vertical step edge: left = 0.2, right = 0.8 (R=G=B everywhere).
+        let mosaic = plane(32, 32, |x, _| if x < 16 { 0.2 } else { 0.8 });
+        let rgb = demosaic_edge_directed(&mosaic, Bayer::Rggb.cell());
+        let mut max_chroma_err = 0.0f32;
+        for y in 4..28 {
+            for x in 4..28 {
+                let r = rgb[0].at(x, y);
+                let g = rgb[1].at(x, y);
+                let b = rgb[2].at(x, y);
+                let err = (r - g).abs().max((b - g).abs());
+                max_chroma_err = max_chroma_err.max(err);
+            }
+        }
+        assert!(
+            max_chroma_err < 0.05,
+            "false colour at sharp vertical edge: max_chroma_err={max_chroma_err}"
+        );
+    }
+
+    #[test]
+    fn chroma_denoise_cleans_colour_noise_and_preserves_colour_edge() {
+        let (w, h) = (48usize, 48usize);
+        let mut rgb = [Plane::new(w, h), Plane::new(w, h), Plane::new(w, h)];
+        for y in 0..h {
+            for x in 0..w {
+                let nr = (noise(1, x, y) - 0.5) * 0.16;
+                let nb = (noise(2, x, y) - 0.5) * 0.16;
+                let idx = y * w + x;
+                if x < w / 2 {
+                    // Noisy neutral grey left half
+                    rgb[0].data[idx] = (0.35 + nr).max(0.01);
+                    rgb[1].data[idx] = 0.35;
+                    rgb[2].data[idx] = (0.35 + nb).max(0.01);
+                } else {
+                    // Clean saturated red right half
+                    rgb[0].data[idx] = 0.70;
+                    rgb[1].data[idx] = 0.15;
+                    rgb[2].data[idx] = 0.15;
+                }
+            }
+        }
+        let chroma_var = |planes: &Rgb| -> f32 {
+            let mut sum = 0.0;
+            let mut n = 0;
+            for y in 6..h - 6 {
+                for x in 6..w / 2 - 4 {
+                    let c = planes[0].at(x, y) - planes[2].at(x, y);
+                    sum += c * c;
+                    n += 1;
+                }
+            }
+            (sum / n as f32).sqrt()
+        };
+        let before = chroma_var(&rgb);
+        let noise_prof = NoiseProfile::compute(8.0, 1.0, 1.0, true);
+        denoise_rgb(&mut rgb, &noise_prof);
+        let after = chroma_var(&rgb);
+        assert!(
+            after < before * 0.55,
+            "chroma noise not suppressed: before={before} after={after}"
+        );
+        // Right half must remain strongly red right up near the boundary.
+        let r_edge = rgb[0].at(w / 2 + 2, h / 2);
+        let g_edge = rgb[1].at(w / 2 + 2, h / 2);
+        assert!(
+            r_edge > g_edge * 3.0,
+            "colour edge bled: r={r_edge} g={g_edge}"
+        );
+    }
+
+    #[test]
+    fn guided_ltm_lifts_shadows_and_compresses_hdr_highlights() {
+        let (w, h) = (96usize, 96usize);
+        let mut rgb = [Plane::new(w, h), Plane::new(w, h), Plane::new(w, h)];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 0.015 } else { 2.4 };
+                let i = y * w + x;
+                rgb[0].data[i] = v;
+                rgb[1].data[i] = v;
+                rgb[2].data[i] = v;
+            }
+        }
+        apply_local_tone_map(&mut rgb, false, 0.5, true);
+        let shadow = rgb[1].at(16, 48);
+        let hi = rgb[1].at(80, 48);
+        assert!(shadow > 0.020, "shadows were not lifted: {shadow}");
+        assert!(hi < 2.1, "HDR highlights were not compressed: {hi}");
+    }
+
+    #[test]
     fn fit_takes_the_middle_at_the_aspect_ratio() {
-        // Portrait 3:4 to landscape 4:3 keeps the middle rows, all columns.
         let (pixels, width, height) = fit(ramp(30, 40), 30, 40, (30, 22));
         assert_eq!((width, height), (30, 22));
         assert_eq!(pixels.len(), 30 * 22 * 3);
         assert_eq!(&pixels[..3], &[0, 9, 0]);
-        // Same aspect ratio and size: unchanged.
         let image = ramp(40, 30);
         assert_eq!(fit(image.clone(), 40, 30, (40, 30)), (image, 40, 30));
-        // Scaled down.
         let (pixels, width, height) = fit(ramp(40, 30), 40, 30, (20, 15));
         assert_eq!((width, height, pixels.len()), (20, 15, 20 * 15 * 3));
     }
@@ -714,58 +2451,13 @@ mod tests {
 
     #[test]
     fn single_frame_develop_supports_mirror_dro_and_exif() {
-        use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
         use crate::exif::ExifMetadata;
 
         let width = 16usize;
         let height = 16usize;
         let stride = width * 5 / 4;
-        // Pack MIPI RAW10 with a dark left half (code 120) and brighter right half (code 400).
-        let mut frame = vec![0u8; stride * height];
-        for y in 0..height {
-            let row = &mut frame[y * stride..][..stride];
-            for group in 0..width / 4 {
-                let val: u16 = if group * 4 < width / 2 { 120 } else { 400 };
-                let hi = (val >> 2) as u8;
-                let lo = (val & 3) as u8;
-                row[group * 5] = hi;
-                row[group * 5 + 1] = hi;
-                row[group * 5 + 2] = hi;
-                row[group * 5 + 3] = hi;
-                row[group * 5 + 4] = lo | (lo << 2) | (lo << 4) | (lo << 6);
-            }
-        }
-        let camera = Camera {
-            id: "test".into(),
-            model: "test".into(),
-            name: "TEST".into(),
-            entity: "test".into(),
-            media: std::path::PathBuf::new(),
-            phy: "phy0".into(),
-            pipeline: Pipeline::QcomCamss,
-            facing: Facing::Front,
-            role: None,
-            zoom: None,
-            width: width as u32,
-            height: height as u32,
-            bayer: Bayer::Rggb,
-            black: 64.0,
-            clip: 1000.0,
-            line_us: 10.0,
-            min_lines: 4,
-            max_lines: 1000,
-            line_step: 1,
-            gain: None,
-            gain_codes: 0..=0,
-            max_gain: 1.0,
-            rotation: 0,
-            mirror: true,
-            lens: None,
-            ois: None,
-            colour: Colour::untuned(),
-            tuned: false,
-            notes: Vec::new(),
-        };
+        let frame = pack_raw10(width, height, |x, _| if x < width / 2 { 120 } else { 400 });
+        let camera = test_camera(width as u32, height as u32, Bayer::Rggb, 0);
         let rendering = Rendering::neutral(&camera.colour);
         let groups = vec![Group {
             exposure: 10_000.0,
@@ -810,6 +2502,7 @@ mod tests {
             mirror: false,
             dro: false,
             exif: Some(meta.clone()),
+            ..Default::default()
         });
         assert_eq!(&normal[..4], &[0xFF, 0xD8, 0xFF, 0xE1]);
 
@@ -818,10 +2511,10 @@ mod tests {
             mirror: true,
             dro: false,
             exif: Some(meta.clone()),
+            ..Default::default()
         });
         let img_normal = image::load_from_memory(&normal).unwrap().to_rgb8();
         let img_mirrored = image::load_from_memory(&mirrored).unwrap().to_rgb8();
-        // Normal has darker left than right; mirrored has brighter left than right.
         assert!(img_normal.get_pixel(2, 8)[1] < img_normal.get_pixel(13, 8)[1]);
         assert!(img_mirrored.get_pixel(2, 8)[1] > img_mirrored.get_pixel(13, 8)[1]);
 
@@ -830,6 +2523,7 @@ mod tests {
             mirror: false,
             dro: true,
             exif: None,
+            ..Default::default()
         });
         let img_dro = image::load_from_memory(&dro_bytes).unwrap().to_rgb8();
         assert!(img_dro.get_pixel(2, 8)[1] > img_normal.get_pixel(2, 8)[1]);

@@ -30,6 +30,8 @@ pub mod ois;
 #[cfg(feature = "service")]
 pub mod photo;
 #[cfg(feature = "service")]
+pub mod photo_gpu;
+#[cfg(feature = "service")]
 pub mod profile;
 #[cfg(feature = "service")]
 pub mod session;

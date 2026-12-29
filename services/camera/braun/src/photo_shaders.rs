@@ -1,0 +1,1316 @@
+//! WGSL compute shaders for braun's Vulkan still-photo ISP.
+//!
+//! Every shader targets standard WGSL 1.0 -> SPIR-V 1.3 (Vulkan 1.1 core,
+//! zero optional device extensions) and stays within 5 storage buffers + 1
+//! uniform buffer per pass so it runs cleanly across Adreno, Mali/PanVK,
+//! and desktop GPUs.
+
+pub(super) const UNPACK_GUIDE_WGSL: &str = r#"
+struct Params {
+    // [width, height, stride, is_mtk]
+    dims: vec4<u32>,
+    // Bayer cell offsets [R, G1, G2, B]
+    cell_dx: vec4<u32>,
+    cell_dy: vec4<u32>,
+    // [black, inv_exp_1e4, clip, 0]
+    levels: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> raw_words: array<u32>;
+@group(0) @binding(1) var<storage, read_write> bayer_out: array<f32>;
+@group(0) @binding(2) var<storage, read_write> pyr0_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> peak_out: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+fn read_byte(off: u32) -> u32 {
+    return (raw_words[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu;
+}
+
+fn read_qcom(row_off: u32, x: u32) -> f32 {
+    let group = row_off + (x >> 2u) * 5u;
+    let sub = x & 3u;
+    let hi = read_byte(group + sub);
+    let lo = (read_byte(group + 4u) >> (sub * 2u)) & 3u;
+    return f32((hi << 2u) | lo);
+}
+
+fn pick4(p00: f32, p10: f32, p01: f32, p11: f32, dx: u32, dy: u32) -> f32 {
+    let top = select(p00, p10, dx != 0u);
+    let bot = select(p01, p11, dx != 0u);
+    return select(top, bot, dy != 0u);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    let stride = p.dims.z;
+    let is_mtk = p.dims.w != 0u;
+    let x0 = cx * 2u;
+    let y0 = cy * 2u;
+    let row0 = y0 * stride;
+    let row1 = (y0 + 1u) * stride;
+
+    var s00: f32;
+    var s10: f32;
+    var s01: f32;
+    var s11: f32;
+    if is_mtk {
+        let w0 = raw_words[(row0 + x0 * 2u) >> 2u];
+        let w1 = raw_words[(row1 + x0 * 2u) >> 2u];
+        s00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
+        s10 = f32(min(w0 >> 20u, 1023u));
+        s01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
+        s11 = f32(min(w1 >> 20u, 1023u));
+    } else {
+        s00 = read_qcom(row0, x0);
+        s10 = read_qcom(row0, x0 + 1u);
+        s01 = read_qcom(row1, x0);
+        s11 = read_qcom(row1, x0 + 1u);
+    }
+
+    let black = p.levels.x;
+    let r0 = y0 * width;
+    let r1 = (y0 + 1u) * width;
+    bayer_out[r0 + x0] = s00 - black;
+    bayer_out[r0 + x0 + 1u] = s10 - black;
+    bayer_out[r1 + x0] = s01 - black;
+    bayer_out[r1 + x0 + 1u] = s11 - black;
+
+    let g1 = pick4(s00, s10, s01, s11, p.cell_dx.y, p.cell_dy.y);
+    let g2 = pick4(s00, s10, s01, s11, p.cell_dx.z, p.cell_dy.z);
+    let g_val = max((g1 + g2) * 0.5 - black, 0.0);
+    let cell_idx = cy * cells_x + cx;
+    pyr0_out[cell_idx] = log(1.0 + g_val * p.levels.y);
+    peak_out[cell_idx] = max(max(s00, s10), max(s01, s11));
+}
+"#;
+
+pub(super) const DOWNSAMPLE_WGSL: &str = r#"
+struct Params {
+    // [src_w, src_h, dst_w, dst_h]
+    dims: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dst_w = p.dims.z;
+    let dst_h = p.dims.w;
+    if gid.x >= dst_w || gid.y >= dst_h {
+        return;
+    }
+    let src_w = p.dims.x;
+    let src_h = p.dims.y;
+    let x0 = min(gid.x * 2u, src_w - 1u);
+    let x1 = min(x0 + 1u, src_w - 1u);
+    let y0 = min(gid.y * 2u, src_h - 1u);
+    let y1 = min(y0 + 1u, src_h - 1u);
+    let v = 0.25 * (
+        src[y0 * src_w + x0] +
+        src[y0 * src_w + x1] +
+        src[y1 * src_w + x0] +
+        src[y1 * src_w + x1]
+    );
+    dst[gid.y * dst_w + gid.x] = v;
+}
+"#;
+
+pub(super) const TILE_ALIGN_WGSL: &str = r#"
+struct Params {
+    // [w0, h0, w1, h1]
+    dims: vec4<u32>,
+    // [tiles_x, tiles_y, gdx_i32, gdy_i32]
+    grid: vec4<i32>,
+}
+
+@group(0) @binding(0) var<storage, read> ref_p0: array<f32>;
+@group(0) @binding(1) var<storage, read> cur_p0: array<f32>;
+@group(0) @binding(2) var<storage, read> ref_p1: array<f32>;
+@group(0) @binding(3) var<storage, read> cur_p1: array<f32>;
+@group(0) @binding(4) var<storage, read_write> shifts: array<vec2<i32>>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+const TILE: u32 = 16u;
+
+fn zm_l1_p1(x0: u32, y0: u32, x1: u32, y1: u32, dx: i32, dy: i32) -> f32 {
+    let w = i32(p.dims.z);
+    let h = i32(p.dims.w);
+    let uw = p.dims.z;
+    var sum_a = 0.0;
+    var sum_b = 0.0;
+    var cnt = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let by = u32(clamp(i32(y) + dy, 0, h - 1));
+        for (var x = x0; x < x1; x = x + 1u) {
+            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
+            sum_a = sum_a + ref_p1[y * uw + x];
+            sum_b = sum_b + cur_p1[by * uw + bx];
+            cnt = cnt + 1.0;
+        }
+    }
+    let dm = (sum_a - sum_b) / max(cnt, 1.0);
+    var sad = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let by = u32(clamp(i32(y) + dy, 0, h - 1));
+        for (var x = x0; x < x1; x = x + 1u) {
+            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
+            sad = sad + abs(ref_p1[y * uw + x] - cur_p1[by * uw + bx] - dm);
+        }
+    }
+    return sad / max(cnt, 1.0);
+}
+
+fn zm_l1_p0(x0: u32, y0: u32, x1: u32, y1: u32, dx: i32, dy: i32) -> f32 {
+    let w = i32(p.dims.x);
+    let h = i32(p.dims.y);
+    let uw = p.dims.x;
+    var sum_a = 0.0;
+    var sum_b = 0.0;
+    var cnt = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let by = u32(clamp(i32(y) + dy, 0, h - 1));
+        for (var x = x0; x < x1; x = x + 1u) {
+            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
+            sum_a = sum_a + ref_p0[y * uw + x];
+            sum_b = sum_b + cur_p0[by * uw + bx];
+            cnt = cnt + 1.0;
+        }
+    }
+    let dm = (sum_a - sum_b) / max(cnt, 1.0);
+    var sad = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let by = u32(clamp(i32(y) + dy, 0, h - 1));
+        for (var x = x0; x < x1; x = x + 1u) {
+            let bx = u32(clamp(i32(x) + dx, 0, w - 1));
+            sad = sad + abs(ref_p0[y * uw + x] - cur_p0[by * uw + bx] - dm);
+        }
+    }
+    return sad / max(cnt, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tiles_x = u32(p.grid.x);
+    let tiles_y = u32(p.grid.y);
+    if gid.x >= tiles_x || gid.y >= tiles_y {
+        return;
+    }
+    let gdx = p.grid.z;
+    let gdy = p.grid.w;
+    let w0 = p.dims.x;
+    let h0 = p.dims.y;
+    let w1 = p.dims.z;
+    let h1 = p.dims.w;
+    if w0 < TILE * 2u || h0 < TILE * 2u {
+        shifts[gid.y * tiles_x + gid.x] = vec2<i32>(gdx, gdy);
+        return;
+    }
+
+    let x0 = gid.x * TILE;
+    let y0 = gid.y * TILE;
+    let x1 = min(x0 + TILE, w0);
+    let y1 = min(y0 + TILE, h0);
+    let hx0 = min(x0 >> 1u, w1 - 1u);
+    let hy0 = min(y0 >> 1u, h1 - 1u);
+    let hx1 = max(min((x1 + 1u) >> 1u, w1), hx0 + 1u);
+    let hy1 = max(min((y1 + 1u) >> 1u, h1), hy0 + 1u);
+
+    let g1x = gdx / 2;
+    let g1y = gdy / 2;
+    var best1_cost = 1e30;
+    var best1_x = g1x;
+    var best1_y = g1y;
+    for (var oy = -2; oy <= 2; oy = oy + 1) {
+        for (var ox = -2; ox <= 2; ox = ox + 1) {
+            let cx = g1x + ox;
+            let cy = g1y + oy;
+            let d2 = f32(ox * ox + oy * oy);
+            let cost = zm_l1_p1(hx0, hy0, hx1, hy1, cx, cy) * (1.0 + 0.005 * d2) + 1e-4 * d2;
+            if cost < best1_cost {
+                best1_cost = cost;
+                best1_x = cx;
+                best1_y = cy;
+            }
+        }
+    }
+
+    let base_x = best1_x * 2;
+    let base_y = best1_y * 2;
+    let global_sad = zm_l1_p0(x0, y0, x1, y1, gdx, gdy);
+    var best0_cost = global_sad;
+    var best0_x = gdx;
+    var best0_y = gdy;
+    for (var oy = -2; oy <= 2; oy = oy + 1) {
+        for (var ox = -2; ox <= 2; ox = ox + 1) {
+            let cx = base_x + ox;
+            let cy = base_y + oy;
+            let ddx = cx - gdx;
+            let ddy = cy - gdy;
+            if abs(ddx) > 8 || abs(ddy) > 8 {
+                continue;
+            }
+            let d2 = f32(ddx * ddx + ddy * ddy);
+            let cost = zm_l1_p0(x0, y0, x1, y1, cx, cy) * (1.0 + 0.0015 * d2) + 2e-5 * d2;
+            if cost < best0_cost {
+                best0_cost = cost;
+                best0_x = cx;
+                best0_y = cy;
+            }
+        }
+    }
+    let chosen = select(vec2<i32>(gdx, gdy), vec2<i32>(best0_x, best0_y), best0_cost < global_sad * 0.92);
+    shifts[gid.y * tiles_x + gid.x] = chosen;
+}
+"#;
+
+pub(super) const WARP_FRAME_WGSL: &str = r#"
+struct Params {
+    // [width, height, tiles_x, tiles_y]
+    dims: vec4<u32>,
+    // [clip, clip_taper, uniform_zero, 0]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> src_bayer: array<f32>;
+@group(0) @binding(1) var<storage, read> src_peak: array<f32>;
+@group(0) @binding(2) var<storage, read> shifts: array<vec2<i32>>;
+@group(0) @binding(3) var<storage, read_write> dst_bayer: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dst_cw: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+fn fold_i(idx: i32, length: i32) -> u32 {
+    var f = idx;
+    if f < 0 {
+        f = f + 2 * ((1 - f) / 2);
+    } else if f >= length {
+        f = f - 2 * ((f - length) / 2 + 1);
+    }
+    return u32(clamp(f, 0, length - 1));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    var sh = vec2<i32>(0, 0);
+    if p.cfg.z < 0.5 {
+        let tx = min(cx >> 4u, p.dims.z - 1u);
+        let ty = min(cy >> 4u, p.dims.w - 1u);
+        sh = shifts[ty * p.dims.z + tx];
+    }
+
+    let w_i = i32(width);
+    let h_i = i32(height);
+    let sy0 = fold_i(2 * (i32(cy) + sh.y), h_i);
+    let sy1 = fold_i(i32(sy0) + 1, h_i);
+    let sx0 = fold_i(2 * (i32(cx) + sh.x), w_i);
+    let sx1 = fold_i(i32(sx0) + 1, w_i);
+
+    let sr0 = sy0 * width;
+    let sr1 = sy1 * width;
+    let dr0 = (cy * 2u) * width;
+    let dr1 = (cy * 2u + 1u) * width;
+    let dx0 = cx * 2u;
+
+    dst_bayer[dr0 + dx0] = src_bayer[sr0 + sx0];
+    dst_bayer[dr0 + dx0 + 1u] = src_bayer[sr0 + sx1];
+    dst_bayer[dr1 + dx0] = src_bayer[sr1 + sx0];
+    dst_bayer[dr1 + dx0 + 1u] = src_bayer[sr1 + sx1];
+
+    let scx = sx0 >> 1u;
+    let scy = sy0 >> 1u;
+    let peak = src_peak[scy * cells_x + scx];
+    dst_cw[cy * cells_x + cx] = clamp((p.cfg.x - peak) / p.cfg.y, 0.0, 1.0);
+}
+"#;
+
+pub(super) const GROUP_ACCUM_WGSL: &str = r#"
+struct Params {
+    // [width, height, is_anchor, 0]
+    dims: vec4<u32>,
+    // [group_gain, 0, 0, 0]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> warped_bayer: array<f32>;
+@group(0) @binding(1) var<storage, read> warped_cw: array<f32>;
+@group(0) @binding(2) var<storage, read> anchor_bayer: array<f32>;
+@group(0) @binding(3) var<storage, read_write> accum: array<f32>;
+// group_state: .x = weight_sum, .y = clip_sum, .z = anchor_cw, .w = unused
+@group(0) @binding(4) var<storage, read_write> state: array<vec4<f32>>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+fn raw_sigma(val: f32, gain: f32) -> f32 {
+    let g = max(gain, 1.0);
+    let r = 1.8 * g;
+    return sqrt(r * r + 0.14 * g * max(val, 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    let cidx = cy * cells_x + cx;
+    let cw = warped_cw[cidx];
+    let r0 = (cy * 2u) * width;
+    let r1 = (cy * 2u + 1u) * width;
+    let x0 = cx * 2u;
+    let x1 = x0 + 1u;
+
+    let c00 = warped_bayer[r0 + x0];
+    let c10 = warped_bayer[r0 + x1];
+    let c01 = warped_bayer[r1 + x0];
+    let c11 = warped_bayer[r1 + x1];
+
+    if p.dims.z != 0u {
+        state[cidx] = vec4<f32>(cw, cw, cw, 0.0);
+        accum[r0 + x0] = c00 * cw;
+        accum[r0 + x1] = c10 * cw;
+        accum[r1 + x0] = c01 * cw;
+        accum[r1 + x1] = c11 * cw;
+        return;
+    }
+
+    var st = state[cidx];
+    st.y = st.y + cw;
+    if cw <= 0.0 {
+        state[cidx] = st;
+        return;
+    }
+
+    var w_motion = 1.0;
+    if st.z > 0.05 {
+        let a00 = anchor_bayer[r0 + x0];
+        let a10 = anchor_bayer[r0 + x1];
+        let a01 = anchor_bayer[r1 + x0];
+        let a11 = anchor_bayer[r1 + x1];
+        let mean_a = 0.25 * (a00 + a10 + a01 + a11);
+        let mean_c = 0.25 * (c00 + c10 + c01 + c11);
+        let diff = abs(mean_c - mean_a);
+        let sigma = raw_sigma(mean_a, p.cfg.x) * 0.7071;
+        let ratio = diff / max(3.2 * sigma, 1.0);
+        let r2 = ratio * ratio;
+        w_motion = 1.0 / (1.0 + r2 * r2);
+    }
+
+    let w_tot = cw * w_motion;
+    st.x = st.x + w_tot;
+    state[cidx] = st;
+    accum[r0 + x0] = accum[r0 + x0] + c00 * w_tot;
+    accum[r0 + x1] = accum[r0 + x1] + c10 * w_tot;
+    accum[r1 + x0] = accum[r1 + x0] + c01 * w_tot;
+    accum[r1 + x1] = accum[r1 + x1] + c11 * w_tot;
+}
+"#;
+
+pub(super) const NORM_GROUP_WGSL: &str = r#"
+struct Params {
+    // [width, height, 0, 0]
+    dims: vec4<u32>,
+    // [inv_frame_count, 0, 0, 0]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> accum: array<f32>;
+@group(0) @binding(1) var<storage, read_write> state: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    let cidx = cy * cells_x + cx;
+    var st = state[cidx];
+    st.y = st.y * p.cfg.x;
+    state[cidx] = st;
+    if st.x > 1e-6 {
+        let inv = 1.0 / st.x;
+        let r0 = (cy * 2u) * width;
+        let r1 = (cy * 2u + 1u) * width;
+        let x0 = cx * 2u;
+        accum[r0 + x0] = accum[r0 + x0] * inv;
+        accum[r0 + x0 + 1u] = accum[r0 + x0 + 1u] * inv;
+        accum[r1 + x0] = accum[r1 + x0] * inv;
+        accum[r1 + x0 + 1u] = accum[r1 + x0 + 1u] * inv;
+    }
+}
+"#;
+
+pub(super) const HDR_MERGE_WGSL: &str = r#"
+struct Params {
+    // [width, height, is_ref, is_shortest]
+    dims: vec4<u32>,
+    // [g_exp, ref_exp, g_gain, ref_gain]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> g_mean: array<f32>;
+@group(0) @binding(1) var<storage, read> g_state: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> ref_mean: array<f32>;
+@group(0) @binding(3) var<storage, read_write> hdr_num: array<f32>;
+// hdr_state: .x = hdr_w, .y = short_clip, .z = ref_w, .w = ref_clip
+@group(0) @binding(4) var<storage, read_write> hdr_state: array<vec4<f32>>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+fn raw_sigma(val: f32, gain: f32) -> f32 {
+    let g = max(gain, 1.0);
+    let r = 1.8 * g;
+    return sqrt(r * r + 0.14 * g * max(val, 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    let cidx = cy * cells_x + cx;
+    let gst = g_state[cidx];
+    var hst = hdr_state[cidx];
+    let w_cells = gst.x;
+    let is_ref = p.dims.z != 0u;
+    let is_short = p.dims.w != 0u;
+
+    if is_ref {
+        hst.z = w_cells;
+        hst.w = gst.y;
+    }
+    if is_short {
+        hst.y = clamp(1.0 - gst.y, 0.0, 1.0);
+    }
+
+    if w_cells <= 1e-5 {
+        hdr_state[cidx] = hst;
+        return;
+    }
+
+    let r0 = (cy * 2u) * width;
+    let r1 = (cy * 2u + 1u) * width;
+    let x0 = cx * 2u;
+    let x1 = x0 + 1u;
+    let g00 = g_mean[r0 + x0];
+    let g10 = g_mean[r0 + x1];
+    let g01 = g_mean[r1 + x0];
+    let g11 = g_mean[r1 + x1];
+
+    var w_ghost = 1.0;
+    if !is_ref && hst.z > 0.5 && hst.w > 0.25 {
+        let a_ref = 0.25 * (ref_mean[r0 + x0] + ref_mean[r0 + x1] + ref_mean[r1 + x0] + ref_mean[r1 + x1]);
+        let a_g = 0.25 * (g00 + g10 + g01 + g11);
+        if a_ref > 20.0 && a_g > 20.0 {
+            let rad_ref = a_ref / p.cfg.y;
+            let rad_g = a_g / p.cfg.x;
+            let sig_ref = raw_sigma(a_ref, p.cfg.w) / (p.cfg.y * sqrt(hst.z));
+            let sig_g = raw_sigma(a_g, p.cfg.z) / (p.cfg.x * sqrt(w_cells));
+            let sig_comb = sqrt(sig_ref * sig_ref + sig_g * sig_g);
+            let ratio = abs(rad_g - rad_ref) / max(4.5 * sig_comb, 1e-7);
+            let r2 = ratio * ratio;
+            w_ghost = 1.0 / (1.0 + r2 * r2);
+        }
+    }
+
+    let eff_cells = w_cells * w_ghost;
+    hst.x = hst.x + eff_cells * p.cfg.x;
+    hdr_state[cidx] = hst;
+    hdr_num[r0 + x0] = hdr_num[r0 + x0] + g00 * eff_cells;
+    hdr_num[r0 + x1] = hdr_num[r0 + x1] + g10 * eff_cells;
+    hdr_num[r1 + x0] = hdr_num[r1 + x0] + g01 * eff_cells;
+    hdr_num[r1 + x1] = hdr_num[r1 + x1] + g11 * eff_cells;
+}
+"#;
+
+pub(super) const FINALIZE_HDR_WGSL: &str = r#"
+struct Params {
+    // [width, height, single_mode, 0]
+    dims: vec4<u32>,
+    // [clip_level, inv_exp, clip, clip_taper]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> bayer: array<f32>;
+@group(0) @binding(1) var<storage, read_write> hdr_state: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> peak_single: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let cells_x = width >> 1u;
+    let cells_y = height >> 1u;
+    let cx = gid.x;
+    let cy = gid.y;
+    if cx >= cells_x || cy >= cells_y {
+        return;
+    }
+
+    let cidx = cy * cells_x + cx;
+    let r0 = (cy * 2u) * width;
+    let r1 = (cy * 2u + 1u) * width;
+    let x0 = cx * 2u;
+    let x1 = x0 + 1u;
+
+    if p.dims.z != 0u {
+        let peak = peak_single[cidx];
+        let cw = clamp((p.cfg.z - peak) / p.cfg.w, 0.0, 1.0);
+        hdr_state[cidx] = vec4<f32>(cw, clamp(1.0 - cw, 0.0, 1.0), 0.0, 0.0);
+        if cw <= 1e-4 {
+            bayer[r0 + x0] = p.cfg.x;
+            bayer[r0 + x1] = p.cfg.x;
+            bayer[r1 + x0] = p.cfg.x;
+            bayer[r1 + x1] = p.cfg.x;
+        } else {
+            bayer[r0 + x0] = bayer[r0 + x0] * p.cfg.y;
+            bayer[r0 + x1] = bayer[r0 + x1] * p.cfg.y;
+            bayer[r1 + x0] = bayer[r1 + x0] * p.cfg.y;
+            bayer[r1 + x1] = bayer[r1 + x1] * p.cfg.y;
+        }
+        return;
+    }
+
+    let w = hdr_state[cidx].x;
+    if w > 1e-6 {
+        let inv = 1.0 / w;
+        bayer[r0 + x0] = bayer[r0 + x0] * inv;
+        bayer[r0 + x1] = bayer[r0 + x1] * inv;
+        bayer[r1 + x0] = bayer[r1 + x0] * inv;
+        bayer[r1 + x1] = bayer[r1 + x1] * inv;
+    } else {
+        bayer[r0 + x0] = p.cfg.x;
+        bayer[r0 + x1] = p.cfg.x;
+        bayer[r1 + x0] = p.cfg.x;
+        bayer[r1 + x1] = p.cfg.x;
+    }
+}
+"#;
+
+pub(super) const BPC_LSC_WGSL: &str = r#"
+struct Params {
+    // [width, height, red_x, red_y]
+    dims0: vec4<u32>,
+    // [blue_x, blue_y, do_bpc, 0]
+    dims1: vec4<u32>,
+    // [sigma_floor, 0, 0, 0]
+    cfg: vec4<f32>,
+    shading: array<vec4<f32>, 221>,
+}
+
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+const SHADING_COLS: u32 = 17u;
+const SHADING_ROWS: u32 = 13u;
+
+fn fold_i(idx: i32, length: i32) -> u32 {
+    var f = idx;
+    if f < 0 {
+        f = f + 2 * ((1 - f) / 2);
+    } else if f >= length {
+        f = f - 2 * ((f - length) / 2 + 1);
+    }
+    return u32(clamp(f, 0, length - 1));
+}
+
+fn shading_at(cx: u32, cy: u32, cells_x: u32, cells_y: u32) -> vec3<f32> {
+    let u = (f32(cx) + 0.5) / f32(cells_x) * f32(SHADING_COLS - 1u);
+    let v = (f32(cy) + 0.5) / f32(cells_y) * f32(SHADING_ROWS - 1u);
+    let lx = min(u32(u), SHADING_COLS - 2u);
+    let ty = min(u32(v), SHADING_ROWS - 2u);
+    let fx = u - f32(lx);
+    let fy = v - f32(ty);
+    let i00 = ty * SHADING_COLS + lx;
+    let top = mix(p.shading[i00].xyz, p.shading[i00 + 1u].xyz, fx);
+    let bot = mix(p.shading[i00 + SHADING_COLS].xyz, p.shading[i00 + SHADING_COLS + 1u].xyz, fx);
+    return mix(top, bot, fy);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims0.x;
+    let height = p.dims0.y;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let yc = y * width;
+    var val = src[yc + x];
+
+    if p.dims1.z != 0u {
+        let w_i = i32(width);
+        let h_i = i32(height);
+        let xm2 = fold_i(i32(x) - 2, w_i);
+        let xp2 = fold_i(i32(x) + 2, w_i);
+        let ym2 = fold_i(i32(y) - 2, h_i) * width;
+        let yp2 = fold_i(i32(y) + 2, h_i) * width;
+
+        let n0 = src[ym2 + xm2];
+        let n1 = src[ym2 + x];
+        let n2 = src[ym2 + xp2];
+        let n3 = src[yc + xm2];
+        let n4 = src[yc + xp2];
+        let n5 = src[yp2 + xm2];
+        let n6 = src[yp2 + x];
+        let n7 = src[yp2 + xp2];
+
+        let min_n = min(min(min(n0, n1), min(n2, n3)), min(min(n4, n5), min(n6, n7)));
+        let max_n = max(max(max(n0, n1), max(n2, n3)), max(max(n4, n5), max(n6, n7)));
+        let tol = max(0.28 * abs(max_n), 4.5 * p.cfg.x);
+        if val > max_n + tol {
+            val = max_n;
+        } else if val < min_n - tol {
+            val = min_n;
+        }
+    }
+
+    let shade = shading_at(x >> 1u, y >> 1u, width >> 1u, height >> 1u);
+    let rx = p.dims0.z;
+    let ry = p.dims0.w;
+    let bx = p.dims1.x;
+    let by = p.dims1.y;
+    var gain = shade.y;
+    if (x & 1u) == rx && (y & 1u) == ry {
+        gain = shade.x;
+    } else if (x & 1u) == bx && (y & 1u) == by {
+        gain = shade.z;
+    }
+    dst[yc + x] = val * gain;
+}
+"#;
+
+pub(super) const DEMOSAIC_GREEN_WGSL: &str = r#"
+struct Params {
+    // [width, height, red_x, red_y]
+    dims0: vec4<u32>,
+    // [blue_x, blue_y, 0, 0]
+    dims1: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read> bayer: array<f32>;
+@group(0) @binding(1) var<storage, read_write> green_out: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn fold_i(idx: i32, length: i32) -> u32 {
+    var f = idx;
+    if f < 0 {
+        f = f + 2 * ((1 - f) / 2);
+    } else if f >= length {
+        f = f - 2 * ((f - length) / 2 + 1);
+    }
+    return u32(clamp(f, 0, length - 1));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims0.x;
+    let height = p.dims0.y;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= width || y >= height {
+        return;
+    }
+    let px = x & 1u;
+    let py = y & 1u;
+    let is_r = px == p.dims0.z && py == p.dims0.w;
+    let is_b = px == p.dims1.x && py == p.dims1.y;
+    let yc = y * width;
+    if !is_r && !is_b {
+        green_out[yc + x] = max(bayer[yc + x], 0.0);
+        return;
+    }
+
+    let w_i = i32(width);
+    let h_i = i32(height);
+    let xm2 = fold_i(i32(x) - 2, w_i);
+    let xm1 = fold_i(i32(x) - 1, w_i);
+    let xp1 = fold_i(i32(x) + 1, w_i);
+    let xp2 = fold_i(i32(x) + 2, w_i);
+    let ym2 = fold_i(i32(y) - 2, h_i) * width;
+    let ym1 = fold_i(i32(y) - 1, h_i) * width;
+    let yp1 = fold_i(i32(y) + 1, h_i) * width;
+    let yp2 = fold_i(i32(y) + 2, h_i) * width;
+
+    let c = bayer[yc + x];
+    let gl = bayer[yc + xm1];
+    let gr = bayer[yc + xp1];
+    let gu = bayer[ym1 + x];
+    let gd = bayer[yp1 + x];
+    let cll = bayer[yc + xm2];
+    let crr = bayer[yc + xp2];
+    let cuu = bayer[ym2 + x];
+    let cdd = bayer[yp2 + x];
+
+    let lap_h = 2.0 * c - cll - crr;
+    let lap_v = 2.0 * c - cuu - cdd;
+    let dh = abs(gl - gr) + abs(lap_h) + 1e-6;
+    let dv = abs(gu - gd) + abs(lap_v) + 1e-6;
+    let gh = 0.5 * (gl + gr) + 0.25 * lap_h;
+    let gv = 0.5 * (gu + gd) + 0.25 * lap_v;
+    let wh = (dv * dv) / (dh * dh + dv * dv);
+    let g_est = wh * gh + (1.0 - wh) * gv;
+    let g_hi = max(max(gl, gr), max(gu, gd)) * 1.35 + 1e-5;
+    let g_lo = min(min(gl, gr), min(gu, gd)) * 0.65;
+    green_out[yc + x] = clamp(g_est, max(g_lo, 0.0), max(g_hi, 0.0));
+}
+"#;
+
+pub(super) const DEMOSAIC_WB_WGSL: &str = r#"
+struct Params {
+    // [width, height, red_x, red_y]
+    dims0: vec4<u32>,
+    // [blue_x, blue_y, 0, 0]
+    dims1: vec4<u32>,
+    // [wb_r * scale, wb_g * scale, wb_b * scale, digital]
+    wb: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> bayer: array<f32>;
+@group(0) @binding(1) var<storage, read> green: array<f32>;
+@group(0) @binding(2) var<storage, read_write> ycocg_out: array<vec2<u32>>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+fn fold_i(idx: i32, length: i32) -> u32 {
+    var f = idx;
+    if f < 0 {
+        f = f + 2 * ((1 - f) / 2);
+    } else if f >= length {
+        f = f - 2 * ((f - length) / 2 + 1);
+    }
+    return u32(clamp(f, 0, length - 1));
+}
+
+fn lift_v(v: f32, digital: f32) -> f32 {
+    return v * digital / (1.0 + (digital - 1.0) * max(v, 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims0.x;
+    let height = p.dims0.y;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let w_i = i32(width);
+    let h_i = i32(height);
+    let xm1 = fold_i(i32(x) - 1, w_i);
+    let xp1 = fold_i(i32(x) + 1, w_i);
+    let ym1 = fold_i(i32(y) - 1, h_i) * width;
+    let yc = y * width;
+    let yp1 = fold_i(i32(y) + 1, h_i) * width;
+
+    let gc = green[yc + x];
+    let px = x & 1u;
+    let py = y & 1u;
+    let is_r = px == p.dims0.z && py == p.dims0.w;
+    let is_b = px == p.dims1.x && py == p.dims1.y;
+
+    var r_val: f32;
+    var b_val: f32;
+    if is_r || is_b {
+        let c_tl = bayer[ym1 + xm1];
+        let c_tr = bayer[ym1 + xp1];
+        let c_bl = bayer[yp1 + xm1];
+        let c_br = bayer[yp1 + xp1];
+        let g_tl = green[ym1 + xm1];
+        let g_tr = green[ym1 + xp1];
+        let g_bl = green[yp1 + xm1];
+        let g_br = green[yp1 + xp1];
+        let d1 = abs(c_tl - c_br) + abs(g_tl - 2.0 * gc + g_br) + 1e-6;
+        let d2 = abs(c_tr - c_bl) + abs(g_tr - 2.0 * gc + g_bl) + 1e-6;
+        let w1 = (d2 * d2) / (d1 * d1 + d2 * d2);
+        let diff1 = 0.5 * ((c_tl - g_tl) + (c_br - g_br));
+        let diff2 = 0.5 * ((c_tr - g_tr) + (c_bl - g_bl));
+        let other = gc + w1 * diff1 + (1.0 - w1) * diff2;
+        if is_r {
+            r_val = bayer[yc + x];
+            b_val = other;
+        } else {
+            r_val = other;
+            b_val = bayer[yc + x];
+        }
+    } else {
+        let dh_diff = 0.5 * ((bayer[yc + xm1] - green[yc + xm1]) + (bayer[yc + xp1] - green[yc + xp1]));
+        let dv_diff = 0.5 * ((bayer[ym1 + x] - green[ym1 + x]) + (bayer[yp1 + x] - green[yp1 + x]));
+        if py == p.dims0.w {
+            r_val = gc + dh_diff;
+            b_val = gc + dv_diff;
+        } else {
+            r_val = gc + dv_diff;
+            b_val = gc + dh_diff;
+        }
+    }
+
+    let digital = p.wb.w;
+    let r = lift_v(max(r_val, 0.0) * p.wb.x, digital);
+    let g = lift_v(max(gc, 0.0) * p.wb.y, digital);
+    let b = lift_v(max(b_val, 0.0) * p.wb.z, digital);
+
+    let sr = sqrt(max(r, 0.0));
+    let sg = sqrt(max(g, 0.0));
+    let sb = sqrt(max(b, 0.0));
+    let y_v = 0.25 * sr + 0.5 * sg + 0.25 * sb;
+    let co_v = sr - sb;
+    let cg_v = sg - 0.5 * (sr + sb);
+    ycocg_out[yc + x] = vec2<u32>(pack2x16float(vec2<f32>(y_v, co_v)), pack2x16float(vec2<f32>(cg_v, 0.0)));
+}
+"#;
+
+pub(super) const DENOISE_WGSL: &str = r#"
+struct Params {
+    // [width, height, stride, do_luma]
+    dims: vec4<u32>,
+    // [inv_2sc2, inv_2syg2, inv_2sy2, chroma_blend]
+    cfg0: vec4<f32>,
+    // [luma_blend, 0, 0, 0]
+    cfg1: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> src: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec2<u32>>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn load_ycocg(idx: u32) -> vec3<f32> {
+    let raw = src[idx];
+    let a = unpack2x16float(raw.x);
+    let b = unpack2x16float(raw.y);
+    return vec3<f32>(a.x, a.y, b.x);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let c_idx = y * width + x;
+    let center = load_ycocg(c_idx);
+    let step = i32(p.dims.z);
+    let do_luma = p.dims.w != 0u && p.cfg1.x > 0.01;
+    let w_max = i32(width) - 1;
+    let h_max = i32(height) - 1;
+
+    var sum_co = 0.0;
+    var sum_cg = 0.0;
+    var sum_wc = 0.0;
+    var sum_y = 0.0;
+    var sum_wy = 0.0;
+
+    for (var ky = -1; ky <= 1; ky = ky + 1) {
+        let ny = u32(clamp(i32(y) + ky * step, 0, h_max));
+        let wy_s = select(0.5, 1.0, ky == 0);
+        for (var kx = -1; kx <= 1; kx = kx + 1) {
+            let nx = u32(clamp(i32(x) + kx * step, 0, w_max));
+            let sw = wy_s * select(0.5, 1.0, kx == 0);
+            let n = load_ycocg(ny * width + nx);
+            let dy = n.x - center.x;
+            let dco = n.y - center.y;
+            let dcg = n.z - center.z;
+            let dy2 = dy * dy;
+            let dc2 = dco * dco + dcg * dcg;
+            let wc = sw * exp(-(dy2 * p.cfg0.y + dc2 * p.cfg0.x));
+            sum_co = sum_co + n.y * wc;
+            sum_cg = sum_cg + n.z * wc;
+            sum_wc = sum_wc + wc;
+            if do_luma {
+                let wy = sw * exp(-(dy2 * p.cfg0.z));
+                sum_y = sum_y + n.x * wy;
+                sum_wy = sum_wy + wy;
+            }
+        }
+    }
+
+    let filt_co = sum_co / max(sum_wc, 1e-6);
+    let filt_cg = sum_cg / max(sum_wc, 1e-6);
+    let out_co = mix(center.y, filt_co, p.cfg0.w);
+    let out_cg = mix(center.z, filt_cg, p.cfg0.w);
+    var out_y = center.x;
+    if do_luma {
+        let filt_y = sum_y / max(sum_wy, 1e-6);
+        out_y = mix(center.x, filt_y, p.cfg1.x);
+    }
+
+    dst[c_idx] = vec2<u32>(pack2x16float(vec2<f32>(out_y, out_co)), pack2x16float(vec2<f32>(out_cg, 0.0)));
+}
+"#;
+
+pub(super) const LTM_DS_HIST_WGSL: &str = r#"
+struct Params {
+    // [width, height, dw, dh]
+    dims: vec4<u32>,
+    // [hist_min, hist_scale, 0, 0]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> ycocg: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> luma_ds: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> hist: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+fn ycocg_to_luma(raw: vec2<u32>) -> f32 {
+    let a = unpack2x16float(raw.x);
+    let b = unpack2x16float(raw.y);
+    let y = a.x;
+    let co = a.y;
+    let cg = b.x;
+    let t = y - 0.5 * cg;
+    let sr = max(t + 0.5 * co, 0.0);
+    let sg = max(y + 0.5 * cg, 0.0);
+    let sb = max(t - 0.5 * co, 0.0);
+    return max(0.2126 * (sr * sr) + 0.7152 * (sg * sg) + 0.0722 * (sb * sb), 1e-4);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dw = p.dims.z;
+    let dh = p.dims.w;
+    if gid.x >= dw || gid.y >= dh {
+        return;
+    }
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let x0 = gid.x * 4u;
+    let y0 = gid.y * 4u;
+    let x1 = min(x0 + 4u, width);
+    let y1 = min(y0 + 4u, height);
+
+    var sum = 0.0;
+    var cnt = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let row = y * width;
+        for (var x = x0; x < x1; x = x + 1u) {
+            sum = sum + log2(ycocg_to_luma(ycocg[row + x]));
+            cnt = cnt + 1.0;
+        }
+    }
+    let l_val = sum / max(cnt, 1.0);
+    luma_ds[gid.y * dw + gid.x] = vec2<f32>(l_val, l_val * l_val);
+    let bin = u32(clamp(floor((l_val - p.cfg.x) * p.cfg.y + 0.5), 0.0, 255.0));
+    atomicAdd(&hist[bin], 1u);
+}
+"#;
+
+pub(super) const BOX_VEC2_WGSL: &str = r#"
+struct Params {
+    // [w, h, radius, vertical]
+    dims: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read> src: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = p.dims.x;
+    let h = p.dims.y;
+    if gid.x >= w || gid.y >= h {
+        return;
+    }
+    let r = i32(p.dims.z);
+    let vertical = p.dims.w != 0u;
+    var acc = vec2<f32>(0.0, 0.0);
+    let diam = f32(2 * r + 1);
+    if vertical {
+        let h_max = i32(h) - 1;
+        for (var d = -r; d <= r; d = d + 1) {
+            let sy = u32(clamp(i32(gid.y) + d, 0, h_max));
+            acc = acc + src[sy * w + gid.x];
+        }
+    } else {
+        let w_max = i32(w) - 1;
+        let row = gid.y * w;
+        for (var d = -r; d <= r; d = d + 1) {
+            let sx = u32(clamp(i32(gid.x) + d, 0, w_max));
+            acc = acc + src[row + sx];
+        }
+    }
+    dst[gid.y * w + gid.x] = acc / diam;
+}
+"#;
+
+pub(super) const GUIDED_AB_WGSL: &str = r#"
+struct Params {
+    // [dw, dh, 0, 0]
+    dims: vec4<u32>,
+    // [eps, 0, 0, 0]
+    cfg: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> mean_i_ii: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> ab_out: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dw = p.dims.x;
+    let dh = p.dims.y;
+    if gid.x >= dw || gid.y >= dh {
+        return;
+    }
+    let idx = gid.y * dw + gid.x;
+    let m = mean_i_ii[idx];
+    let var_i = max(m.y - m.x * m.x, 0.0);
+    let a = var_i / (var_i + p.cfg.x);
+    let b = m.x - a * m.x;
+    ab_out[idx] = vec2<f32>(a, b);
+}
+"#;
+
+pub(super) const TONEMAP_WGSL: &str = r#"
+struct Params {
+    // [width, height, dw, dh]
+    dims: vec4<u32>,
+    // [ltm_flags (bit0=guided, bit1=dro_fallback), 0, 0, 0]
+    flags: vec4<u32>,
+    // [shadow_lift_stops, highlight_pull, 0, 0]
+    ltm: vec4<f32>,
+    ccm0: vec4<f32>,
+    ccm1: vec4<f32>,
+    ccm2: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> ycocg: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> mean_ab: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> hdr_state: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
+@group(0) @binding(4) var<storage, read_write> srgb_out: array<u32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+const TONE_RANGE: f32 = 4.0;
+const TONE_BIT_BASE: u32 = 0x39000000u;
+const TONE_BIT_SHIFT: u32 = 16u;
+
+fn tone_lookup(v: f32) -> u32 {
+    if !(v > 0.0) {
+        return tone_lut[0u];
+    }
+    let bits = bitcast<u32>(min(v, TONE_RANGE));
+    if bits <= TONE_BIT_BASE {
+        return tone_lut[0u];
+    }
+    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
+    return tone_lut[idx];
+}
+
+fn dro_scale(lum: f32) -> f32 {
+    let l = max(lum, 0.0);
+    let shadow_lift = 1.0 + 0.75 / (1.0 + pow(l / 0.08, 1.3));
+    let highlight_roll = 1.0 / (1.0 + max(l - 0.55, 0.0) * 0.35);
+    return shadow_lift * highlight_roll;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = p.dims.x;
+    let height = p.dims.y;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let idx = y * width + x;
+    let raw = ycocg[idx];
+    let a0 = unpack2x16float(raw.x);
+    let b0 = unpack2x16float(raw.y);
+    let yv = a0.x;
+    let co = a0.y;
+    let cg = b0.x;
+    let t = yv - 0.5 * cg;
+    let sr = max(t + 0.5 * co, 0.0);
+    let sg = max(yv + 0.5 * cg, 0.0);
+    let sb = max(t - 0.5 * co, 0.0);
+    var rgb = vec3<f32>(sr * sr, sg * sg, sb * sb);
+
+    let fl = p.flags.x;
+    if (fl & 1u) != 0u {
+        let dw = p.dims.z;
+        let dh = p.dims.w;
+        let u = clamp((f32(x) + 0.5) * 0.25 - 0.5, 0.0, f32(dw - 1u));
+        let v = clamp((f32(y) + 0.5) * 0.25 - 0.5, 0.0, f32(dh - 1u));
+        let lx = min(u32(u), dw - 1u);
+        let lx1 = min(lx + 1u, dw - 1u);
+        let ty = min(u32(v), dh - 1u);
+        let ty1 = min(ty + 1u, dh - 1u);
+        let fx = u - f32(lx);
+        let fy = v - f32(ty);
+        let ab00 = mean_ab[ty * dw + lx];
+        let ab10 = mean_ab[ty * dw + lx1];
+        let ab01 = mean_ab[ty1 * dw + lx];
+        let ab11 = mean_ab[ty1 * dw + lx1];
+        let ab = mix(mix(ab00, ab10, fx), mix(ab01, ab11, fx), fy);
+
+        let lum = max(0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z, 1e-4);
+        let l_log = log2(lum);
+        let base_l = ab.x * l_log + ab.y;
+        let detail = l_log - base_l;
+        let s = max(-1.5 - base_l, 0.0);
+        let lift_s = p.ltm.x * (1.0 - exp(-s / 2.2)) * (s / (s + 0.8));
+        let h = max(base_l + 0.4, 0.0);
+        let pull_s = p.ltm.y * h * (h / (h + 1.2));
+        let mapped_base = base_l + lift_s - pull_s;
+        let delta = clamp(mapped_base + detail - l_log, -2.5, 2.5);
+        rgb = rgb * exp2(delta);
+    } else if (fl & 2u) != 0u {
+        let lum = max(0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z, 0.0);
+        rgb = rgb * dro_scale(lum);
+    }
+
+    var colour = vec3<f32>(
+        dot(p.ccm0.xyz, rgb),
+        dot(p.ccm1.xyz, rgb),
+        dot(p.ccm2.xyz, rgb),
+    );
+    let cells_x = width >> 1u;
+    let clip_blend = hdr_state[(y >> 1u) * cells_x + (x >> 1u)].y;
+    if clip_blend > 0.0 {
+        colour = colour + (vec3<f32>(TONE_RANGE) - colour) * clip_blend;
+    }
+
+    let r8 = tone_lookup(colour.x);
+    let g8 = tone_lookup(colour.y);
+    let b8 = tone_lookup(colour.z);
+    srgb_out[idx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+}
+"#;
+
+pub(super) const SHARPEN_ORIENT_WGSL: &str = r#"
+struct Params {
+    // [width, height, out_w, out_h]
+    dims0: vec4<u32>,
+    // [crop_x, crop_y, crop_w, crop_h]
+    crop: vec4<u32>,
+    // [rotation, mirror, do_sharpen, 0]
+    orient: vec4<u32>,
+    // [amount, coring, max_delta, 0]
+    sharp: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> srgb_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out_rgba: array<u32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn unpack_luma(px: u32) -> f32 {
+    let r = f32(px & 0xffu);
+    let g = f32((px >> 8u) & 0xffu);
+    let b = f32((px >> 16u) & 0xffu);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) * (1.0 / 255.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let crop_w = p.crop.z;
+    let crop_h = p.crop.w;
+    if gid.x >= crop_w || gid.y >= crop_h {
+        return;
+    }
+
+    let width = p.dims0.x;
+    let height = p.dims0.y;
+    let out_w = p.dims0.z;
+    let ux = p.crop.x + gid.x;
+    let uy = p.crop.y + gid.y;
+    let mirror = p.orient.y != 0u;
+    let rx = select(ux, out_w - 1u - ux, mirror);
+    let ry = uy;
+    let rot = p.orient.x;
+
+    var sx: u32;
+    var sy: u32;
+    if rot == 90u {
+        sx = ry;
+        sy = height - 1u - rx;
+    } else if rot == 180u {
+        sx = width - 1u - rx;
+        sy = height - 1u - ry;
+    } else if rot == 270u {
+        sx = width - 1u - ry;
+        sy = rx;
+    } else {
+        sx = rx;
+        sy = ry;
+    }
+
+    let center_px = srgb_in[sy * width + sx];
+    var out_px = center_px;
+
+    if p.orient.z != 0u {
+        let xm = select(sx - 1u, 0u, sx == 0u);
+        let xp = min(sx + 1u, width - 1u);
+        let ym = select(sy - 1u, 0u, sy == 0u) * width;
+        let yc = sy * width;
+        let yp = min(sy + 1u, height - 1u) * width;
+
+        let lc = unpack_luma(center_px);
+        let blur = (
+            unpack_luma(srgb_in[ym + xm]) + 2.0 * unpack_luma(srgb_in[ym + sx]) + unpack_luma(srgb_in[ym + xp]) +
+            2.0 * unpack_luma(srgb_in[yc + xm]) + 4.0 * lc + 2.0 * unpack_luma(srgb_in[yc + xp]) +
+            unpack_luma(srgb_in[yp + xm]) + 2.0 * unpack_luma(srgb_in[yp + sx]) + unpack_luma(srgb_in[yp + xp])
+        ) * (1.0 / 16.0);
+
+        let hp = lc - blur;
+        let mag = abs(hp);
+        if mag > p.sharp.y {
+            let cored = sign(hp) * (mag - p.sharp.y);
+            let delta = clamp(cored * p.sharp.x, -p.sharp.z, p.sharp.z) * 255.0;
+            let r = u32(clamp(floor(f32(center_px & 0xffu) + delta + 0.5), 0.0, 255.0));
+            let g = u32(clamp(floor(f32((center_px >> 8u) & 0xffu) + delta + 0.5), 0.0, 255.0));
+            let b = u32(clamp(floor(f32((center_px >> 16u) & 0xffu) + delta + 0.5), 0.0, 255.0));
+            out_px = r | (g << 8u) | (b << 16u) | 0xff000000u;
+        }
+    }
+
+    out_rgba[gid.y * crop_w + gid.x] = out_px;
+}
+"#;

@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
@@ -37,17 +37,17 @@ struct Params {
 
 const _: () = assert!(size_of::<Params>() == 3696);
 
-/// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
-fn compile_shader() -> Result<Vec<u32>, String> {
-    let module = naga::front::wgsl::parse_str(SHADER_WGSL)
-        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(SHADER_WGSL)))?;
+/// Compiles WGSL source into SPIR-V 1.3 words for Vulkan 1.1.
+pub(crate) fn compile_wgsl(source: &str) -> Result<Vec<u32>, String> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(source)))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
+        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
     );
     let info = validator
         .validate(&module)
-        .map_err(|err| format!("wgsl validation failed: {err}"))?;
+        .map_err(|err| format!("wgsl validation failed: {}", err.emit_to_string(source)))?;
     let options = naga::back::spv::Options {
         lang_version: (1, 3),
         flags: naga::back::spv::WriterFlags::empty(),
@@ -58,22 +58,28 @@ fn compile_shader() -> Result<Vec<u32>, String> {
         .map_err(|err| format!("spir-v emit failed: {err}"))
 }
 
+/// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
+fn compile_shader() -> Result<Vec<u32>, String> {
+    compile_wgsl(SHADER_WGSL)
+}
+
 /// Shared Vulkan device and compiled preview compute pipeline.
 pub struct Gpu {
     _entry: ash::Entry,
     instance: ash::Instance,
-    device: ash::Device,
-    queue: Mutex<vk::Queue>,
-    queue_family: u32,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) device: ash::Device,
+    pub(crate) queue: Mutex<vk::Queue>,
+    pub(crate) queue_family: u32,
+    pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     external_memory_fd: Option<ash::khr::external_memory_fd::Device>,
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    tone_buffer: vk::Buffer,
+    pub(crate) tone_buffer: vk::Buffer,
     tone_memory: vk::DeviceMemory,
-    tone_size: vk::DeviceSize,
+    pub(crate) tone_size: vk::DeviceSize,
     device_name: String,
+    photo_pipelines: OnceLock<Result<crate::photo_gpu::PhotoPipelines, String>>,
 }
 
 // SAFETY: All mutable Vulkan state (`queue`) is guarded by a Mutex; immutable
@@ -287,6 +293,7 @@ impl Gpu {
                 tone_memory,
                 tone_size: tone_bytes,
                 device_name,
+                photo_pipelines: OnceLock::new(),
             })
         })();
 
@@ -306,6 +313,13 @@ impl Gpu {
 
     pub fn supports_dmabuf(&self) -> bool {
         self.external_memory_fd.is_some()
+    }
+
+    pub(crate) fn photo_pipelines(&self) -> Result<&crate::photo_gpu::PhotoPipelines, String> {
+        self.photo_pipelines
+            .get_or_init(|| crate::photo_gpu::PhotoPipelines::new(&self.device))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Creates per-session Vulkan resources for streaming `camera`.
@@ -646,6 +660,9 @@ impl Drop for Gpu {
         // after waiting for device idle.
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(Ok(photo)) = self.photo_pipelines.get() {
+                photo.destroy(&self.device);
+            }
             self.device.destroy_buffer(self.tone_buffer, None);
             self.device.free_memory(self.tone_memory, None);
             self.device.destroy_pipeline(self.pipeline, None);
@@ -681,16 +698,16 @@ enum RawSource {
     PendingUpload,
 }
 
-struct MappedBuffer {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    size: vk::DeviceSize,
-    ptr: *mut u8,
+pub(crate) struct MappedBuffer {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: vk::DeviceSize,
+    pub(crate) ptr: *mut u8,
     coherent: bool,
 }
 
 impl MappedBuffer {
-    fn create(
+    pub(crate) fn create(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         size: vk::DeviceSize,
@@ -780,7 +797,7 @@ impl MappedBuffer {
         })
     }
 
-    fn flush(&self, device: &ash::Device) -> Result<(), String> {
+    pub(crate) fn flush(&self, device: &ash::Device) -> Result<(), String> {
         if self.coherent {
             return Ok(());
         }
@@ -793,7 +810,7 @@ impl MappedBuffer {
             .map_err(|err| format!("flush mapped memory: {err}"))
     }
 
-    fn invalidate(&self, device: &ash::Device) -> Result<(), String> {
+    pub(crate) fn invalidate(&self, device: &ash::Device) -> Result<(), String> {
         if self.coherent {
             return Ok(());
         }
@@ -812,10 +829,88 @@ impl MappedBuffer {
         (self.buffer, self.memory)
     }
 
-    fn destroy(self, device: &ash::Device) {
+    pub(crate) fn destroy(self, device: &ash::Device) {
         // SAFETY: buffer and mapped memory belong solely to this MappedBuffer.
         unsafe {
             device.unmap_memory(self.memory);
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Device-local GPU buffer (with automatic fallback to host-visible on unified
+/// memory architectures if needed).
+pub(crate) struct DeviceBuffer {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: vk::DeviceSize,
+}
+
+impl DeviceBuffer {
+    pub(crate) fn create(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, String> {
+        let size = size.max(4);
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid buffer create info.
+        let buffer = unsafe { device.create_buffer(&buf_info, None) }
+            .map_err(|err| format!("create device buffer: {err}"))?;
+        // SAFETY: valid buffer.
+        let reqs = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory_type_index = find_memory_type(
+            mem_props,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .or_else(|| {
+            find_memory_type(
+                mem_props,
+                reqs.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+            )
+        });
+        let Some(memory_type_index) = memory_type_index else {
+            // SAFETY: clean up buffer on failure.
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err("no usable Vulkan memory type".into());
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(memory_type_index);
+        // SAFETY: valid allocation info.
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                // SAFETY: clean up buffer on failure.
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(format!("allocate device memory: {err}"));
+            }
+        };
+        // SAFETY: valid buffer and memory.
+        if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(format!("bind device buffer memory: {err}"));
+        }
+        Ok(Self {
+            buffer,
+            memory,
+            size,
+        })
+    }
+
+    pub(crate) fn destroy(self, device: &ash::Device) {
+        // SAFETY: buffer and memory belong solely to this DeviceBuffer.
+        unsafe {
             device.destroy_buffer(self.buffer, None);
             device.free_memory(self.memory, None);
         }
@@ -853,12 +948,14 @@ pub struct GpuSession {
 impl GpuSession {
     /// Renders `raw_data` (or its imported DMA-BUF at `frame_index`) to the
     /// persistent BGRA output buffer and gathers AE/AWB statistics.
+    #[allow(clippy::too_many_arguments)]
     pub fn preview(
         &mut self,
         frame_index: usize,
         raw_data: &[u8],
         camera: &Camera,
         rendering: &Rendering,
+        gain: f32,
         digital: f32,
         zoom: f32,
     ) -> Result<(&[u8], usize, usize, Stats), String> {
@@ -882,10 +979,13 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+        let [dn_chroma, dn_luma, dn_sigma] =
+            isp::preview_denoise_params(rendering.processing.denoise, gain, digital);
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
-            | (u32::from(rendering.processing.centre_meter) << 3);
+            | (u32::from(rendering.processing.centre_meter) << 3)
+            | (u32::from(rendering.processing.denoise) << 4);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -922,9 +1022,9 @@ impl GpuSession {
             ],
             levels: [black, scale, clip, knee],
             wb_dig: [rendering.wb[0], rendering.wb[1], rendering.wb[2], digital],
-            ccm0: [m[0], m[1], m[2], 0.0],
-            ccm1: [m[3], m[4], m[5], 0.0],
-            ccm2: [m[6], m[7], m[8], 0.0],
+            ccm0: [m[0], m[1], m[2], dn_chroma],
+            ccm1: [m[3], m[4], m[5], dn_luma],
+            ccm2: [m[6], m[7], m[8], dn_sigma],
             shading,
         };
 
@@ -1120,7 +1220,9 @@ impl Drop for GpuSession {
 
 #[cfg(test)]
 mod tests {
-    use super::compile_shader;
+    use super::{Gpu, compile_shader};
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
+    use crate::isp::{self, Rendering, Tone};
 
     #[test]
     fn shader_compiles_to_spirv() {
@@ -1128,5 +1230,128 @@ mod tests {
         assert!(words.len() > 16);
         // SPIR-V magic number
         assert_eq!(words[0], 0x0723_0203);
+    }
+
+    #[test]
+    fn preview_denoise_cleans_noise_and_matches_cpu() {
+        let (w, h) = (128usize, 96usize);
+        let stride = w * 5 / 4;
+        let mut raw = vec![0u8; stride * h];
+        // Noisy grey left half + clean bright right half to test edge preservation.
+        for y in 0..h {
+            let row = &mut raw[y * stride..][..stride];
+            for g in 0..w / 4 {
+                let mut lsb = 0u8;
+                for s in 0..4 {
+                    let x = g * 4 + s;
+                    let hash = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)) >> 13) & 63;
+                    let v = if x < w / 2 {
+                        (260 + hash as i32 - 32).clamp(64, 1023) as u16
+                    } else {
+                        650
+                    };
+                    row[g * 5 + s] = (v >> 2) as u8;
+                    lsb |= ((v & 3) as u8) << (s * 2);
+                }
+                row[g * 5 + 4] = lsb;
+            }
+        }
+        let cam = Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: "test".into(),
+            media: std::path::PathBuf::new(),
+            phy: "phy0".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: w as u32,
+            height: h as u32,
+            bayer: Bayer::Rggb,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 1000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 16.0,
+            rotation: 90,
+            mirror: false,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        };
+        let mut r_off = Rendering::neutral(&cam.colour);
+        r_off.processing.denoise = false;
+        let mut r_on = r_off;
+        r_on.processing.denoise = true;
+        let tone = Tone::new();
+        let (p_off, _) = isp::preview(&raw, stride, &cam, &r_off, 8.0, 2.0, 1.0, &tone);
+        let (p_on, _) = isp::preview(&raw, stride, &cam, &r_on, 8.0, 2.0, 1.0, &tone);
+
+        let chroma_var = |buf: &[u8], pw: usize, ph: usize| -> f64 {
+            let mut sum = 0.0f64;
+            let mut n = 0usize;
+            for y in 4..ph / 2 - 4 {
+                for x in 4..pw - 4 {
+                    let i = (y * pw + x) * 4;
+                    let rb = buf[i + 2] as f64 - buf[i] as f64;
+                    sum += rb * rb;
+                    n += 1;
+                }
+            }
+            let mean_sq = sum / n.max(1) as f64;
+            // Measure variation relative to local average via adjacent diff.
+            let mut dsum = 0.0f64;
+            let mut dn = 0usize;
+            for y in 4..ph / 2 - 4 {
+                for x in 4..pw - 5 {
+                    let i = (y * pw + x) * 4;
+                    let j = i + 4;
+                    let rb0 = buf[i + 2] as f64 - buf[i] as f64;
+                    let rb1 = buf[j + 2] as f64 - buf[j] as f64;
+                    dsum += (rb1 - rb0).powi(2);
+                    dn += 1;
+                }
+            }
+            let _ = mean_sq;
+            dsum / dn.max(1) as f64
+        };
+        let v_off = chroma_var(&p_off.bgra, p_off.width, p_off.height);
+        let v_on = chroma_var(&p_on.bgra, p_on.width, p_on.height);
+        assert!(
+            v_on < v_off * 0.5,
+            "CPU preview denoise should cut chroma noise variance in half: off={v_off:.1} on={v_on:.1}"
+        );
+
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let mut session = gpu.open_session(&cam, stride, &[], raw.len()).unwrap();
+        let (g_on, gw, gh, _) = session
+            .preview(0, &raw, &cam, &r_on, 8.0, 2.0, 1.0)
+            .unwrap();
+        assert_eq!((gw, gh), (p_on.width, p_on.height));
+        let v_gpu = chroma_var(g_on, gw, gh);
+        assert!(
+            v_gpu < v_off * 0.5,
+            "GPU preview denoise should cut chroma noise variance in half: off={v_off:.1} gpu={v_gpu:.1}"
+        );
+        let mad = g_on
+            .iter()
+            .zip(&p_on.bgra)
+            .map(|(&a, &b)| a.abs_diff(b) as f64)
+            .sum::<f64>()
+            / g_on.len() as f64;
+        assert!(
+            mad < 3.0,
+            "GPU vs CPU denoised preview MAD too high: {mad:.2}"
+        );
     }
 }

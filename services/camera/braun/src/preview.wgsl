@@ -10,7 +10,8 @@ struct Params {
     // [stride, first_x, first_y, step]
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
-    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = centre meter
+    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
+    //        bit 3 = centre meter, bit 4 = denoise
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -19,7 +20,8 @@ struct Params {
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
-    // 3x3 colour correction matrix (rows)
+    // 3x3 colour correction matrix (rows); .w lanes pack preview denoise
+    // [chroma_blend, luma_blend, sigma_chroma] when flags bit 4 is set.
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
     ccm2: vec4<f32>,
@@ -100,6 +102,24 @@ fn tone_lookup(v: f32) -> u32 {
     }
     let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
     return tone_lut[idx];
+}
+
+fn bgra_to_ycocg(px: u32) -> vec3<f32> {
+    let b = f32(px & 0xffu) * (1.0 / 255.0);
+    let g = f32((px >> 8u) & 0xffu) * (1.0 / 255.0);
+    let r = f32((px >> 16u) & 0xffu) * (1.0 / 255.0);
+    let y = 0.25 * r + 0.5 * g + 0.25 * b;
+    let co = r - b;
+    let cg = g - 0.5 * (r + b);
+    return vec3<f32>(y, co, cg);
+}
+
+fn ycocg_to_bgra(yc: vec3<f32>) -> u32 {
+    let t = yc.x - 0.5 * yc.z;
+    let r = u32(clamp(floor((t + 0.5 * yc.y) * 255.0 + 0.5), 0.0, 255.0));
+    let g = u32(clamp(floor((yc.x + 0.5 * yc.z) * 255.0 + 0.5), 0.0, 255.0));
+    let b = u32(clamp(floor((t - 0.5 * yc.y) * 255.0 + 0.5), 0.0, 255.0));
+    return (0xffu << 24u) | (r << 16u) | (g << 8u) | b;
 }
 
 // One Bayer cell as [R, G1, G2, B].
@@ -252,6 +272,55 @@ fn main(
         let blue = tone_lookup(cb_out);
 
         pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
+    }
+
+    // Optional single-pass 3x3 edge-preserving YCoCg bilateral denoise in
+    // workgroup shared memory (zero extra global reads) when `<id>.isp` sets
+    // `denoise = true`.
+    if (flags & 16u) != 0u {
+        tile[lid.y * 17u + lid.x] = pixel;
+        workgroupBarrier();
+        if x < width && y < height {
+            let max_lx = min(15u, width - 1u - wid.x * 16u);
+            let max_ly = min(15u, height - 1u - wid.y * 16u);
+            let c_yc = bgra_to_ycocg(pixel);
+            let sc = max(params.ccm2.w, 0.02);
+            let sy = sc * 0.48;
+            let inv_2sc2 = 0.5 / (sc * sc);
+            let inv_2sy2 = 0.5 / (sy * sy);
+            let inv_2syg2 = 0.5 / ((sc * 1.1) * (sc * 1.1));
+            var sum_y = 0.0;
+            var sum_wy = 0.0;
+            var sum_co = 0.0;
+            var sum_cg = 0.0;
+            var sum_wc = 0.0;
+            for (var ky = -1; ky <= 1; ky = ky + 1) {
+                let ly = u32(clamp(i32(lid.y) + ky, 0, i32(max_ly)));
+                let wy_s = select(0.5, 1.0, ky == 0);
+                for (var kx = -1; kx <= 1; kx = kx + 1) {
+                    let lx = u32(clamp(i32(lid.x) + kx, 0, i32(max_lx)));
+                    let sw = wy_s * select(0.5, 1.0, kx == 0);
+                    let n_yc = bgra_to_ycocg(tile[ly * 17u + lx]);
+                    let dy = n_yc.x - c_yc.x;
+                    let dco = n_yc.y - c_yc.y;
+                    let dcg = n_yc.z - c_yc.z;
+                    let dy2 = dy * dy;
+                    let dc2 = dco * dco + dcg * dcg;
+                    let wc = sw * exp(-(dy2 * inv_2syg2 + dc2 * inv_2sc2));
+                    let wy = sw * exp(-(dy2 * inv_2sy2));
+                    sum_co = sum_co + n_yc.y * wc;
+                    sum_cg = sum_cg + n_yc.z * wc;
+                    sum_wc = sum_wc + wc;
+                    sum_y = sum_y + n_yc.x * wy;
+                    sum_wy = sum_wy + wy;
+                }
+            }
+            let out_y = mix(c_yc.x, sum_y / max(sum_wy, 1e-6), params.ccm1.w);
+            let out_co = mix(c_yc.y, sum_co / max(sum_wc, 1e-6), params.ccm0.w);
+            let out_cg = mix(c_yc.z, sum_cg / max(sum_wc, 1e-6), params.ccm0.w);
+            pixel = ycocg_to_bgra(vec3<f32>(out_y, out_co, out_cg));
+        }
+        workgroupBarrier();
     }
 
     if rotation == 90u || rotation == 270u {

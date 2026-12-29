@@ -1,18 +1,26 @@
 //! braunctl: what braun finds, and a preview frame or a photo through it.
 
 use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use braun::camera;
+use braun::camera::{self, Bayer, Camera, Colour, Facing, Pipeline};
 use braun::client::{self, Session};
+use braun::gpu::Gpu;
+use braun::isp::{self, Rendering};
+use braun::photo::{self, DevelopOptions, Group};
+use braun::profile;
 use braun::proto::{Reply, Request};
 
 const USAGE: &str = "usage:
-  braunctl list               the cameras, found here without the daemon
-  braunctl cameras            the cameras braun offers
-  braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE       a photo, as a JPEG";
+  braunctl list                          the cameras, found here without the daemon
+  braunctl cameras                       the cameras braun offers
+  braunctl preview ID FILE               one preview frame, as a PPM
+  braunctl shot ID FILE                  a photo, as a JPEG
+  braunctl shot-raw ID JPEG RAW NOTES    a photo plus raw sensor dump and notes
+  braunctl develop RAW NOTES OUT [OPTS]  develop a saved raw frame offline
+    options: --cpu  --dro  --denoise  --calibration FILE.toml  --rotation DEG";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -28,7 +36,9 @@ fn main() -> ExitCode {
         }
         ["cameras"] => cameras(),
         ["preview", id, file] => preview(id, file),
-        ["shot", id, file] => shot(id, file),
+        ["shot", id, file] => shot(id, file, None),
+        ["shot-raw", id, jpeg, raw, notes] => shot(id, jpeg, Some((raw, notes))),
+        ["develop", raw, notes, out, rest @ ..] => develop_offline(raw, notes, out, rest),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -197,14 +207,27 @@ fn preview(id: &str, file: &str) -> Result<(), String> {
     std::fs::write(file, ppm).map_err(|error| format!("{file}: {error}"))
 }
 
-fn shot(id: &str, file: &str) -> Result<(), String> {
+fn shot(id: &str, file: &str, raw_dump: Option<(&str, &str)>) -> Result<(), String> {
     let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
     settled(&mut session, id)?;
     let jpeg = std::fs::File::create(file).map_err(|error| format!("{file}: {error}"))?;
     let started = Instant::now();
-    session
-        .send(&Request::Shoot(1, None), &[jpeg.as_fd()])
-        .map_err(|error| error.to_string())?;
+    if let Some((raw_path, notes_path)) = raw_dump {
+        let raw =
+            std::fs::File::create(raw_path).map_err(|error| format!("{raw_path}: {error}"))?;
+        let notes =
+            std::fs::File::create(notes_path).map_err(|error| format!("{notes_path}: {error}"))?;
+        session
+            .send(
+                &Request::Shoot(1, None),
+                &[jpeg.as_fd(), raw.as_fd(), notes.as_fd()],
+            )
+            .map_err(|error| error.to_string())?;
+    } else {
+        session
+            .send(&Request::Shoot(1, None), &[jpeg.as_fd()])
+            .map_err(|error| error.to_string())?;
+    }
     drop(jpeg);
     let deadline = started + Duration::from_secs(60);
     while Instant::now() < deadline {
@@ -228,4 +251,352 @@ fn shot(id: &str, file: &str) -> Result<(), String> {
         }
     }
     Err("no photo after a minute".into())
+}
+
+/// Parsed metadata from a `braun` raw dump notes file.
+struct RawNotes {
+    sensor: String,
+    width: u32,
+    height: u32,
+    stride: usize,
+    bayer: Bayer,
+    black: f32,
+    clip: f32,
+    rotation: u32,
+    is_mtk: bool,
+    gain: f32,
+    digital: f32,
+    exposure_us: f32,
+    wb: [f32; 3],
+    light: f32,
+    ct: f32,
+    ccm: [f32; 9],
+}
+
+fn parse_notes(text: &str) -> Result<RawNotes, String> {
+    let mut sensor = String::from("offline");
+    let mut width = None;
+    let mut height = None;
+    let mut stride = None;
+    let mut bayer = None;
+    let mut black = 64.0f32;
+    let mut clip = 1000.0f32;
+    let mut rotation = 0u32;
+    let mut pipeline_mtk: Option<bool> = None;
+    let mut gain = 1.0f32;
+    let mut digital = 1.0f32;
+    let mut exposure_us = 10_000.0f32;
+    let mut wb = [2.0f32, 1.0, 1.6];
+    let mut light = 5500.0f32;
+    let mut ct = 5500.0f32;
+    let mut ccm = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let val = val.trim();
+        let bad = |msg: &str| format!("notes line {}: {msg}", line_no + 1);
+        match key {
+            "sensor" => sensor = val.to_string(),
+            "width" => width = Some(val.parse().map_err(|_| bad("bad width"))?),
+            "height" => height = Some(val.parse().map_err(|_| bad("bad height"))?),
+            "stride" => stride = Some(val.parse().map_err(|_| bad("bad stride"))?),
+            "bayer" => {
+                bayer = Some(match val.to_ascii_lowercase().as_str() {
+                    "rggb" => Bayer::Rggb,
+                    "bggr" => Bayer::Bggr,
+                    "grbg" => Bayer::Grbg,
+                    "gbrg" => Bayer::Gbrg,
+                    _ => return Err(bad("unknown bayer pattern")),
+                });
+            }
+            "black" => black = val.parse().map_err(|_| bad("bad black"))?,
+            "clip" => clip = val.parse().map_err(|_| bad("bad clip"))?,
+            "rotation" => rotation = val.parse().map_err(|_| bad("bad rotation"))?,
+            "pipeline" => pipeline_mtk = Some(val.eq_ignore_ascii_case("mtk")),
+            "gain" => gain = val.parse().map_err(|_| bad("bad gain"))?,
+            "digital" => digital = val.parse().map_err(|_| bad("bad digital"))?,
+            "exposure_us" => exposure_us = val.parse().map_err(|_| bad("bad exposure_us"))?,
+            "light" => light = val.parse().map_err(|_| bad("bad light"))?,
+            "ct" => ct = val.parse().map_err(|_| bad("bad ct"))?,
+            "wb" => {
+                let parts: Vec<f32> = val
+                    .split_whitespace()
+                    .map(|p| p.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| bad("bad wb"))?;
+                if parts.len() != 3 {
+                    return Err(bad("wb expects 3 floats"));
+                }
+                wb = [parts[0], parts[1], parts[2]];
+            }
+            "ccm" => {
+                let parts: Vec<f32> = val
+                    .split_whitespace()
+                    .map(|p| p.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| bad("bad ccm"))?;
+                if parts.len() != 9 {
+                    return Err(bad("ccm expects 9 floats"));
+                }
+                ccm.copy_from_slice(&parts);
+            }
+            _ => {}
+        }
+    }
+
+    let width = width.ok_or("notes missing width")?;
+    let height = height.ok_or("notes missing height")?;
+    let stride = stride.ok_or("notes missing stride")?;
+    let bayer = bayer.ok_or("notes missing bayer")?;
+    let is_mtk = pipeline_mtk.unwrap_or(stride >= width as usize * 2);
+
+    Ok(RawNotes {
+        sensor,
+        width,
+        height,
+        stride,
+        bayer,
+        black,
+        clip,
+        rotation,
+        is_mtk,
+        gain: gain.max(1.0),
+        digital: digital.max(1.0),
+        exposure_us: exposure_us.max(1.0),
+        wb,
+        light,
+        ct,
+        ccm,
+    })
+}
+
+fn develop_offline(
+    raw_path: &str,
+    notes_path: &str,
+    out_path: &str,
+    opts: &[&str],
+) -> Result<(), String> {
+    let mut force_cpu = false;
+    let mut dro = false;
+    let mut denoise = false;
+    let mut cal_path: Option<PathBuf> = None;
+    let mut rot_override: Option<u32> = None;
+
+    let mut i = 0;
+    while i < opts.len() {
+        match opts[i] {
+            "--cpu" => force_cpu = true,
+            "--dro" => dro = true,
+            "--denoise" => denoise = true,
+            "--calibration" => {
+                i += 1;
+                let Some(p) = opts.get(i) else {
+                    return Err("--calibration requires a path".into());
+                };
+                cal_path = Some(PathBuf::from(p));
+            }
+            "--rotation" => {
+                i += 1;
+                let Some(deg) = opts.get(i) else {
+                    return Err("--rotation requires degrees (0, 90, 180, 270)".into());
+                };
+                let parsed: u32 = deg.parse().map_err(|_| format!("bad rotation: {deg}"))?;
+                rot_override = Some(parsed % 360);
+            }
+            flag => return Err(format!("unknown option: {flag}\n{USAGE}")),
+        }
+        i += 1;
+    }
+
+    let raw = std::fs::read(raw_path).map_err(|e| format!("{raw_path}: {e}"))?;
+    let notes_text =
+        std::fs::read_to_string(notes_path).map_err(|e| format!("{notes_path}: {e}"))?;
+    let notes = parse_notes(&notes_text)?;
+    let expected = notes.stride * notes.height as usize;
+    if raw.len() < expected {
+        return Err(format!(
+            "{raw_path}: {} bytes, need at least {expected} ({}x{} stride {})",
+            raw.len(),
+            notes.width,
+            notes.height,
+            notes.stride
+        ));
+    }
+
+    let mut colour = Colour::untuned();
+    let mut rotation = notes.rotation;
+    if let Some(ref p) = cal_path {
+        let cal = profile::load_calibration(p)?;
+        colour = cal.colour()?;
+        if let Some(r) = cal.rotation {
+            rotation = r;
+        }
+    }
+    if let Some(r) = rot_override {
+        rotation = r;
+    }
+
+    let camera = Camera {
+        id: "offline".into(),
+        model: notes.sensor.clone(),
+        name: notes.sensor.clone(),
+        entity: "offline".into(),
+        media: PathBuf::new(),
+        phy: "offline".into(),
+        pipeline: if notes.is_mtk {
+            Pipeline::MtkSeninf {
+                camsv: "camsv0".into(),
+                video: "/dev/video0".into(),
+            }
+        } else {
+            Pipeline::QcomCamss
+        },
+        facing: Facing::Back,
+        role: None,
+        zoom: None,
+        width: notes.width,
+        height: notes.height,
+        bayer: notes.bayer,
+        black: notes.black,
+        clip: notes.clip,
+        line_us: 10.0,
+        min_lines: 4,
+        max_lines: 100_000,
+        line_step: 1,
+        gain: None,
+        gain_codes: 0..=0,
+        max_gain: 64.0,
+        rotation,
+        mirror: false,
+        lens: None,
+        ois: None,
+        colour: colour.clone(),
+        tuned: cal_path.is_some(),
+        notes: Vec::new(),
+    };
+
+    let mut rendering = Rendering::neutral(&colour);
+    rendering.processing.denoise = denoise;
+    if cal_path.is_some() {
+        isp::balance_manual(notes.ct, &mut rendering, &colour, notes.digital);
+    } else {
+        rendering.wb = notes.wb;
+        rendering.ccm = notes.ccm;
+        rendering.light = notes.light;
+        rendering.ct = notes.ct;
+    }
+
+    let gpu = if force_cpu {
+        None
+    } else {
+        match Gpu::new() {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!("braunctl: Vulkan unavailable ({err}); using CPU");
+                None
+            }
+        }
+    };
+    let backend = gpu
+        .as_ref()
+        .map_or("cpu".to_string(), |g| format!("gpu ({})", g.device_name()));
+
+    let base = notes.exposure_us * notes.gain;
+    let groups = vec![Group {
+        exposure: base,
+        frames: vec![raw],
+    }];
+    let dev_opts = DevelopOptions {
+        quality: 94,
+        mirror: false,
+        dro,
+        exif: None,
+        sensor_gain: notes.gain,
+        gpu,
+    };
+
+    let out_file =
+        std::fs::File::create(out_path).map_err(|error| format!("{out_path}: {error}"))?;
+    let started = Instant::now();
+    photo::develop_with_options(
+        &groups,
+        &camera,
+        notes.stride,
+        base,
+        notes.digital,
+        1.0,
+        None,
+        &rendering,
+        &dev_opts,
+        out_file,
+    )
+    .map_err(|error| format!("develop failed: {error}"))?;
+    eprintln!(
+        "braunctl: developed {}x{} via {backend} in {:.1} ms -> {}",
+        notes.width,
+        notes.height,
+        started.elapsed().as_secs_f64() * 1000.0,
+        Path::new(out_path).display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_notes_and_offline_develop_round_trip() {
+        let notes_text = "\
+sensor OVX9500
+width 128
+height 96
+stride 160
+bayer Rggb
+black 64
+clip 1000
+rotation 90
+pipeline qcom
+lines 1000
+gain 2.0
+digital 1.0
+exposure_us 10000
+wb 2.0 1.0 1.6
+light 5200
+ct 5200
+ccm 1 0 0 0 1 0 0 0 1
+";
+        let parsed = parse_notes(notes_text).expect("notes parse");
+        assert_eq!(parsed.width, 128);
+        assert_eq!(parsed.height, 96);
+        assert_eq!(parsed.stride, 160);
+        assert!(!parsed.is_mtk);
+        assert_eq!(parsed.rotation, 90);
+
+        let dir = std::env::temp_dir().join(format!("braunctl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_path = dir.join("scene.raw");
+        let notes_path = dir.join("scene.notes");
+        let out_path = dir.join("scene.jpg");
+        std::fs::write(&raw_path, vec![0x40u8; 160 * 96]).unwrap();
+        std::fs::write(&notes_path, notes_text).unwrap();
+
+        develop_offline(
+            raw_path.to_str().unwrap(),
+            notes_path.to_str().unwrap(),
+            out_path.to_str().unwrap(),
+            &["--cpu", "--dro"],
+        )
+        .expect("offline develop should succeed");
+
+        let jpg = std::fs::read(&out_path).unwrap();
+        assert!(jpg.starts_with(&[0xff, 0xd8]), "output must be valid JPEG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
