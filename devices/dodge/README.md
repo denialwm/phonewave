@@ -44,14 +44,34 @@ Stock partition layout on slot B (read-only reference):
 
 ### Creating `sda16` (`denial`)
 
+> **Warning (256 GB model only):** The hardcoded LBA/block numbers below and
+> `devices/dodge/tools/gpt_tool_dodge.py` are **only** for the 256 GB OnePlus 13
+> (`61,698,048` 4K blocks / `252,715,204,608` bytes on `/dev/block/sda`). Running
+> these steps on a 512 GB, 1 TB, or any other storage variant will write a wrong
+> partition table.
+
 `sda16` (`PARTNAME=denial`) is **not** a stock OEM partition. It is created
 beside Android's F2FS `userdata` (`sda15`) by shrinking `/data` and editing the
-4K-LBA GPT on `/dev/block/sda` using `f2fs-resize` and `gpt_tool_dodge.py`:
+4K-LBA GPT on `/dev/block/sda` using `f2fs-resize` and
+`devices/dodge/tools/gpt_tool_dodge.py`:
 
-1. Back up the primary (LBAs `0..5`, `24,576` B) and backup (LBAs
+1. On rooted Android, read the phone's own `/dev/block/sda` size and sector size
+   first:
+
+   ```sh
+   blockdev --getsize64 /dev/block/sda
+   blockdev --getss /dev/block/sda
+   ```
+
+   **Stop immediately** if the output is not exactly `252715204608` bytes with
+   `4096`-byte sectors (`61,698,048` blocks). Do not proceed on any other disk
+   size.
+2. Back up the primary (LBAs `0..5`, `24,576` B) and backup (LBAs
    `61698043..61698047`, `20,480` B) GPT regions from `/dev/block/sda`
-   (rooted Android) and validate them with `gpt_tool_dodge.py check`.
-2. Build the 16-entry GPT on the host with `gpt_tool_dodge.py build`, shrinking
+   (rooted Android) and validate them with
+   `python3 devices/dodge/tools/gpt_tool_dodge.py check`.
+3. Build the 16-entry GPT on the host with
+   `python3 devices/dodge/tools/gpt_tool_dodge.py build`, shrinking
    `userdata` (`sda15`, start LBA `4117956`) from end LBA `61698042`
    (`57,580,087` LBAs / `219.65 GiB`) to end LBA `55406079` (`51,288,124` LBAs
    / `195.65 GiB`) and adding `denial` (`sda16`, type GUID
@@ -59,13 +79,13 @@ beside Android's F2FS `userdata` (`sda15`) by shrinking `/data` and editing the
    (`6,291,963` LBAs / `25,771,880,448` B / `24.00 GiB`). Verify the generated
    tables with `sfdisk --sector-size 4096 --verify` / `--dump` (and byte-level
    `cmp -l`), rather than relying on `sgdisk -v` against sparse 4K-LBA images.
-3. On rooted Android, shrink mounted `/data` (`f2fs-resize /data 51283968`,
+4. On rooted Android, shrink mounted `/data` (`f2fs-resize /data 51283968`,
    which rounds up to `51,284,023` blocks, leaving `4,101` blocks / `16.02 MiB`
    margin below the new `sda15` boundary), verify the F2FS superblock, then
    **without rebooting** immediately write both primary and backup GPT regions
    with `conv=notrunc,fsync`, flush buffers, verify read-back SHA-256, and
    reboot.
-4. Confirm `readlink -f /dev/block/by-name/denial` resolves to `/dev/block/sda16`
+5. Confirm `readlink -f /dev/block/by-name/denial` resolves to `/dev/block/sda16`
    (`25,771,880,448` B) and `/data` remains intact.
 
 ## Installing
@@ -126,14 +146,6 @@ fastboot flash init_boot_b android-init_boot_b.img
 fastboot flash boot_b android-boot_b.img
 fastboot reboot
 ```
-
-When switching back from a running Linux session (via `reboot-to-android`),
-verify exact image and block-device sizes plus SHA-256 hashes first, write
-`init_boot_b` first (unmounted; flush and verify read-back), then write
-`boot_b` second and verify read-back directly from UFS with `dd iflag=direct`
-(**do not** run `drop_caches` or `blockdev --flushbufs` on `boot_b` while it
-backs the mounted EROFS at `/usr/lib/modules`). If `boot_b` verification fails,
-restore both `init_boot_b` and `boot_b` and do not reboot.
 
 ## Stock firmware
 
