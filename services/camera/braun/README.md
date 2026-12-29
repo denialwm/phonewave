@@ -109,6 +109,10 @@ with the look, and the tone. The same pass gathers the statistics:
   and the full frame 30%. The correction to mean metering is limited to
   one stop. A separate centre histogram protects subject highlights while
   the global highlight constraint can relax by up to 25% in backlight.
+  A tap meters a spot a quarter of each axis wide around it, at 85%
+  against the whole frame's 15%, within two stops of mean metering; only
+  the spot's own highlights hold it back, as the burst's short groups keep
+  the rest. The spot is dropped when focus finds a new scene.
 - **White balance:** a 16x12 grid of zones of unclipped colour sums. Only
   zones within 0.06 of the calibration's locus count, and their grey is
   projected onto the locus. That gives the light's colour temperature. A

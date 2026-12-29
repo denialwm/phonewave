@@ -12,6 +12,8 @@ struct Params {
     // [cells_x, cells_y, rotation, flags]
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = centre meter
     dims2: vec4<u32>,
+    // Metered window [left, top, right) bottom) when flags bit 3 is set
+    meter: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
     cell_dy: vec4<u32>,
@@ -208,7 +210,7 @@ fn main(
         if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
             let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
-            if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {
+            if (flags & 8u) != 0u && x >= params.meter.x && x < params.meter.z && y >= params.meter.y && y < params.meter.w {
                 let bin = u32(clamp(luma, 0.0, 1.0) * 255.0 + 0.5);
                 atomicAdd(&stats[1025u + bin], 1u);
             }

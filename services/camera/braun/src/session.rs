@@ -210,6 +210,26 @@ fn watch_refocuses_only_once_a_changed_scene_holds_still() {
 }
 
 #[test]
+fn unturn_undoes_place() {
+    let (width, height) = (40usize, 30usize);
+    for rotation in [0, 90, 180, 270] {
+        for mirror in [false, true] {
+            let (sx, sy) = (10usize, 21usize);
+            let (ox, oy) = crate::camera::place(sx, sy, width, height, rotation, mirror);
+            let (out_width, out_height) = crate::camera::turned(width, height, rotation);
+            let (fx, fy) = unturn(
+                (ox as f32 + 0.5) / out_width as f32,
+                (oy as f32 + 0.5) / out_height as f32,
+                rotation,
+                mirror,
+            );
+            let back = ((fx * width as f32) as usize, (fy * height as f32) as usize);
+            assert_eq!(back, (sx, sy), "{rotation} {mirror}");
+        }
+    }
+}
+
+#[test]
 fn focus_tracks_the_same_cell_after_a_turn() {
     let lens = Lens {
         entity: String::new(),
@@ -327,6 +347,18 @@ impl Watch {
         let steady = change(score, self.last) < REFOCUS_STEADY;
         self.last = score;
         self.off >= REFOCUS_FRAMES && steady
+    }
+}
+
+/// Upright preview fractions (`x`, `y`) back to the sensor's, before
+/// `rotation` and `mirror`: the inverse of `camera::place`.
+fn unturn(x: f32, y: f32, rotation: u32, mirror: bool) -> (f32, f32) {
+    let x = if mirror { 1.0 - x } else { x };
+    match rotation {
+        90 => (y, 1.0 - x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (1.0 - y, x),
+        _ => (x, y),
     }
 }
 
@@ -510,6 +542,10 @@ impl Session {
                         if let Some(lens) = &camera.lens {
                             sweep = Some(Sweep::coarse(x, y, lens));
                         }
+                        // Exposure meters where the tap was, too.
+                        let rotation = device.camera.rotation;
+                        rendering.spot = Some(unturn(x, y, rotation, camera.mirror));
+                        since_exposure = AE_EVERY;
                     }
                     Request::Release(slot) => {
                         if let Some(held) = held.get_mut(slot as usize) {
@@ -605,8 +641,9 @@ impl Session {
                 && settled
                 && spot.lost(isp::sharpness_slice(bgra, pw, ph, spot.x, spot.y))
             {
-                // A new scene: focus on the middle again, as on opening.
+                // A new scene: focus and meter as on opening.
                 sweep = Some(Sweep::coarse(0.5, 0.5, lens));
+                rendering.spot = None;
                 watch = None;
             }
             // A client still reading every slot misses this frame.

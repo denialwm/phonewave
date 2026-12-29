@@ -25,6 +25,7 @@ struct Params {
     dims0: [u32; 4],
     dims1: [u32; 4],
     dims2: [u32; 4],
+    meter: [u32; 4],
     cell_dx: [u32; 4],
     cell_dy: [u32; 4],
     levels: [f32; 4],
@@ -35,7 +36,7 @@ struct Params {
     shading: [[f32; 4]; SHADING_NODES],
 }
 
-const _: () = assert!(size_of::<Params>() == 3696);
+const _: () = assert!(size_of::<Params>() == 3712);
 
 /// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
 fn compile_shader() -> Result<Vec<u32>, String> {
@@ -882,10 +883,11 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+        let window = isp::meter_window(rendering, width, height);
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
-            | (u32::from(rendering.processing.centre_meter) << 3);
+            | (u32::from(window.is_some()) << 3);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -908,6 +910,7 @@ impl GpuSession {
                 step as u32,
             ],
             dims2: [cells_x as u32, cells_y as u32, camera.rotation, flags],
+            meter: window.unwrap_or_default().map(|edge| edge as u32),
             cell_dx: [
                 cell[0].0 as u32,
                 cell[1].0 as u32,
@@ -1074,6 +1077,7 @@ impl GpuSession {
             luminance,
             stats_cells,
             stats_raw[CENTRE_OFFSET..].try_into().unwrap(),
+            rendering.spot.is_some(),
         );
 
         // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.

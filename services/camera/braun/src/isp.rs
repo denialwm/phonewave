@@ -115,6 +115,33 @@ pub struct Rendering {
     /// Lens shading gains for `light` at the exposure's digital gain, red,
     /// green and blue, on the grid of `Shading`.
     pub shading: [[f32; 3]; SHADING_NODES],
+    /// The spot a tap asked exposure to meter, as fractions of the frame
+    /// the sensor sees (before rotation and mirroring).
+    pub spot: Option<(f32, f32)>,
+}
+
+/// Half the side of a tapped metering spot, as a share of each axis.
+const SPOT_HALF: f32 = 1.0 / 8.0;
+
+/// The part of a `width` x `height` preview grid (sensor orientation)
+/// metered apart from the whole frame, as [left, top, right, bottom): the
+/// tapped spot, or the middle half of each axis with `centre_meter`.
+pub fn meter_window(rendering: &Rendering, width: usize, height: usize) -> Option<[usize; 4]> {
+    if let Some((x, y)) = rendering.spot {
+        let half_x = ((width as f32 * SPOT_HALF) as usize).max(1);
+        let half_y = ((height as f32 * SPOT_HALF) as usize).max(1);
+        let cx = ((x.clamp(0.0, 1.0) * width as f32) as usize).clamp(half_x, width - half_x);
+        let cy = ((y.clamp(0.0, 1.0) * height as f32) as usize).clamp(half_y, height - half_y);
+        return Some([cx - half_x, cy - half_y, cx + half_x, cy + half_y]);
+    }
+    rendering.processing.centre_meter.then(|| {
+        [
+            width / 4,
+            height / 4,
+            width - width / 4,
+            height - height / 4,
+        ]
+    })
 }
 
 impl Rendering {
@@ -127,6 +154,7 @@ impl Rendering {
             ct,
             shading: shading_at(colour, ct, 1.0),
             processing: Default::default(),
+            spot: None,
         }
     }
 }
@@ -220,6 +248,8 @@ pub struct Stats {
     /// Colour sums per zone over unclipped cells, and the cells.
     zones: Vec<[f64; 3]>,
     counts: Vec<u32>,
+    /// The centre is a tapped spot.
+    spot: bool,
 }
 
 /// An upright preview, BGRA.
@@ -435,6 +465,7 @@ pub fn preview(
     let has_shading = !camera.colour.shading.is_empty();
     let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
     let zone_of_x: Vec<usize> = (0..width).map(|x| x * ZONES_X / width).collect();
+    let window = meter_window(rendering, width, height);
 
     // When lens shading is flat (untuned), precompute black subtraction,
     // scaling, white balance, and digital-gain lift for every 10-bit code so
@@ -601,11 +632,11 @@ pub fn preview(
                                 };
                                 let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                                 luminance += luma as f64;
-                                if rendering.processing.centre_meter
-                                    && x >= width / 4
-                                    && x < width - width / 4
-                                    && y >= height / 4
-                                    && y < height - height / 4
+                                if let Some([left, top, right, bottom]) = window
+                                    && x >= left
+                                    && x < right
+                                    && y >= top
+                                    && y < bottom
                                 {
                                     middle[(luma.min(1.) * 255. + 0.5) as usize] += 1;
                                 }
@@ -724,7 +755,15 @@ pub fn preview(
     }
 
     let cells = (width * height) as u32;
-    let stats = stats_from_raw(&histogram, zones, counts, luminance, cells, &middle);
+    let stats = stats_from_raw(
+        &histogram,
+        zones,
+        counts,
+        luminance,
+        cells,
+        &middle,
+        rendering.spot.is_some(),
+    );
     (
         Preview {
             width: out_width,
@@ -744,6 +783,7 @@ pub fn stats_from_raw(
     luminance: f64,
     cells: u32,
     middle: &[u32; 256],
+    spot: bool,
 ) -> Stats {
     let n = middle.iter().sum::<u32>();
     let centre = (n > 0).then(|| {
@@ -761,6 +801,7 @@ pub fn stats_from_raw(
         centre,
         zones,
         counts,
+        spot,
     }
 }
 
@@ -821,7 +862,17 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32; 
 fn exposure_step(stats: &Stats) -> Option<f32> {
     let by_mean = TARGET_MEAN / stats.mean.max(1e-4);
     let by_highlights = HIGHLIGHT / stats.high.max(1e-4);
-    let wanted = if let Some((centre, high)) = stats.centre {
+    let wanted = if let Some((centre, high)) = stats.centre
+        && stats.spot
+    {
+        // A tapped spot: it takes most of the weight, within two stops of
+        // whole-frame metering, and only its own highlights hold it back.
+        // The rest of the frame may clip: the burst's short groups keep it.
+        let weighted = 0.85 * centre + 0.15 * stats.mean;
+        (TARGET_MEAN / weighted.max(1e-4))
+            .clamp(by_mean * 0.25, by_mean * 4.)
+            .min(HIGHLIGHT / high)
+    } else if let Some((centre, high)) = stats.centre {
         // Give the subject 70% of the weight, within one stop of whole-frame
         // metering. A bright window can reach clipping while the centre is
         // dark, but keep the centre's own highlights under the usual limit.
@@ -1069,6 +1120,7 @@ mod metering_tests {
             (centre + 3. * surround) as f64 * 48.,
             192,
             &middle,
+            false,
         )
     }
 
@@ -1076,7 +1128,7 @@ mod metering_tests {
     fn empty_centre_histogram_keeps_whole_frame_metering() {
         let mut histogram = [0; 256];
         histogram[128] = 100;
-        let stats = super::stats_from_raw(&histogram, vec![], vec![], 36., 100, &[0; 256]);
+        let stats = super::stats_from_raw(&histogram, vec![], vec![], 36., 100, &[0; 256], false);
         assert_eq!(stats.centre, None);
         assert_eq!(stats.mean, 0.36);
         assert_eq!(stats.high, 129. / 256.);
@@ -1116,5 +1168,23 @@ mod metering_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tapped_spot_outweighs_the_rest_of_the_frame() {
+        // A dark subject by a bright window: tapping it brightens past where
+        // centre metering stops, though the window will clip.
+        let centre = exposure_step(&scene(0.045, 0.6)).unwrap();
+        let mut tapped = scene(0.045, 0.6);
+        tapped.spot = true;
+        let spot = exposure_step(&tapped).unwrap();
+        assert!(spot > 1.0 && spot > centre, "{spot} {centre}");
+        // Tapping the bright window in a dark room darkens below centre
+        // metering.
+        let centre = exposure_step(&scene(0.6, 0.05)).unwrap();
+        let mut tapped = scene(0.6, 0.05);
+        tapped.spot = true;
+        let spot = exposure_step(&tapped).unwrap();
+        assert!(spot < centre, "{spot} {centre}");
     }
 }
