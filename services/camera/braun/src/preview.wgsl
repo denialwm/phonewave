@@ -11,7 +11,8 @@ struct Params {
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
-    //        bit 3 = centre meter, bit 4 = denoise
+    //        bit 3 = centre meter, bit 4 = refine (denoise/CAS/shadow floor),
+    //        bit 5 = photo-parity display lift + temporal LTM
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -20,13 +21,17 @@ struct Params {
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
-    // 3x3 colour correction matrix (rows); .w lanes pack preview denoise
+    // 3x3 colour correction matrix (rows); .w lanes pack preview refine
     // [chroma_blend, luma_blend, sigma_chroma] when flags bit 4 is set.
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
     ccm2: vec4<f32>,
+    // [shadow_chroma_floor, sharpen_amount, ltm_shadow_lift, ltm_hi_pull]
+    refine_ltm: vec4<f32>,
     // 17x13 = 221 lens shading nodes [r, g, b, 0]
     shading: array<vec4<f32>, 221>,
+    // 16x12 = 192 temporal preview LTM log2-luminance nodes packed 4 per vec4
+    ltm_base: array<vec4<f32>, 48>,
 }
 
 @group(0) @binding(0) var<storage, read> raw_words: array<u32>;
@@ -90,6 +95,57 @@ fn shading_at(cell_x: u32, cell_y: u32, cells_x: u32, cells_y: u32) -> vec3<f32>
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
     return v * digital / (vec3<f32>(1.0) + (digital - 1.0) * max(v, vec3<f32>(0.0)));
+}
+
+fn display_lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
+    if digital <= 1.0 {
+        return v * digital;
+    }
+    let l = max(v, vec3<f32>(0.0));
+    let k = max(digital / 2.40 - 1.0, 0.0);
+    return (l * digital) / (vec3<f32>(1.0) + k * l);
+}
+
+fn ltm_grid_at(idx: u32) -> f32 {
+    let v = params.ltm_base[idx >> 2u];
+    let lane = idx & 3u;
+    if lane == 0u {
+        return v.x;
+    } else if lane == 1u {
+        return v.y;
+    } else if lane == 2u {
+        return v.z;
+    }
+    return v.w;
+}
+
+fn preview_ltm_gain(x: u32, y: u32, width: u32, height: u32, lum: f32) -> f32 {
+    let sh_lift = params.refine_ltm.z;
+    let hi_pull = params.refine_ltm.w;
+    if sh_lift <= 0.01 && hi_pull <= 0.01 {
+        return 1.0;
+    }
+    let u = clamp((f32(x) + 0.5) / f32(max(width, 1u)) * f32(ZONES_X - 1u), 0.0, f32(ZONES_X - 1u));
+    let v = clamp((f32(y) + 0.5) / f32(max(height, 1u)) * f32(ZONES_Y - 1u), 0.0, f32(ZONES_Y - 1u));
+    let lx = min(u32(u), ZONES_X - 2u);
+    let ty = min(u32(v), ZONES_Y - 2u);
+    let fx = u - f32(lx);
+    let fy = v - f32(ty);
+    let i00 = ty * ZONES_X + lx;
+    let top = mix(ltm_grid_at(i00), ltm_grid_at(i00 + 1u), fx);
+    let bot = mix(ltm_grid_at(i00 + ZONES_X), ltm_grid_at(i00 + ZONES_X + 1u), fx);
+    let base_grid = mix(top, bot, fy);
+
+    let l_log = log2(max(lum, 1e-4));
+    let diff = l_log - base_grid;
+    let edge_a = (diff * diff) / (diff * diff + 0.55);
+    let base_l = base_grid + diff * (edge_a * 0.55);
+
+    let s = max(-1.5 - base_l, 0.0);
+    let lift_s = sh_lift * (1.0 - exp(-s / 2.2)) * (s / (s + 0.8));
+    let h = max(base_l + 0.4, 0.0);
+    let pull_s = hi_pull * h * (h / (h + 1.2));
+    return exp2(clamp(lift_s - pull_s, -1.6, 1.6));
 }
 
 fn tone_lookup(v: f32) -> u32 {
@@ -222,11 +278,16 @@ fn main(
 
         let wb = params.wb_dig.xyz;
         let digital = params.wb_dig.w;
-        var rgb = lift_rgb(vec3<f32>(r, g, b) * wb, digital);
+        let wb_rgb = vec3<f32>(r, g, b) * wb;
+        let ae_rgb = lift_rgb(wb_rgb, digital);
+        var rgb = ae_rgb;
+        if (flags & 32u) != 0u {
+            rgb = display_lift_rgb(wb_rgb, digital);
+        }
 
         // Sample AE/AWB statistics on a 4x4 grid (~15k-32k cells per frame).
         if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
-            let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
+            let luma = 0.2126 * ae_rgb.x + 0.7152 * ae_rgb.y + 0.0722 * ae_rgb.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
             if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {
                 let bin = u32(clamp(luma, 0.0, 1.0) * 255.0 + 0.5);
@@ -243,6 +304,11 @@ fn main(
                 atomicAdd(&stats[base + 2u], u32(b * 65536.0 + 0.5));
                 atomicAdd(&stats[base + 3u], 1u);
             }
+        }
+
+        if (flags & 32u) != 0u {
+            let disp_luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
+            rgb = rgb * preview_ltm_gain(x, y, width, height, disp_luma);
         }
 
         if peakest > knee {
@@ -274,9 +340,9 @@ fn main(
         pixel = (0xffu << 24u) | (red << 16u) | (green << 8u) | blue;
     }
 
-    // Optional single-pass 3x3 edge-preserving YCoCg bilateral denoise in
-    // workgroup shared memory (zero extra global reads) when `<id>.isp` sets
-    // `denoise = true`.
+    // Single-pass 3x3 edge-preserving YCoCg bilateral denoise, shadow chroma
+    // floor attenuation, and low-ISO overshoot-clamped CAS sharpening in
+    // workgroup shared memory (zero extra global reads).
     if (flags & 16u) != 0u {
         tile[lid.y * 17u + lid.x] = pixel;
         workgroupBarrier();
@@ -294,6 +360,9 @@ fn main(
             var sum_co = 0.0;
             var sum_cg = 0.0;
             var sum_wc = 0.0;
+            var blur_y = 0.0;
+            var min_y = c_yc.x;
+            var max_y = c_yc.x;
             for (var ky = -1; ky <= 1; ky = ky + 1) {
                 let ly = u32(clamp(i32(lid.y) + ky, 0, i32(max_ly)));
                 let wy_s = select(0.5, 1.0, ky == 0);
@@ -301,6 +370,9 @@ fn main(
                     let lx = u32(clamp(i32(lid.x) + kx, 0, i32(max_lx)));
                     let sw = wy_s * select(0.5, 1.0, kx == 0);
                     let n_yc = bgra_to_ycocg(tile[ly * 17u + lx]);
+                    blur_y = blur_y + n_yc.x * sw;
+                    min_y = min(min_y, n_yc.x);
+                    max_y = max(max_y, n_yc.x);
                     let dy = n_yc.x - c_yc.x;
                     let dco = n_yc.y - c_yc.y;
                     let dcg = n_yc.z - c_yc.z;
@@ -315,9 +387,25 @@ fn main(
                     sum_wy = sum_wy + wy;
                 }
             }
-            let out_y = mix(c_yc.x, sum_y / max(sum_wy, 1e-6), params.ccm1.w);
-            let out_co = mix(c_yc.y, sum_co / max(sum_wc, 1e-6), params.ccm0.w);
-            let out_cg = mix(c_yc.z, sum_cg / max(sum_wc, 1e-6), params.ccm0.w);
+            var out_y = mix(c_yc.x, sum_y / max(sum_wy, 1e-6), params.ccm1.w);
+            let sharpen_amt = params.refine_ltm.y;
+            if sharpen_amt > 0.01 {
+                let hp = out_y - blur_y * 0.25;
+                let mag = abs(hp);
+                if mag > 0.014 {
+                    let cored = sign(hp) * (mag - 0.014);
+                    out_y = clamp(out_y + cored * sharpen_amt, max(min_y - 0.02, 0.0), min(max_y + 0.02, 1.0));
+                }
+            }
+            var out_co = mix(c_yc.y, sum_co / max(sum_wc, 1e-6), params.ccm0.w);
+            var out_cg = mix(c_yc.z, sum_cg / max(sum_wc, 1e-6), params.ccm0.w);
+            let shadow_floor = params.refine_ltm.x;
+            if shadow_floor > 0.001 {
+                let st = clamp(out_y / shadow_floor, 0.0, 1.0);
+                let keep = 0.25 + 0.75 * (st * st * (3.0 - 2.0 * st));
+                out_co = out_co * keep;
+                out_cg = out_cg * keep;
+            }
             pixel = ycocg_to_bgra(vec3<f32>(out_y, out_co, out_cg));
         }
         workgroupBarrier();

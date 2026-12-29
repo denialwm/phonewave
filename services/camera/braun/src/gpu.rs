@@ -32,10 +32,12 @@ struct Params {
     ccm0: [f32; 4],
     ccm1: [f32; 4],
     ccm2: [f32; 4],
+    refine_ltm: [f32; 4],
     shading: [[f32; 4]; SHADING_NODES],
+    ltm_base: [[f32; 4]; (ZONES_X * ZONES_Y) / 4],
 }
 
-const _: () = assert!(size_of::<Params>() == 3696);
+const _: () = assert!(size_of::<Params>() == 4480);
 
 /// Compiles WGSL source into SPIR-V 1.3 words for Vulkan 1.1.
 pub(crate) fn compile_wgsl(source: &str) -> Result<Vec<u32>, String> {
@@ -979,13 +981,20 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
-        let [dn_chroma, dn_luma, dn_sigma] =
-            isp::preview_denoise_params(rendering.processing.denoise, gain, digital);
+        let do_refine = rendering.preview_enhance || rendering.processing.denoise;
+        let [dn_chroma, dn_luma, dn_sigma, dn_shadow_floor, dn_sharpen] =
+            isp::preview_refine_params(
+                rendering.preview_enhance,
+                rendering.processing.denoise,
+                gain,
+                digital,
+            );
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
             | (u32::from(rendering.processing.centre_meter) << 3)
-            | (u32::from(rendering.processing.denoise) << 4);
+            | (u32::from(do_refine) << 4)
+            | (u32::from(rendering.preview_enhance) << 5);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -993,6 +1002,21 @@ impl GpuSession {
                 *dst = [src[0], src[1], src[2], 0.0];
             }
         }
+        let mut ltm_base = [[0.0f32; 4]; (ZONES_X * ZONES_Y) / 4];
+        for (idx, dst) in ltm_base.iter_mut().enumerate() {
+            let b = idx * 4;
+            *dst = [
+                rendering.preview_ltm_base[b],
+                rendering.preview_ltm_base[b + 1],
+                rendering.preview_ltm_base[b + 2],
+                rendering.preview_ltm_base[b + 3],
+            ];
+        }
+        let ltm_str = if rendering.preview_enhance {
+            rendering.preview_ltm_strength
+        } else {
+            [0.0, 0.0]
+        };
         let m = rendering.ccm;
         let params = Params {
             dims0: [
@@ -1025,7 +1049,9 @@ impl GpuSession {
             ccm0: [m[0], m[1], m[2], dn_chroma],
             ccm1: [m[3], m[4], m[5], dn_luma],
             ccm2: [m[6], m[7], m[8], dn_sigma],
+            refine_ltm: [dn_shadow_floor, dn_sharpen, ltm_str[0], ltm_str[1]],
             shading,
+            ltm_base,
         };
 
         // SAFETY: params_buf is mapped and sized to size_of::<Params>().
@@ -1288,11 +1314,15 @@ mod tests {
             notes: Vec::new(),
         };
         let mut r_off = Rendering::neutral(&cam.colour);
+        r_off.preview_enhance = false;
         r_off.processing.denoise = false;
-        let mut r_on = r_off;
-        r_on.processing.denoise = true;
+        let mut r_on = Rendering::neutral(&cam.colour);
+        r_on.preview_enhance = true;
+        r_on.processing.denoise = false;
         let tone = Tone::new();
-        let (p_off, _) = isp::preview(&raw, stride, &cam, &r_off, 8.0, 2.0, 1.0, &tone);
+        let (p_off, stats_off) = isp::preview(&raw, stride, &cam, &r_off, 8.0, 2.0, 1.0, &tone);
+        // Seed temporal preview LTM so both CPU and GPU paths also exercise LTM parity.
+        isp::update_preview_ltm(&stats_off, &mut r_on, 8.0, 2.0);
         let (p_on, _) = isp::preview(&raw, stride, &cam, &r_on, 8.0, 2.0, 1.0, &tone);
 
         let chroma_var = |buf: &[u8], pw: usize, ph: usize| -> f64 {

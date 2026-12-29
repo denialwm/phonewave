@@ -156,7 +156,7 @@ impl PhotoPipelines {
             (shaders::WARP_FRAME_WGSL, 5),
             (shaders::GROUP_ACCUM_WGSL, 5),
             (shaders::NORM_GROUP_WGSL, 2),
-            (shaders::HDR_MERGE_WGSL, 5),
+            (shaders::HDR_MERGE_WGSL, 4),
             (shaders::FINALIZE_HDR_WGSL, 3),
             (shaders::BPC_LSC_WGSL, 2),
             (shaders::DEMOSAIC_GREEN_WGSL, 2),
@@ -714,6 +714,7 @@ struct NormGroupUniform {
 struct HdrMergeUniform {
     dims: [u32; 4],
     cfg: [f32; 4],
+    cfg2: [f32; 4],
 }
 
 #[repr(C)]
@@ -745,6 +746,7 @@ struct DemosaicWbUniform {
     dims0: [u32; 4],
     dims1: [u32; 4],
     wb: [f32; 4],
+    sat: [f32; 4],
 }
 
 #[repr(C)]
@@ -1028,6 +1030,7 @@ pub(crate) fn develop_to_rgb_gpu(
     let peak_single = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
 
     let effective_frames: f32;
+    let shortest_exp_for_sat: f32;
 
     if single_frame {
         let raw_upload =
@@ -1042,6 +1045,7 @@ pub(crate) fn develop_to_rgb_gpu(
         let pyr0_tmp = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
         let exp = groups[0].exposure.max(1e-6);
         effective_frames = 1.0;
+        shortest_exp_for_sat = exp;
 
         let unpack_u = UnpackUniform {
             dims: [width as u32, height as u32, stride as u32, is_mtk],
@@ -1107,7 +1111,6 @@ pub(crate) fn develop_to_rgb_gpu(
         let warped_bayer = ScopedDevBuf::new(gpu, bayer_bytes)?;
         let anchor_bayer = ScopedDevBuf::new(gpu, bayer_bytes)?;
         let group_accum = ScopedDevBuf::new(gpu, bayer_bytes)?;
-        let ref_mean = ScopedDevBuf::new(gpu, bayer_bytes)?;
 
         let cur_pyr0 = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
         let cur_pyr1 = ScopedDevBuf::new(gpu, w1 * h1 * size_of::<f32>())?;
@@ -1123,8 +1126,8 @@ pub(crate) fn develop_to_rgb_gpu(
 
         let warped_cw = ScopedDevBuf::new(gpu, cell_f32_bytes)?;
         let group_state = ScopedDevBuf::new(gpu, cell_v4_bytes)?;
-        let tile_shifts = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[i32; 2]>())?;
-        let tile_shifts_smooth = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[i32; 2]>())?;
+        let tile_shifts = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[f32; 2]>())?;
+        let tile_shifts_smooth = ScopedDevBuf::new(gpu, tiles_x * tiles_y * size_of::<[f32; 2]>())?;
         t_alloc_merge = t0.elapsed();
 
         let ref_group_idx = pick_ref_group(groups, base);
@@ -1133,20 +1136,23 @@ pub(crate) fn develop_to_rgb_gpu(
             .filter(|g| !g.frames.is_empty())
             .map(|g| g.exposure)
             .fold(f32::MAX, f32::min);
+        shortest_exp_for_sat = shortest_exp.max(1e-6);
 
         let ref_group = &groups[ref_group_idx];
         let ref_exp = ref_group.exposure.max(1e-6);
         let ref_clip_guide = (1.0 + (camera.clip - camera.black) * 0.90 * (1e4 / ref_exp)).ln();
         let ref_gain = estimate_group_gain(ref_exp, base, options.sensor_gain);
 
-        // Order groups so the reference group runs first (populates ref_pyr0/1/2 and ref_mean).
+        // Order groups: reference group first, then remaining non-empty groups
+        // in descending exposure order (Long -> Mid -> Short) for smooth
+        // cascaded HDR ghost checking.
         let mut order: Vec<usize> = Vec::with_capacity(groups.len());
         order.push(ref_group_idx);
-        for (i, group) in groups.iter().enumerate() {
-            if i != ref_group_idx && !group.frames.is_empty() {
-                order.push(i);
-            }
-        }
+        let mut others: Vec<usize> = (0..groups.len())
+            .filter(|&i| i != ref_group_idx && !groups[i].frames.is_empty())
+            .collect();
+        others.sort_by(|&a, &b| groups[b].exposure.total_cmp(&groups[a].exposure));
+        order.extend(others);
         let num_active_groups = order.len();
         let mut ref_p2_cpu = Vec::new();
 
@@ -1409,6 +1415,8 @@ pub(crate) fn develop_to_rgb_gpu(
                 dims: [width as u32, height as u32, 0, 0],
                 cfg: [1.0 / merged_frames.max(1) as f32, 0.0, 0.0, 0.0],
             };
+            let clip_rad_ref = (camera.clip - camera.black - 0.5 * CLIP_TAPER).max(1.0) / ref_exp;
+            let g_clip_level = (camera.clip - camera.black) / g_exp;
             let hdr_u = HdrMergeUniform {
                 dims: [
                     width as u32,
@@ -1417,6 +1425,7 @@ pub(crate) fn develop_to_rgb_gpu(
                     u32::from(is_short),
                 ],
                 cfg: [g_exp, ref_exp, g_gain, ref_gain],
+                cfg2: [clip_rad_ref, g_clip_level, 0.0, 0.0],
             };
             runner.begin()?;
             runner.dispatch(
@@ -1427,20 +1436,11 @@ pub(crate) fn develop_to_rgb_gpu(
                 (cells_y as u32).div_ceil(16),
             )?;
             runner.barrier();
-            if is_ref_group {
-                runner.copy(
-                    group_accum.buffer(),
-                    ref_mean.buffer(),
-                    bayer_bytes as vk::DeviceSize,
-                );
-                runner.barrier();
-            }
             runner.dispatch(
                 &pipes.hdr_merge,
                 &[
                     group_accum.pair(),
                     group_state.pair(),
-                    ref_mean.pair(),
                     hdr_num.pair(),
                     hdr_state.pair(),
                 ],
@@ -1451,12 +1451,7 @@ pub(crate) fn develop_to_rgb_gpu(
             if is_last_group {
                 let fin_u = FinalizeHdrUniform {
                     dims: [width as u32, height as u32, 0, 0],
-                    cfg: [
-                        (camera.clip - camera.black) / shortest_exp.max(1e-6),
-                        0.0,
-                        0.0,
-                        0.0,
-                    ],
+                    cfg: [0.0, ref_exp, 0.0, 0.0],
                 };
                 runner.barrier();
                 runner.dispatch(
@@ -1537,6 +1532,7 @@ pub(crate) fn develop_to_rgb_gpu(
         dims1: [cell[3].0 as u32, cell[3].1 as u32, 0, 0],
     };
     let scale = base / (1023.0 - camera.black);
+    let sat_rad = (camera.clip - camera.black) / shortest_exp_for_sat.max(1e-6);
     let dem_wb_u = DemosaicWbUniform {
         dims0: [
             width as u32,
@@ -1550,6 +1546,12 @@ pub(crate) fn develop_to_rgb_gpu(
             rendering.wb[1] * scale,
             rendering.wb[2] * scale,
             digital,
+        ],
+        sat: [
+            sat_rad * rendering.wb[0] * scale,
+            sat_rad * rendering.wb[1] * scale,
+            sat_rad * rendering.wb[2] * scale,
+            0.0,
         ],
     };
 
@@ -1654,6 +1656,7 @@ pub(crate) fn develop_to_rgb_gpu(
         LtmParams {
             shadow_lift_stops: 0.0,
             highlight_pull: 0.0,
+            clarity: 0.0,
             enabled: false,
         }
     };
@@ -1684,7 +1687,7 @@ pub(crate) fn develop_to_rgb_gpu(
         ltm: [
             ltm_params.shadow_lift_stops,
             ltm_params.highlight_pull,
-            0.0,
+            ltm_params.clarity,
             0.0,
         ],
         ccm0: [m[0], m[1], m[2], 0.0],
@@ -2156,6 +2159,94 @@ mod tests {
         assert!(
             mad < 1.5,
             "GPU vs CPU local tile-motion alignment mismatch: MAD={mad:.3}"
+        );
+    }
+
+    #[test]
+    fn gpu_moving_clipped_highlight_matches_cpu_without_hole() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let (w, h) = (96usize, 96usize);
+        let stride = w * 5 / 4;
+        let wb = [2.2f32, 1.0, 1.3];
+        let bg_raw = |x: usize, y: usize, amp: f32| -> u16 {
+            let lum = 180.0 + ((x / 4 + y / 4) % 2) as f32 * amp;
+            let inv_wb = match (x & 1, y & 1) {
+                (1, 1) => 1.0 / wb[0],
+                (0, 0) => 1.0 / wb[2],
+                _ => 1.0 / wb[1],
+            };
+            (64.0 + lum * inv_wb).round().clamp(64.0, 1023.0) as u16
+        };
+        let f_anchor = make_raw10(w, h, |x, y| {
+            if (32..64).contains(&y) && ((16..40).contains(&x) || (56..80).contains(&x)) {
+                1023
+            } else {
+                bg_raw(x, y, 80.0)
+            }
+        });
+        let f_later = make_raw10(w, h, |x, y| {
+            if (32..64).contains(&y) && (56..80).contains(&x) {
+                1023
+            } else {
+                bg_raw(x, y, 50.0)
+            }
+        });
+        let f_short = make_raw10(w, h, |x, y| {
+            if (32..64).contains(&y) && (56..80).contains(&x) {
+                let inv_wb = match (x & 1, y & 1) {
+                    (1, 1) => 1.0 / wb[0],
+                    (0, 0) => 1.0 / wb[2],
+                    _ => 1.0 / wb[1],
+                };
+                (64.0 + 360.0 * inv_wb).round() as u16
+            } else {
+                64 + ((bg_raw(x, y, 80.0) - 64) / 16)
+            }
+        });
+        let groups = vec![
+            Group {
+                exposure: 160_000.0,
+                frames: vec![f_anchor, f_later.clone(), f_later],
+            },
+            Group {
+                exposure: 10_000.0,
+                frames: vec![f_short.clone(), f_short],
+            },
+        ];
+        let cam = test_cam(w as u32, h as u32, Bayer::Bggr, 0);
+        let mut rendering = Rendering::neutral(&cam.colour);
+        rendering.wb = wb;
+        let opts = DevelopOptions {
+            sensor_gain: 8.0,
+            dro: true,
+            gpu: Some(gpu.clone()),
+            ..DevelopOptions::default()
+        };
+        let (cpu_px, _, _, _) = develop_to_rgb_cpu(
+            &groups, &cam, stride, 160_000.0, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let (gpu_px, _, _, _) = develop_to_rgb_gpu(
+            &gpu, &groups, &cam, stride, 160_000.0, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let p_flash = (48 * w + 28) * 3;
+        assert!(
+            gpu_px[p_flash] > 235 && gpu_px[p_flash + 1] > 235 && gpu_px[p_flash + 2] > 235,
+            "GPU moving clipped flash got dark hole: {:?}",
+            &gpu_px[p_flash..p_flash + 3]
+        );
+        let mad = cpu_px
+            .iter()
+            .zip(&gpu_px)
+            .map(|(&a, &b)| a.abs_diff(b) as f64)
+            .sum::<f64>()
+            / cpu_px.len() as f64;
+        assert!(
+            mad < 1.5,
+            "GPU vs CPU moving clipped highlight mismatch: MAD={mad:.3}"
         );
     }
 }

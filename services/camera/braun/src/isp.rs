@@ -26,8 +26,10 @@ const AE_DEAD_BAND: f32 = 1.08;
 /// White balance zones.
 pub const ZONES_X: usize = 16;
 pub const ZONES_Y: usize = 12;
-/// A zone is grey when its colour is this close to the locus.
-const LOCUS_BAND: f32 = 0.12;
+/// Smooth Gaussian width (in rg/bg distance) for AWB locus proximity weighting.
+const LOCUS_SIGMA: f32 = 0.075;
+/// Maximum distance from the illuminant locus considered for grey zones.
+const LOCUS_BAND: f32 = 0.16;
 /// A zone this dark (0 to 1, after black) says nothing about colour.
 const ZONE_FLOOR: f32 = 4.0 / 1023.0;
 /// A light cooler than this is shown neutral, as the RedMagic shows a cool
@@ -114,6 +116,21 @@ pub fn lift(light: f32, digital: f32) -> f32 {
     light * digital / (1.0 + (digital - 1.0) * light.max(0.0))
 }
 
+/// Photo-parity digital gain lift: linear gain `digital` in shadows/midtones,
+/// rolling off smoothly toward `2.40` near sensor clipping so dim indoor scenes
+/// reach natural brightness at fast handheld shutters while preserving highlight
+/// headroom below `TONE_RANGE`.
+#[inline]
+pub fn display_lift(light: f32, digital: f32) -> f32 {
+    if digital <= 1.0 {
+        return light * digital;
+    }
+    let l = light.max(0.0);
+    let cap = 2.40f32;
+    let k = (digital / cap - 1.0).max(0.0);
+    (l * digital) / (1.0 + k * l)
+}
+
 /// White balance and colour: gains on raw R and B (G is 1) and the matrix
 /// after them, for a light of `light` kelvin shown as `ct` kelvin.
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +148,16 @@ pub struct Rendering {
     /// Lens shading gains for `light` at the exposure's digital gain, red,
     /// green and blue, on the grid of `Shading`.
     pub shading: [[f32; 3]; SHADING_NODES],
+    /// Enables photo-parity live preview rendering (photo lift, temporal LTM,
+    /// ISO-adaptive bilateral denoise + shadow chroma floor + low-ISO CAS).
+    pub preview_enhance: bool,
+    /// Temporally smoothed 16x12 base log2-luminance map derived from the
+    /// previous frame's `Stats` zones for zero-extra-pass preview LTM.
+    pub preview_ltm_base: [f32; ZONES_X * ZONES_Y],
+    /// Temporally smoothed `[shadow_lift_stops, highlight_pull]` for preview LTM.
+    pub preview_ltm_strength: [f32; 2],
+    /// Whether `preview_ltm_base` has been seeded from at least one frame.
+    pub preview_ltm_ready: bool,
 }
 
 impl Rendering {
@@ -144,8 +171,142 @@ impl Rendering {
             tint: 1.0,
             shading: shading_at(colour, ct, 1.0),
             processing: Default::default(),
+            preview_enhance: true,
+            preview_ltm_base: [-2.5; ZONES_X * ZONES_Y],
+            preview_ltm_strength: [0.0, 0.0],
+            preview_ltm_ready: false,
         }
     }
+}
+
+/// Updates the temporally smoothed 16x12 preview local tone map from the
+/// previous frame's `Stats` zones (~20 us on CPU) so the single-pass live
+/// preview closely tracks the still-photo guided-filter LTM at 30 fps.
+pub fn update_preview_ltm(stats: &Stats, rendering: &mut Rendering, gain: f32, digital: f32) {
+    let n = ZONES_X * ZONES_Y;
+    if !rendering.preview_enhance || stats.zones.len() < n || stats.counts.len() < n {
+        rendering.preview_ltm_strength = [0.0, 0.0];
+        return;
+    }
+    let [wr, wg, wb] = rendering.wb;
+    let clipped_log = display_lift(1.15, digital).max(1.0).log2();
+    let mut raw_log = [0.0f32; ZONES_X * ZONES_Y];
+    let mut sorted = Vec::with_capacity(n);
+    for (slot, (&zone, &c)) in raw_log
+        .iter_mut()
+        .zip(stats.zones.iter().zip(&stats.counts))
+    {
+        let l_val = if c > 0 {
+            let inv = 1.0 / c as f64;
+            let r = display_lift((zone[0] * inv) as f32 * wr, digital);
+            let g = display_lift((zone[1] * inv) as f32 * wg, digital);
+            let b = display_lift((zone[2] * inv) as f32 * wb, digital);
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(1e-4);
+            lum.log2().clamp(-10.0, 3.0)
+        } else {
+            clipped_log
+        };
+        *slot = l_val;
+        sorted.push(l_val);
+    }
+
+    // 3x3 edge-preserving bilateral smooth over the 16x12 zone grid so strong
+    // bright-window/dark-wall boundaries do not bleed across zones.
+    let mut smoothed = [0.0f32; ZONES_X * ZONES_Y];
+    let inv_2s2 = 0.5 / (1.5 * 1.5);
+    for zy in 0..ZONES_Y {
+        for zx in 0..ZONES_X {
+            let c = raw_log[zy * ZONES_X + zx];
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            for dy in -1isize..=1 {
+                let ny = (zy as isize + dy).clamp(0, ZONES_Y as isize - 1) as usize;
+                let wy = if dy == 0 { 1.0f32 } else { 0.5 };
+                for dx in -1isize..=1 {
+                    let nx = (zx as isize + dx).clamp(0, ZONES_X as isize - 1) as usize;
+                    let sw = wy * if dx == 0 { 1.0f32 } else { 0.5 };
+                    let v = raw_log[ny * ZONES_X + nx];
+                    let d = v - c;
+                    let w = sw * (-(d * d) * inv_2s2).exp();
+                    sum += v * w;
+                    wsum += w;
+                }
+            }
+            smoothed[zy * ZONES_X + zx] = sum / wsum.max(1e-6);
+        }
+    }
+
+    sorted.sort_by(f32::total_cmp);
+    let pct = |p: f32| -> f32 {
+        let idx = ((sorted.len() - 1) as f32 * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+    let l05 = pct(0.05);
+    let l50 = pct(0.50);
+    let l99 = pct(0.99);
+    let iso = (gain.max(1.0) * digital.max(1.0)).clamp(1.0, 128.0);
+    // Keep preview LTM slightly gentler (~65%) than multi-frame still LTM so
+    // single-frame live shadows stay clean while matching overall balance.
+    let iso_atten = 1.0 / (1.0 + 0.14 * iso.sqrt());
+    let shadow_gap = (-3.0 - l05).max(0.0) + (l50 - l05 - 2.5).max(0.0) * 0.45;
+    let shadow_need = (shadow_gap / 3.0).clamp(0.0, 1.0);
+    let hi_need = ((l99 - (-0.15)) / 2.0).clamp(0.0, 1.0);
+    let target_shadow = 0.45 * shadow_need * iso_atten;
+    let target_hi = 0.24 * hi_need;
+
+    if !rendering.preview_ltm_ready {
+        rendering.preview_ltm_base = smoothed;
+        rendering.preview_ltm_strength = [target_shadow, target_hi];
+        rendering.preview_ltm_ready = true;
+    } else {
+        const EMA: f32 = 0.28;
+        for (dst, &src) in rendering.preview_ltm_base.iter_mut().zip(&smoothed) {
+            *dst += (src - *dst) * EMA;
+        }
+        rendering.preview_ltm_strength[0] +=
+            (target_shadow - rendering.preview_ltm_strength[0]) * EMA;
+        rendering.preview_ltm_strength[1] += (target_hi - rendering.preview_ltm_strength[1]) * EMA;
+    }
+}
+
+/// Bilinearly samples the 16x12 preview base log2-luminance grid at `(x, y)`
+/// inside `width x height`, returning the per-pixel linear LTM gain factor.
+#[inline]
+fn preview_ltm_gain(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    lum: f32,
+    grid: &[f32; ZONES_X * ZONES_Y],
+    strength: [f32; 2],
+) -> f32 {
+    if strength[0] <= 0.01 && strength[1] <= 0.01 {
+        return 1.0;
+    }
+    let u = ((x as f32 + 0.5) / width.max(1) as f32 * (ZONES_X - 1) as f32)
+        .clamp(0.0, (ZONES_X - 1) as f32);
+    let v = ((y as f32 + 0.5) / height.max(1) as f32 * (ZONES_Y - 1) as f32)
+        .clamp(0.0, (ZONES_Y - 1) as f32);
+    let lx = (u as usize).min(ZONES_X - 2);
+    let ty = (v as usize).min(ZONES_Y - 2);
+    let fx = u - lx as f32;
+    let fy = v - ty as f32;
+    let i00 = ty * ZONES_X + lx;
+    let top = grid[i00] + (grid[i00 + 1] - grid[i00]) * fx;
+    let bot = grid[i00 + ZONES_X] + (grid[i00 + ZONES_X + 1] - grid[i00 + ZONES_X]) * fx;
+    let base_grid = top + (bot - top) * fy;
+
+    let l_log = lum.max(1e-4).log2();
+    let diff = l_log - base_grid;
+    let edge_a = (diff * diff) / (diff * diff + 0.55);
+    let base_l = base_grid + diff * (edge_a * 0.55);
+
+    let s = (-1.5 - base_l).max(0.0);
+    let lift_s = strength[0] * (1.0 - (-s / 2.2).exp()) * (s / (s + 0.8));
+    let h = (base_l + 0.4).max(0.0);
+    let pull_s = strength[1] * h * (h / (h + 1.2));
+    (lift_s - pull_s).clamp(-1.6, 1.6).exp2()
 }
 
 /// The lens shading gains of `colour` under a light of `light` kelvin at
@@ -239,6 +400,57 @@ pub struct Stats {
     /// Colour sums per zone over unclipped cells, and the cells.
     zones: Vec<[f64; 3]>,
     counts: Vec<u32>,
+}
+
+impl Stats {
+    /// Normalized 16x12 spatial luminance signature (mean-normalized) for
+    /// low-false-positive CAF scene-change detection.
+    pub fn scene_signature(&self) -> Option<[f32; ZONES_X * ZONES_Y]> {
+        let total_zones = ZONES_X * ZONES_Y;
+        if self.zones.len() < total_zones || self.counts.len() < total_zones {
+            return None;
+        }
+        let mut grid = [0.0f32; ZONES_X * ZONES_Y];
+        let mut sum = 0.0f32;
+        let mut valid = 0u32;
+        for (slot, (&zone, &c)) in grid.iter_mut().zip(self.zones.iter().zip(&self.counts)) {
+            if c > 0 {
+                let inv = 1.0 / c as f64;
+                let lum = (0.2126 * zone[0] + 0.7152 * zone[1] + 0.0722 * zone[2]) * inv;
+                let y = (lum as f32).max(0.0);
+                *slot = y;
+                sum += y;
+                valid += 1;
+            }
+        }
+        if valid == 0 {
+            return None;
+        }
+        let inv_mean = 1.0 / (sum / valid as f32).max(1e-4);
+        for v in &mut grid {
+            *v = (*v * inv_mean).min(4.0);
+        }
+        Some(grid)
+    }
+}
+
+/// Center-weighted mean absolute difference between two normalized 16x12 scene
+/// signatures: ~0.01-0.03 when still (even at high ISO), > 0.14 when framing
+/// or foreground subjects change.
+pub fn signature_diff(a: &[f32; ZONES_X * ZONES_Y], b: &[f32; ZONES_X * ZONES_Y]) -> f32 {
+    let mut diff_sum = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for zy in 0..ZONES_Y {
+        let inner_y = (ZONES_Y / 4..ZONES_Y - ZONES_Y / 4).contains(&zy);
+        for zx in 0..ZONES_X {
+            let inner_x = (ZONES_X / 4..ZONES_X - ZONES_X / 4).contains(&zx);
+            let w = if inner_x && inner_y { 2.0 } else { 1.0 };
+            let i = zy * ZONES_X + zx;
+            diff_sum += w * (a[i] - b[i]).abs();
+            w_sum += w;
+        }
+    }
+    diff_sum / w_sum.max(1.0)
 }
 
 /// An upright preview, BGRA.
@@ -421,24 +633,63 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
-/// Preview denoise parameters `[chroma_blend, luma_blend, sigma_chroma]`
-/// shared between GPU (`preview.wgsl`) and CPU (`isp::preview`). Scales
-/// smoothly with combined analogue + digital gain so daylight previews stay
-/// crisp while dim previews clean colour speckle.
-pub(crate) fn preview_denoise_params(denoise: bool, gain: f32, digital: f32) -> [f32; 3] {
-    if !denoise {
-        return [0.0; 3];
+/// Preview refinement parameters
+/// `[chroma_blend, luma_blend, sigma_chroma, shadow_chroma_floor, sharpen_amount]`
+/// shared identically between GPU (`preview.wgsl`) and CPU (`isp::preview`).
+///
+/// Scales smoothly with combined analogue + digital gain: daylight previews get
+/// gentle colour-alias cleanup plus subtle overshoot-clamped CAS crispness,
+/// while dim high-ISO previews ramp up edge-preserving bilateral chroma/luma
+/// denoise and shadow chroma floor attenuation (matching the still-photo ISP).
+pub(crate) fn preview_refine_params(
+    enhance: bool,
+    extra_denoise: bool,
+    gain: f32,
+    digital: f32,
+) -> [f32; 5] {
+    if !enhance && !extra_denoise {
+        return [0.0; 5];
     }
-    let iso = (gain.max(1.0) * digital.max(1.0)).clamp(1.0, 64.0);
-    let t = (iso.log2() / 5.0).clamp(0.0, 1.0);
-    [0.40 + 0.48 * t, 0.10 + 0.34 * t, 0.065 + 0.095 * t]
+    let iso = (gain.max(1.0) * digital.max(1.0)).clamp(1.0, 128.0);
+    let t = (iso.log2() / 5.5).clamp(0.0, 1.0);
+    let boost = if extra_denoise { 1.25 } else { 1.0 };
+    let chroma_blend = ((0.28 + 0.58 * t) * boost).clamp(0.0, 0.94);
+    let luma_blend = ((0.04 + 0.28 * t) * boost).clamp(0.0, 0.48);
+    let sigma_chroma = ((0.055 + 0.11 * t) * boost).clamp(0.04, 0.24);
+    let shadow_floor = if iso > 2.0 {
+        (0.06 + 0.18 * ((iso - 2.0).sqrt() / 8.0)).clamp(0.0, 0.26)
+    } else {
+        0.0
+    };
+    let sharpen_amount = if extra_denoise {
+        0.0
+    } else {
+        (0.18 * (1.0 - t * 1.35)).max(0.0)
+    };
+    [
+        chroma_blend,
+        luma_blend,
+        sigma_chroma,
+        shadow_floor,
+        sharpen_amount,
+    ]
 }
 
-/// Fast 3x3 edge-preserving YCoCg bilateral denoise on a BGRA8 preview buffer,
-/// matching the shared-memory pass in `preview.wgsl`.
-fn denoise_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f32; 3]) {
-    let [chroma_blend, luma_blend, sigma_chroma] = params;
-    if width < 4 || height < 4 || (chroma_blend <= 0.01 && luma_blend <= 0.01) {
+/// Fast 3x3 edge-preserving YCoCg bilateral denoise + shadow chroma floor +
+/// low-ISO overshoot-clamped CAS sharpening on a BGRA8 preview buffer, matching
+/// the single-pass shared-memory stage in `preview.wgsl`.
+fn refine_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f32; 5]) {
+    let [
+        chroma_blend,
+        luma_blend,
+        sigma_chroma,
+        shadow_floor,
+        sharpen_amt,
+    ] = params;
+    if width < 4
+        || height < 4
+        || (chroma_blend <= 0.01 && luma_blend <= 0.01 && sharpen_amt <= 0.01)
+    {
         return;
     }
     let src = bgra.to_vec();
@@ -481,6 +732,7 @@ fn denoise_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f
                         let (cy, cco, ccg) = to_ycocg(src_ref, src_row + x * 4);
                         let (mut sum_y, mut sum_wy) = (0.0f32, 0.0f32);
                         let (mut sum_co, mut sum_cg, mut sum_wc) = (0.0f32, 0.0f32, 0.0f32);
+                        let (mut blur_y, mut min_y, mut max_y) = (0.0f32, cy, cy);
                         for ky in -1..=1isize {
                             let ny = (yi + ky).clamp(0, h_max) as usize * width * 4;
                             let wy_s = if ky == 0 { 1.0f32 } else { 0.5 };
@@ -488,6 +740,9 @@ fn denoise_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f
                                 let nx = (xi + kx).clamp(0, w_max) as usize * 4;
                                 let sw = wy_s * if kx == 0 { 1.0f32 } else { 0.5 };
                                 let (ny_v, nco, ncg) = to_ycocg(src_ref, ny + nx);
+                                blur_y += ny_v * sw;
+                                min_y = min_y.min(ny_v);
+                                max_y = max_y.max(ny_v);
                                 let dy = ny_v - cy;
                                 let dco = nco - cco;
                                 let dcg = ncg - ccg;
@@ -502,9 +757,24 @@ fn denoise_preview_bgra(bgra: &mut [u8], width: usize, height: usize, params: [f
                                 sum_wy += wy;
                             }
                         }
-                        let oy = cy + (sum_y / sum_wy.max(1e-6) - cy) * luma_blend;
-                        let oco = cco + (sum_co / sum_wc.max(1e-6) - cco) * chroma_blend;
-                        let ocg = ccg + (sum_cg / sum_wc.max(1e-6) - ccg) * chroma_blend;
+                        let mut oy = cy + (sum_y / sum_wy.max(1e-6) - cy) * luma_blend;
+                        if sharpen_amt > 0.01 {
+                            let hp = oy - blur_y * 0.25;
+                            let mag = hp.abs();
+                            if mag > 0.014 {
+                                let cored = hp.signum() * (mag - 0.014);
+                                oy = (oy + cored * sharpen_amt)
+                                    .clamp((min_y - 0.02).max(0.0), (max_y + 0.02).min(1.0));
+                            }
+                        }
+                        let mut oco = cco + (sum_co / sum_wc.max(1e-6) - cco) * chroma_blend;
+                        let mut ocg = ccg + (sum_cg / sum_wc.max(1e-6) - ccg) * chroma_blend;
+                        if shadow_floor > 0.001 {
+                            let st = (oy / shadow_floor).clamp(0.0, 1.0);
+                            let keep = 0.25 + 0.75 * (st * st * (3.0 - 2.0 * st));
+                            oco *= keep;
+                            ocg *= keep;
+                        }
                         let t = oy - 0.5 * ocg;
                         let r = ((t + 0.5 * oco) * 255.0).round().clamp(0.0, 255.0) as u8;
                         let g = ((oy + 0.5 * ocg) * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -557,22 +827,45 @@ pub fn preview(
     let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
     let zone_of_x: Vec<usize> = (0..width).map(|x| x * ZONES_X / width).collect();
 
-    // When lens shading is flat (untuned), precompute black subtraction,
-    // scaling, white balance, and digital-gain lift for every 10-bit code so
-    // the inner pixel loop does zero float divisions.
+    // Precompute AE-space lift LUTs (untuned fast path) and display-space lift
+    // LUTs (`display_lift` when `preview_enhance` matches still-photo brightness).
+    let enhance = rendering.preview_enhance;
+    let ltm_strength = if enhance {
+        rendering.preview_ltm_strength
+    } else {
+        [0.0, 0.0]
+    };
     let mut lut_r = [0f32; 1024];
     let mut lut_g = [0f32; 2047];
     let mut lut_b = [0f32; 1024];
+    let mut dlut_r = [0f32; 1024];
+    let mut dlut_g = [0f32; 2047];
+    let mut dlut_b = [0f32; 1024];
     let mut hist_bin = [0u8; 1024];
     for code in 0..1024usize {
         let norm = ((code as f32 - black).max(0.0)) * scale;
         lut_r[code] = lift(norm * wr, digital);
         lut_b[code] = lift(norm * wb, digital);
+        dlut_r[code] = if enhance {
+            display_lift(norm * wr, digital)
+        } else {
+            lut_r[code]
+        };
+        dlut_b[code] = if enhance {
+            display_lift(norm * wb, digital)
+        } else {
+            lut_b[code]
+        };
         hist_bin[code] = ((code as f32 - black).max(0.0) * hist_scale).min(255.0) as u8;
     }
-    for (sum, slot) in lut_g.iter_mut().enumerate() {
+    for sum in 0..2047usize {
         let norm = ((sum as f32 * 0.5 - black).max(0.0)) * scale;
-        *slot = lift(norm * wg, digital);
+        lut_g[sum] = lift(norm * wg, digital);
+        dlut_g[sum] = if enhance {
+            display_lift(norm * wg, digital)
+        } else {
+            lut_g[sum]
+        };
     }
 
     // Dynamic work-stealing over output-row strips so big.LITTLE CPUs never
@@ -593,6 +886,9 @@ pub fn preview(
             let lut_r = &lut_r;
             let lut_g = &lut_g;
             let lut_b = &lut_b;
+            let dlut_r = &dlut_r;
+            let dlut_g = &dlut_g;
+            let dlut_b = &dlut_b;
             let hist_bin = &hist_bin;
             handles.push(scope.spawn(move || {
                 const TILE: usize = 8;
@@ -683,7 +979,7 @@ pub fn preview(
                                 let raw = sum.map(|v| ((v + n / 2) / n) as u16);
                                 let peakest = peak[0].max(peak[1]).max(peak[2]).max(peak[3]);
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
-                                let mut rgb = if let Some(shader) = &shader {
+                                let (ae_rgb, mut rgb) = if let Some(shader) = &shader {
                                     let [sr, sg, sb] = shader.at(cell_x);
                                     let r = (raw[0] as f32 - black).max(0.0) * scale * sr;
                                     let g = (((raw[1] + raw[2]) as f32) * 0.5 - black).max(0.0)
@@ -697,11 +993,21 @@ pub fn preview(
                                         row_zones[zone][2] += b;
                                         row_counts[zone] += 1;
                                     }
-                                    [
+                                    let ae = [
                                         lift(r * wr, digital),
                                         lift(g * wg, digital),
                                         lift(b * wb, digital),
-                                    ]
+                                    ];
+                                    let disp = if enhance {
+                                        [
+                                            display_lift(r * wr, digital),
+                                            display_lift(g * wg, digital),
+                                            display_lift(b * wb, digital),
+                                        ]
+                                    } else {
+                                        ae
+                                    };
+                                    (ae, disp)
                                 } else {
                                     let g_sum = raw[1] + raw[2];
                                     if peakest < clip_u16 {
@@ -714,21 +1020,45 @@ pub fn preview(
                                             raw[3].saturating_sub(black_u16) as u32;
                                         row_counts[zone] += 1;
                                     }
-                                    [
-                                        lut_r[raw[0] as usize],
-                                        lut_g[g_sum as usize],
-                                        lut_b[raw[3] as usize],
-                                    ]
+                                    (
+                                        [
+                                            lut_r[raw[0] as usize],
+                                            lut_g[g_sum as usize],
+                                            lut_b[raw[3] as usize],
+                                        ],
+                                        [
+                                            dlut_r[raw[0] as usize],
+                                            dlut_g[g_sum as usize],
+                                            dlut_b[raw[3] as usize],
+                                        ],
+                                    )
                                 };
-                                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                                luminance += luma as f64;
+                                let ae_luma =
+                                    0.2126 * ae_rgb[0] + 0.7152 * ae_rgb[1] + 0.0722 * ae_rgb[2];
+                                luminance += ae_luma as f64;
                                 if rendering.processing.centre_meter
                                     && x >= width / 4
                                     && x < width - width / 4
                                     && y >= height / 4
                                     && y < height - height / 4
                                 {
-                                    middle[(luma.min(1.) * 255. + 0.5) as usize] += 1;
+                                    middle[(ae_luma.min(1.) * 255. + 0.5) as usize] += 1;
+                                }
+                                if ltm_strength[0] > 0.01 || ltm_strength[1] > 0.01 {
+                                    let disp_luma =
+                                        0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                                    let gain_ltm = preview_ltm_gain(
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        disp_luma,
+                                        &rendering.preview_ltm_base,
+                                        ltm_strength,
+                                    );
+                                    rgb[0] *= gain_ltm;
+                                    rgb[1] *= gain_ltm;
+                                    rgb[2] *= gain_ltm;
                                 }
                                 if peakest > knee_u16 {
                                     let clipping =
@@ -846,9 +1176,14 @@ pub fn preview(
 
     let cells = (width * height) as u32;
     let stats = stats_from_raw(&histogram, zones, counts, luminance, cells, &middle);
-    if rendering.processing.denoise {
-        let params = preview_denoise_params(true, gain, digital);
-        denoise_preview_bgra(&mut bgra, out_width, out_height, params);
+    if rendering.preview_enhance || rendering.processing.denoise {
+        let params = preview_refine_params(
+            rendering.preview_enhance,
+            rendering.processing.denoise,
+            gain,
+            digital,
+        );
+        refine_preview_bgra(&mut bgra, out_width, out_height, params);
     }
     (
         Preview {
@@ -1169,30 +1504,56 @@ pub fn spot_luminance(bgra: &[u8], width: usize, height: usize, x: f32, y: f32) 
 
 /// Moves `rendering` toward the white balance `stats` show.
 /// Also sets the lens shading for that light at digital gain `digital`.
+///
+/// Uses smooth Gaussian locus-proximity weighting and sublinear (`sqrt`) zone
+/// luminance normalization so a small bright monitor or lamp cannot overpower
+/// neutral surfaces across the rest of the scene.
 pub fn balance(stats: &Stats, rendering: &mut Rendering, colour: &Colour, digital: f32) {
     rendering.shading = shading_at(colour, rendering.light, digital);
     let mut sum = [0f64; 3];
+    let inv_2sig2 = 0.5 / (LOCUS_SIGMA * LOCUS_SIGMA);
     for (zone, &count) in stats.zones.iter().zip(&stats.counts) {
         if count == 0 {
             continue;
         }
-        let g = zone[1] / count as f64;
-        if (g as f32) < ZONE_FLOOR {
+        let g = (zone[1] / count as f64) as f32;
+        if g < ZONE_FLOOR {
             continue;
         }
         let (mut rg, mut bg) = ((zone[0] / zone[1]) as f32, (zone[2] / zone[1]) as f32);
-        if colour.locus.is_empty() || project(colour, &mut rg, &mut bg).1 <= LOCUS_BAND {
-            for channel in 0..3 {
-                sum[channel] += zone[channel];
-            }
+        if !rg.is_finite() || !bg.is_finite() {
+            continue;
         }
+        let w_locus = if colour.locus.is_empty() {
+            1.0
+        } else {
+            let dist = project(colour, &mut rg, &mut bg).1;
+            if dist > LOCUS_BAND {
+                continue;
+            }
+            (-(dist * dist) * inv_2sig2).exp()
+        };
+        // Sublinear brightness weight capped at mid-high luminance prevents a
+        // blazing bright screen/lamp in a few zones from dominating the room.
+        let w_bright = g.min(0.45).sqrt() as f64;
+        let w = w_locus as f64 * w_bright;
+        let rg_raw = zone[0] / zone[1];
+        let bg_raw = zone[2] / zone[1];
+        sum[0] += rg_raw * w;
+        sum[1] += w;
+        sum[2] += bg_raw * w;
     }
     if sum[1] <= 0.0 {
-        // No grey zone: the whole frame's grey world.
-        for zone in &stats.zones {
-            for channel in 0..3 {
-                sum[channel] += zone[channel];
+        // No grey zone: fallback to sublinear grey world over all lit zones.
+        for (zone, &count) in stats.zones.iter().zip(&stats.counts) {
+            if count == 0 || zone[1] <= 0.0 {
+                continue;
             }
+            let g = (zone[1] / count as f64) as f32;
+            let w = g.min(0.45).sqrt().max(1e-4) as f64;
+            sum[0] += (zone[0] / zone[1]) * w;
+            sum[1] += w;
+            sum[2] += (zone[2] / zone[1]) * w;
         }
         if sum[1] <= 0.0 {
             return;
@@ -1297,29 +1658,136 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
     std::array::from_fn(|index| a.m[index] + (b.m[index] - a.m[index]) * t)
 }
 
-/// How sharp `preview` is around (`x`, `y`), 0 to 1 across it: the green's
-/// gradient over its mean, so exposure changes do not move it.
+/// How sharp `preview` is around (`x`, `y`), 0 to 1 across it.
 pub fn sharpness(preview: &Preview, x: f32, y: f32) -> f32 {
-    sharpness_slice(&preview.bgra, preview.width, preview.height, x, y)
+    focus_score(&preview.bgra, preview.width, preview.height, x, y, 1.0)
 }
 
+/// Contrast-AF sharpness metric at base ISO (delegates to [`focus_score`]).
 pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32) -> f32 {
-    let half = width.min(height) / 8;
-    let cx = (x * width as f32) as usize;
-    let cy = (y * height as f32) as usize;
-    let left = cx.saturating_sub(half).min(width - 2 * half - 1);
-    let top = cy.saturating_sub(half).min(height - 2 * half - 1);
-    let green = |x: usize, y: usize| bgra[(y * width + x) * 4 + 1] as f32;
-    let (mut gradient, mut sum) = (0f32, 0f32);
-    for y in top..top + 2 * half {
-        for x in left..left + 2 * half {
-            let here = green(x, y);
-            gradient += (green(x + 1, y) - here).powi(2) + (green(x, y + 1) - here).powi(2);
-            sum += here;
+    focus_score(bgra, width, height, x, y, 1.0)
+}
+
+/// Noise-resistant, center-weighted multi-band Tenengrad focus metric around
+/// (`x`, `y`) in 0..1 preview coordinates.
+///
+/// Applies a 3x3 binomial (1-2-1) pre-filter before central-difference
+/// gradients so Nyquist single-pixel noise has zero response, adds ISO-scaled
+/// noise coring so high-ISO dark grain never creates false peaks, combines
+/// fine (stride 1) and medium (stride 2) bands to form a wide smooth funnel
+/// even from heavy defocus, and normalizes by local mean luminance so AE steps
+/// do not skew the focus curve.
+pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso: f32) -> f32 {
+    if width < 8 || height < 8 || bgra.len() < width.saturating_mul(height).saturating_mul(4) {
+        return 0.0;
+    }
+    let half = (width.min(height) / 10).clamp(4, 120);
+    let roi_w = (2 * half).min(width);
+    let roi_h = (2 * half).min(height);
+    if roi_w < 6 || roi_h < 6 {
+        return 0.0;
+    }
+    let xf = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let yf = if y.is_finite() {
+        y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cx = (xf * width as f32) as usize;
+    let cy = (yf * height as f32) as usize;
+    let left = cx.saturating_sub(roi_w / 2).min(width - roi_w);
+    let top = cy.saturating_sub(roi_h / 2).min(height - roi_h);
+
+    // Extract luma into a compact L1-resident scratch buffer and apply a
+    // separable [1, 2, 1] / 4 binomial filter to kill Nyquist pixel noise.
+    let len = roi_w * roi_h;
+    let mut tmp = vec![0.0f32; len];
+    let mut smooth = vec![0.0f32; len];
+    for ry in 0..roi_h {
+        let src_row = (top + ry) * width * 4 + left * 4;
+        let dst_row = ry * roi_w;
+        for rx in 0..roi_w {
+            let off = src_row + rx * 4;
+            let b = bgra[off] as f32;
+            let g = bgra[off + 1] as f32;
+            let r = bgra[off + 2] as f32;
+            smooth[dst_row + rx] = 0.25 * r + 0.50 * g + 0.25 * b;
         }
     }
-    let mean = sum / (4 * half * half) as f32;
-    gradient / (mean * mean).max(1.0)
+    // Horizontal 1-2-1.
+    for ry in 0..roi_h {
+        let row = ry * roi_w;
+        tmp[row] = smooth[row];
+        tmp[row + roi_w - 1] = smooth[row + roi_w - 1];
+        for rx in 1..roi_w - 1 {
+            tmp[row + rx] =
+                0.25 * (smooth[row + rx - 1] + 2.0 * smooth[row + rx] + smooth[row + rx + 1]);
+        }
+    }
+    // Vertical 1-2-1.
+    for rx in 0..roi_w {
+        smooth[rx] = tmp[rx];
+        smooth[(roi_h - 1) * roi_w + rx] = tmp[(roi_h - 1) * roi_w + rx];
+    }
+    for ry in 1..roi_h - 1 {
+        let rm = (ry - 1) * roi_w;
+        let rc = ry * roi_w;
+        let rp = (ry + 1) * roi_w;
+        for rx in 0..roi_w {
+            smooth[rc + rx] = 0.25 * (tmp[rm + rx] + 2.0 * tmp[rc + rx] + tmp[rp + rx]);
+        }
+    }
+
+    let iso = if iso.is_finite() {
+        iso.clamp(1.0, 128.0)
+    } else {
+        1.0
+    };
+    let fine_floor = 1.6 + 1.15 * iso.sqrt();
+    let med_floor = 0.70 * fine_floor;
+    let mid_x = (roi_w - 1) as f32 * 0.5;
+    let mid_y = (roi_h - 1) as f32 * 0.5;
+    let inv_hx = 1.0 / mid_x.max(1.0);
+    let inv_hy = 1.0 / mid_y.max(1.0);
+
+    let mut energy = 0.0f64;
+    let mut luma_sum = 0.0f64;
+    let mut w_sum = 0.0f64;
+    for ry in 2..roi_h - 2 {
+        let wy = 1.0 - 0.65 * ((ry as f32 - mid_y) * inv_hy).abs();
+        let rm2 = (ry - 2) * roi_w;
+        let rm1 = (ry - 1) * roi_w;
+        let rc = ry * roi_w;
+        let rp1 = (ry + 1) * roi_w;
+        let rp2 = (ry + 2) * roi_w;
+        for rx in 2..roi_w - 2 {
+            let wx = 1.0 - 0.65 * ((rx as f32 - mid_x) * inv_hx).abs();
+            let w = (wx * wy) as f64;
+            let fx = smooth[rc + rx + 1] - smooth[rc + rx - 1];
+            let fy = smooth[rp1 + rx] - smooth[rm1 + rx];
+            let f_mag = (fx * fx + fy * fy).sqrt();
+            let f_cored = (f_mag - fine_floor).max(0.0);
+
+            let mx = smooth[rc + rx + 2] - smooth[rc + rx - 2];
+            let my = smooth[rp2 + rx] - smooth[rm2 + rx];
+            let m_mag = (mx * mx + my * my).sqrt();
+            let m_cored = (m_mag - med_floor).max(0.0);
+
+            energy += w * (f_cored * f_cored + 0.35 * m_cored * m_cored) as f64;
+            luma_sum += w * smooth[rc + rx] as f64;
+            w_sum += w;
+        }
+    }
+    if w_sum <= 0.0 {
+        return 0.0;
+    }
+    let mean = (luma_sum / w_sum) as f32;
+    let norm = (mean * mean + 18.0 * 18.0) as f64 * w_sum;
+    (energy * 1000.0 / norm) as f32
 }
 
 #[cfg(test)]
@@ -1553,6 +2021,113 @@ mod tests {
         let luma = spot_luminance(&bgra, 40, 40, 0.5, 0.5).unwrap();
         assert!((luma - TARGET_MEAN).abs() < 0.02, "luma={luma}");
         assert!(spot_luminance(&[], 0, 0, 0.5, 0.5).is_none());
+    }
+
+    #[test]
+    fn focus_score_rejects_high_iso_noise_and_prefers_sharp_center_edges() {
+        let (w, h) = (160usize, 120usize);
+        // 1. High-frequency 1-pixel checkerboard noise (pure Nyquist noise).
+        let mut noisy = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if ((x + y) & 1) == 0 { 110u8 } else { 145u8 };
+                let off = (y * w + x) * 4;
+                noisy[off] = v;
+                noisy[off + 1] = v;
+                noisy[off + 2] = v;
+            }
+        }
+        let sc_noise = super::focus_score(&noisy, w, h, 0.5, 0.5, 16.0);
+
+        // 2. Real sharp step edge across the center.
+        let mut sharp = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 60u8 } else { 200u8 };
+                let off = (y * w + x) * 4;
+                sharp[off] = v;
+                sharp[off + 1] = v;
+                sharp[off + 2] = v;
+            }
+        }
+        let sc_sharp = super::focus_score(&sharp, w, h, 0.5, 0.5, 16.0);
+
+        // 3. Defocused (blurred) version of the same edge.
+        let mut blurry = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let t = ((x as f32 - (w as f32 * 0.5 - 6.0)) / 12.0).clamp(0.0, 1.0);
+                let v = (60.0 + 140.0 * t).round() as u8;
+                let off = (y * w + x) * 4;
+                blurry[off] = v;
+                blurry[off + 1] = v;
+                blurry[off + 2] = v;
+            }
+        }
+        let sc_blurry = super::focus_score(&blurry, w, h, 0.5, 0.5, 16.0);
+
+        assert!(
+            sc_noise < 0.01,
+            "Nyquist noise should be rejected: {sc_noise}"
+        );
+        assert!(
+            sc_sharp > sc_blurry * 2.0,
+            "sharp edge ({sc_sharp}) must beat blurred edge ({sc_blurry})"
+        );
+    }
+
+    #[test]
+    fn awb_resists_small_bright_cool_screen_in_warm_room() {
+        let tuned = Colour {
+            locus: vec![
+                LocusPoint {
+                    ct: 2800.0,
+                    rg: 0.80,
+                    bg: 0.35,
+                },
+                LocusPoint {
+                    ct: 6500.0,
+                    rg: 0.40,
+                    bg: 0.75,
+                },
+            ],
+            ccms: vec![Ccm {
+                ct: 5000.0,
+                m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }],
+            shading: Vec::new(),
+        };
+        let n = super::ZONES_X * super::ZONES_Y;
+        let mut zones = vec![[0.0f64; 3]; n];
+        let mut counts = vec![100u32; n];
+        // 180 dim warm neutral room zones (g = 0.04, rg = 0.80, bg = 0.35 -> 2800 K).
+        for z in &mut zones {
+            let g = 4.0; // sum over 100 cells => mean 0.04
+            *z = [g * 0.80, g, g * 0.35];
+        }
+        // 12 blazing bright cool monitor zones (g = 0.80, 20x brighter -> 6500 K).
+        for z in zones.iter_mut().take(12) {
+            let g = 80.0;
+            *z = [g * 0.40, g, g * 0.75];
+        }
+        counts.truncate(n);
+        let stats = Stats {
+            mean: 0.12,
+            high: 0.8,
+            peak_high: 0.9,
+            centre: None,
+            zones,
+            counts,
+        };
+        let mut rendering = Rendering::neutral(&tuned);
+        for _ in 0..25 {
+            super::balance(&stats, &mut rendering, &tuned, 1.0);
+        }
+        assert!(
+            rendering.light < 3800.0,
+            "warm room should dominate 12 bright cool monitor zones, got {} K",
+            rendering.light
+        );
     }
 }
 
