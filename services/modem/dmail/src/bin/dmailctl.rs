@@ -22,6 +22,8 @@ use dmail::{location as loc, modem, network};
 use futures_lite::{StreamExt, future};
 
 const USAGE: &str = "usage: dmailctl services
+       dmailctl sleep-mute
+       dmailctl sleep-unmute
        dmailctl status
        dmailctl number
        dmailctl unlock
@@ -44,6 +46,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["services"] => future::block_on(services()),
+        [action @ ("sleep-mute" | "sleep-unmute")] => sleep_mute_result(
+            action,
+            future::block_on(set_sleep_mute(action == "sleep-mute")),
+        ),
         ["status"] => future::block_on(status()),
         ["number"] => future::block_on(number()),
         ["unlock"] => future::block_on(unlock()),
@@ -73,6 +79,36 @@ fn main() -> ExitCode {
             eprintln!("dmailctl: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Asks the running daemon to silence or restore the NAS telemetry on its
+/// own QMI client id; a separate ctl client would leave that id voting.
+async fn set_sleep_mute(mute: bool) -> Result<()> {
+    let conn = zbus::connection::Builder::system()?.build().await?;
+    conn.call_method(
+        Some("org.dmail"),
+        dmail::bus::PATH,
+        Some("org.dmail.Modem1"),
+        "SetSleepMute",
+        &(mute,),
+    )
+    .await?;
+    Ok(())
+}
+
+fn sleep_mute_result(action: &str, result: Result<()>) -> Result<()> {
+    result.map_err(|e| format!("{action} failed: {e}"))?;
+    println!("dmailctl: daemon {action} acknowledged");
+    Ok(())
+}
+
+#[test]
+fn sleep_mute_propagates_refusals() {
+    for action in ["sleep-mute", "sleep-unmute"] {
+        let err = sleep_mute_result(action, Err("refused".into())).unwrap_err();
+        assert_eq!(err.to_string(), format!("{action} failed: refused"));
+        assert!(sleep_mute_result(action, Ok(())).is_ok());
     }
 }
 
@@ -546,7 +582,6 @@ async fn send(number: &str, text: &str) -> Result {
 
 const LINK: &str = "rmnet_data0";
 const MUX_ID: u8 = 1;
-const METRIC: u32 = 10000;
 
 /// Brings a data session up on `apn` and holds it until a signal or the
 /// network ends it, on the data path the phone's device file names. The
@@ -562,10 +597,12 @@ async fn data_up(signals: &mut Signals, apn: &str) -> Result {
     if !serving.packet_attached() {
         return Err("packet service not attached".into());
     }
-    let dpm = client(service::DPM).await?;
-    data::open_port(&dpm, endpoint, cfg.dpm.rx, cfg.dpm.tx).await?;
+    if endpoint.kind == data::ENDPOINT_EMBEDDED {
+        let dpm = client(service::DPM).await?;
+        data::open_port(&dpm, endpoint, cfg.dpm.rx, cfg.dpm.tx).await?;
+    }
     let wda = client(service::WDA).await?;
-    data::set_format(&wda, endpoint, qmap, cfg.dl_datagrams, cfg.dl_datagram_size).await?;
+    data::set_format(&wda, endpoint, qmap, cfg).await?;
 
     let net = Netlink::new()?;
     // The link is dmail's alone: whatever is left of it is stale.
@@ -594,8 +631,11 @@ async fn hold_session(
     net.set_up(&cfg.ipa_netdev, None)?;
     let wds = client(service::WDS).await?;
     data::bind_mux(&wds, endpoint, MUX_ID).await?;
+    if endpoint.kind == data::ENDPOINT_PCIE {
+        data::bind_subscription(&wds, data::SUBSCRIPTION_PRIMARY).await?;
+    }
     data::prefer_ipv4(&wds).await?;
-    let handle = match data::start(&wds, apn).await? {
+    let handle = match data::start(&wds, apn, cfg.profile).await? {
         (Ok(handle), _) => handle,
         (Err(e), why) => return Err(format!("session refused: {e}, {why:?}").into()),
     };
@@ -603,7 +643,7 @@ async fn hold_session(
         let s = data::settings(&wds).await?;
         net.set_up(LINK, Some(s.mtu.unwrap_or(cfg.mtu_max).min(cfg.mtu_max)))?;
         net.add_address(LINK, s.address, s.prefix)?;
-        net.add_default_route(LINK, METRIC)?;
+        net.add_default_route(LINK, cfg.route_metric())?;
         println!(
             "connected on {apn}: {}/{} mtu {:?} dns {:?}",
             s.address, s.prefix, s.mtu, s.dns

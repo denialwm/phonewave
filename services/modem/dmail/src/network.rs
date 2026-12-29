@@ -88,6 +88,26 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+// Some Fusion firmware returns Chinese PLMN names as untagged UTF-16LE.
+// Prefer clean UTF-8 and restrict the fallback to plausible Chinese names.
+fn plmn_name(mcc: u16, raw: &[u8]) -> String {
+    let utf8 = String::from_utf8_lossy(raw);
+    if matches!(mcc, 460 | 461)
+        && (matches!(utf8, std::borrow::Cow::Owned(_)) || utf8.chars().any(char::is_control))
+        && raw.len() >= 4
+        && raw.len().is_multiple_of(2)
+    {
+        let (pairs, _) = raw.as_chunks::<2>();
+        let words = pairs.iter().copied().map(u16::from_le_bytes);
+        if let Ok(name) = char::decode_utf16(words).collect::<Result<String, _>>()
+            && name.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        {
+            return name;
+        }
+    }
+    utf8.into_owned()
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -105,7 +125,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = plmn_name(mcc, p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -285,6 +305,18 @@ pub async fn report_changes(nas: &Client) -> Result<(), Error> {
     let msg = Message::request(CONFIG_SIGNAL_INFO)
         .with(0x10, rssi)
         .with(0x16, rsrp);
+    nas.call(msg, TIMEOUT).await.map(drop)
+}
+
+/// Silences the NAS indications and the signal thresholds for sleep: the same
+/// messages as `report_changes` with every mask zeroed. `report_changes` is
+/// the restore path.
+pub async fn mute(nas: &Client) -> Result<(), Error> {
+    let msg = Message::request(REGISTER_INDICATIONS)
+        .with(0x10, [0])
+        .with(0x13, [0])
+        .with(0x19, [0])
+        .with(0x21, [0, 0]);
     nas.call(msg, TIMEOUT).await.map(drop)
 }
 

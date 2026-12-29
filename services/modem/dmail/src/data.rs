@@ -4,11 +4,12 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use crate::config::Qmap;
+use crate::config::{DataConfig, Qmap};
 use crate::qmi::{Client, Error, Message};
 
 const DPM_OPEN_PORT: u16 = 0x20;
 const WDA_SET_DATA_FORMAT: u16 = 0x20;
+const WDA_GET_DATA_FORMAT: u16 = 0x21;
 const WDS_START_NETWORK: u16 = 0x20;
 const WDS_STOP_NETWORK: u16 = 0x21;
 pub const WDS_PACKET_SERVICE_STATUS: u16 = 0x22;
@@ -28,11 +29,12 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// Starting a session waits for the network to accept it.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub const ENDPOINT_PCIE: u32 = 3;
 pub const ENDPOINT_EMBEDDED: u32 = 4;
 /// The subscription the primary SIM session serves, whichever slot it is on.
 pub const SUBSCRIPTION_PRIMARY: u32 = 1;
 
-/// The hardware data endpoint between the modem and the SoC's IPA.
+/// The hardware data endpoint between the modem and the host.
 #[derive(Clone, Copy, Debug)]
 pub struct Endpoint {
     pub kind: u32,
@@ -63,21 +65,43 @@ pub async fn set_format(
     wda: &Client,
     endpoint: Endpoint,
     qmap: Qmap,
-    dl_datagrams: u32,
-    dl_size: u32,
+    cfg: &DataConfig,
 ) -> Result<(), Error> {
     let aggregation = match qmap {
         Qmap::V4 => AGGREGATION_QMAP_V4,
         Qmap::V5 => AGGREGATION_QMAP_V5,
     };
-    let msg = Message::request(WDA_SET_DATA_FORMAT)
+    let mut msg = Message::request(WDA_SET_DATA_FORMAT)
         .with(0x11, LINK_LAYER_RAW_IP.to_le_bytes())
         .with(0x12, aggregation.to_le_bytes())
         .with(0x13, aggregation.to_le_bytes())
-        .with(0x15, dl_datagrams.to_le_bytes())
-        .with(0x16, dl_size.to_le_bytes())
+        .with(0x15, cfg.dl_datagrams.to_le_bytes())
+        .with(0x16, cfg.dl_datagram_size.to_le_bytes())
         .with(0x17, endpoint.bytes());
-    wda.call(msg, TIMEOUT).await.map(drop)
+    // WDA Set uses 0x1b/0x1c for uplink limits, unlike Get's 0x17/0x18.
+    for (tag, limit) in [(0x1b, cfg.ul_datagrams), (0x1c, cfg.ul_datagram_size)] {
+        if let Some(value) = limit {
+            msg = msg.with(tag, value.to_le_bytes());
+        }
+    }
+    wda.call(msg, TIMEOUT).await?;
+    if endpoint.kind == ENDPOINT_PCIE {
+        let query = Message::request(WDA_GET_DATA_FORMAT).with(0x10, endpoint.bytes());
+        let format = wda.call(query, TIMEOUT).await?;
+        let field = |tag| {
+            let bytes = format.tlv(tag)?.try_into().ok()?;
+            Some(u32::from_le_bytes(bytes))
+        };
+        // On MHI, check the negotiated format before starting the session.
+        if field(0x11) != Some(LINK_LAYER_RAW_IP)
+            || field(0x12) != Some(aggregation)
+            || field(0x13) != Some(aggregation)
+            || !matches!(field(0x16), Some(size) if size > 0 && size <= cfg.dl_datagram_size)
+        {
+            return Err(Error::Malformed("PCIe QMAP framing not confirmed"));
+        }
+    }
+    Ok(())
 }
 
 /// Ties this WDS client's session to `mux_id` on `endpoint`.
@@ -192,12 +216,19 @@ pub fn end_reason(msg: &Message) -> EndReason {
     }
 }
 
-/// Starts an IPv4 session on `apn`. Returns the outcome, the session handle on
-/// success, and the network's reasons on failure.
-pub async fn start(wds: &Client, apn: &str) -> Result<(Result<u32, Error>, EndReason), Error> {
-    let msg = Message::request(WDS_START_NETWORK)
-        .with(0x14, apn.as_bytes())
-        .with(0x19, [IPV4]);
+/// Starts an IPv4 session. An explicit APN takes precedence over the modem's
+/// stored 3GPP profile. Returns the handle or the reason for refusal.
+pub async fn start(
+    wds: &Client,
+    apn: &str,
+    profile: Option<u8>,
+) -> Result<(Result<u32, Error>, EndReason), Error> {
+    let msg = Message::request(WDS_START_NETWORK);
+    let msg = match profile {
+        Some(index) if apn.is_empty() => msg.with(0x31, [index]),
+        _ => msg.with(0x14, apn.as_bytes()),
+    }
+    .with(0x19, [IPV4]);
     let reply = wds.request(msg, START_TIMEOUT).await?;
     let outcome = reply.result().and_then(|()| match reply.tlv(0x01) {
         Some(&[a, b, c, d]) => Ok(u32::from_le_bytes([a, b, c, d])),
