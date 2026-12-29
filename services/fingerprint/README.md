@@ -16,7 +16,7 @@ each sensor family and the contact children.
 | [`g6`](g6) | Goodix G6 optical, in Trusty | `g6.app` | `oriole` |
 | [`fpc`](fpc) | FPC1542 side capacitive, in Beanpod iSEE TEE | `7778c03f...ta` | `pissarro` |
 | [`chipone`](chipone) | Chipone side capacitive | `fngap64`, a legacy QSEE app from the modem partition | `hawao` |
-| [`fpc-qsee`](fpc-qsee) | FPC1020 rear capacitive, in QSEE | `fpctzappfingerprint` | `barbet` |
+| [`fpc-qsee`](fpc-qsee) | FPC1020 rear capacitive and FPC1264 side capacitive, in QSEE | `fpctzappfingerprint`, `fpcliu` | `barbet`, `liuqin` |
 
 `uff/` also holds what every phone shares: the libfprint driver and its
 patches, the helper, the presentation and touch contact clients, the

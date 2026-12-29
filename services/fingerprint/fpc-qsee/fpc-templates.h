@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* The trusted application's biometric and template API, and the database
- * commands that go through the file service. Response offsets follow the
- * command catalogue verified on the phone: a status at +8 everywhere, the
- * enrol countdown at +12, identifiers and the challenge at +16, and the
- * string commands' length at +12 with the text at +16. */
+/* The trusted applications' biometric and template API. FPC1020 carries
+ * status at +8 and its parameters at +12. FPC1264's fpcliu reports status
+ * through the ioctl and starts ordinary parameters at +8. Blob commands
+ * keep their length at +12 and bytes at +16 in both protocols. */
 #ifndef FPC_TEMPLATES_H
 #define FPC_TEMPLATES_H
 
@@ -20,6 +19,7 @@
 /* The enrol statuses the HAL distinguishes: 1 and 5 accepted a sample,
  * 6 the same area again, 0 the enrollment is complete. */
 int fpc_sample_code(int32_t status);
+int fpc_enrol_sample_code(const struct fpc_tac *t, int32_t status, uint32_t remaining);
 
 int fpc_challenge(struct fpc_tac *t, uint64_t *challenge);
 int fpc_token(struct fpc_tac *t, const uint8_t *token, size_t len);
@@ -32,7 +32,7 @@ int fpc_load_empty(struct fpc_tac *t);
 int fpc_load_instance_data(struct fpc_tac *t);
 
 int fpc_begin(struct fpc_tac *t);
-/* Returns the TA's enrol status; remaining is the countdown at +12. */
+/* Returns the TA's enrol status and the protocol-specific countdown. */
 int fpc_enrol(struct fpc_tac *t, uint32_t *remaining);
 int fpc_end(struct fpc_tac *t, uint32_t *id);
 int fpc_identify(struct fpc_tac *t, uint32_t *id);

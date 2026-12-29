@@ -44,25 +44,40 @@ int32_t fpc_tac_ta_status(const void *page)
 	return status;
 }
 
-/* Sends one command page; the transfer status (>= 0) or a negative errno. */
+/* The two applications put ordinary parameters at different offsets.
+ * Blob and database-transfer commands retain their explicit +12 layout. */
+int fpc_tac_command_at(struct fpc_tac *t, uint32_t group, uint32_t cmd,
+		       size_t offset, const void *in, size_t in_len,
+		       void *out, size_t out_len)
+{
+	struct fpc_qsee_cmd c = {0};
+	int status;
+
+	if (out)
+		memset(out, 0, out_len);
+	if ((offset != 8 && offset != 12) ||
+	    in_len > FPC_QSEE_PAGE_SIZE - offset ||
+	    out_len > FPC_QSEE_PAGE_SIZE || (in_len && !in))
+		return -EINVAL;
+	fpc_tac_put(c.data, sizeof(c.data), group, cmd, NULL, 0);
+	if (in_len)
+		memcpy(c.data + offset, in, in_len);
+	c.size = t->protocol == FPC_PROTOCOL_1264 ? sizeof(c.data) : offset + in_len;
+	if (ioctl(t->fd, FPC_QSEE_IOC_CMD, &c)) {
+		status = -errno;
+	} else {
+		status = c.status;
+		if (out)
+			memcpy(out, c.data, out_len);
+	}
+	explicit_bzero(&c, sizeof(c));
+	return status;
+}
+
 int fpc_tac_command(struct fpc_tac *t, uint32_t group, uint32_t cmd,
 		    const void *in, size_t in_len, void *out, size_t out_len)
 {
-	struct fpc_qsee_cmd c;
-
-	/* A failed call leaves a cleared reply, never stale stack bytes. */
-	if (out)
-		memset(out, 0, out_len);
-	if (in_len > FPC_QSEE_PAGE_SIZE - 12 || out_len > FPC_QSEE_PAGE_SIZE)
-		return -EINVAL;
-	fpc_tac_put(c.data, sizeof(c.data), group, cmd, in, in_len);
-	c.size = 12 + in_len;
-	c.status = 0;
-	if (ioctl(t->fd, FPC_QSEE_IOC_CMD, &c))
-		return -errno;
-	if (out)
-		memcpy(out, c.data, out_len);
-	return c.status;
+	return fpc_tac_command_at(t, group, cmd, 12, in, in_len, out, out_len);
 }
 
 int fpc_reset(struct fpc_tac *t, int assert)
@@ -86,73 +101,64 @@ int fpc_wait_irq(struct fpc_tac *t, uint32_t timeout_ms)
 int fpc_sensor_init(struct fpc_tac *t)
 {
 	static const unsigned int settle_ms[] = {10, 20};
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int32_t status;
+	int status;
 	size_t i;
 
-	if (fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page, sizeof(page)) < 0)
-		return -EIO;
-	status = fpc_tac_ta_status(page);
-	if (status != -12)
-		return status ? -EIO : 0;
+	status = fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, NULL, 0);
+	for (i = 0; status == -12 && i < sizeof(settle_ms) / sizeof(settle_ms[0]); i++) {
+		int ret = fpc_reset(t, 1);
 
-	for (i = 0; i < sizeof(settle_ms) / sizeof(settle_ms[0]); i++) {
-		if (fpc_reset(t, 1))
-			return -errno;
+		if (ret)
+			return ret;
 		usleep(settle_ms[i] * 1000);
-		if (fpc_reset(t, 0))
-			return -errno;
+		ret = fpc_reset(t, 0);
+		if (ret)
+			return ret;
 		usleep(settle_ms[i] * 1000);
-		if (fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, page,
-				    sizeof(page)) < 0)
-			return -EIO;
-		status = fpc_tac_ta_status(page);
-		if (status == 0)
-			return 0;
-		if (status != -12)
-			return -EIO;
+		status = fpc_tac_command(t, FPC_GROUP_SENSOR, 0, NULL, 0, NULL, 0);
 	}
-	return -EIO;
+	return status ? -EIO : 0;
 }
 
 int fpc_arm(struct fpc_tac *t)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
+	int ret;
 
-	/* Drop a latched interrupt first, so the wait is this touch's. */
-	fpc_wait_irq(t, 0);
-	if (fpc_tac_command(t, FPC_GROUP_SENSOR, 3, NULL, 0, page, sizeof(page)) < 0)
-		return -errno;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	/* Drop the old edge. FPC1264 also pulses its IRQ while arming. */
+	ret = fpc_wait_irq(t, 0);
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
+	ret = fpc_tac_command(t, FPC_GROUP_SENSOR, 3, NULL, 0, NULL, 0);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (t->protocol == FPC_PROTOCOL_1264) {
+		ret = fpc_wait_irq(t, 0);
+		if (ret && ret != -ETIMEDOUT)
+			return ret;
+	}
+	return 0;
 }
 
-/* Returns 0 when an image was taken, 3 to retry, negative on error. */
 int fpc_capture(struct fpc_tac *t, uint32_t *quality)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
+	uint32_t waited = 1;
 	int ret;
 
-	ret = fpc_tac_command(t, FPC_GROUP_SENSOR, 4, NULL, 0, page, sizeof(page));
-	if (ret < 0)
-		return ret;
 	if (quality)
+		*quality = 0;
+	if (t->protocol == FPC_PROTOCOL_1264)
+		return fpc_tac_command_at(t, FPC_GROUP_SENSOR, 4, 8,
+					  &waited, sizeof(waited), NULL, 0);
+	ret = fpc_tac_command(t, FPC_GROUP_SENSOR, 4, NULL, 0, page, sizeof(page));
+	if (ret >= 0 && quality)
 		memcpy(quality, page + 16, sizeof(*quality));
-	return fpc_tac_ta_status(page);
+	return ret;
 }
 
-/* Whether a finger is present: > 0 yes, 0 no, negative on error. The stock
- * HAL runs this after the touch IRQ, which the sensor also raises when the
- * wait is armed, so its answer decides whether the edge was a finger. */
-
-/* Return the sensor to its deep sleep; the stock HAL does this after every
- * capture, and the next arm wakes it into touch detection. */
 int fpc_sleep(struct fpc_tac *t)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_SENSOR, 5, NULL, 0,
-				  page, sizeof(page));
+	int ret = fpc_tac_command(t, FPC_GROUP_SENSOR, 5, NULL, 0, NULL, 0);
 
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }
