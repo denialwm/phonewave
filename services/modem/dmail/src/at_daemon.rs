@@ -1155,6 +1155,7 @@ impl AtLife {
     /// The SIM is gone, or locked: so is what was read from it.
     fn close_sim(&mut self, d: &Daemon<'_>) {
         self.imsi = None;
+        self.props.mcc = 0;
         if self.phonebook.take().is_some() {
             d.bus.contacts_changed();
         }
@@ -1232,6 +1233,7 @@ impl AtLife {
                     .find(|l| l.len() >= 14 && l.bytes().all(|b| b.is_ascii_digit()))
             {
                 log(format!("SIM ready, IMSI prefix {}...", &imsi[..5]));
+                self.props.mcc = imsi.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
                 self.imsi = Some(imsi.clone());
                 let files = SimFiles(self.at.clone());
                 self.phonebook = Some(Phonebook::open(d.ex, d.bus.clone(), files));

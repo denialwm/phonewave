@@ -1248,6 +1248,7 @@ impl Life {
             self.sim_ready(d, props).await;
         } else {
             props.number.clear();
+            props.mcc = 0;
             self.close_phonebook(d);
             self.end_session().await;
             self.refresh_network(d, props).await;
@@ -1259,6 +1260,7 @@ impl Life {
     async fn sim_ready(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
         self.open_phonebook(d);
         self.read_number(props).await;
+        self.read_mcc(props).await;
         self.refresh_network(d, props).await;
         self.import_stored(d).await;
         self.connect(d).await;
@@ -1285,6 +1287,18 @@ impl Life {
             Err(e) => {
                 log(format!("own number: {e}"));
                 String::new()
+            }
+        };
+    }
+
+    /// The open SIM's home MCC, for Modem1.Mcc.
+    async fn read_mcc(&self, props: &mut ModemProps) {
+        props.mcc = match network::home_network(&self.m.nas).await {
+            Ok(Some((mcc, _))) => mcc,
+            Ok(None) => 0,
+            Err(e) => {
+                log(format!("home network: {e}"));
+                0
             }
         };
     }
@@ -1963,6 +1977,7 @@ impl Life {
         self.sim = Sim::Missing;
         self.close_phonebook(d);
         props.number.clear();
+        props.mcc = 0;
         if let Err(e) = self.open_sim(d, props).await {
             log(e);
         }

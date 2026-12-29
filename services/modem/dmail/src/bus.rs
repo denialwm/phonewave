@@ -99,6 +99,8 @@ pub struct ModemProps {
     pub pin_retries: u32,
     pub sim_slot: u8,
     pub number: String,
+    /// The SIM's home MCC, or 0 when no SIM is open or it is unknown.
+    pub mcc: u16,
     pub attached: bool,
     /// VoLTE: off, registering, registered.
     pub ims: String,
@@ -120,6 +122,7 @@ impl ModemProps {
             pin_retries: 0,
             sim_slot,
             number: String::new(),
+            mcc: 0,
             attached: false,
             ims: "off".into(),
             radio_powered: true,
@@ -179,6 +182,12 @@ impl Modem {
     #[zbus(property)]
     fn number(&self) -> String {
         self.props.number.clone()
+    }
+
+    /// The SIM's home MCC, or 0 when no SIM is open or it is unknown.
+    #[zbus(property)]
+    fn mcc(&self) -> u16 {
+        self.props.mcc
     }
 
     /// Registered with packet service attached: mobile data can start.
@@ -1316,6 +1325,9 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.number != p.number {
                 m.number_changed(e).await?;
+            }
+            if old.mcc != p.mcc {
+                m.mcc_changed(e).await?;
             }
             if old.attached != p.attached {
                 m.attached_changed(e).await?;

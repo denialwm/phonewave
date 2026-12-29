@@ -398,6 +398,7 @@ impl Life {
                     "no-sim"
                 }
                 .into();
+                props.mcc = 0;
                 d.publish_modem(props);
                 self.carrier = None;
                 self.ims.stopped();
@@ -427,6 +428,8 @@ impl Life {
                 return self.radio_up(d, props).await;
             }
         };
+        props.mcc = sim.imsi.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        d.publish_modem(props);
         let found = carrier::open(&self.cfg.cfg_db)
             .map_err(|e| format!("{}: {e}", self.cfg.cfg_db.display()))
             .and_then(|db| carrier::lookup(&db, &sim));
