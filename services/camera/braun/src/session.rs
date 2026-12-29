@@ -21,8 +21,8 @@ use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, DevelopOptions, Group};
 use crate::proto::{
-    self, CaptureConfig, CaptureMode, FlashMode, FocusMode, Reply, Request, Shared, Telemetry,
-    WbMode,
+    self, CaptureConfig, CaptureMode, FlashMode, FocusMode, OrientationMode, Reply, Request,
+    Shared, Telemetry, WbMode,
 };
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
@@ -152,6 +152,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         wb_mode: WbMode::Auto,
         focus_mode: FocusMode::Auto,
         capture_config: CaptureConfig::default(),
+        orientation: OrientationMode::Device,
     };
     std::thread::Builder::new()
         .name(format!("session {}", session.id))
@@ -280,20 +281,28 @@ fn orientation() -> zbus::Result<zbus::blocking::Proxy<'static>> {
     Ok(sensors)
 }
 
-/// The two cameras see a turn in opposite directions. Mirroring comes last.
-fn rotation(mount: u32, facing: Facing, edge: &str) -> Option<u32> {
-    let angle = match edge {
-        "normal" => 0,
-        "right-up" => 90,
-        "bottom-up" => 180,
-        "left-up" => 270,
-        _ => return None,
-    };
+/// Effective clockwise photo rotation when the device is held `device_turn`
+/// degrees clockwise from upright (`0`, `90`, `180`, `270`). The two cameras
+/// see a turn in opposite directions. Mirroring comes last.
+fn rotation_for_turn(mount: u32, facing: Facing, device_turn: u16) -> Option<u32> {
+    let turn = u32::from(OrientationMode::normalize_turn(device_turn));
     match facing {
-        Facing::Back => Some((mount + 360 - angle) % 360),
-        Facing::Front => Some((mount + angle) % 360),
+        Facing::Back => Some((mount + turn) % 360),
+        Facing::Front => Some((mount + 360 - turn) % 360),
         Facing::External => None,
     }
+}
+
+/// The two cameras see a turn in opposite directions. Mirroring comes last.
+fn rotation(mount: u32, facing: Facing, edge: &str) -> Option<u32> {
+    let device_turn = match edge {
+        "normal" => 0,
+        "left-up" => 90,
+        "bottom-up" => 180,
+        "right-up" => 270,
+        _ => return None,
+    };
+    rotation_for_turn(mount, facing, device_turn)
 }
 
 #[test]
@@ -325,6 +334,13 @@ fn portrait_and_both_landscapes() {
     }
     assert_eq!(rotation(270, Facing::Back, "undefined"), None);
     assert_eq!(rotation(0, Facing::External, "left-up"), None);
+
+    for (turn, back, front) in [(0, 270, 90), (90, 0, 0), (180, 90, 270), (270, 180, 180)] {
+        assert_eq!(rotation_for_turn(270, Facing::Back, turn), Some(back));
+        assert_eq!(rotation_for_turn(90, Facing::Front, turn), Some(front));
+    }
+    assert_eq!(rotation_for_turn(270, Facing::Back, 450), Some(0));
+    assert_eq!(rotation_for_turn(270, Facing::External, 90), None);
 }
 
 #[test]
@@ -838,6 +854,7 @@ struct Session {
     wb_mode: WbMode,
     focus_mode: FocusMode,
     capture_config: CaptureConfig,
+    orientation: OrientationMode,
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -897,6 +914,7 @@ impl Session {
                 Request::SetWhiteBalance(mode) => self.wb_mode = mode,
                 Request::SetFocusMode(mode) => self.focus_mode = mode,
                 Request::SetCapture(config) => self.capture_config = config,
+                Request::SetOrientation(mode) => self.orientation = mode,
                 Request::Shoot(shot, _) => tell(
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
@@ -1011,9 +1029,14 @@ impl Session {
                 );
                 return Ok(Stop::Close);
             }
-            if let Some(sensors) = &sensors
-                && let Ok(Some(edge)) = sensors.cached_property::<String>("Orientation")
-                && let Some(turn) = rotation(camera.rotation, camera.facing, &edge)
+            let desired_preview_rotation = match self.orientation {
+                OrientationMode::Device => sensors
+                    .as_ref()
+                    .and_then(|sensors| sensors.cached_property::<String>("Orientation").ok()?)
+                    .and_then(|edge| rotation(camera.rotation, camera.facing, &edge)),
+                OrientationMode::FixedPreview { .. } => Some(camera.rotation),
+            };
+            if let Some(turn) = desired_preview_rotation
                 && turn != device.camera.rotation
             {
                 // Keep the cached mount and any photo being developed immutable.
@@ -1219,6 +1242,9 @@ impl Session {
                         }
                         telemetry_dirty = true;
                     }
+                    Request::SetOrientation(mode) => {
+                        self.orientation = mode;
+                    }
                 }
             }
             // A photo waits for the focus sweep: it is taken at the lens's
@@ -1229,6 +1255,7 @@ impl Session {
                         shot,
                         size,
                         fds,
+                        camera.rotation,
                         &mut device,
                         exposure,
                         last_high,
@@ -1480,6 +1507,7 @@ impl Session {
         shot: u32,
         size: Option<(u32, u32)>,
         fds: Vec<OwnedFd>,
+        mount_rotation: u32,
         device: &mut Device,
         exposure: Exposure,
         highlight_level: f32,
@@ -1565,7 +1593,17 @@ impl Session {
         let (raw_frame, groups, burst_exp) = capture_result?;
 
         tell(&self.socket, &Reply::Captured(shot));
-        let camera = device.camera.clone();
+        let camera = match self.orientation {
+            OrientationMode::Device => device.camera.clone(),
+            OrientationMode::FixedPreview { device_turn } => {
+                let mut oriented = (*device.camera).clone();
+                if let Some(turn) = rotation_for_turn(mount_rotation, oriented.facing, device_turn)
+                {
+                    oriented.rotation = turn;
+                }
+                Arc::new(oriented)
+            }
+        };
         let stride = device.stride();
         let socket = self.socket.clone();
         let mut rendering = *rendering;

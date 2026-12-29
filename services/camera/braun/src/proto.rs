@@ -57,6 +57,31 @@ pub enum CaptureMode {
     Dro,
 }
 
+/// How braun turns the live preview and captured photos relative to the
+/// camera's natural mount orientation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrientationMode {
+    /// Follow the device's `braun/orientation` policy.
+    #[default]
+    Device,
+    /// Keep the preview at the camera's natural mount orientation while
+    /// turning captured photos (JPEG and DNG) for a device held `device_turn`
+    /// degrees clockwise from upright (`0`, `90`, `180`, `270`).
+    FixedPreview { device_turn: u16 },
+}
+
+impl OrientationMode {
+    /// Rounds any clockwise angle in degrees to `0`, `90`, `180`, or `270`.
+    pub fn normalize_turn(turn: u16) -> u16 {
+        match ((u32::from(turn) % 360) + 45) / 90 % 4 {
+            1 => 90,
+            2 => 180,
+            3 => 270,
+            _ => 0,
+        }
+    }
+}
+
 /// Hardware LED flash / torch mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlashMode {
@@ -161,6 +186,8 @@ pub enum Request {
     SetFocusMode(FocusMode),
     /// Still photo capture settings.
     SetCapture(CaptureConfig),
+    /// Control how the preview and captured photos follow device rotation.
+    SetOrientation(OrientationMode),
 }
 
 /// What braun says.
@@ -211,6 +238,9 @@ impl Reader<'_> {
     }
     fn bool(&mut self) -> Option<bool> {
         self.u8().map(|b| b != 0)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.take().map(u16::from_le_bytes)
     }
     fn u32(&mut self) -> Option<u32> {
         self.take().map(u32::from_le_bytes)
@@ -361,6 +391,17 @@ impl Request {
                     }
                 }
             }
+            Request::SetOrientation(mode) => {
+                out.push(14);
+                match mode {
+                    OrientationMode::Device => out.push(0),
+                    OrientationMode::FixedPreview { device_turn } => {
+                        out.push(1);
+                        let turn = OrientationMode::normalize_turn(*device_turn);
+                        out.extend_from_slice(&turn.to_le_bytes());
+                    }
+                }
+            }
         }
         out
     }
@@ -478,6 +519,16 @@ impl Request {
                     flash,
                     gps,
                 })
+            }
+            14 => {
+                let mode = match reader.u8()? {
+                    0 => OrientationMode::Device,
+                    1 => OrientationMode::FixedPreview {
+                        device_turn: OrientationMode::normalize_turn(reader.u16()?),
+                    },
+                    _ => return None,
+                };
+                Request::SetOrientation(mode)
             }
             _ => return None,
         })
@@ -824,8 +875,8 @@ mod tests {
     use std::os::fd::AsFd;
 
     use super::{
-        CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, Reply, Request, Shared,
-        Telemetry, WbMode, pair, recv, send,
+        CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, OrientationMode, Reply, Request,
+        Shared, Telemetry, WbMode, pair, recv, send,
     };
 
     #[test]
@@ -912,6 +963,11 @@ mod tests {
                 flash: FlashMode::Torch,
                 gps: None,
             }),
+            Request::SetOrientation(OrientationMode::Device),
+            Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 0 }),
+            Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 90 }),
+            Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 180 }),
+            Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 270 }),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -958,6 +1014,8 @@ mod tests {
         assert_eq!(Request::decode(&[11, 9]), None);
         assert_eq!(Request::decode(&[12, 9]), None);
         assert_eq!(Request::decode(&[13, 9, 92, 0, 0, 0]), None);
+        assert_eq!(Request::decode(&[14, 9]), None);
+        assert_eq!(Request::decode(&[14, 1, 0]), None);
         assert_eq!(Reply::decode(&[6, 0, 0]), None);
     }
 
