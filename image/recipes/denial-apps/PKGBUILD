@@ -4,7 +4,7 @@
 pkgbase=denial-apps
 _apps=(calculator camera clock files gallery packages phone sensors)
 pkgname=("${_apps[@]/#/denial-app-}")
-license=(GPL-3.0-or-later CC-BY-SA-4.0 Apache-2.0)
+license=(GPL-3.0-or-later Apache-2.0)
 _src=$startdir/../../../../denial-apps
 . "$startdir/../recipe.sh"
 # The version follows denial-apps commits only. The apps also build against
@@ -41,7 +41,6 @@ _package_app() {  # APP DESKTOP-NAME
   install -dm755 "$license_dir/LICENSES"
   install -m644 -t "$license_dir/LICENSES" \
     "$_src/LICENSES/GPL-3.0-only.txt" \
-    "$_src/LICENSES/CC-BY-SA-4.0.txt" \
     "$_src/LICENSES/Apache-2.0.txt"
 }
 
