@@ -1,0 +1,97 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# 464XLAT CLAT for an IPv6-only mobile data session.
+#
+# dmail starts clat.service when the network gives a session IPv6 only, and
+# the unit is bound to the cellular link, so it stops when the session ends
+# and dmail removes the link. While it runs, tayga translates IPv4 from this phone (192.0.0.1) and from anything it routes
+# (USB, WireGuard) into IPv6 for the carrier's NAT64. Its private side,
+# fd64::/64, is masqueraded onto the session's own address, so a new
+# address on every session needs nothing. pref64 comes from ipv4only.arpa
+# (RFC 7050) through the carrier's DNS64.
+set -u
+LINK=${CLAT_LINK:-rmnet_data0}
+TUN=clat
+RUN=/run/clat
+TAYGA=${TAYGA:-/usr/bin/tayga}
+# Below the USB gadget's fallback route to the PC (15000), above Wi-Fi.
+METRIC=12000
+MTU=1420
+
+log() { echo "clat: $*"; }
+
+# The NAT64 prefix as a /96: the AAAA answer for ipv4only.arpa minus the
+# well-known address 192.0.0.170 (or .171) in its last 32 bits, which the
+# canonical form always writes as c000:aa (or c000:ab).
+pref64_of() {
+	sed -n 's/^\([0-9a-f:]*:\)c000:a[ab]$/\1/p' | head -n 1 |
+		sed 's/\([^:]\):$/\1::/; s|$|/96|; /^\/96$/d'
+}
+
+pref64() {
+	getent ahostsv6 ipv4only.arpa 2>/dev/null | awk '{print $1}' | pref64_of
+}
+
+# The sysctls up() changes, put back by down() as they were.
+SYSCTLS="net.ipv6.conf.$LINK.accept_ra net.ipv6.conf.all.forwarding net.ipv4.ip_forward"
+
+up() {
+	# The carrier's DNS64 can take a moment after the session comes up.
+	i=0
+	while ! pref=$(pref64) || [ -z "$pref" ]; do
+		i=$((i + 1))
+		[ "$i" -lt 30 ] || { log "no pref64 from ipv4only.arpa"; return 1; }
+		sleep 1
+	done
+	mkdir -p "$RUN"
+	[ -f "$RUN/sysctl" ] || sysctl -e $SYSCTLS > "$RUN/sysctl"
+	cat > "$RUN/tayga.conf" <<C
+tun-device $TUN
+ipv4-addr 192.0.0.2
+ipv6-addr fd64::1
+map 192.0.0.1 fd64::2
+prefix $pref
+C
+	sysctl -q -w "net.ipv6.conf.$LINK.accept_ra=2" net.ipv6.conf.all.forwarding=1 \
+		net.ipv4.ip_forward=1
+	nft -f - <<N
+table ip6 clat
+delete table ip6 clat
+table ip6 clat {
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip6 saddr fd64::/64 oifname "$LINK" masquerade
+	}
+}
+N
+	"$TAYGA" -c "$RUN/tayga.conf" --mktun >/dev/null
+	ip link set dev "$TUN" up mtu "$MTU"
+	ip addr replace 192.0.0.1/29 dev "$TUN"
+	ip addr replace fd64::/64 dev "$TUN"
+	ip route replace default dev "$TUN" metric "$METRIC" mtu "$MTU"
+	"$TAYGA" -c "$RUN/tayga.conf" --nodetach --journal &
+	echo $! > "$RUN/pid"
+	log "up on $LINK, pref64 $pref"
+}
+
+down() {
+	[ -f "$RUN/pid" ] && kill "$(cat "$RUN/pid")" 2>/dev/null
+	rm -f "$RUN/pid"
+	ip link del "$TUN" 2>/dev/null
+	nft delete table ip6 clat 2>/dev/null
+	# accept_ra goes with the link when the session has ended.
+	if [ -f "$RUN/sysctl" ]; then
+		sed 's/ = /=/' "$RUN/sysctl" | xargs -r sysctl -q -e -w 2>/dev/null
+		rm -f "$RUN/sysctl"
+	fi
+	log down
+}
+
+[ "${CLAT_TEST:-}" ] && return 0
+trap 'down; exit 0' TERM INT
+down >/dev/null
+up || { down >/dev/null; exit 1; }
+wait "$(cat "$RUN/pid")"
+st=$?
+down
+exit "$st"

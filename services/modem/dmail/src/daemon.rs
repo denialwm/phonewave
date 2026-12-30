@@ -19,6 +19,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
+use crate::clat;
 use crate::config::{self, Device, Qmap, SIM_SLOTS, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
@@ -2193,6 +2194,10 @@ impl Life {
                     log(format!("cellular DNS: {e}"));
                 }
                 self.follow_routes(d).await;
+                // IPv4 through the carrier's NAT64.
+                if self.family == data::IPV6 {
+                    clat::start(d.bus.connection()).await;
+                }
             }
             Err(e) => {
                 log(format!("data session: {e}"));
