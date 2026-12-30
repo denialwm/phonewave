@@ -428,6 +428,49 @@ last.
 | Native apps | ? | | |
 | Android apps | works | 2026-12-23, 7.3.10-devices73, user | Droidloom. The cell's Turnip mis-rendered into UBWC images (icons with holes), so the phone runs it without UBWC (`droidloom-noubwc.service`, droidloom#184). The cell's Mesa 26.3.0 has the same wrong A620 entry as the host's (mesa/mesa#17406); whether that caused the holes is not tested, and on 2026-12-25 they did not show with UBWC on |
 
+## redfin: Google Pixel 5 (SM7250)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-27, 7.4.0-devices41-redfin, probe | `boot_a` (`boot-41g.img`); UFS root, systemd running with no failed units; slot `b` is unbootable |
+| Display | works | 2026-12-27, 7.4.0-devices41-redfin, user | Samsung S6E3HC2, 1080x2340 at 90 Hz; HBM and dimming follow the stock mapping; Denial status bar and island clear the corner camera hole |
+| Brightness | works | 2026-12-20, 7.3.7-devices20-redfin, user | DSI backlight 0-1023; HBM range and quick settings transitions verified |
+| Wake from screen off | partial | 2026-12-27, 7.4.0-devices41-redfin, user | Power key and fingerprint wake clean; S6SY79X double-tap wake works with two fingers or a fingernail but not a finger pad because of the loose display/flex contact |
+| GPU | works | 2026-12-27, 7.4.0-devices41-redfin, probe | Adreno 620; Turnip with the A620 Mesa sync and 8bpp UBWC quirks; Denial 0.7.12 runs GLES (`DENIAL_NO_VULKAN=1`) because its Vulkan stagecraft path still faults on this A620; 0 GPU faults in GLES |
+| Touch | works | 2026-12-21, 7.3.7-devices33-redfin, probe | S6SY79X SPI multitouch; palm and grip touches report as `MT_TOOL_PALM` |
+| Keys | works | 2026-12-16, 7.3.7+, probe | Power and volume keys |
+| Haptics | works | 2026-12-19, camera follow-up, probe | TI DRV2624 with stock LRA tuning; `drv2624:haptics` force feedback |
+| Storage | works | 2026-12-16, 7.3.7+, probe | UFS |
+| USB device | works | 2026-12-16, 7.3.7+, probe | USB NCM networking and ACM console |
+| USB host | partial | 2026-12-17, 7.3.7+, probe | USB-C dual-role and `snd-usb-audio` built in; physical host device untested |
+| Video out (USB-C) | none | 2026-12-20, user | DisplayPort AUX/SBU path is unpopulated; see `devices/redfin/displayport.md` |
+| Charging | works | 2026-12-27, 7.4.0-devices41-redfin, probe | PM7250B multi-step CV charging, thermal mitigation and Type-C sink; P9382 wireless receiver probes with no Qi pad test; full low-to-full charge cycle untested |
+| Battery | works | 2026-12-27, 7.4.0-devices41-redfin, probe | COS profile from the pack EEPROM, QG learned health 69% (2764/4000 mAh), 170 mOhm internal resistance; capacity rate-limited to 1%/10 s; stayed 95-97% under 4.23-4.38 V and -0.59..+0.16 A steps |
+| Wi-Fi | partial | 2026-12-17, 7.3.7+, probe | WCN3990 behind the modem; WPA2-PSK and WPA3-SAE work; WPA2/3-Enterprise/EAP in Denial does not work |
+| Bluetooth | works | 2026-12-27, 7.4.0-devices41-redfin, probe | WCN3990 on hci_qca; pairing, A2DP both ways and HFP CVSD SCO over BTFM SLIMbus; HFP is AG-only, wideband mSBC/LC3 untested |
+| Speakers | works | 2026-12-27, 7.4.0-devices41-redfin, user | Dual CS35L41 on QUIN TDM RX with speaker protection; HiFi quietens the under-display speaker; Voice Call splits earpiece (left) and call speaker (right) |
+| Microphones | works | 2026-12-17, audio verify, probe | RT5514P on PRIMARY TDM TX, 32 kHz mono |
+| Headphone jack | none | | The phone has no headphone jack |
+| Mobile data | ? | | No SIM tested |
+| SMS | ? | | No SIM tested |
+| Calls | ? | | No SIM tested; the Voice Call UCM verb and voice DSP sessions start |
+| Call audio | ? | | No modem call tested |
+| VoLTE | ? | | No SIM tested |
+| GNSS | ? | | Modem GNSS through dmail untested |
+| NFC | partial | 2026-12-17, 7.3.7+, probe | ST21NFC, ST54J eSE and Citadel transport drivers probe and answer raw ioctls; no userspace stack or RF/APDU test |
+| Camera | partial | 2026-12-20, camera follow-up, probe | IMX363 main with LC898129 AF/OIS and flash, IMX481 ultrawide and IMX355 front stream through CAMSS; stock CCM/LSC loaded; per-module calibration absent; front camera hole is described in `boot/tail/denial/front-camera.json` |
+| Flashlight | works | 2026-12-20, camera follow-up, probe | PM8150L flash LED (`led-0`) |
+| Video decode | ? | | Untested |
+| Rotation | works | 2026-12-20, 7.3.7-devices12-redfin, user | steinerd through the ADSP with `steinerd/top` `-x` |
+| Light and proximity | partial | 2026-12-20, redfin sensor verify, probe | TCS3701 through `hexagonrpcd`; ambient light works; proximity is affected by the loose screen/frame |
+| Compass and gyroscope | works | 2026-12-20, 7.3.7-devices12-redfin, user | LSM6DSR gyroscope and LIS2MDL magnetometer with the `steinerd/mag` axis map; steinerd fits the hard-iron bias |
+| Fingerprint | works | 2026-12-21, 7.3.7-devices33-redfin, user | FPC1020 through its trusted application over QSEECOM; enroll, reboot and unlock work |
+| Suspend | works | 2026-12-27, 7.4.0-devices41-redfin, probe | s2idle with PMIC RTC and Bluetooth RX wake; touch suspend/resume and charger/wireless work quiesced; long soak untested |
+| Cooling | partial | 2026-12-17, charging follow-ups, probe | SoC, skin, charger, modem and Wi-Fi zones read; charger and wireless cooling verified by thermal emulation; load throttling untested |
+| Denial | works | 2026-12-27, 7.4.0-devices41-redfin, user | Denial 0.7.12 GLES (`DENIAL_NO_VULKAN=1`), 90 Hz; corner camera hole/insets, quick settings blur and wake/unlock verified; fingerprint success ring can flash red |
+| Native apps | partial | 2026-12-27, 7.4.0-devices41-redfin, user | Settings and Vector5 used; Camera, Gallery and the rest of the Denial app set installed, not all individually retested |
+| Android apps | partial | 2026-12-27, 7.4.0-devices41-redfin, probe | Droidloom cell runs; interactive Android app testing not repeated on boot-41g |
+
 ## pong: Nothing Phone (2) (SM8475)
 
 | Feature | Status | Tested | Notes |

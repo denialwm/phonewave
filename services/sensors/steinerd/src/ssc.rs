@@ -37,6 +37,8 @@ pub mod msg {
     /// A calibration's bias, from a `_cal` sensor.
     pub const CALIBRATION: u32 = 1022;
     pub const MEASUREMENT: u32 = 1025;
+    /// One step from the sensor core's step detector, with no payload.
+    pub const STEP_DETECT_EVENT: u32 = 1029;
 }
 
 /// Attribute ids the daemon reads.

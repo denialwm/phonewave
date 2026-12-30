@@ -36,6 +36,10 @@ sensor hub and nothing more.
   its top edge to magnetic north: in `steinerctl raw mag 25`, less the bias
   steinerd logs, whichever of x and y reads the larger size is the axis,
   with the sign it reads (x at -40 µT is `-x`).
+- Where the magnetometer needs a full axis map, including a reflection,
+  `steinerd/mag` holds a screen-axis map like `x=+y y=+x z=+z` (the sensor
+  core registry's `.orient` form); it takes precedence over `mag-top`.
+  redfin's LIS2MDL uses one.
 
 `steinerctl list` shows what the core offers. If it lists only platform
 sensors (`steinerctl list registry timer` answers, `accel` says none), the
@@ -79,14 +83,16 @@ sensor takes no rate, and the AoC runs a slower rate than a sensor's
 slowest at its slowest: `steinerctl raw pressure`, `steinerctl raw accel
 25`.
 
-The barometer, step counter, pickup, double twist and significant motion
-come from USF only; on a Qualcomm phone their `Has` properties stay false.
-The barometer's slowest rate is once every 10 s, so steinerd runs it once a
+The barometer is read from the sensor core's `pressure` sensor on both
+Qualcomm phones and USF. Pickup, double twist and significant motion come
+from USF only; on a Qualcomm phone their `Has` properties stay false. USF's
+barometer has a slowest rate of once every 10 s, so steinerd runs it once a
 second. USF's step counter counts from zero each time it starts and reports
-after about ten steps; steinerd adds its counts up into `Steps`. Of the
-AoC's two pickup sensors steinerd takes "Quick Pickup", which fires as the
-phone leaves the table; "Device Pickup" came seconds late. The three event
-sensors stay armed while claimed and fire again on the next event.
+after about ten steps, and the sensor core's `step_detect` sends an event
+for each step; steinerd adds both into `Steps`. Of the AoC's two pickup
+sensors steinerd takes "Quick Pickup", which fires as the phone leaves the
+table; "Device Pickup" came seconds late. The three event sensors stay
+armed while claimed and fire again on the next event.
 
 ## Build and install
 
