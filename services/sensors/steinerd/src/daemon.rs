@@ -203,6 +203,8 @@ fn due(at: &mut Option<u64>, now: u64, every: u64) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct UsfSensor {
     id: u32,
+    /// The USF sensor type, which decides how its samples are read.
+    kind: u32,
     /// `None` on change.
     period_ns: Option<i64>,
     max_range: f32,
@@ -283,6 +285,7 @@ enum Wake {
     Samples(Result<Vec<usf::Sample>, usf::Error>),
     Gone,
     Command(Command),
+    Tick,
     Stop,
 }
 
@@ -491,6 +494,9 @@ impl Daemon {
             drop(hub);
             state.lost();
             self.publish(state);
+            // Give the AoC a moment before opening the channel again after a
+            // timeout, rather than spinning on a stuck sensor.
+            Timer::after(HUB_POLL).await;
         }
     }
 
@@ -682,11 +688,69 @@ impl Daemon {
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
-            state.sync(Hubs::Ssc(core)).await;
+            let _ = state.sync(Hubs::Ssc(core)).await;
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
             self.publish(state);
+        }
+    }
+
+    /// Reads the panel's current dpms state and backlight brightness.
+    fn read_display() -> usf::DisplayState {
+        let mut on = true;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains("-DSI-") {
+                    if let Ok(dpms) = std::fs::read_to_string(entry.path().join("dpms")) {
+                        if dpms.trim() != "On" {
+                            on = false;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if !on {
+            return usf::DisplayState {
+                brightness: 0,
+                status: 0,
+                refresh_rate: 0,
+            };
+        }
+        let mut brightness = 0u32;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path().join("brightness")) {
+                    brightness = text.trim().parse().unwrap_or(0);
+                    break;
+                }
+            }
+        }
+        usf::DisplayState {
+            brightness,
+            status: 1,
+            refresh_rate: 60,
+        }
+    }
+
+    /// Sends the panel state to the AoC when it is needed and has changed.
+    async fn send_display(
+        hub: &Hub,
+        state: &State,
+        last: &mut Option<usf::DisplayState>,
+        force: bool,
+    ) {
+        if !state.wants_display() {
+            return;
+        }
+        let current = Self::read_display();
+        if !force && *last == Some(current) {
+            return;
+        }
+        match hub.report_display(&current).await {
+            Ok(()) => *last = Some(current),
+            Err(e) => eprintln!("steinerd: display info: {e}"),
         }
     }
 
@@ -702,12 +766,33 @@ impl Daemon {
             .await
             .map_err(|e| format!("loading the registry: {e}"))?;
         state.discover(hub).await?;
+        let mut display = None;
+        Self::send_display(hub, state, &mut display, true).await;
+        state.sync(Hubs::Usf(hub)).await?;
         self.publish(state);
+        let mut next_display = Instant::now() + Duration::from_secs(1);
         loop {
             let mut sleep_ack = None;
             // Commands and signals first: under a steady stream of samples
             // the hub is ready every time.
-            match future::or(self.outside(), async { Wake::Samples(hub.samples().await) }).await {
+            let samples = async { Wake::Samples(hub.samples().await) };
+            let wants_display = state.wants_display();
+            if !wants_display {
+                next_display = Instant::now() + Duration::from_secs(1);
+            }
+            let wake = if wants_display {
+                let wait = async {
+                    Timer::after(next_display.saturating_duration_since(Instant::now())).await;
+                    Wake::Tick
+                };
+                future::or(future::or(self.outside(), samples), wait).await
+            } else {
+                future::or(self.outside(), samples).await
+            };
+            let refresh_display = matches!(wake, Wake::Tick | Wake::Command(_));
+            let force_display = matches!(wake, Wake::Command(_));
+            let tick = matches!(wake, Wake::Tick);
+            match wake {
                 Wake::Samples(Ok(samples)) => {
                     for s in &samples {
                         state.sample(s);
@@ -718,7 +803,13 @@ impl Daemon {
                 Wake::Stop => return Ok(()),
                 _ => {}
             }
-            state.sync(Hubs::Usf(hub)).await;
+            if tick {
+                next_display = Instant::now() + Duration::from_secs(1);
+            }
+            if refresh_display {
+                Self::send_display(hub, state, &mut display, force_display).await;
+            }
+            state.sync(Hubs::Usf(hub)).await?;
             if let Some(ack) = sleep_ack {
                 let _ = ack.try_send(());
             }
@@ -828,8 +919,17 @@ impl State {
             .is_some_and(|s| s.looked_up && !s.known())
     }
 
+    /// The TMD3719 light and proximity sensors need the panel state while
+    /// they run.
+    fn wants_display(&self) -> bool {
+        !self.suspended
+            && [Kind::Light, Kind::Proximity]
+                .into_iter()
+                .any(|kind| self.claims.get(&kind).is_some_and(|c| !c.is_empty()))
+    }
+
     /// Starts the claimed sensors that are ready and stops the rest.
-    async fn sync(&mut self, hub: Hubs<'_>) {
+    async fn sync(&mut self, hub: Hubs<'_>) -> Result<(), String> {
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
                 self.sources(kind).contains(&source)
@@ -856,6 +956,7 @@ impl State {
             if want == sensor.on {
                 continue;
             }
+            let mut timeout = false;
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -863,29 +964,47 @@ impl State {
                     core.disable(uid).await
                 }
                 .map_err(|e| e.to_string()),
-                (Hubs::Usf(hub), _, Some(s)) => if want {
-                    if source == Source::StepCounter {
-                        self.step_count = None;
+                (Hubs::Usf(hub), _, Some(s)) => {
+                    let done = if want {
+                        if source == Source::StepCounter {
+                            self.step_count = None;
+                        }
+                        hub.start(s.id, s.period_ns)
+                            .await
+                            .map(|h| s.handle = Some(h))
+                    } else {
+                        match s.handle.take() {
+                            Some(h) => hub.stop(s.id, h).await,
+                            None => Ok(()),
+                        }
+                    };
+                    if matches!(&done, Err(usf::Error::Timeout(_))) {
+                        timeout = true;
                     }
-                    hub.start(s.id, s.period_ns)
-                        .await
-                        .map(|h| s.handle = Some(h))
-                } else {
-                    match s.handle.take() {
-                        Some(h) => hub.stop(s.id, h).await,
-                        None => Ok(()),
-                    }
+                    done.map_err(|e| e.to_string())
                 }
-                .map_err(|e| e.to_string()),
                 _ => continue,
             };
             match done {
                 Ok(()) => sensor.on = want,
                 Err(e) => {
                     let verb = if want { "starting" } else { "stopping" };
-                    eprintln!("steinerd: {verb} {}: {e}", source.data_type());
+                    let error = format!("{verb} {}: {e}", source.data_type());
+                    eprintln!("steinerd: {error}");
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
+                    match source {
+                        Source::Proximity if !sensor.on => self.props.near = false,
+                        Source::Light if !sensor.on => self.props.light = -1.0,
+                        _ => {}
+                    }
+                    // A timed-out USF request leaves the AoC channel out of
+                    // step; the caller drops and reopens it. A refusal is
+                    // logged and the other sensors keep their state.
+                    if timeout {
+                        return Err(error);
+                    }
+                    continue;
                 }
             }
             // Nothing reads a stopped sensor: the next claim starts without
@@ -921,11 +1040,12 @@ impl State {
             }
             _ => {}
         }
+        Ok(())
     }
 
     async fn stop(&mut self, hub: Hubs<'_>) {
         self.claims.clear();
-        self.sync(hub).await;
+        let _ = self.sync(hub).await;
     }
 
     /// Finds the sensors USF offers, the first of each type.
@@ -959,7 +1079,18 @@ impl State {
             let Some(kind) = source.usf_kind() else {
                 continue;
             };
-            let Some(info) = infos.iter().find(|i| i.kind == kind) else {
+            // Google's auto-brightness sensor follows the room rather than
+            // the panel's own light; the raw TMD3719 ambient_light is the
+            // fallback where USF does not offer it.
+            let info = if source == Source::Light {
+                infos
+                    .iter()
+                    .find(|i| i.kind == usf::kind::AUTO_BRIGHTNESS)
+                    .or_else(|| infos.iter().find(|i| i.kind == kind))
+            } else {
+                infos.iter().find(|i| i.kind == kind)
+            };
+            let Some(info) = info else {
                 continue;
             };
             eprintln!("steinerd: {}: {}", source.data_type(), info.name);
@@ -969,6 +1100,7 @@ impl State {
                 Sensor {
                     usf: Some(UsfSensor {
                         id: info.id,
+                        kind: info.kind,
                         period_ns,
                         max_range: info.max_range,
                         handle: None,
@@ -988,9 +1120,9 @@ impl State {
     }
 
     fn sample(&mut self, s: &usf::Sample) {
-        let Some((source, max_range)) = self.sensors.iter().find_map(|(source, sensor)| {
+        let Some((source, max_range, kind)) = self.sensors.iter().find_map(|(source, sensor)| {
             let u = sensor.usf?;
-            (sensor.on && u.handle == Some(s.handle)).then_some((*source, u.max_range))
+            (sensor.on && u.handle == Some(s.handle)).then_some((*source, u.max_range, u.kind))
         }) else {
             return;
         };
@@ -1000,13 +1132,26 @@ impl State {
             }
             return;
         }
+        if source == Source::Light {
+            let values = s.floats();
+            // Auto Brightness reports the slow estimate first and the one
+            // that follows the room second; raw ambient_light has one value.
+            let lux = if kind == usf::kind::AUTO_BRIGHTNESS {
+                values.get(1).or_else(|| values.first())
+            } else {
+                values.first()
+            };
+            if let Some(lux) = lux {
+                self.reading(Reading::Lux(*lux), s.timestamp);
+            }
+            return;
+        }
         let reading = match (source, &s.floats()[..]) {
             (Source::Accel, [x, y, z, ..]) => Reading::Accel([*x, *y, *z]),
             (Source::Gyro, [x, y, z, ..]) => Reading::Gyro([*x, *y, *z]),
             (Source::RotationVector, [x, y, z, w, rest @ ..]) => {
                 Reading::Rotation([*x, *y, *z, *w], heading_accuracy(rest.first().copied()))
             }
-            (Source::Light, [lux, ..]) => Reading::Lux(*lux),
             // A distance in cm; the sensor's range means nothing in it.
             (Source::Proximity, [cm, ..]) => Reading::Near(*cm < max_range),
             (Source::Pressure, [hpa, ..]) => Reading::Pressure(*hpa),
