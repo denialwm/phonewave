@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Capture a phone's screen with grim and print the local file path.
 #   phone-shot HOST [SCALE]   (SCALE relative to the logical output; default 1)
+# A dark screen draws no frame to capture: it says so in place of waiting.
 set -euo pipefail
 host=${1:?usage: phone-shot HOST [SCALE]}
 scale=${2:-1}
@@ -9,6 +10,7 @@ dir=${PHONEWAVE_CACHE:-/mnt/development/phonewave-cache}/shots
 out=$dir/$host-$(date +%Y%m%d-%H%M%S).png
 mkdir -p -- "$dir"
 # The SSH user is root on some phones and the session's owner on others.
+trap '[[ -s $out ]] || rm -f -- "$out"' EXIT
 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" sh -s -- "$scale" <<'REMOTE' >"$out"
 set -eu
 for socket in /run/user/*/wayland-*; do [ -S "$socket" ] && break; done
@@ -22,6 +24,10 @@ elif [ "$(id -u)" = 0 ]; then
 else
   as_owner="sudo -n -u $owner"
 fi
-$as_owner env XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="${socket##*/}" grim -s "$1" -
+code=0
+$as_owner env XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="${socket##*/}" \
+  timeout 5 grim -s "$1" - || code=$?
+[ "$code" != 124 ] || echo "no frame in 5 s: the screen is off" >&2
+exit "$code"
 REMOTE
 printf '%s\n' "$out"
