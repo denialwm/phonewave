@@ -38,6 +38,9 @@ const SHIFT_WORTH: f32 = 0.9;
 pub(crate) const TILE_CELLS: usize = 16;
 /// Smooth highlight weight taper width below `camera.clip` (in 10-bit ADU).
 pub(crate) const CLIP_TAPER: f32 = 96.0;
+/// Clip weight of a warped frame's cell that lies outside the sensor: it holds
+/// no data, which is not the same as a clipped cell's 0.
+const NO_DATA: f32 = -1.0;
 const QUALITY: u8 = 92;
 
 /// Options controlling still JPEG development.
@@ -1025,9 +1028,10 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
 }
 
 /// Unpacks one raw frame aligned by `tiles` into a full-resolution linear Bayer
-/// plane (codes above black) and a cell-level clip weight plane. Uses fast
-/// direct copy for near-integer cell shifts and edge-clamped Catmull-Rom
-/// same-color Bayer interpolation for fractional sub-cell shifts.
+/// plane (codes above black) and a cell-level clip weight plane, `NO_DATA`
+/// where the frame does not reach. Uses fast direct copy for near-integer cell
+/// shifts and edge-clamped Catmull-Rom same-color Bayer interpolation for
+/// fractional sub-cell shifts.
 fn unpack_aligned(
     frame: &[u8],
     stride: usize,
@@ -1136,7 +1140,7 @@ fn unpack_aligned(
                                 c_chunk[c_base + cx] = if in_bounds {
                                     clip_weight(peak, camera.clip)
                                 } else {
-                                    0.0
+                                    NO_DATA
                                 };
                             } else {
                                 let r0 = &frame[sy0 * stride..][..stride];
@@ -1149,7 +1153,7 @@ fn unpack_aligned(
                                 c_chunk[c_base + cx] = if in_bounds {
                                     clip_weight(peak, camera.clip)
                                 } else {
-                                    0.0
+                                    NO_DATA
                                 };
                                 b_chunk[dst0 + 2 * cx] = s00 - camera.black;
                                 b_chunk[dst0 + 2 * cx + 1] = s10 - camera.black;
@@ -1185,7 +1189,7 @@ fn unpack_aligned(
                         c_chunk[c_base + cx] = if in_bounds {
                             clip_weight(peak, camera.clip)
                         } else {
-                            0.0
+                            NO_DATA
                         };
 
                         let xs: [usize; 4] = [
@@ -1238,7 +1242,8 @@ fn unpack_aligned(
 
 /// Robustly merges all frames within a single exposure group against the group's
 /// sharpest anchor frame (already aligned to the global reference). Returns
-/// `(mean_bayer_adu, sum_weights_per_cell, mean_clip_weight_per_cell)`.
+/// `(mean_bayer_adu, sum_weights_per_cell, mean_clip_weight_per_cell)`, the last
+/// over the frames that have data in the cell, and 1 where none has.
 #[allow(clippy::too_many_arguments)]
 fn merge_group(
     group: &Group,
@@ -1284,12 +1289,20 @@ fn merge_group(
         unpack_aligned(&group.frames[anchor_idx], stride, camera, &anchor_tiles);
 
     if rest_order.is_empty() {
-        return (anchor_bayer, anchor_cw.clone(), anchor_cw);
+        let (mut weight, mut clip) = (anchor_cw.clone(), anchor_cw);
+        for (w, c) in weight.data.iter_mut().zip(&mut clip.data) {
+            if *w < 0.0 {
+                (*w, *c) = (0.0, 1.0);
+            }
+        }
+        return (anchor_bayer, weight, clip);
     }
 
     let mut accum = Plane::new(width, height);
     let mut weight = Plane::new(cells_x, cells_y);
     let mut clip_sum = Plane::new(cells_x, cells_y);
+    // Frames without data per cell.
+    let mut missed = Plane::new(cells_x, cells_y);
 
     // Seed with anchor frame (weight = anchor_cw).
     for cy in 0..cells_y {
@@ -1298,6 +1311,10 @@ fn merge_group(
         let r1 = (2 * cy + 1) * width;
         for cx in 0..cells_x {
             let cw = anchor_cw.data[c_row + cx];
+            if cw < 0.0 {
+                missed.data[c_row + cx] = 1.0;
+                continue;
+            }
             weight.data[c_row + cx] = cw;
             clip_sum.data[c_row + cx] = cw;
             if cw > 0.0 {
@@ -1329,6 +1346,7 @@ fn merge_group(
             let mut a_rest = accum.data.as_mut_slice();
             let mut w_rest = weight.data.as_mut_slice();
             let mut cs_rest = clip_sum.data.as_mut_slice();
+            let mut m_rest = missed.data.as_mut_slice();
             for w in 0..workers {
                 let cy0 = w * rows_per;
                 if cy0 >= cells_y {
@@ -1338,9 +1356,11 @@ fn merge_group(
                 let (a_chunk, a_next) = a_rest.split_at_mut((cy1 - cy0) * 2 * width);
                 let (w_chunk, w_next) = w_rest.split_at_mut((cy1 - cy0) * cells_x);
                 let (cs_chunk, cs_next) = cs_rest.split_at_mut((cy1 - cy0) * cells_x);
+                let (m_chunk, m_next) = m_rest.split_at_mut((cy1 - cy0) * cells_x);
                 a_rest = a_next;
                 w_rest = w_next;
                 cs_rest = cs_next;
+                m_rest = m_next;
                 let anchor_b = &anchor_bayer;
                 let anchor_c = &anchor_cw;
                 let cur_b = &cur_bayer;
@@ -1356,25 +1376,41 @@ fn merge_group(
                         for cx in 0..cells_x {
                             let cw = cur_c.data[c_src + cx];
                             let acw = anchor_c.data[c_src + cx];
-                            if cw <= 0.0 || acw <= 0.0 {
+                            if cw <= 0.0 || acw == 0.0 {
+                                if cw < 0.0 {
+                                    m_chunk[c_dst + cx] += 1.0;
+                                }
                                 continue;
                             }
-                            let t_a = (acw / 0.15).clamp(0.0, 1.0);
-                            let anchor_gate = t_a * t_a * (3.0 - 2.0 * t_a);
-                            cs_chunk[c_dst + cx] += cw * anchor_gate;
                             let x0 = 2 * cx;
                             let x1 = x0 + 1;
                             let c00 = cur_b.data[r0_src + x0];
                             let c10 = cur_b.data[r0_src + x1];
                             let c01 = cur_b.data[r1_src + x0];
                             let c11 = cur_b.data[r1_src + x1];
-
-                            let a00 = anchor_b.data[r0_src + x0];
-                            let a10 = anchor_b.data[r0_src + x1];
-                            let a01 = anchor_b.data[r1_src + x0];
-                            let a11 = anchor_b.data[r1_src + x1];
-                            let mean_a = 0.25 * (a00 + a10 + a01 + a11);
                             let mean_c = 0.25 * (c00 + c10 + c01 + c11);
+
+                            let mut anchor_gate = 1.0;
+                            let mut mean_a = mean_c;
+                            if acw > 0.0 {
+                                let t_a = (acw / 0.15).clamp(0.0, 1.0);
+                                anchor_gate = t_a * t_a * (3.0 - 2.0 * t_a);
+                                let a00 = anchor_b.data[r0_src + x0];
+                                let a10 = anchor_b.data[r0_src + x1];
+                                let a01 = anchor_b.data[r1_src + x0];
+                                let a11 = anchor_b.data[r1_src + x1];
+                                mean_a = 0.25 * (a00 + a10 + a01 + a11);
+                            } else if w_chunk[c_dst + cx] > 0.0 {
+                                // The anchor has no data here: what the group
+                                // holds so far stands in for it.
+                                mean_a = 0.25
+                                    * (a_chunk[r0_dst + x0]
+                                        + a_chunk[r0_dst + x1]
+                                        + a_chunk[r1_dst + x0]
+                                        + a_chunk[r1_dst + x1])
+                                    / w_chunk[c_dst + cx];
+                            }
+                            cs_chunk[c_dst + cx] += cw * anchor_gate;
                             // Always motion-check against the anchor, smoothly gate
                             // out non-anchor frames where the anchor itself clipped
                             // (preventing both truncated-Gaussian bias and ghosts
@@ -1407,7 +1443,15 @@ fn merge_group(
         let r1 = (2 * cy + 1) * width;
         for cx in 0..cells_x {
             let w = weight.data[c_row + cx];
-            clip_sum.data[c_row + cx] *= inv_n;
+            let without = missed.data[c_row + cx];
+            if without > 0.0 {
+                // Only the frames with data here can say that it clipped.
+                let seen = merged_frames as f32 - without;
+                let clip = &mut clip_sum.data[c_row + cx];
+                *clip = if seen > 0.0 { *clip / seen } else { 1.0 };
+            } else {
+                clip_sum.data[c_row + cx] *= inv_n;
+            }
             if w > 1e-6 {
                 let inv = 1.0 / w;
                 accum.data[r0 + 2 * cx] *= inv;
@@ -3554,21 +3598,159 @@ mod tests {
         );
     }
 
+    /// Frames of one exposure as a shaking hand takes them: `value(x, y)` is
+    /// the scene's light per cell over black, and each frame looks at it from
+    /// its own place `at`, in cells. The first one is the sharpest.
+    fn handheld(
+        (w, h): (usize, usize),
+        exposure: f32,
+        at: &[(i32, i32)],
+        value: impl Fn(i32, i32) -> f32,
+    ) -> Group {
+        let frames = at
+            .iter()
+            .enumerate()
+            .map(|(idx, &(dx, dy))| {
+                let crisp = if idx == 0 { 0.11 } else { 0.10 };
+                pack_raw10(w, h, |x, y| {
+                    let (x, y) = ((x / 2) as i32 + dx, (y / 2) as i32 + dy);
+                    let grain = noise(1, (x + 64) as usize, (y + 64) as usize) - 0.5;
+                    let light = value(x, y) * (1.0 + crisp * grain);
+                    (64.0 + light * exposure).round().min(1023.0) as u16
+                })
+            })
+            .collect();
+        Group { exposure, frames }
+    }
+
+    /// The photo from the CPU and, where there is one, from the GPU, which
+    /// must agree along the edges.
+    fn develop_everywhere(
+        (w, h): (usize, usize),
+        groups: &[Group],
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let camera = test_camera(w as u32, h as u32, Bayer::Rggb, 0);
+        let rendering = Rendering::neutral(&camera.colour);
+        let opts = DevelopOptions::default();
+        let stride = w * 5 / 4;
+        let (cpu, _, _, _) = develop_to_rgb_cpu(
+            groups, &camera, stride, 0.6, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let Ok(gpu) = Gpu::new() else {
+            eprintln!("skipping the GPU photo: no hardware Vulkan device");
+            return vec![("cpu", cpu)];
+        };
+        let (gpu, _, _, _) = crate::photo_gpu::develop_to_rgb_gpu(
+            &gpu, groups, &camera, stride, 0.6, 1.0, 1.0, None, &rendering, &opts,
+        )
+        .unwrap();
+        let edge: Vec<f32> = (0..cpu.len())
+            .filter(|i| {
+                let (x, y) = (i / 3 % w, i / 3 / w);
+                x.min(w - 1 - x).min(y).min(h - 1 - y) < 8
+            })
+            .map(|i| cpu[i].abs_diff(gpu[i]) as f32)
+            .collect();
+        let mad = edge.iter().sum::<f32>() / edge.len() as f32;
+        assert!(mad < 1.0, "GPU vs CPU mismatch at the edges: MAD={mad:.3}");
+        vec![("cpu", cpu), ("gpu", gpu)]
+    }
+
     #[test]
-    fn warp_zeros_out_of_bounds_border_weights() {
+    fn shaken_burst_keeps_dark_edges_dark() {
+        // Nothing here comes near clipping. Every frame but the reference
+        // moved the same way, so at two edges most frames have no data.
+        let size = (512usize, 448usize);
+        let light = |x: i32, y: i32| 40.0 + 100.0 * scene((x + 300) as usize, (y + 300) as usize);
+        let burst = |at: &[(i32, i32)]| {
+            [
+                handheld(size, 1.0, at, light),
+                handheld(size, 0.25, &at[1..4], light),
+            ]
+        };
+        let steady = develop_everywhere(size, &burst(&[(0, 0); 5]));
+        for way in [1, -1] {
+            let moved = [(0, 0), (4, 4), (4, 4), (4, 0), (0, 4)].map(|(x, y)| (x * way, y * way));
+            for ((path, shaken), (_, steady)) in
+                develop_everywhere(size, &burst(&moved)).iter().zip(&steady)
+            {
+                let brighter = |i: usize| shaken[i] as i32 - steady[i] as i32;
+                let worst = (0..shaken.len()).max_by_key(|&i| brighter(i)).unwrap();
+                assert!(
+                    brighter(worst) < 16,
+                    "{path}, moved {way}: ({}, {}) is {} and {} without shake",
+                    worst / 3 % size.0,
+                    worst / 3 / size.0,
+                    shaken[worst],
+                    steady[worst]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shaken_burst_keeps_highlights_at_the_edge() {
+        // A window that only the short exposure holds reaches over the top
+        // and the bottom of the frame, a lamp that clips in every frame over
+        // its sides.
+        let size = (512usize, 448usize);
+        let light = |x: i32, y: i32| {
+            let detail = scene((x + 300) as usize, (y + 300) as usize);
+            if (100..140).contains(&x) && !(40..184).contains(&y) {
+                1100.0 + 100.0 * detail
+            } else if (90..130).contains(&y) && !(30..226).contains(&x) {
+                9000.0
+            } else {
+                40.0 + 100.0 * detail
+            }
+        };
+        for way in [1, -1] {
+            let moved = [(0, 0), (4, 4), (4, 4), (4, 0)].map(|(x, y)| (x * way, y * way));
+            let groups = [
+                handheld(size, 1.0, &moved, light),
+                // The sharpest frame lacks an edge that the other one has.
+                handheld(size, 0.25, &[moved[1], moved[0]], light),
+            ];
+            for (path, photo) in develop_everywhere(size, &groups) {
+                let at = |x: usize, y: usize| photo[(y * size.0 + x) * 3 + 1];
+                for y in 200..240 {
+                    for x in (0..16).chain(496..512) {
+                        assert!(
+                            at(x, y) >= 250,
+                            "{path}, moved {way}: the lamp is {} at ({x}, {y})",
+                            at(x, y)
+                        );
+                    }
+                }
+                for y in (0..16).chain(432..448) {
+                    for x in 216..264 {
+                        assert!(
+                            (190..235).contains(&at(x, y)),
+                            "{path}, moved {way}: the window is {} at ({x}, {y})",
+                            at(x, y)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warp_marks_cells_outside_the_sensor() {
         let (w, h) = (64usize, 64usize);
         let stride = w * 5 / 4;
         let cam = test_camera(w as u32, h as u32, Bayer::Bggr, 0);
         let raw = pack_raw10(w, h, |_, _| 220);
         // Shifted by +4 cells in X and -3 cells in Y: right 4 cell columns and
-        // top 3 cell rows fall outside the source sensor and must get weight 0.
+        // top 3 cell rows fall outside the source sensor and hold no data.
         let tiles = TileField::uniform(w / 2, h / 2, (4, -3));
         let (_, cw) = unpack_aligned(&raw, stride, &cam, &tiles);
-        assert_eq!(cw.at(0, 0), 0.0, "top shifted edge should have weight 0");
+        assert_eq!(cw.at(0, 0), NO_DATA, "top shifted edge has no data");
         assert_eq!(
             cw.at(w / 2 - 1, 16),
-            0.0,
-            "right shifted edge should have weight 0"
+            NO_DATA,
+            "right shifted edge has no data"
         );
         assert!(
             cw.at(10, 10) > 0.99,

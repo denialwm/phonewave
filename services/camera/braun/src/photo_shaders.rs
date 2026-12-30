@@ -550,6 +550,10 @@ fn fold_i(idx: i32, length: i32) -> u32 {
     return u32(clamp(f, 0, length - 1));
 }
 
+// Clip weight of a cell that lies outside the sensor. It holds no data, which
+// is not the same as a clipped cell's 0.
+const NO_DATA: f32 = -1.0;
+
 fn clip_weight(peak: f32, clip: f32, taper: f32) -> f32 {
     let t = clamp((clip - peak) / taper, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
@@ -653,7 +657,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_bayer[dr1 + dx0] = src_bayer[sr1 + sx0];
         dst_bayer[dr1 + dx0 + 1u] = src_bayer[sr1 + sx1];
         let peak = src_peak[(sy0 >> 1u) * cells_x + (sx0 >> 1u)];
-        dst_cw[cy * cells_x + cx] = select(0.0, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
+        dst_cw[cy * cells_x + cx] = select(NO_DATA, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
         return;
     }
 
@@ -677,7 +681,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         max(src_peak[pcy0 * cells_x + pcx0], src_peak[pcy0 * cells_x + pcx1]),
         max(src_peak[pcy1 * cells_x + pcx0], src_peak[pcy1 * cells_x + pcx1]),
     );
-    dst_cw[cy * cells_x + cx] = select(0.0, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
+    dst_cw[cy * cells_x + cx] = select(NO_DATA, clip_weight(peak, p.cfg.x, p.cfg.y), in_bounds);
 
     let xs = vec4<u32>(
         u32(clamp(bcx - 1, 0, cx_max)) * 2u,
@@ -708,10 +712,12 @@ struct Params {
 }
 
 @group(0) @binding(0) var<storage, read> warped_bayer: array<f32>;
+// Negative where the frame has no data.
 @group(0) @binding(1) var<storage, read> warped_cw: array<f32>;
 @group(0) @binding(2) var<storage, read> anchor_bayer: array<f32>;
 @group(0) @binding(3) var<storage, read_write> accum: array<f32>;
-// group_state: .x = weight_sum, .y = clip_sum, .z = anchor_cw, .w = unused
+// group_state: .x = weight_sum, .y = clip_sum, .z = anchor_cw,
+//              .w = frames without data
 @group(0) @binding(4) var<storage, read_write> state: array<vec4<f32>>;
 @group(0) @binding(5) var<uniform> p: Params;
 
@@ -746,29 +752,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c11 = warped_bayer[r1 + x1];
 
     if p.dims.z != 0u {
-        state[cidx] = vec4<f32>(cw, cw, cw, 0.0);
-        accum[r0 + x0] = c00 * cw;
-        accum[r0 + x1] = c10 * cw;
-        accum[r1 + x0] = c01 * cw;
-        accum[r1 + x1] = c11 * cw;
+        let w = max(cw, 0.0);
+        state[cidx] = vec4<f32>(w, w, cw, select(0.0, 1.0, cw < 0.0));
+        accum[r0 + x0] = c00 * w;
+        accum[r0 + x1] = c10 * w;
+        accum[r1 + x0] = c01 * w;
+        accum[r1 + x1] = c11 * w;
         return;
     }
 
     var st = state[cidx];
     let acw = st.z;
-    if cw <= 0.0 || acw <= 0.0 {
+    if cw <= 0.0 || acw == 0.0 {
+        if cw < 0.0 {
+            state[cidx].w = st.w + 1.0;
+        }
         return;
     }
-    let t_a = clamp(acw / 0.15, 0.0, 1.0);
-    let anchor_gate = t_a * t_a * (3.0 - 2.0 * t_a);
-    st.y = st.y + cw * anchor_gate;
-
-    let a00 = anchor_bayer[r0 + x0];
-    let a10 = anchor_bayer[r0 + x1];
-    let a01 = anchor_bayer[r1 + x0];
-    let a11 = anchor_bayer[r1 + x1];
-    let mean_a = 0.25 * (a00 + a10 + a01 + a11);
     let mean_c = 0.25 * (c00 + c10 + c01 + c11);
+
+    var anchor_gate = 1.0;
+    var mean_a = mean_c;
+    if acw > 0.0 {
+        let t_a = clamp(acw / 0.15, 0.0, 1.0);
+        anchor_gate = t_a * t_a * (3.0 - 2.0 * t_a);
+        let a00 = anchor_bayer[r0 + x0];
+        let a10 = anchor_bayer[r0 + x1];
+        let a01 = anchor_bayer[r1 + x0];
+        let a11 = anchor_bayer[r1 + x1];
+        mean_a = 0.25 * (a00 + a10 + a01 + a11);
+    } else if st.x > 0.0 {
+        // The anchor has no data here: what the group holds so far stands in
+        // for it.
+        mean_a = 0.25 * (accum[r0 + x0] + accum[r0 + x1] + accum[r1 + x0] + accum[r1 + x1]) / st.x;
+    }
+    st.y = st.y + cw * anchor_gate;
     let diff = abs(mean_c - mean_a);
     let sigma = raw_sigma(mean_a, p.cfg.x) * 0.7071;
     let ratio = diff / max(3.2 * sigma, 1.0);
@@ -790,7 +808,7 @@ pub(super) const NORM_GROUP_WGSL: &str = r#"
 struct Params {
     // [width, height, 0, 0]
     dims: vec4<u32>,
-    // [inv_frame_count, 0, 0, 0]
+    // [inv_frame_count, frame_count, 0, 0]
     cfg: vec4<f32>,
 }
 
@@ -812,7 +830,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let cidx = cy * cells_x + cx;
     var st = state[cidx];
-    st.y = st.y * p.cfg.x;
+    if st.w > 0.0 {
+        // Only the frames with data here can say that it clipped.
+        let seen = p.cfg.y - st.w;
+        st.y = select(1.0, st.y / max(seen, 1.0), seen > 0.0);
+    } else {
+        st.y = st.y * p.cfg.x;
+    }
     state[cidx] = st;
     if st.x > 1e-6 {
         let inv = 1.0 / st.x;

@@ -1432,9 +1432,10 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
             // Normalize this group by its actual merged frame count and merge
             // into HDR radiance accumulators (+ finalize after last group).
             let tm = Instant::now();
+            let merged = merged_frames.max(1) as f32;
             let norm_u = NormGroupUniform {
                 dims: [width as u32, height as u32, 0, 0],
-                cfg: [1.0 / merged_frames.max(1) as f32, 0.0, 0.0, 0.0],
+                cfg: [1.0 / merged, merged, 0.0, 0.0],
             };
             let clip_rad_ref = (camera.clip - camera.black - 0.5 * CLIP_TAPER).max(1.0) / ref_exp;
             let g_clip_level = (camera.clip - camera.black) / g_exp;
