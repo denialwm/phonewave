@@ -10,7 +10,7 @@ _src=$startdir/../../../../denial-apps
 # The version follows denial-apps commits only. The apps also build against
 # gpui main: raise this when a gpui change should reach them, or this recipe
 # changes, and set it back to 1 with the next denial-apps commit.
-pkgrel=2
+pkgrel=1
 depends=(glibc libgcc libxkbcommon wayland vulkan-icd-loader fontconfig)
 
 build() {
@@ -24,12 +24,17 @@ build() {
     -p files -p gallery -p packages -p packages-service -p phone -p sensors
 }
 
+_icons() {  # FOLDER NAME: the icon, and the dark one the user can pick
+  install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/512x512/apps" \
+    "$1/org.denialwm.$2.png" "$1/org.denialwm.$2-dark.png"
+}
+
 _package_app() {  # APP DESKTOP-NAME
   local bin=$_src/target/$TARGET/release
   install -Dm755 "$bin/$1" "$pkgdir/usr/lib/denial-apps/$1"
   install -Dm644 "$_src/apps/$1/org.denialwm.$2.desktop" "$pkgdir/usr/share/applications/org.denialwm.$2.desktop"
   sed -i "s|^Exec=.*/$1\b|Exec=/usr/lib/denial-apps/$1|" "$pkgdir/usr/share/applications/org.denialwm.$2.desktop"
-  install -Dm644 "$_src/apps/$1/org.denialwm.$2.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/org.denialwm.$2.png"
+  _icons "$_src/apps/$1" "$2"
   local license_dir=$pkgdir/usr/share/licenses/$pkgname
   install -Dm644 "$_src/LICENSE.md" "$license_dir/LICENSE.md"
   install -Dm644 "$_src/README.md" "$license_dir/README.md"
@@ -108,7 +113,7 @@ package_denial-app-phone() {
   local bin=$_src/target/$TARGET/release packaging=$_src/apps/phone/packaging
   install -Dm755 "$bin/messages-notifier" "$pkgdir/usr/lib/denial-apps/messages-notifier"
   # Its notifications keep their own icon.
-  install -Dm644 "$packaging/org.denialwm.Messages.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/org.denialwm.Messages.png"
+  _icons "$packaging" Messages
   install -Dm644 "$packaging/messages-notifier.service" "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
   sed -i 's|^ExecStart=.*|ExecStart=/usr/lib/denial-apps/messages-notifier|' "$pkgdir/usr/lib/systemd/user/messages-notifier.service"
   install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
