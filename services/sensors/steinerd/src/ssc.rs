@@ -347,6 +347,33 @@ impl Core {
         .await
     }
 
+    /// Like `request_suids`, but asks for every instance (`default_only=false`)
+    /// rather than only the default one.
+    pub async fn request_suids_all(
+        &self,
+        data_type: &str,
+        updates: bool,
+    ) -> Result<(), qmi::Error> {
+        let request = Writer::new()
+            .bytes(1, data_type.as_bytes())
+            .bool(2, updates)
+            .bool(3, false)
+            .finish();
+        self.send(Uid::LOOKUP, msg::REQUEST_SUID, &request, false)
+            .await
+    }
+
+    /// Every sensor serving `data_type`, not only the default one.
+    pub async fn suids_all(&self, data_type: &str) -> Result<Vec<Uid>, qmi::Error> {
+        self.request_suids_all(data_type, false).await?;
+        self.wait(|e| {
+            suid_answer(e)
+                .filter(|(t, _)| *t == data_type)
+                .map(|(_, uids)| uids)
+        })
+        .await
+    }
+
     pub async fn attributes(&self, uid: Uid) -> Result<Attributes, qmi::Error> {
         self.request_attributes(uid).await?;
         self.wait(|e| {

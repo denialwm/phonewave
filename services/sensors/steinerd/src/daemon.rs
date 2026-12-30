@@ -3,7 +3,8 @@
 //! Snapdragon Sensor Core on a Qualcomm phone, or USF on the Pixel 6's AoC
 //! where the boot image's tail describes its registry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -15,6 +16,7 @@ use crate::bus::{Bus, Command, Event as Signal, Kind, Props};
 use crate::frame::Frame;
 use crate::fusion::{Fusion, heading};
 use crate::iio;
+use crate::light::{LightConfig, RawLightFilter};
 use crate::magcal::{self, HardIron};
 use crate::orientation::Classifier;
 use crate::pb::{self, Value};
@@ -47,6 +49,12 @@ enum Source {
     /// whose core has no ambient_light or wise_rgb: values[0] carries the
     /// illuminance in lux.
     Color,
+    /// Configured raw front ambient light sensor (active only when the boot
+    /// tail supplies `steinerd/light`).
+    AmbientLightRaw,
+    /// Configured rear/cover ambient light sensor discovered by attributes
+    /// (active only when `steinerd/light` defines `back_*`).
+    BackLightStrm,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -57,7 +65,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 15] = [
+    const ALL: [Source; 17] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -67,6 +75,8 @@ impl Source {
         Source::Light,
         Source::WiseRgb,
         Source::Color,
+        Source::AmbientLightRaw,
+        Source::BackLightStrm,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -98,6 +108,7 @@ impl Source {
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
             Source::Color => "color",
+            Source::AmbientLightRaw | Source::BackLightStrm => "",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -116,7 +127,9 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb | Source::Color => return None,
+            Source::WiseRgb | Source::Color | Source::AmbientLightRaw | Source::BackLightStrm => {
+                return None;
+            }
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -159,7 +172,13 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light, Source::WiseRgb, Source::Color],
+        Kind::Light => &[
+            Source::Light,
+            Source::WiseRgb,
+            Source::Color,
+            Source::AmbientLightRaw,
+            Source::BackLightStrm,
+        ],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -281,6 +300,7 @@ enum Wake {
     Hub(std::io::Result<Hub>),
     Events(Result<Vec<Event>, qmi::Error>),
     Samples(Result<Vec<usf::Sample>, usf::Error>),
+    BackScanTimeout,
     Gone,
     Command(Command),
     Stop,
@@ -325,6 +345,8 @@ struct State {
     rotation_rate_at: Option<u64>,
     /// True between logind PrepareForSleep(true) and PrepareForSleep(false).
     suspended: bool,
+    /// True while logind reports `LidClosed` (clamshell closed).
+    lid_closed: bool,
     /// The step counter's last count since it started; `None` until its
     /// first report, which is the count it starts from.
     step_count: Option<u64>,
@@ -335,6 +357,24 @@ struct State {
     /// Claims that started the orientation, answered with its first
     /// reading.
     first_reading: Vec<async_channel::Sender<()>>,
+    /// Device-specific raw/dual ambient light configuration from `steinerd/light`.
+    light_cfg: Option<Arc<LightConfig>>,
+    /// Smoothing and debounce for configured raw ambient light readings.
+    raw_light: RawLightFilter,
+    /// Latest valid lux from the configured rear/cover light sensor.
+    last_back_lux: Option<f32>,
+    /// Latest valid lux from the configured front raw sensor before OLED
+    /// leakage subtraction.
+    last_front_lux: Option<f32>,
+    /// Candidate UIDs still to probe for the configured rear light sensor.
+    back_light_scan: VecDeque<Uid>,
+    /// The single candidate with an attributes request in flight.
+    back_light_scanning: Option<Uid>,
+    /// Deadline after which an unanswered attributes probe advances to the next candidate.
+    back_light_scan_deadline: Option<Instant>,
+    back_light_requested: bool,
+    /// When the unfolded rear sensor first waited for a front sample, in ns.
+    front_wait_since: Option<u64>,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -345,6 +385,10 @@ const HUB_POLL: Duration = Duration::from_secs(1);
 /// drivers come up.
 const SETTLE: Duration = Duration::from_millis(500);
 const SETTLE_TRIES: usize = 20;
+/// Maximum wait for one attributes reply while probing rear light candidates.
+const BACK_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+/// SSC standard error event message id (`SNS_STD_MSGID_SNS_STD_ERROR_EVENT`).
+const SNS_STD_ERROR_EVENT: u32 = 129;
 
 impl Daemon {
     pub async fn run(mut self) -> Result<(), String> {
@@ -352,6 +396,7 @@ impl Daemon {
         let mut state = State {
             frame,
             mag_frame: Frame::load_mag(frame),
+            light_cfg: LightConfig::load().map(Arc::new),
             ..State::default()
         };
         if let Some(registry) = Registry::load() {
@@ -656,18 +701,53 @@ impl Daemon {
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
     async fn follow(&mut self, core: &Core, state: &mut State) -> Result<(), String> {
-        for source in Source::ALL.into_iter().filter(|s| s.ssc()) {
+        for source in Source::ALL
+            .into_iter()
+            .filter(|s| s.ssc() && !s.data_type().is_empty())
+        {
             core.request_suids(source.data_type(), true)
                 .await
                 .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
         }
+        if let Some(cfg) = state.light_cfg.clone() {
+            core.request_suids(&cfg.front_data_type, true)
+                .await
+                .map_err(|e| format!("looking up {}: {e}", cfg.front_data_type))?;
+            if let Some(back) = &cfg.back
+                && !state.back_light_requested
+            {
+                state.back_light_requested = true;
+                let query = back.data_type.as_deref().unwrap_or("");
+                if let Err(e) = core.request_suids_all(query, false).await {
+                    eprintln!("steinerd: looking up rear light sensors ({query:?}): {e}");
+                }
+            }
+        }
         loop {
+            if state
+                .back_light_scan_deadline
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                state.back_light_scanning = None;
+                state.back_light_scan_deadline = None;
+                state.scan_next_back_light(core).await;
+            }
+            let scan_deadline = state.back_light_scan_deadline;
             let core_wake = async {
-                future::or(async { Wake::Events(core.events().await) }, async {
+                let events_or_gone = future::or(async { Wake::Events(core.events().await) }, async {
                     let _ = core.gone().await;
                     Wake::Gone
-                })
-                .await
+                });
+                let scan_timeout = async {
+                    match scan_deadline {
+                        Some(at) => {
+                            Timer::at(at).await;
+                            Wake::BackScanTimeout
+                        }
+                        None => future::pending().await,
+                    }
+                };
+                future::or(events_or_gone, scan_timeout).await
             };
             let mut sleep_ack = None;
             match future::or(core_wake, self.outside()).await {
@@ -677,6 +757,11 @@ impl Daemon {
                     }
                 }
                 Wake::Events(Err(e)) => return Err(e.to_string()),
+                Wake::BackScanTimeout => {
+                    state.back_light_scanning = None;
+                    state.back_light_scan_deadline = None;
+                    state.scan_next_back_light(core).await;
+                }
                 Wake::Gone => return Err("it left the bus".into()),
                 Wake::Command(c) => sleep_ack = state.command(c),
                 Wake::Stop => return Ok(()),
@@ -764,7 +849,26 @@ impl State {
                 self.suspended = false;
                 None
             }
+            Command::LidClosed(closed) => {
+                self.set_lid_closed(closed);
+                None
+            }
         }
+    }
+
+    /// Updates lid state and performs a full dual-ALS reset whenever the
+    /// clamshell opens or closes so stale readings from the previous screen
+    /// never bleed into the newly active one (while keeping the >250 lux
+    /// two-frame confirmation active). Repeated identical states are no-ops.
+    fn set_lid_closed(&mut self, closed: bool) {
+        if self.lid_closed == closed {
+            return;
+        }
+        self.lid_closed = closed;
+        self.raw_light.reset();
+        self.last_front_lux = None;
+        self.last_back_lux = None;
+        self.front_wait_since = None;
     }
 
     /// Feeds one accelerometer reading, in the screen's frame, to the
@@ -792,6 +896,14 @@ impl State {
         // No reading comes before it is back.
         self.replies.append(&mut self.first_reading);
         self.sensors.clear();
+        self.back_light_scan.clear();
+        self.back_light_scanning = None;
+        self.back_light_scan_deadline = None;
+        self.back_light_requested = false;
+        self.raw_light.reset();
+        self.last_back_lux = None;
+        self.last_front_lux = None;
+        self.front_wait_since = None;
         self.step_count = None;
         self.fusion = None;
         self.fusion_at = None;
@@ -828,6 +940,17 @@ impl State {
             .is_some_and(|s| s.looked_up && !s.known())
     }
 
+    fn source_label(&self, source: Source) -> &str {
+        match source {
+            Source::AmbientLightRaw => self
+                .light_cfg
+                .as_ref()
+                .map_or("raw_light", |cfg| cfg.front_data_type.as_str()),
+            Source::BackLightStrm => "back_light",
+            _ => source.data_type(),
+        }
+    }
+
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
         for source in Source::ALL {
@@ -848,14 +971,17 @@ impl State {
                 .is_some_and(|s| s.looked_up && !s.available);
             let stand_in = (source == Source::WiseRgb && !light_missing)
                 || (source == Source::Color && !(light_missing && wise_rgb_missing));
+            let blocked = self.light_blocked(source);
+            let label = self.source_label(source).to_owned();
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
-            let want = !self.suspended && claimed && !stand_in && sensor.ready();
+            let want = !self.suspended && claimed && !stand_in && !blocked && sensor.ready();
             if want == sensor.on {
                 continue;
             }
+            let was_on = sensor.on;
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -883,16 +1009,41 @@ impl State {
                 Ok(()) => sensor.on = want,
                 Err(e) => {
                     let verb = if want { "starting" } else { "stopping" };
-                    eprintln!("steinerd: {verb} {}: {e}", source.data_type());
+                    eprintln!("steinerd: {verb} {label}: {e}");
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
                 }
             }
+            let now_on = sensor.on;
             // Nothing reads a stopped sensor: the next claim starts without
             // the last one's reading.
             match source {
-                Source::Proximity if !sensor.on => self.props.near = false,
-                Source::Light if !sensor.on => self.props.light = -1.0,
+                Source::Proximity if !now_on => self.props.near = false,
+                Source::BackLightStrm if !now_on && was_on => {
+                    self.last_back_lux = None;
+                    self.front_wait_since = None;
+                    if !self
+                        .sensors
+                        .get(&Source::AmbientLightRaw)
+                        .is_some_and(|s| s.on)
+                    {
+                        self.props.light = -1.0;
+                        self.raw_light.reset();
+                    }
+                }
+                Source::AmbientLightRaw if !now_on && was_on => {
+                    self.last_front_lux = None;
+                    self.front_wait_since = None;
+                    if !self
+                        .sensors
+                        .get(&Source::BackLightStrm)
+                        .is_some_and(|s| s.on)
+                    {
+                        self.props.light = -1.0;
+                        self.raw_light.reset();
+                    }
+                }
+                Source::Light if !now_on && was_on => self.props.light = -1.0,
                 _ => {}
             }
         }
@@ -1020,11 +1171,45 @@ impl State {
 
     async fn event(&mut self, core: &Core, e: &Event) {
         if let Some((data_type, uids)) = ssc::suid_answer(e) {
-            let Some(source) = Source::ALL
-                .into_iter()
-                .find(|s| s.ssc() && s.data_type() == data_type)
-            else {
+            let back_query_matches = self
+                .light_cfg
+                .as_ref()
+                .and_then(|c| c.back.as_ref())
+                .is_some_and(|back| back.data_type.as_deref().unwrap_or("") == data_type);
+            if back_query_matches
+                && self.back_light_requested
+                && !self
+                    .sensors
+                    .get(&Source::BackLightStrm)
+                    .is_some_and(|s| s.uid.is_some())
+            {
+                self.queue_back_light_candidates(&uids);
+                if self.back_light_scanning.is_none() {
+                    self.scan_next_back_light(core).await;
+                }
+                // A default_only=true lookup returns at most one UID; any
+                // empty-type or multi-UID reply came from request_suids_all
+                // and must never overwrite a regular source's default UID.
+                if data_type.is_empty() || uids.len() > 1 {
+                    return;
+                }
+            } else if data_type.is_empty() {
                 return;
+            }
+            let source = if self
+                .light_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.front_data_type == data_type)
+            {
+                Source::AmbientLightRaw
+            } else {
+                let Some(source) = Source::ALL
+                    .into_iter()
+                    .find(|s| s.ssc() && s.data_type() == data_type)
+                else {
+                    return;
+                };
+                source
             };
             let sensor = self.sensors.entry(source).or_default();
             let uid = uids.first().copied();
@@ -1044,11 +1229,60 @@ impl State {
             }
             return;
         }
-        let Some((source, sensor)) = self.sensors.iter_mut().find(|(_, s)| s.uid == Some(e.uid))
-        else {
+        if e.msg_id == SNS_STD_ERROR_EVENT && self.back_light_scanning == Some(e.uid) {
+            self.back_light_scanning = None;
+            self.back_light_scan_deadline = None;
+            self.scan_next_back_light(core).await;
+            return;
+        }
+        if e.msg_id == msg::ATTRIBUTES && self.back_light_scanning == Some(e.uid) {
+            self.back_light_scanning = None;
+            self.back_light_scan_deadline = None;
+            let attrs = Attributes::decode(&e.payload);
+            let matched = self
+                .light_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.back.as_ref())
+                .is_some_and(|back| back.matches(&attrs));
+            if matched {
+                eprintln!(
+                    "steinerd: back light: {} {}",
+                    attrs.str(attr::VENDOR).unwrap_or("?"),
+                    attrs.str(attr::NAME).unwrap_or("?"),
+                );
+                self.sensors.insert(
+                    Source::BackLightStrm,
+                    Sensor {
+                        uid: Some(e.uid),
+                        available: attrs.bool(attr::AVAILABLE) != Some(false),
+                        looked_up: true,
+                        attrs: Some(attrs),
+                        ..Sensor::default()
+                    },
+                );
+                self.back_light_scan.clear();
+                self.raw_light.reset();
+                self.last_front_lux = None;
+                self.last_back_lux = None;
+                self.front_wait_since = None;
+                self.refresh_has();
+            } else {
+                self.scan_next_back_light(core).await;
+            }
+            // Do not swallow attributes for a regular sensor that happened to be
+            // queued in the rear-light scan before its own suid_answer arrived.
+            if !self
+                .sensors
+                .iter()
+                .any(|(&src, s)| src != Source::BackLightStrm && s.uid == Some(e.uid))
+            {
+                return;
+            }
+        }
+        let Some(source) = self.route_source_for_uid(e.uid) else {
             return;
         };
-        let source = *source;
+        let label = self.source_label(source).to_owned();
         // Packed or one field per value.
         let floats = || -> Vec<f32> {
             pb::Reader::new(&e.payload)
@@ -1060,13 +1294,14 @@ impl State {
             (_, msg::ATTRIBUTES) => {
                 let attrs = Attributes::decode(&e.payload);
                 eprintln!(
-                    "steinerd: {}: {} {}",
-                    source.data_type(),
+                    "steinerd: {label}: {} {}",
                     attrs.str(attr::VENDOR).unwrap_or("?"),
                     attrs.str(attr::NAME).unwrap_or("?"),
                 );
-                sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
-                sensor.attrs = Some(attrs);
+                if let Some(sensor) = self.sensors.get_mut(&source) {
+                    sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
+                    sensor.attrs = Some(attrs);
+                }
                 self.refresh_has();
                 return;
             }
@@ -1118,6 +1353,41 @@ impl State {
                 Some(&lux) => Reading::Lux(lux),
                 None => return,
             },
+            (Source::AmbientLightRaw, msg::MEASUREMENT) => {
+                let values = floats();
+                let Some(front_lux) = self
+                    .light_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.front.lux_from_samples(&values))
+                else {
+                    return;
+                };
+                self.last_front_lux = Some(front_lux);
+                self.front_wait_since = None;
+                let Some(lux) =
+                    self.feed_fused_light(Source::AmbientLightRaw, ssc_ns(e.timestamp))
+                else {
+                    return;
+                };
+                Reading::Lux(lux)
+            }
+            (Source::BackLightStrm, msg::MEASUREMENT) => {
+                let values = floats();
+                let Some(back_lux) = self
+                    .light_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.back.as_ref())
+                    .and_then(|back| back.crgb.lux_from_samples(&values))
+                else {
+                    return;
+                };
+                self.last_back_lux = Some(back_lux);
+                let Some(lux) = self.feed_fused_light(Source::BackLightStrm, ssc_ns(e.timestamp))
+                else {
+                    return;
+                };
+                Reading::Lux(lux)
+            }
             (Source::Proximity, msg::PROXIMITY_EVENT) => {
                 match pb::field(&e.payload, 1).and_then(Value::as_u64) {
                     Some(near) => Reading::Near(near != 0),
@@ -1284,14 +1554,127 @@ impl State {
         }
     }
 
+    /// Fuses the configured front raw sensor and optional rear sensor using
+    /// the current clamshell lid state from logind. Only runs when
+    /// `steinerd/light` is loaded.
+    fn feed_fused_light(&mut self, source: Source, ns: u64) -> Option<f32> {
+        self.feed_fused_light_with_lid(source, self.lid_closed, ns)
+    }
+
+    fn feed_fused_light_with_lid(
+        &mut self,
+        source: Source,
+        lid_closed: bool,
+        ns: u64,
+    ) -> Option<f32> {
+        const FRONT_STARTUP_GRACE_NS: u64 = 2_000_000_000;
+
+        let cfg = self.light_cfg.clone()?;
+        self.set_lid_closed(lid_closed);
+
+        let dual_als = cfg.back.is_some() && self.has_back_light();
+        if !dual_als {
+            if source != Source::AmbientLightRaw {
+                return None;
+            }
+            let front_eff = cfg.effective_front_lux(self.last_front_lux?);
+            return self
+                .raw_light
+                .feed_lux(front_eff, ns)
+                .map(|lux| cfg.map_lux(lux));
+        }
+
+        let front_active = self
+            .sensors
+            .get(&Source::AmbientLightRaw)
+            .is_some_and(|s| s.available && s.on);
+        let back_active = self
+            .sensors
+            .get(&Source::BackLightStrm)
+            .is_some_and(|s| s.available && s.on);
+
+        if !lid_closed
+            && source == Source::BackLightStrm
+            && self.last_front_lux.is_none()
+            && front_active
+        {
+            let since = *self.front_wait_since.get_or_insert(ns);
+            if ns.saturating_sub(since) < FRONT_STARTUP_GRACE_NS {
+                return None;
+            }
+        }
+
+        let last_front_effective = if !lid_closed || self.last_back_lux.is_none() {
+            self.last_front_lux.map(|lux| cfg.effective_front_lux(lux))
+        } else {
+            None
+        };
+
+        let back_dominates_open = !lid_closed
+            && match (last_front_effective, self.last_back_lux) {
+                (Some(f), Some(b)) => cfg.open_back_effective_lux(b) > f,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+        // Keep a single dominant sensor driving RawLightFilter at any moment so
+        // the non-dominant sensor never re-feeds a stale value (which would
+        // self-confirm a single-frame spike or double-step EMA/up_hold).
+        if self.raw_light.smoothed.is_none() {
+            if !lid_closed {
+                let waiting_for_front = self.last_front_lux.is_none()
+                    && front_active
+                    && self
+                        .front_wait_since
+                        .is_none_or(|since| ns.saturating_sub(since) < FRONT_STARTUP_GRACE_NS);
+                if waiting_for_front {
+                    if source != Source::AmbientLightRaw {
+                        return None;
+                    }
+                } else if back_dominates_open {
+                    if back_active && source != Source::BackLightStrm {
+                        return None;
+                    }
+                } else if (front_active || self.last_front_lux.is_some())
+                    && source != Source::AmbientLightRaw
+                {
+                    return None;
+                }
+            } else if (back_active || self.last_back_lux.is_some())
+                && source != Source::BackLightStrm
+            {
+                return None;
+            }
+        } else if !lid_closed {
+            if back_dominates_open {
+                if source == Source::AmbientLightRaw && (back_active || self.last_back_lux.is_some())
+                {
+                    return None;
+                }
+            } else if source == Source::BackLightStrm
+                && (front_active || last_front_effective.is_some())
+            {
+                return None;
+            }
+        } else if source == Source::AmbientLightRaw && (back_active || self.last_back_lux.is_some()) {
+            return None;
+        }
+
+        let fused_real_lux = cfg.fuse_front_back(lid_closed, last_front_effective, self.last_back_lux)?;
+        self.raw_light
+            .feed_lux(fused_real_lux, ns)
+            .map(|lux| cfg.map_lux(lux))
+    }
+
     /// Whether the phone has each sensor, from its first source, or for
     /// light from its stand-in.
     fn refresh_has(&mut self) {
+        let configured_raw = self.has_front_light() || self.has_back_light();
         let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
             available(sources(kind)[0])
                 || (kind == Kind::Light
-                    && (available(Source::WiseRgb) || available(Source::Color)))
+                    && (available(Source::WiseRgb) || available(Source::Color) || configured_raw))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
@@ -1310,6 +1693,89 @@ impl State {
         self.props.has_pickup = has(Kind::Pickup);
         self.props.has_double_twist = has(Kind::DoubleTwist);
         self.props.has_significant_motion = has(Kind::SignificantMotion);
+    }
+
+    fn has_back_light(&self) -> bool {
+        self.light_cfg.as_ref().is_some_and(|cfg| cfg.back.is_some())
+            && self
+                .sensors
+                .get(&Source::BackLightStrm)
+                .is_some_and(|s| s.available)
+    }
+
+    fn has_front_light(&self) -> bool {
+        self.light_cfg.is_some()
+            && self
+                .sensors
+                .get(&Source::AmbientLightRaw)
+                .is_some_and(|s| s.available)
+    }
+
+    /// Only activates configured raw/rear light paths when `steinerd/light` is
+    /// loaded; devices without the file stay on the standard `ambient_light`
+    /// path without any changes.
+    fn light_blocked(&self, source: Source) -> bool {
+        if self.light_cfg.is_none() {
+            return matches!(source, Source::AmbientLightRaw | Source::BackLightStrm);
+        }
+        match source {
+            Source::BackLightStrm => !self.has_back_light(),
+            Source::AmbientLightRaw => !self.has_front_light(),
+            Source::Light | Source::WiseRgb | Source::Color => {
+                self.has_back_light() || self.has_front_light()
+            }
+            _ => false,
+        }
+    }
+
+    /// Enqueues candidate UIDs for rear-light attribute probing, skipping UIDs
+    /// already claimed by non-light sensors or the configured front/rear light.
+    fn queue_back_light_candidates(&mut self, uids: &[Uid]) {
+        for &uid in uids {
+            let claimed_elsewhere = self.sensors.iter().any(|(&src, s)| {
+                s.uid == Some(uid)
+                    && !matches!(src, Source::Light | Source::WiseRgb | Source::Color)
+            });
+            if !claimed_elsewhere
+                && self.back_light_scanning != Some(uid)
+                && !self.back_light_scan.contains(&uid)
+            {
+                self.back_light_scan.push_back(uid);
+            }
+        }
+    }
+
+    /// Resolves which `Source` owns `uid`, preferring an unblocked source when
+    /// a blocked standard light source and `BackLightStrm` share the same UID.
+    fn route_source_for_uid(&self, uid: Uid) -> Option<Source> {
+        let mut fallback = None;
+        for (&src, sensor) in &self.sensors {
+            if sensor.uid == Some(uid) {
+                if !self.light_blocked(src) {
+                    return Some(src);
+                }
+                fallback.get_or_insert(src);
+            }
+        }
+        fallback
+    }
+
+    /// Requests attributes for queued candidates, keeping at most one in flight.
+    async fn scan_next_back_light(&mut self, core: &Core) {
+        while let Some(uid) = self.back_light_scan.pop_front() {
+            match core.request_attributes(uid).await {
+                Ok(()) => {
+                    self.back_light_scanning = Some(uid);
+                    self.back_light_scan_deadline = Some(Instant::now() + BACK_SCAN_TIMEOUT);
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("steinerd: back light candidate attributes: {e}");
+                }
+            }
+        }
+        self.back_light_scanning = None;
+        self.back_light_scan_deadline = None;
     }
 }
 
@@ -1427,5 +1893,310 @@ mod tests {
         state.command(Command::Gone(":1.3".into()));
         assert_eq!(state.replies.len(), 1);
         drop(waiting);
+    }
+
+    fn dual_light_cfg() -> std::sync::Arc<crate::light::LightConfig> {
+        std::sync::Arc::new(
+            crate::light::LightConfig::parse(
+                "\
+front_data_type ambient_light_raw
+front_offset 0
+front_lo_ir 0.07463 -0.059065 -0.041076 -0.053525
+front_hi_ir 0.030981 -0.023619 -0.007664 -0.004049
+front_ir_threshold 0.1
+back_vendor acme
+back_name Rear Light Strm
+back_offset 4
+back_lo_ir 0.11862 -0.0999386 -0.076289 -0.0967038
+back_hi_ir 0.0339346 -0.0253902 -0.0019125 -0.0164973
+back_ir_threshold 0.1
+backlight /sys/class/backlight/test-panel
+leakage 2.0 62.0 10.0
+open_back_scale 5.0 0.25
+open_back_scale 80.0 0.75
+open_back_scale 500.0 0.90
+curve 0.0 0.32
+curve 5.0 23.28
+curve 50.0 121.49
+curve 100.0 129.56
+curve 400.0 172.34
+curve 64000.0 10000.00
+",
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn without_light_config_standard_ambient_light_is_untouched() {
+        use super::{Attributes, Sensor, Source, State, Uid};
+        use crate::ssc::{AttrValue, attr};
+
+        let mut state = State::default();
+        assert!(state.light_cfg.is_none());
+        let attrs = Attributes(vec![
+            (attr::VENDOR, vec![AttrValue::Str("acme".into())]),
+            (attr::NAME, vec![AttrValue::Str("TestALS".into())]),
+        ]);
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                uid: Some(Uid { low: 1, high: 0 }),
+                looked_up: true,
+                available: true,
+                attrs: Some(attrs),
+                ..Sensor::default()
+            },
+        );
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                uid: Some(Uid { low: 2, high: 0 }),
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                uid: Some(Uid { low: 3, high: 0 }),
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.has_front_light());
+        assert!(!state.has_back_light());
+        assert!(!state.light_blocked(Source::Light));
+        assert!(state.light_blocked(Source::AmbientLightRaw));
+        assert!(state.light_blocked(Source::BackLightStrm));
+        state.last_front_lux = Some(100.0);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, 0), None);
+    }
+
+    #[test]
+    fn configured_light_priority_and_gating() {
+        use super::{Sensor, Source, State, Uid};
+
+        let mut state = State {
+            light_cfg: Some(dual_light_cfg()),
+            ..State::default()
+        };
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                uid: Some(Uid { low: 1, high: 0 }),
+                looked_up: true,
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        // Before raw or rear sensors are discovered, standard Light stays active.
+        assert!(!state.light_blocked(Source::Light));
+        assert!(state.light_blocked(Source::AmbientLightRaw));
+        assert!(state.light_blocked(Source::BackLightStrm));
+
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                uid: Some(Uid { low: 2, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                uid: Some(Uid { low: 3, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.light_blocked(Source::BackLightStrm));
+        assert!(state.light_blocked(Source::Light));
+        assert!(state.light_blocked(Source::WiseRgb));
+        assert!(state.light_blocked(Source::Color));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+    }
+
+    #[test]
+    fn raw_light_filter_smooths_debounces_and_handles_spikes() {
+        use crate::light::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        const S: u64 = 1_000_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed(-1.0, 0), None);
+        assert_eq!(f.feed(f32::NAN, 0), None);
+        assert_eq!(f.feed(800.0, 0), Some(200.0));
+        for i in 0..5 {
+            let clear = if i % 2 == 0 { 820.0 } else { 780.0 };
+            assert_eq!(f.feed(clear, S + (i as u64 + 1) * S), None);
+        }
+
+        // Single-frame >250 lux startup spike needs confirmation.
+        let mut spike = RawLightFilter::default();
+        assert_eq!(spike.feed_lux(50_000.0, 0), None);
+        assert_eq!(spike.feed_lux(2.0, 200 * MS), Some(2.0));
+
+        // Sustained dark dims gradually after 2 s hold, max 40% per step.
+        let mut dim = RawLightFilter::default();
+        assert_eq!(dim.feed_lux(100.0, 0), Some(100.0));
+        let mut published = Vec::new();
+        for i in 1..=150 {
+            if let Some(lux) = dim.feed_lux(0.0, i * 100 * MS) {
+                published.push((i * 100, lux));
+            }
+        }
+        assert!(published.len() >= 4, "{published:?}");
+        assert!(published[0].0 >= 2_000);
+        assert!((published[0].1 - 60.0).abs() < 0.01);
+
+        // Extreme values near f32::MAX never turn smoothed into NaN/inf.
+        let mut extreme = RawLightFilter::default();
+        assert_eq!(extreme.feed_lux(10.0, 0), Some(10.0));
+        assert_eq!(extreme.feed_lux(f32::MAX, S), None);
+        assert!(extreme.smoothed.unwrap().is_finite());
+
+        // Brightening after 500 ms hold.
+        let mut bright = RawLightFilter::default();
+        assert_eq!(bright.feed_lux(10.0, 0), Some(10.0));
+        assert_eq!(bright.feed_lux(1000.0, 2_000 * MS), None);
+        assert_eq!(bright.feed_lux(1000.0, 2_450 * MS), None);
+        assert!(bright.feed_lux(1000.0, 2_500 * MS).is_some());
+    }
+
+    #[test]
+    fn dual_als_fusion_respects_lid_state_dominant_source_and_leakage() {
+        use super::{Command, Sensor, Source, State};
+
+        const MS: u64 = 1_000_000;
+        let cfg = dual_light_cfg();
+        let fallback_leak = cfg.leakage.as_ref().unwrap().fallback_lux;
+        let mut state = State {
+            light_cfg: Some(cfg.clone()),
+            ..State::default()
+        };
+        for source in [Source::AmbientLightRaw, Source::BackLightStrm] {
+            state.sensors.insert(
+                source,
+                Sensor {
+                    available: true,
+                    on: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+
+        // Unfolded rear lamp lifts brightness; interleaved front samples cannot
+        // prematurely confirm a single-frame spike.
+        state.last_front_lux = Some(fallback_leak + 5.0);
+        state.last_back_lux = Some(2.0);
+        let base = state
+            .feed_fused_light(Source::AmbientLightRaw, 0)
+            .expect("initial dim reading");
+        assert!((base - cfg.map_lux(5.0)).abs() < 0.1, "{base}");
+
+        state.last_back_lux = Some(1_000.0);
+        assert_eq!(state.feed_fused_light(Source::BackLightStrm, 1_000 * MS), None);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, 1_600 * MS), None);
+        let lifted = state
+            .feed_fused_light(Source::BackLightStrm, 2_000 * MS)
+            .expect("rear lamp brightens unfolded screen");
+        assert!(lifted > base + 50.0, "lifted={lifted} base={base}");
+
+        // Closing lid resets caches and uses rear sensor directly.
+        state.command(Command::LidClosed(true));
+        assert!(state.last_front_lux.is_none());
+        assert!(state.last_back_lux.is_none());
+        assert!(state.raw_light.smoothed.is_none());
+        state.last_back_lux = Some(100.0);
+        let closed_out = state
+            .feed_fused_light(Source::BackLightStrm, 3_000 * MS)
+            .expect("closed rear reading");
+        assert!((closed_out - cfg.map_lux(100.0)).abs() < 0.05, "{closed_out}");
+
+        // Repeating the same lid state does not wipe caches.
+        state.command(Command::LidClosed(true));
+        assert_eq!(state.last_back_lux, Some(100.0));
+        assert_eq!(state.raw_light.smoothed, Some(100.0));
+
+        // While closed with an active rear sensor, a transient missing rear
+        // sample must not let the dark inner front sensor leak into the filter.
+        state.last_back_lux = None;
+        state.last_front_lux = Some(0.0);
+        assert_eq!(
+            state.feed_fused_light(Source::AmbientLightRaw, 6_000 * MS),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_back_data_type_does_not_clobber_or_misroute_events() {
+        use super::{Sensor, Source, State, Uid};
+
+        let cfg = std::sync::Arc::new(
+            crate::light::LightConfig::parse(
+                "\
+front_data_type ambient_light_raw
+front_lo_ir 0.1 0 0 0
+front_hi_ir 0.05 0 0 0
+back_data_type ambient_light
+back_name Rear Light Strm
+back_lo_ir 0.1 0 0 0
+back_hi_ir 0.05 0 0 0
+",
+            )
+            .unwrap(),
+        );
+        let front_uid = Uid { low: 10, high: 0 };
+        let back_uid = Uid { low: 20, high: 0 };
+        let mut state = State {
+            light_cfg: Some(cfg),
+            back_light_requested: true,
+            ..State::default()
+        };
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                uid: Some(back_uid),
+                looked_up: true,
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                uid: Some(front_uid),
+                looked_up: true,
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        // Queuing multi-UID reply [back_uid, front_uid] skips front_uid (AmbientLightRaw)
+        // while keeping back_uid (even if Light holds it), and never clobbers Light.
+        state.queue_back_light_candidates(&[back_uid, front_uid]);
+        assert_eq!(state.back_light_scan.len(), 1);
+        assert_eq!(state.back_light_scan[0], back_uid);
+
+        // Once BackLightStrm binds back_uid, events route to unblocked BackLightStrm
+        // instead of blocked Source::Light.
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                uid: Some(back_uid),
+                looked_up: true,
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::BackLightStrm));
+        assert_eq!(state.route_source_for_uid(back_uid), Some(Source::BackLightStrm));
     }
 }
