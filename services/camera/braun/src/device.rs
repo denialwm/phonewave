@@ -279,7 +279,7 @@ impl Device {
                 return Err(io::Error::last_os_error());
             }
             let mut exp = ExportBuffer {
-                kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                kind: device.buf_type,
                 index,
                 plane: 0,
                 flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u32,
