@@ -14,8 +14,11 @@
 pkgname=networkmanager-denial
 _pkgname=NetworkManager
 pkgver=1.58.1
-_patches=(keep-wowlan-connected-on-wake.patch)
-pkgrel=1
+_patches=(
+  keep-wowlan-connected-on-wake.patch
+  wowlan-wake-on-unicast.patch
+)
+pkgrel=2
 pkgdesc="Network connection manager and user applications"
 url="https://networkmanager.dev/"
 arch=(aarch64)

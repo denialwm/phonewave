@@ -27,8 +27,12 @@ activate() {
 [ -e "$config" ] || : > "$config"
 # The image has no cmp: compare as text.
 if [ "$(cat "$config")" = "$(cat "$next")" ]; then
-    # A previous boot could have started sshd before this address existed.
-    activate
+    # A previous boot could have started sshd before this address existed;
+    # avoid reloading a running sshd when nothing changed (for instance on
+    # a DHCP lease renewal).
+    if ! systemctl is-active --quiet sshd.service; then
+        activate
+    fi
     exit 0
 fi
 cp -p "$config" "$backup"

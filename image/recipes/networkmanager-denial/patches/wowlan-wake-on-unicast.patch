@@ -1,0 +1,130 @@
+From: Denial OS <denial@denialwm.org>
+Subject: [PATCH] wifi-nl80211: wake on unicast frames to the STA MAC with disconnect WoWLAN
+
+With wifi.wake-on-wlan=disconnect alone, WoWLAN firmware silently drops
+incoming unicast TCP packets while the phone is in s2idle. Persistent push
+connections (such as Google FCM on port 5228) miss server heartbeats, get
+torn down with TCP RST on the next wake, and stay stuck at their minimum
+3-minute client heartbeat interval while delaying incoming notifications.
+
+When configuring WoWLAN disconnect on a station interface, also attach a
+single nl80211 packet pattern matching the interface's own 6-byte unicast
+destination MAC in the 14-byte Ethernet header (leaving source MAC and
+EtherType wildcarded so 802.11 QoS headers match cleanly and ath11k's
+802.3 converter never reads past the pattern buffer). Broadcast and
+multicast chatter (mDNS, SSDP, IGMP, NetBIOS, NDP) never matches the
+station's unicast MAC and stays filtered in firmware, while incoming
+unicast traffic wakes the host immediately.
+
+If the driver does not support WoWLAN packet patterns (such as mt7921-soc),
+fall back cleanly to the requested triggers without the pattern.
+---
+--- a/src/libnm-platform/wifi/nm-wifi-utils-nl80211.c
++++ b/src/libnm-platform/wifi/nm-wifi-utils-nl80211.c
+@@ -170,6 +170,8 @@
+ struct nl80211_iface_info {
+     _NM80211Mode mode;
+     uint32_t     freq;
++    guint8       mac[ETH_ALEN];
++    bool         has_mac : 1;
+ };
+ 
+ static int
+@@ -204,6 +206,11 @@
+     if (tb[NL80211_ATTR_WIPHY_FREQ] != NULL)
+         info->freq = nla_get_u32(tb[NL80211_ATTR_WIPHY_FREQ]);
+ 
++    if (tb[NL80211_ATTR_MAC] != NULL && nla_len(tb[NL80211_ATTR_MAC]) == ETH_ALEN) {
++        memcpy(info->mac, nla_data(tb[NL80211_ATTR_MAC]), ETH_ALEN);
++        info->has_mac = true;
++    }
++
+     return NL_SKIP;
+ }
+ 
+@@ -327,17 +334,15 @@
+     return wowl;
+ }
+ 
+-static gboolean
+-wifi_nl80211_set_wake_on_wlan(NMWifiUtils *data, _NMSettingWirelessWakeOnWLan wowl)
++static int
++wifi_nl80211_send_wowlan(NMWifiUtilsNl80211          *self,
++                         _NMSettingWirelessWakeOnWLan wowl,
++                         const guint8                *unicast_mac)
+ {
+-    NMWifiUtilsNl80211          *self = (NMWifiUtilsNl80211 *) data;
+     nm_auto_nlmsg struct nl_msg *msg  = NULL;
+     struct nlattr               *triggers;
+     int                          err;
+ 
+-    if (wowl == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE)
+-        return TRUE;
+-
+     msg = nl80211_alloc_msg(self, NL80211_CMD_SET_WOWLAN, 0);
+ 
+     triggers = nla_nest_start(msg, NL80211_ATTR_WOWLAN_TRIGGERS);
+@@ -359,14 +364,61 @@
+     if (NM_FLAGS_HAS(wowl, _NM_SETTING_WIRELESS_WAKE_ON_WLAN_RFKILL_RELEASE))
+         NLA_PUT_FLAG(msg, NL80211_WOWLAN_TRIG_RFKILL_RELEASE);
+ 
++    if (unicast_mac) {
++        struct nlattr *patterns;
++        struct nlattr *pat;
++        guint8         eth_pat[14] = {0};
++        const guint8   eth_mask[2] = {0x3f, 0x00};
++
++        memcpy(eth_pat, unicast_mac, ETH_ALEN);
++
++        patterns = nla_nest_start(msg, NL80211_WOWLAN_TRIG_PKT_PATTERN);
++        if (!patterns)
++            goto nla_put_failure;
++        pat = nla_nest_start(msg, 1);
++        if (!pat)
++            goto nla_put_failure;
++        NLA_PUT(msg, NL80211_PKTPAT_MASK, sizeof(eth_mask), eth_mask);
++        NLA_PUT(msg, NL80211_PKTPAT_PATTERN, sizeof(eth_pat), eth_pat);
++        NLA_PUT_U32(msg, NL80211_PKTPAT_OFFSET, 0);
++        nla_nest_end(msg, pat);
++        nla_nest_end(msg, patterns);
++    }
++
+     nla_nest_end(msg, triggers);
+ 
+     err = nl80211_send_and_recv(self, msg, NULL, NULL);
+ 
+-    return err >= 0;
++    return err;
+ 
+ nla_put_failure:
+-    g_return_val_if_reached(FALSE);
++    g_return_val_if_reached(-NME_UNSPEC);
++}
++
++static gboolean
++wifi_nl80211_set_wake_on_wlan(NMWifiUtils *data, _NMSettingWirelessWakeOnWLan wowl)
++{
++    NMWifiUtilsNl80211 *self = (NMWifiUtilsNl80211 *) data;
++    int                 err;
++
++    if (wowl == _NM_SETTING_WIRELESS_WAKE_ON_WLAN_IGNORE)
++        return TRUE;
++
++    if (NM_FLAGS_HAS(wowl, _NM_SETTING_WIRELESS_WAKE_ON_WLAN_DISCONNECT)
++        && !NM_FLAGS_HAS(wowl, _NM_SETTING_WIRELESS_WAKE_ON_WLAN_ANY)) {
++        struct nl80211_iface_info    iface_info = {};
++        nm_auto_nlmsg struct nl_msg *get_msg    = NULL;
++
++        get_msg = nl80211_alloc_msg(self, NL80211_CMD_GET_INTERFACE, 0);
++        if (nl80211_send_and_recv(self, get_msg, nl80211_iface_info_handler, &iface_info) >= 0
++            && iface_info.mode == _NM_802_11_MODE_INFRA && iface_info.has_mac) {
++            if (wifi_nl80211_send_wowlan(self, wowl, iface_info.mac) >= 0)
++                return TRUE;
++        }
++    }
++
++    err = wifi_nl80211_send_wowlan(self, wowl, NULL);
++    return err >= 0;
+ }
+ 
+ static guint32

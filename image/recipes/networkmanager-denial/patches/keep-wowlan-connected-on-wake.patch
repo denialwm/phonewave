@@ -8,12 +8,15 @@ do_sleep_wake() forcibly sets NM_UNMANAGED_MANAGER_DISABLED on those
 devices, which deauthenticates Wi-Fi, drops open TCP sockets, and forces
 a 4-8 second scan and reconnect on every wake.
 
-Skip that belated teardown on resume and refresh dynamic IP leases via
-nm_device_update_dynamic_ip_setup() instead (the same mechanism already
-used for software devices). Existing addresses, routes, and sockets stay
-up across wake, while hardware rfkill changes are still applied and any
-AP loss during sleep is still reported normally by the driver and
-wpa_supplicant.
+Skip that belated teardown on resume. For activated Wi-Fi WoWLAN devices,
+the radio stayed associated to the same BSSID across sleep and n-dhcp4
+tracks DHCPv4 T1/T2/expiry timers on CLOCK_BOOTTIME, so avoid tearing down
+and restarting DHCPv4/ACD on every short wake (any AP loss during sleep
+still arrives through normal supplicant events, and leases that passed
+T1/T2 during a long sleep renew automatically via n-dhcp4's timerfd).
+Non-Wi-Fi WoL devices (such as Ethernet, which could have moved to another
+network while suspended) and non-activated devices still refresh dynamic
+IP setup via nm_device_update_dynamic_ip_setup().
 ---
 --- a/src/core/nm-manager.c	2026-12-17 10:03:50.324519706 +0100
 +++ b/src/core/nm-manager.c	2026-12-17 10:03:50.324677907 +0100
@@ -24,7 +27,7 @@ wpa_supplicant.
 -                /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
 -                 * but for now it's the only way to make sure we re-check their connectivity.
 +                /* Keep Wake-on-LAN / Wake-on-WLAN devices up across resume;
-+                 * dynamic IP leases are renewed below, and any AP loss during
++                 * dynamic IP leases are handled below, and any AP loss during
 +                 * suspend is reported through normal carrier/supplicant events.
                   */
                  if (device_is_wake_on_lan(priv->platform, device))
@@ -36,16 +39,22 @@ wpa_supplicant.
  
                  /* Check if the device is unmanaged but the state transition is still pending.
                   * If so, change state now so that later we re-manage the device forcing a
-@@ -7431,6 +7429,15 @@
+@@ -7431,6 +7429,21 @@
                      nm_device_set_enabled(device, enabled);
              }
  
 +            if (waking_from_suspend
 +                && !nm_device_get_unmanaged_flags(device, NM_UNMANAGED_MANAGER_DISABLED)
 +                && device_is_wake_on_lan(priv->platform, device)) {
-+                /* DHCP leases could have gone stale across sleep, renew them
-+                 * without tearing down the link. */
-+                nm_device_update_dynamic_ip_setup(device, "wake up");
++                /* Activated Wi-Fi WoWLAN devices stayed on the same BSSID and
++                 * n-dhcp4 tracks lease renewal on CLOCK_BOOTTIME; do not force
++                 * a full DHCP teardown and ACD cycle on every short wake.
++                 * Non-Wi-Fi WoL devices could have changed networks while
++                 * asleep, so refresh their dynamic IP setup as before. */
++                if (nm_device_get_device_type(device) != NM_DEVICE_TYPE_WIFI
++                    || nm_device_get_state(device) != NM_DEVICE_STATE_ACTIVATED) {
++                    nm_device_update_dynamic_ip_setup(device, "wake up");
++                }
 +                continue;
 +            }
 +
