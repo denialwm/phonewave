@@ -375,6 +375,11 @@ its setup instead of the lock screen. No "configured" flag.
 - `denial.service` is the phone session, the same on every device. It starts
   `denial-session`, which finds the screen's GPU; no device adds anything to
   it.
+- The session logs in by itself, so it starts locked after a boot
+  (`--start-locked`). When Denial starts again in the same boot it comes back
+  locked or unlocked, as it was: it keeps that in `/run/denial`, which the
+  service hands from setup to the new account. An encrypted home asks for its
+  PIN once, for the home and the session together.
 - SSH accepts keys only.
 
 ## Every phone

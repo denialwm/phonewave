@@ -39,8 +39,14 @@ Environment=DENIAL_RENDER_AHEAD=1
 CacheDirectory=denial
 CacheDirectoryMode=0700
 Environment=DENIAL_GPU_CACHE_DIR=/var/cache/denial
+# Nobody typed a password for this session: it starts locked. Denial keeps in
+# /run/denial whether it is unlocked, so a restart in the same boot comes back
+# as it was, and setup hands an unlocked session to the account it made.
+RuntimeDirectory=denial
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 # Denial's launcher finds the screen's GPU and the output configuration.
-ExecStart=/usr/bin/denial-session
+ExecStart=/usr/bin/denial-session --start-locked
 AmbientCapabilities=CAP_SYS_NICE
 LimitRTPRIO=10
 Restart=on-failure
