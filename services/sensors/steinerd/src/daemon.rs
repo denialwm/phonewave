@@ -182,6 +182,10 @@ const HEADING_NS: u64 = NS / 20;
 /// the core streams the physical sensor's rate to every client, 100 Hz or
 /// more while the rotation vector runs.
 const MOTION_NS: u64 = NS / 30;
+/// When the accelerometer only serves orientation (which settles over 300 ms),
+/// batch samples in the SSC FIFO so the ADSP wakes APSS 5 times a second
+/// instead of at the IMU's minimum hardware rate (30-50 Hz).
+const ORIENTATION_BATCH_US: u32 = 200_000;
 
 /// The sensor core's timestamp, DSP clock ticks at 19.2 MHz, in ns.
 fn ssc_ns(ticks: u64) -> u64 {
@@ -219,6 +223,8 @@ struct Sensor {
     /// The hub has answered whether it has it.
     looked_up: bool,
     on: bool,
+    /// The SSC batch period currently configured while `on`.
+    batch_us: Option<u32>,
 }
 
 impl Sensor {
@@ -828,6 +834,24 @@ impl State {
             .is_some_and(|s| s.looked_up && !s.known())
     }
 
+    /// The SSC batch period for `source`, if its active claimants tolerate
+    /// batched delivery. Orientation settles over 300 ms, so once the initial
+    /// wake reading has arrived the accelerometer can batch in the ADSP FIFO
+    /// unless a raw accel or local-fusion compass claimant is active.
+    fn batch_us(&self, source: Source) -> Option<u32> {
+        if source != Source::Accel {
+            return None;
+        }
+        if !self.first_reading.is_empty()
+            || self.claims.get(&Kind::Accel).is_some_and(|c| !c.is_empty())
+            || (self.claims.get(&Kind::Compass).is_some_and(|c| !c.is_empty())
+                && self.lacks_rotation_vector())
+        {
+            return None;
+        }
+        Some(ORIENTATION_BATCH_US)
+    }
+
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
         for source in Source::ALL {
@@ -848,17 +872,19 @@ impl State {
                 .is_some_and(|s| s.looked_up && !s.available);
             let stand_in = (source == Source::WiseRgb && !light_missing)
                 || (source == Source::Color && !(light_missing && wise_rgb_missing));
+            let want_batch = self.batch_us(source);
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
             let want = !self.suspended && claimed && !stand_in && sensor.ready();
-            if want == sensor.on {
+            let reconfigure = matches!(hub, Hubs::Ssc(_)) && want && sensor.batch_us != want_batch;
+            if want == sensor.on && !reconfigure {
                 continue;
             }
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
-                    core.enable(uid, sensor.rate()).await
+                    core.enable(uid, sensor.rate(), want_batch).await
                 } else {
                     core.disable(uid).await
                 }
@@ -880,12 +906,16 @@ impl State {
                 _ => continue,
             };
             match done {
-                Ok(()) => sensor.on = want,
+                Ok(()) => {
+                    sensor.on = want;
+                    sensor.batch_us = if want { want_batch } else { None };
+                }
                 Err(e) => {
                     let verb = if want { "starting" } else { "stopping" };
                     eprintln!("steinerd: {verb} {}: {e}", source.data_type());
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
+                    sensor.batch_us = None;
                 }
             }
             // Nothing reads a stopped sensor: the next claim starts without
@@ -1427,5 +1457,35 @@ mod tests {
         state.command(Command::Gone(":1.3".into()));
         assert_eq!(state.replies.len(), 1);
         drop(waiting);
+    }
+
+    #[test]
+    fn orientation_batches_accel_only_after_first_reading_and_without_raw_clients() {
+        use super::{Command, ORIENTATION_BATCH_US, Source, State};
+        use crate::bus::Kind;
+
+        let claim = |state: &mut State, kind, who: &str| {
+            let (reply, _answered) = async_channel::bounded(1);
+            state.command(Command::Claim(kind, who.into(), reply));
+        };
+        let mut state = State::default();
+        state.props.has_orientation = true;
+
+        // First wake claim waits unbatched so orientation arrives immediately.
+        claim(&mut state, Kind::Orientation, ":1.1");
+        assert_eq!(state.batch_us(Source::Accel), None);
+
+        // Once the first reading lands, orientation-only accel batches at 200 ms.
+        state.orient(0.0, 9.8, 0.0, 10_000_000);
+        assert_eq!(state.batch_us(Source::Accel), Some(ORIENTATION_BATCH_US));
+
+        // A raw accel claimant switches back to unbatched streaming.
+        claim(&mut state, Kind::Accel, ":1.2");
+        assert_eq!(state.batch_us(Source::Accel), None);
+        state.command(Command::Release(Kind::Accel, ":1.2".into()));
+        assert_eq!(state.batch_us(Source::Accel), Some(ORIENTATION_BATCH_US));
+
+        // Other sources are never batched.
+        assert_eq!(state.batch_us(Source::Gyro), None);
     }
 }

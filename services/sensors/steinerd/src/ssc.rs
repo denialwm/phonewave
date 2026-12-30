@@ -256,6 +256,34 @@ impl Core {
         }
     }
 
+    /// Encodes one `sns_client_request_msg` protobuf payload.
+    fn encode_request(
+        uid: Uid,
+        msg_id: u32,
+        payload: &[u8],
+        passive: bool,
+        batch_period_us: Option<u32>,
+    ) -> Vec<u8> {
+        let config = Writer::new()
+            .varint(1, PROCESSOR_APPS)
+            .varint(2, SUSPEND_WAKEUP);
+        let mut body = Writer::new();
+        if let Some(us) = batch_period_us {
+            let batching = Writer::new().varint(1, u64::from(us));
+            body = body.message(1, batching);
+        }
+        body = body.bytes(2, payload);
+        if passive {
+            body = body.bool(3, true);
+        }
+        Writer::new()
+            .message(1, uid.encode())
+            .fixed32(2, msg_id)
+            .message(3, config)
+            .message(4, body)
+            .finish()
+    }
+
     /// Sends one message to one sensor.
     pub async fn send(
         &self,
@@ -263,20 +291,9 @@ impl Core {
         msg_id: u32,
         payload: &[u8],
         passive: bool,
+        batch_period_us: Option<u32>,
     ) -> Result<(), qmi::Error> {
-        let config = Writer::new()
-            .varint(1, PROCESSOR_APPS)
-            .varint(2, SUSPEND_WAKEUP);
-        let mut body = Writer::new().bytes(2, payload);
-        if passive {
-            body = body.bool(3, true);
-        }
-        let request = Writer::new()
-            .message(1, uid.encode())
-            .fixed32(2, msg_id)
-            .message(3, config)
-            .message(4, body)
-            .finish();
+        let request = Self::encode_request(uid, msg_id, payload, passive, batch_period_us);
         let msg = Message::request(QMI_REQUEST)
             .with(0x01, length_prefixed(&request))
             .with(0x10, [REPORT_LARGE]);
@@ -326,14 +343,15 @@ impl Core {
             .bool(2, updates)
             .bool(3, true)
             .finish();
-        self.send(Uid::LOOKUP, msg::REQUEST_SUID, &request, false)
+        self.send(Uid::LOOKUP, msg::REQUEST_SUID, &request, false, None)
             .await
     }
 
     /// Asks for a sensor's attributes; the reply is an `ATTRIBUTES` event.
     pub async fn request_attributes(&self, uid: Uid) -> Result<(), qmi::Error> {
         let request = Writer::new().bool(2, false).finish();
-        self.send(uid, msg::GET_ATTRIBUTES, &request, false).await
+        self.send(uid, msg::GET_ATTRIBUTES, &request, false, None)
+            .await
     }
 
     /// The default sensor serving `data_type`, if any.
@@ -355,20 +373,31 @@ impl Core {
         .await
     }
 
-    /// Starts a sensor's stream: at `rate` Hz for a continuous sensor, on
-    /// every change for an on-change one.
-    pub async fn enable(&self, uid: Uid, rate: Option<f32>) -> Result<(), qmi::Error> {
+    /// Starts (or reconfigures) a sensor's stream: at `rate` Hz for a
+    /// continuous sensor, on every change for an on-change one. When
+    /// `batch_period_us` is set, the core batches samples in its FIFO up to
+    /// that many microseconds before waking APSS.
+    pub async fn enable(
+        &self,
+        uid: Uid,
+        rate: Option<f32>,
+        batch_period_us: Option<u32>,
+    ) -> Result<(), qmi::Error> {
         match rate {
             Some(hz) => {
                 let config = Writer::new().float(1, hz).finish();
-                self.send(uid, msg::ENABLE_CONTINUOUS, &config, false).await
+                self.send(uid, msg::ENABLE_CONTINUOUS, &config, false, batch_period_us)
+                    .await
             }
-            None => self.send(uid, msg::ENABLE_ON_CHANGE, &[], false).await,
+            None => {
+                self.send(uid, msg::ENABLE_ON_CHANGE, &[], false, batch_period_us)
+                    .await
+            }
         }
     }
 
     pub async fn disable(&self, uid: Uid) -> Result<(), qmi::Error> {
-        self.send(uid, msg::DISABLE, &[], false).await
+        self.send(uid, msg::DISABLE, &[], false, None).await
     }
 }
 
@@ -468,5 +497,23 @@ mod tests {
         assert_eq!(attrs.str(attr::NAME), Some("lsm6dso"));
         assert!(attrs.on_change());
         assert_eq!(attrs.rates(), [50.0, 100.0]);
+    }
+
+    #[test]
+    fn encodes_batch_spec_when_requested() {
+        let uid = Uid { low: 1, high: 2 };
+        let payload = Writer::new().float(1, 30.0).finish();
+
+        let unbatched = Core::encode_request(uid, msg::ENABLE_CONTINUOUS, &payload, false, None);
+        let body = pb::field(&unbatched, 4).unwrap().as_bytes().unwrap();
+        assert!(pb::field(body, 1).is_none());
+        assert_eq!(pb::field(body, 2).unwrap().as_bytes().unwrap(), payload);
+
+        let batched =
+            Core::encode_request(uid, msg::ENABLE_CONTINUOUS, &payload, false, Some(200_000));
+        let body = pb::field(&batched, 4).unwrap().as_bytes().unwrap();
+        let batch_spec = pb::field(body, 1).unwrap().as_bytes().unwrap();
+        assert_eq!(pb::field(batch_spec, 1).unwrap().as_u64(), Some(200_000));
+        assert_eq!(pb::field(body, 2).unwrap().as_bytes().unwrap(), payload);
     }
 }

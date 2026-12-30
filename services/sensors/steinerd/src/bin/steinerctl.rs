@@ -209,7 +209,7 @@ async fn raw(data_type: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
     if hz.is_some() && core.attributes(uid).await?.on_change() {
         return Err(format!("{data_type} reports on change and takes no rate").into());
     }
-    core.enable(uid, hz).await?;
+    core.enable(uid, hz, None).await?;
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
         // An on-change sensor may say nothing for the whole 10 s.
