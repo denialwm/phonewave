@@ -24,6 +24,7 @@ use super::msg::{self, CarrierStatus, Reg, id};
 use super::port::{Error as SitError, Port};
 use super::sms::{self, Sender};
 use crate::bus::{Command, Error, LocationProps, ModemProps, now};
+use crate::clock::Moment;
 use crate::config::{self, SitConfig};
 use crate::daemon::{
     Daemon, End, ONE_SLOT, Tracked, fail_send, log, one_sim, receive, run_setup, update_calls,
@@ -731,7 +732,7 @@ impl Life {
                 && self.reject != Some((domain, r.reject_cause))
             {
                 self.reject = Some((domain, r.reject_cause));
-                props.last_reject = (reject_words(domain, r.reject_cause, r.rat), now());
+                props.last_reject = (reject_words(domain, r.reject_cause, r.rat), Moment::now());
                 log(format!("network reject: {}", props.last_reject.0));
             }
         }
@@ -835,8 +836,8 @@ impl Life {
                         .chain(call.dns6.iter().map(ToString::to_string))
                         .collect();
                     p.mtu = call.mtu.into();
-                    p.since = now();
-                    p.retry_at = 0;
+                    p.since = Moment::now();
+                    p.retry_at = Moment::NEVER;
                 });
                 self.data.set_dns(d.bus.connection()).await;
                 self.data.follow_routes(d.bus.connection()).await;
@@ -848,7 +849,7 @@ impl Life {
                 self.data.lost();
                 d.update_data(|p| {
                     p.apn = apn;
-                    p.last_failure = (format!("Could not start: {e}"), now());
+                    p.last_failure = (format!("Could not start: {e}"), Moment::now());
                 });
                 self.retry_data(d);
                 Ok(())
@@ -858,7 +859,7 @@ impl Life {
 
     fn retry_data(&mut self, d: &Daemon<'_>) {
         let wait = self.data.schedule_retry();
-        let at = now() + wait.as_secs() as i64;
+        let at = Moment::now() + wait;
         d.publish_data("connecting");
         d.update_data(|p| p.retry_at = at);
     }
@@ -886,7 +887,10 @@ impl Life {
         self.data.lost();
         d.update_data(|p| {
             p.drops += 1;
-            p.last_failure = (format!("The network ended it (cause {cause:#x})"), now());
+            p.last_failure = (
+                format!("The network ended it (cause {cause:#x})"),
+                Moment::now(),
+            );
         });
         self.retry_data(d);
         Ok(())

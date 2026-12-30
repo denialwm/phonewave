@@ -23,6 +23,7 @@ One process, in Rust 2024 with zbus 5 and async-io, like hapticd.
 | `voice` | call events, dial, answer, end, DTMF |
 | `bus` | the D-Bus interfaces |
 | `config` | device file, settings |
+| `clock` | when something happened, whatever the clock is set to later |
 
 Message layouts are written by hand for the messages dmail uses, with libqmi's
 definitions as the reference, the way `qmi-tools` does it. No libqmi, no
@@ -823,6 +824,13 @@ SIM slot 2 is the eSIM, which needs an LPA: `SetSimSlot(2)` answers
 
 System bus, name `org.dmail`, object `/org/dmail`. States are strings.
 Changes go out as PropertiesChanged.
+
+Times are Unix time. A phone that lost the date starts in 1970, and the clock
+is set once the network gives the time, often after mobile data came up. So
+dmail keeps `Since`, `RetryAt`, `LastFailure`, `LastReject` and the times in
+`Calls` on the clock that counts from boot, sleep included, and gives them
+out again when the clock was set (`src/clock.rs`). What is in the store keeps
+the time it was stored with.
 
 | Interface | Member | Type |
 |---|---|---|

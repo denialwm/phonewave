@@ -16,6 +16,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, interface};
 
+use crate::clock::{ClockWatch, Moment};
 use crate::config::{self, SIM_SLOTS, Settings};
 use crate::geoclue;
 use crate::phonebook::{Listing, Request};
@@ -124,8 +125,8 @@ pub struct ModemProps {
     /// Preferred network mode: 5g, 4g, or 4g-only. Empty until the modem is
     /// up, and on a modem without the choice.
     pub preferred_mode: String,
-    /// What the network last refused and when; empty and 0 for nothing.
-    pub last_reject: (String, i64),
+    /// What the network last refused and when; empty and never for nothing.
+    pub last_reject: (String, Moment),
 }
 
 impl ModemProps {
@@ -144,7 +145,7 @@ impl ModemProps {
             ims: "off".into(),
             radio_powered: true,
             preferred_mode: String::new(),
-            last_reject: (String::new(), 0),
+            last_reject: (String::new(), Moment::NEVER),
         }
     }
 
@@ -225,6 +226,11 @@ impl SimsProps {
 /// one without asking the core, which may be busy with the network.
 type SharedSims = Arc<Mutex<SimsProps>>;
 
+/// Something that happened, and its date.
+fn dated((what, when): &(String, Moment)) -> (String, i64) {
+    (what.clone(), when.date())
+}
+
 fn sim_entry(sim: &ModemProps, main: bool) -> HashMap<&'static str, Value<'static>> {
     HashMap::from([
         ("Slot", sim.sim_slot.into()),
@@ -237,7 +243,7 @@ fn sim_entry(sim: &ModemProps, main: bool) -> HashMap<&'static str, Value<'stati
         ("PinRetries", sim.pin_retries.into()),
         ("Number", sim.number.clone().into()),
         ("Ims", sim.ims.clone().into()),
-        ("LastReject", sim.last_reject.clone().into()),
+        ("LastReject", dated(&sim.last_reject).into()),
     ])
 }
 
@@ -419,7 +425,7 @@ impl Modem {
     /// over.
     #[zbus(property)]
     fn last_reject(&self) -> (String, i64) {
-        self.props.last_reject.clone()
+        dated(&self.props.last_reject)
     }
 
     /// One attempt. The PIN is never stored.
@@ -484,10 +490,10 @@ pub struct DataProps {
     pub address: String,
     pub dns: Vec<String>,
     pub mtu: u32,
-    pub since: i64,
-    pub retry_at: i64,
+    pub since: Moment,
+    pub retry_at: Moment,
     pub drops: u32,
-    pub last_failure: (String, i64),
+    pub last_failure: (String, Moment),
 }
 
 impl DataProps {
@@ -497,7 +503,7 @@ impl DataProps {
         self.address.clear();
         self.dns.clear();
         self.mtu = 0;
-        self.since = 0;
+        self.since = Moment::NEVER;
     }
 }
 
@@ -551,13 +557,13 @@ impl Data {
     /// When the session came up (Unix time); 0 unless connected.
     #[zbus(property)]
     fn since(&self) -> i64 {
-        self.props.since
+        self.props.since.date()
     }
 
     /// When dmail tries again (Unix time); 0 while no try is waiting.
     #[zbus(property)]
     fn retry_at(&self) -> i64 {
-        self.props.retry_at
+        self.props.retry_at.date()
     }
 
     /// Sessions the network ended since dmail started.
@@ -570,7 +576,7 @@ impl Data {
     /// empty and 0 while none did.
     #[zbus(property)]
     fn last_failure(&self) -> (String, i64) {
-        self.props.last_failure.clone()
+        dated(&self.props.last_failure)
     }
 
     async fn set_enabled(&self, enabled: bool) -> Result<(), Error> {
@@ -919,8 +925,8 @@ impl Messages {
 }
 
 /// Id, number (empty when withheld), direction (`in` or `out`), state, and
-/// when it connected (0 until then).
-pub type Call = (u8, String, String, String, i64);
+/// when it connected (never until then).
+pub type Call = (u8, String, String, String, Moment);
 
 pub struct Voice {
     calls: Vec<Call>,
@@ -943,11 +949,15 @@ impl Voice {
 
 #[interface(name = "org.dmail.Voice1")]
 impl Voice {
-    /// States: dialing, alerting, incoming, waiting, active, held, ending.
-    /// Ended calls leave the list.
+    /// Id, number (empty when withheld), direction (`in` or `out`), state, and
+    /// the Unix time it connected (0 until then). States: dialing, alerting,
+    /// incoming, waiting, active, held, ending. Ended calls leave the list.
     #[zbus(property)]
-    fn calls(&self) -> Vec<Call> {
-        self.calls.clone()
+    fn calls(&self) -> Vec<(u8, String, String, String, i64)> {
+        let row = |(id, number, direction, state, connected): Call| {
+            (id, number, direction, state, connected.date())
+        };
+        self.calls.iter().cloned().map(row).collect()
     }
 
     /// The slot of the SIM each call is on, by the call's id. Announced just
@@ -1366,6 +1376,8 @@ enum Out {
     CallLogged(u64),
     ContactsChanged,
     Location(LocationProps),
+    /// The clock was set: every date is another one now.
+    ClockSet,
 }
 
 /// The core's handle on the interfaces: serves them and publishes changes.
@@ -1476,6 +1488,7 @@ impl Bus {
             .await?;
         let (out, changes) = async_channel::unbounded();
         ex.spawn(publish(conn.clone(), changes)).detach();
+        ex.spawn(follow_clock(out.clone())).detach();
         ex.spawn(follow_names(conn.clone(), commands)).detach();
         Ok(Self {
             conn,
@@ -1527,7 +1540,7 @@ impl Bus {
     }
 
     /// Modem1.LastReject as last published.
-    pub fn last_reject(&self) -> (String, i64) {
+    pub fn last_reject(&self) -> (String, Moment) {
         self.sims.lock().unwrap().main.last_reject.clone()
     }
 
@@ -1630,6 +1643,23 @@ async fn follow_names(conn: Connection, commands: Sender<Command>) {
                 return;
             }
         }
+    }
+}
+
+/// Has the dates given out again whenever the clock is set: clients keep the
+/// last ones they were told.
+async fn follow_clock(out: Sender<Out>) {
+    let follow = async {
+        let mut clock = ClockWatch::new()?;
+        loop {
+            clock.set().await?;
+            // Closed only once dmail stops.
+            let _ = out.try_send(Out::ClockSet);
+        }
+    };
+    let end: std::io::Result<()> = follow.await;
+    if let Err(e) = end {
+        eprintln!("dmail: following the clock: {e}");
     }
 }
 
@@ -1775,7 +1805,7 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
         }
         Out::CallEnded(c) => {
             let e = SignalEmitter::new(conn, PATH)?;
-            Voice::call_ended(&e, c.0, &c.1, &c.2, c.4).await?;
+            Voice::call_ended(&e, c.0, &c.1, &c.2, c.4.date()).await?;
         }
         Out::CallLogged(id) => {
             let e = SignalEmitter::new(conn, PATH)?;
@@ -1807,6 +1837,35 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.satellites_tracked != p.satellites_tracked {
                 l.satellites_tracked_changed(e).await?;
+            }
+        }
+        Out::ClockSet => {
+            let never = |when: &Moment| *when == Moment::NEVER;
+            let iface = server.interface::<_, Modem>(PATH).await?;
+            let m = iface.get().await;
+            if !never(&m.props.last_reject.1) {
+                m.last_reject_changed(iface.signal_emitter()).await?;
+            }
+            let iface = server.interface::<_, Sims>(PATH).await?;
+            let s = iface.get().await;
+            if !s.props.list().iter().all(|p| never(&p.last_reject.1)) {
+                s.sims_changed(iface.signal_emitter()).await?;
+            }
+            let iface = server.interface::<_, Data>(PATH).await?;
+            let d = iface.get().await;
+            if !never(&d.props.since) {
+                d.since_changed(iface.signal_emitter()).await?;
+            }
+            if !never(&d.props.retry_at) {
+                d.retry_at_changed(iface.signal_emitter()).await?;
+            }
+            if !never(&d.props.last_failure.1) {
+                d.last_failure_changed(iface.signal_emitter()).await?;
+            }
+            let iface = server.interface::<_, Voice>(PATH).await?;
+            let v = iface.get().await;
+            if !v.calls.iter().all(|call| never(&call.4)) {
+                v.calls_changed(iface.signal_emitter()).await?;
             }
         }
     }

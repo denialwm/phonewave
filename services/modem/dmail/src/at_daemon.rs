@@ -20,6 +20,7 @@ use async_lock::Mutex;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{Call, Command, Error, LocationProps, ModemProps, now};
+use crate::clock::Moment;
 use crate::config::{self, AtConfig};
 use crate::daemon::{Daemon, ONE_SLOT, one_sim};
 use crate::netlink::{self, Netlink, RouteWatch};
@@ -732,8 +733,8 @@ struct TrackedCall {
     number: String,
     incoming: bool,
     state: String,
-    started: i64,
-    connected: i64,
+    started: Moment,
+    connected: Moment,
     declined: bool,
 }
 
@@ -883,7 +884,7 @@ struct DataSession {
     address: Ipv4Addr,
     dns: Vec<Ipv4Addr>,
     mtu: u32,
-    since: i64,
+    since: Moment,
 }
 
 struct AtLife {
@@ -1400,7 +1401,7 @@ impl AtLife {
         d.bus.update_data(|p| {
             p.state = "connecting".into();
             p.apn = apn_name.clone();
-            p.retry_at = 0;
+            p.retry_at = Moment::NEVER;
         });
 
         match self.activate_pdp(&apn_name).await {
@@ -1425,7 +1426,7 @@ impl AtLife {
                     p.dns = sess.dns.iter().map(ToString::to_string).collect();
                     p.mtu = sess.mtu;
                     p.since = sess.since;
-                    p.retry_at = 0;
+                    p.retry_at = Moment::NEVER;
                 });
                 self.session = Some(sess);
                 self.sync_dns(d).await;
@@ -1520,7 +1521,7 @@ impl AtLife {
             address,
             dns,
             mtu: mtu.unwrap_or(DEFAULT_MTU),
-            since: now(),
+            since: Moment::now(),
         })
     }
 
@@ -1564,7 +1565,7 @@ impl AtLife {
         d.bus.update_data(|p| {
             p.end_session();
             p.state = new_state.into();
-            p.retry_at = 0;
+            p.retry_at = Moment::NEVER;
         });
     }
 
@@ -1572,13 +1573,13 @@ impl AtLife {
         let delay = self.retry_delay;
         self.retry_delay = (self.retry_delay * 2).min(LAST_RETRY);
         self.retry_at = Some(Instant::now() + delay);
-        let at_unix = now() + delay.as_secs() as i64;
+        let at = Moment::now() + delay;
         d.bus.update_data(|p| {
             p.end_session();
             p.state = "disconnected".into();
             p.drops = p.drops.saturating_add(1);
-            p.retry_at = at_unix;
-            p.last_failure = (reason.to_string(), now());
+            p.retry_at = at;
+            p.last_failure = (reason.to_string(), Moment::now());
         });
     }
 
@@ -1785,16 +1786,16 @@ impl AtLife {
             if number.is_empty() {
                 number = was.map(|t| t.number.clone()).unwrap_or_default();
             }
-            let mut connected = was.map_or(0, |t| t.connected);
-            if connected == 0 && state == "active" {
-                connected = now();
+            let mut connected = was.map_or(Moment::NEVER, |t| t.connected);
+            if connected == Moment::NEVER && state == "active" {
+                connected = Moment::now();
             }
             kept.push(TrackedCall {
                 id,
                 number,
                 incoming,
                 state,
-                started: was.map_or_else(now, |t| t.started),
+                started: was.map_or_else(Moment::now, |t| t.started),
                 connected,
                 declined: was.is_some_and(|t| t.declined),
             });
@@ -1816,13 +1817,13 @@ impl AtLife {
 
         for t in &ended {
             d.bus.call_ended(&to_bus_call(t));
-            let outcome = match (t.incoming, t.connected != 0, t.declined) {
+            let outcome = match (t.incoming, t.connected != Moment::NEVER, t.declined) {
                 (_, true, _) => "answered",
                 (true, false, true) => "declined",
                 (true, false, false) => "missed",
                 (false, false, _) => "unanswered",
             };
-            let times = (t.started, t.connected, now());
+            let times = (t.started.date(), t.connected.date(), now());
             if let Ok(Some(log_id)) = d
                 .store
                 .lock()
@@ -1974,7 +1975,7 @@ impl AtLife {
             Command::Hangup(id, reply) => {
                 if let Some(c) = self.calls.iter_mut().find(|c| c.id == id)
                     && c.incoming
-                    && c.connected == 0
+                    && c.connected == Moment::NEVER
                 {
                     c.declined = true;
                 }

@@ -19,6 +19,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
+use crate::clock::Moment;
 use crate::config::{self, Device, Qmap, SIM_SLOTS, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
@@ -330,7 +331,7 @@ impl Daemon<'_> {
                 p.end_session();
             }
             if state == "off" || state == "failed" {
-                p.retry_at = 0;
+                p.retry_at = Moment::NEVER;
             }
         });
     }
@@ -695,9 +696,9 @@ pub(crate) struct Tracked {
     pub(crate) call: voice::Call,
     /// The slot of the SIM it is on.
     pub(crate) slot: u8,
-    /// Unix times it first showed and connected (0 until then).
-    pub(crate) started: i64,
-    pub(crate) connected: i64,
+    /// When it first showed and connected (never until then).
+    pub(crate) started: Moment,
+    pub(crate) connected: Moment,
     /// Turned down here, with Hangup while it rang.
     pub(crate) declined: bool,
 }
@@ -719,13 +720,13 @@ fn call_error(e: qmi::Error) -> Error {
 
 /// Puts a call that ended in the log, and announces it.
 fn log_call(d: &Daemon<'_>, t: &Tracked) {
-    let outcome = match (t.call.incoming, t.connected != 0, t.declined) {
+    let outcome = match (t.call.incoming, t.connected != Moment::NEVER, t.declined) {
         (_, true, _) => "answered",
         (true, false, true) => "declined",
         (true, false, false) => "missed",
         (false, false, _) => "unanswered",
     };
-    let times = (t.started, t.connected, now());
+    let times = (t.started.date(), t.connected.date(), now());
     let logged =
         d.store
             .lock()
@@ -756,15 +757,15 @@ pub(crate) fn update_calls(
         if call.number.is_empty() {
             call.number = was.map(|t| t.call.number.clone()).unwrap_or_default();
         }
-        let mut connected = was.map_or(0, |t| t.connected);
-        if connected == 0 && call.state == voice::State::Active {
-            connected = now();
+        let mut connected = was.map_or(Moment::NEVER, |t| t.connected);
+        if connected == Moment::NEVER && call.state == voice::State::Active {
+            connected = Moment::now();
         }
         if was.map(|t| t.call.state) != Some(call.state) {
             log(format!("call {}: {}", call.id, call.state.as_str()));
         }
         let tracked = Tracked {
-            started: was.map_or_else(now, |t| t.started),
+            started: was.map_or_else(Moment::now, |t| t.started),
             connected,
             declined: was.is_some_and(|t| t.declined),
             slot,
@@ -2000,7 +2001,7 @@ impl Life {
                     r.cause,
                     r.cause_name()
                 ));
-                line.props.last_reject = (r.to_string(), now());
+                line.props.last_reject = (r.to_string(), Moment::now());
                 line.publish(d);
                 // See DESIGN.md, Open: the modem will not ask again until the
                 // radio cycles.
@@ -2135,7 +2136,7 @@ impl Life {
             self.drop_link();
             d.update_data(|p| {
                 p.drops += 1;
-                p.last_failure = (format!("The network ended it: {why}"), now());
+                p.last_failure = (format!("The network ended it: {why}"), Moment::now());
             });
             self.schedule_retry(d).await;
         }
@@ -2148,7 +2149,7 @@ impl Life {
         }
         d.publish_data("connecting");
         self.retry_at = Some(Instant::now() + self.retry);
-        let at = now() + self.retry.as_secs() as i64;
+        let at = Moment::now() + self.retry;
         d.update_data(|p| p.retry_at = at);
         self.retry = (self.retry * 2).min(LAST_RETRY);
     }
@@ -2171,7 +2172,7 @@ impl Life {
             return;
         }
         self.retry_at = None;
-        d.update_data(|p| p.retry_at = 0);
+        d.update_data(|p| p.retry_at = Moment::NEVER);
         match self.start_session(d).await {
             Ok(s) => {
                 self.retry = FIRST_RETRY;
@@ -2183,7 +2184,7 @@ impl Life {
                     p.address = format!("{}/{}", s.address, s.prefix);
                     p.dns = s.dns.iter().map(ToString::to_string).collect();
                     p.mtu = s.mtu.unwrap_or(0);
-                    p.since = now();
+                    p.since = Moment::now();
                 });
                 self.dns = s.dns;
                 self.dns_default = None;
@@ -2199,7 +2200,7 @@ impl Life {
                 let apn = self.apn.clone().unwrap_or_default();
                 d.update_data(|p| {
                     p.apn = apn;
-                    p.last_failure = (format!("Could not start: {e}"), now());
+                    p.last_failure = (format!("Could not start: {e}"), Moment::now());
                 });
                 self.end_session().await;
                 self.schedule_retry(d).await;
