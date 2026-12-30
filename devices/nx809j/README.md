@@ -259,6 +259,11 @@ stock Android on both slots does (REDMAGICOS11.5.8MR1_EA: Android 16, SDK 36,
 build BQ2A.250705.001-BP2A.250605.031.A3), read from `system_a` and
 `system_b` in super. The modem firmware comes from that build.
 
+Leave a running modem alone: stopping it and starting it again resets the
+phone, also with `echo stop` and `echo start` on its remoteproc. Seen again on
+2026-12-30 (devices-692): 0.8 s after the second start the modem's watchdog
+fires, then those of the CDSP and the ADSP, then the chip resets.
+
 ## Sensors
 
 steinerd (services/sensors/steinerd) offers orientation, acceleration,
