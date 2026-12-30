@@ -27,6 +27,15 @@ version 2 header, command line and AVB properties are the template. The
 output goes to `$PHONEWAVE_VAULT/barbet/boot/boot-NAME.img` and is never
 rewritten: take a new name for every image.
 
+The bootloader applies the phone's own `dtbo` to the DTB in the image. That
+overlay fits only Google's tree: with the Barbet tree there the phone falls
+back to fastboot. So the image carries Google's tree, and the kernel's
+`fdt-handoff` replaces it with its own. The vault holds that tree as
+`barbet/backups/stock.dtb`, the DTB inside the tested release's
+`vendor_boot.img`; `build-boot.sh` checks its hash. The phone needs its stock
+`dtbo`: without the overlay the tree does not name the Pixel 5a and the kernel
+does not take over from it.
+
 `android-v2` keeps the template's header and unsigned AVB footer and replaces
 the kernel, ramdisk and DTB. The template's kernel is an LZ4 frame, so the
 built Image is recompressed with the template's settings and its arm64
