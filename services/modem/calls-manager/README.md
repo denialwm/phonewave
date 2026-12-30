@@ -15,7 +15,8 @@ telephony does for the dialer. It follows dmail's `org.dmail.Voice1.Calls`:
   [tone-decoder](../../audio/tone-decoder) decodes a file while it plays. One
   that is missing, damaged or not ready within 0.3 seconds leaves the call to
   the default tone: a call always rings.
-- Unless `sound.vibrateForCalls` is false, it asks
+- In silent mode (`sound.silent`) a call vibrates and does not ring.
+- Unless `sound.vibrateForCalls` is false and silent mode off, it asks
   [hapticd](../../haptics/hapticd) for Android's default ring pattern, 1 s on
   and 1 s off, until the call is answered, turned down or missed. A silent
   ringtone vibrates too.

@@ -83,11 +83,11 @@ pub fn ringtone(settings: &Value) -> Ringtone {
     }
 }
 
-/// Whether an incoming call vibrates: Denial's `sound.vibrateForCalls`.
+/// Whether an incoming call vibrates: Denial's `sound.vibrateForCalls`, and
+/// always in silent mode (`sound.silent`), when nothing else tells of it.
 pub fn vibrate_for_calls(settings: &Value) -> bool {
-    settings["sound"]["vibrateForCalls"]
-        .as_bool()
-        .unwrap_or(true)
+    let sound = &settings["sound"];
+    sound["silent"] == true || sound["vibrateForCalls"].as_bool().unwrap_or(true)
 }
 
 /// Watches Denial's runtime and config settings folders with inotify so live
@@ -205,6 +205,9 @@ mod tests {
         ));
         assert!(!vibrate_for_calls(
             &json!({"sound": {"vibrateForCalls": false}})
+        ));
+        assert!(vibrate_for_calls(
+            &json!({"sound": {"vibrateForCalls": false, "silent": true}})
         ));
     }
 }

@@ -20,8 +20,12 @@ impl Role {
         }
     }
 
-    /// Its volume in Denial's settings `document`, 0 to 1.
+    /// Its volume in Denial's settings `document`, 0 to 1. In silent mode
+    /// (`sound.silent`) only alarms sound.
     pub fn volume(self, document: &Value) -> f64 {
+        if self != Role::Alarm && document["sound"]["silent"] == true {
+            return 0.0;
+        }
         let (key, start) = self.volume_key();
         let least = if self == Role::Alarm {
             ALARM_LEAST
@@ -109,6 +113,20 @@ mod tests {
         let odd = json!({"sound": {"ringVolume": 7, "notificationVolume": "loud"}});
         assert_eq!(Role::Ringtone.volume(&odd), 1.0);
         assert_eq!(Role::Notification.volume(&odd), 0.6);
+    }
+
+    #[test]
+    fn silent_mode_leaves_only_alarms() {
+        let document = json!({"sound": {
+            "silent": true,
+            "ringVolume": 0.9, "notificationVolume": 0.6, "alarmVolume": 0.5,
+        }});
+        let volumes = Role::ALL.map(|role| (role, role.volume(&document)));
+        for (role, volume) in volumes {
+            assert_eq!(volume, if role == Role::Alarm { 0.5 } else { 0.0 });
+        }
+        let off = json!({"sound": {"silent": false, "ringVolume": 0.9}});
+        assert_eq!(Role::Ringtone.volume(&off), 0.9);
     }
 
     #[test]

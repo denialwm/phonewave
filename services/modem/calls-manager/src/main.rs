@@ -772,6 +772,7 @@ mod tests {
         assert!(chosen(json!({})).is_none());
         assert!(chosen(json!({"sound": {"ringtone": "none"}})).is_none());
         assert!(chosen(json!({"sound": {"ringtone": "/a.ogg", "ringVolume": 0}})).is_none());
+        assert!(chosen(json!({"sound": {"ringtone": "/a.ogg", "silent": true}})).is_none());
         assert!(chosen(json!({"sound": {"ringtone": "/a.ogg"}})).is_some());
     }
 

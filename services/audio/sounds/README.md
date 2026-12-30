@@ -41,11 +41,12 @@ puts the output back first.
 
 Each kind has its volume in Denial's settings, 0 to 1, followed while a sound
 plays: `sound.ringVolume`, `sound.notificationVolume` and `sound.alarmVolume`.
-An alarm is never below 0.15. It is what is heard, whatever the media volume
-is: a sound louder than the output lets through has louder samples, in floating
-point, and the output turns them down to what they should be. The output stays
-as it is, and music goes on at its own volume under a notification. A call and
-an alarm mute the rest.
+An alarm is never below 0.15. In silent mode (`sound.silent`) only alarms
+sound. The volume is what is heard, whatever the media volume is: a sound
+louder than the output lets through has louder samples, in floating point, and
+the output turns them down to what they should be. The output stays as it is,
+and music goes on at its own volume under a notification. A call and an alarm
+mute the rest.
 
 An output at 0 or muted lets nothing through. It is put at 1% meanwhile, where
 the rest is at -120 dB, and back at the end. It was raised to 100% until
