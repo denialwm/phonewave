@@ -1,0 +1,35 @@
+# braun runs the old program until it restarts. Its clients connect again by
+# themselves, but an open camera would stop and a photo would be lost.
+camera_in_use() {  # PID
+  # A regular file it did not make itself is a photo it is still writing.
+  [ -n "$(find "/proc/$1/fd" \( \
+    -lname '/dev/video*' -o -lname '/dev/media*' -o -lname '/dev/v4l*' \
+    -o -xtype f -lname '/*' ! -lname '/memfd:braun-*' ! -lname '/memfd:npud-*' \
+    ! -lname '/dmabuf:*' ! -lname '/var/cache/braun/*' \
+    \) -print -quit 2>/dev/null)" ]
+}
+
+restart_when_free() {
+  local pid
+  while pid=$(systemctl show --property=MainPID --value braun.service) &&
+    [ "${pid:-0}" != 0 ] && [ ! "/proc/$pid/exe" -ef /usr/bin/braun ]; do
+    if ! camera_in_use "$pid"; then
+      systemctl try-restart braun.service
+      return
+    fi
+    sleep 5
+  done
+}
+
+post_upgrade() {
+  [ -d /run/systemd/system ] || return 0
+  systemd-detect-virt -r >/dev/null 2>&1 && return 0
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  # Outside pacman, which must not wait for someone to put the camera down.
+  # One that already waits restarts into this version too.
+  systemd-run --quiet --collect --unit=braun-update --expand-environment=no \
+    --description='Restart the camera service once no camera is in use' \
+    /bin/bash -c "$(declare -f camera_in_use restart_when_free); restart_when_free" \
+    >/dev/null 2>&1 || true
+}

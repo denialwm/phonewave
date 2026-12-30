@@ -4,7 +4,11 @@ pkgdesc='Camera service'
 license=(MIT)
 _src=$startdir/../../../services/camera/braun
 . "$startdir/../recipe.sh"
+# The version follows braun's commits only: raise this when the recipe changes,
+# and set it back to 1 with the next of them.
+pkgrel=2
 depends=(glibc libgcc dbus)
+install=braun.install
 
 build() {
   make -C "$_src" TARGET=$TARGET
