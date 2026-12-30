@@ -80,6 +80,24 @@ if os.path.exists(device):
     assert corners["panel_width"] == min(resolution), (corners, resolution)
 EOF
 	fi
+	# A bar that does not cover the camera is not worth a file.
+	if [ -f "$tail/denial/status-bar.json" ]; then
+		python3 - "$tail" <<'EOF' || bad "$device: denial/status-bar.json"
+import json, os, sys, tomllib
+
+tail = sys.argv[1]
+bar = json.load(open(f"{tail}/denial/status-bar.json"))
+assert type(bar["height"]) is int and 0 < bar["height"] <= bar["panel_width"] // 4, bar
+camera = f"{tail}/denial/front-camera.json"
+if os.path.exists(camera):
+    place = json.load(open(camera))
+    assert bar["height"] >= place["center_y"] + place.get("radius", 0), (bar, place)
+device = f"{tail}/../../device.toml"
+if os.path.exists(device):
+    resolution = tomllib.load(open(device, "rb"))["display"]["resolution"]
+    assert bar["panel_width"] == min(resolution), (bar, resolution)
+EOF
+	fi
 	# Denial says itself which version and revision its settings have.
 	if [ -f "$tail/denial/settings.json" ]; then
 		python3 - "$tail" <<'EOF' || bad "$device: denial/settings.json"
