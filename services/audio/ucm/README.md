@@ -15,6 +15,7 @@ its own.
 | `sm8550/astonsnd` | OnePlus 12R |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |
 | `sm8450/Xiaomi-Pad-6-Pro` | Xiaomi Pad 6 Pro |
+| `sm8250/OnePlus8` | OnePlus 8 |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
 | `kaanapali/OnePlus-15` | OnePlus 15 |

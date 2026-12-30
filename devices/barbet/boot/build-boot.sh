@@ -32,11 +32,15 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # The verified working image is the template of the version 2 header, the
 # AVB footer and the DTB placement.
 TEMPLATE=$V/backups/boot_b.img
+# Google's device tree, from the tested release's vendor_boot.
+STOCK_DTB=$V/backups/stock.dtb
 OUT=$P/releases/devices-$N-barbet
 # Vault images are never rewritten: a name is used once.
 [ ! -e "$V/boot/boot-$NAME.img" ] ||
 	{ echo "boot-$NAME.img is already in the vault; take a new name" >&2; exit 1; }
 [ -e "$TEMPLATE" ] || { echo "$TEMPLATE is missing" >&2; exit 1; }
+echo "6ba711544adafd979ba9bd5e251c00ebe76220c2f593b5fab6371e8bbf0b59ff  $STOCK_DTB" |
+	sha256sum -c --quiet || { echo "$STOCK_DTB is not the tested release's tree" >&2; exit 1; }
 [ -e "$OUT/manifest.json" ] || $P/tools/devices-build barbet "$N" "$@"
 REL=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' "$OUT/manifest.json")
 
@@ -134,10 +138,12 @@ cd "$V/boot"
 [ -e "kernel-Image-$N" ] || cp "$OUT/artifacts/Image" "kernel-Image-$N"
 cmp -s "kernel-Image-$N" "$OUT/artifacts/Image" ||
 	{ echo "kernel-Image-$N differs from release $N" >&2; exit 1; }
-# The kernel carries the Barbet tree it must boot, so --dtb replaces the
-# template's Google tree. The tail follows the DTB, where image/initramfs/init
+# The bootloader applies the phone's dtbo to the DTB, and only Google's own
+# tree takes that overlay: with ours it falls back to fastboot. So the image
+# carries Google's tree, and the kernel replaces it with the Barbet tree built
+# into it (fdt-handoff). The tail follows the DTB, where image/initramfs/init
 # looks for it.
 "$K/devices/boot/android-v2" "$TEMPLATE" "kernel-Image-$N" "$T/ramdisk.lz4" \
-	"boot-$NAME.img" --dtb "$OUT/artifacts/barbet.dtb" --tail "$T/tail.erofs"
+	"boot-$NAME.img" --dtb "$STOCK_DTB" --tail "$T/tail.erofs"
 sha256sum "boot-$NAME.img" >>SHA256SUMS
 echo "built boot-$NAME.img ($REL)"
