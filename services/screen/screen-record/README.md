@@ -19,8 +19,10 @@ screen-record stop     # stop the one running
 A recording is 720p (the shorter side) at 60 fps, H.264 in MP4, written to
 `~/Videos/Screen recordings/Screen recording 2026-10-22 20.31.05.mp4`. It
 runs until it is stopped or gets SIGINT or SIGTERM, then waits for ffmpeg to
-finish the file. While the screen is off it records black; a recording
-stopped before the screen showed anything leaves no file.
+finish the file. The video keeps the size it started with: after the screen
+turns, the picture is fitted into it with black around it. While the screen is
+off it records black; a recording stopped before the screen showed anything
+leaves no file.
 
 One recording runs at a time: it holds `$XDG_RUNTIME_DIR/screen-record.lock`.
 While it records, `$XDG_RUNTIME_DIR/screen-record` holds its process ID and

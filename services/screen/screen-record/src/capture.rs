@@ -145,12 +145,45 @@ fn monotonic_ns() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+/// Where a picture lies in the recording's frame, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Area {
+    /// The largest area in the middle of `frame` that keeps the proportions
+    /// of a `source` capture. The frame was made for `screen`, so a capture
+    /// of that shape fills it, also where rounding or the encoder made the
+    /// frame a few pixels wider or taller. Every number is even, as NV12 has
+    /// one chroma sample for two by two pixels.
+    fn fit(source: (u32, u32), screen: (u32, u32), frame: (u32, u32)) -> Self {
+        let across = u64::from(source.0) * u64::from(screen.1);
+        let down = u64::from(source.1) * u64::from(screen.0);
+        let side = |frame: u32, share: u64| {
+            ((u64::from(frame) * share / across.max(down)) as u32 + 1) & !1
+        };
+        let (width, height) = (side(frame.0, across), side(frame.1, down));
+        Self {
+            x: ((frame.0 - width) / 2) & !1,
+            y: ((frame.1 - height) / 2) & !1,
+            width,
+            height,
+        }
+    }
+}
+
 /// One capture target: a GBM allocation shared with Denial as a wl_buffer
 /// and sampled here through an EGLImage.
 struct CaptureBuffer {
     wl_buffer: wl_buffer::WlBuffer,
     image: egl::Image,
     texture: glow::Texture,
+    /// Where the recording shows it.
+    area: Area,
     _bo: BufferObject<()>,
 }
 
@@ -183,6 +216,8 @@ struct Gpu {
     gbm: gbm::Device<File>,
     tap_offset: glow::UniformLocation,
     conversion: glow::UniformLocation,
+    /// The size of the screen the recording was made for.
+    screen: (u32, u32),
     width: u32,
     height: u32,
     targets: Targets,
@@ -271,14 +306,16 @@ const CHROMA: [f32; 16] = [
 ];
 
 impl Gpu {
-    /// A GPU that scales to `width`x`height`, into the encoder buffers in
-    /// `nv12` or else into a framebuffer it reads back.
+    /// A GPU that scales captures of `screen` to `width`x`height`, into the
+    /// encoder buffers in `nv12` or else into a framebuffer it reads back.
     fn new(
+        node: &str,
+        screen: (u32, u32),
         width: u32,
         height: u32,
         nv12: Option<(&[OwnedFd], v4l2::Layout)>,
     ) -> Result<Self, Box<dyn Error>> {
-        let node = File::options().read(true).write(true).open(RENDER_NODE)?;
+        let node = File::options().read(true).write(true).open(node)?;
         let gbm = gbm::Device::new(node)?;
         // SAFETY: loads the system EGL library; all later calls go through it.
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required()? };
@@ -382,6 +419,7 @@ impl Gpu {
             gbm,
             tap_offset,
             conversion,
+            screen,
             width,
             height,
             targets: Targets::Nv12(Vec::new()),
@@ -582,6 +620,7 @@ impl Gpu {
             wl_buffer,
             image,
             texture,
+            area: Area::fit((width, height), self.screen, (self.width, self.height)),
             _bo: bo,
         })
     }
@@ -593,20 +632,32 @@ impl Gpu {
         buffer.wl_buffer.destroy();
     }
 
-    /// Draws `source` scaled into `framebuffer`, `width`x`height`.
+    /// Draws `buffer` scaled into its area of `framebuffer`, which has one
+    /// sample for every `step` pixels, and black around it.
     fn draw(
         &self,
-        source: glow::Texture,
+        buffer: &CaptureBuffer,
         framebuffer: glow::Framebuffer,
-        width: u32,
-        height: u32,
+        step: u32,
         conversion: &[f32; 16],
     ) {
+        let area = buffer.area;
+        let [x, y, width, height] =
+            [area.x, area.y, area.width, area.height].map(|pixels| pixels / step);
         // SAFETY: the context is current; all objects belong to it.
         unsafe {
             self.gl
                 .bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-            self.gl.viewport(0, 0, width as i32, height as i32);
+            if (area.width, area.height) != (self.width, self.height) {
+                // Images are drawn into again and again: this one may hold a
+                // picture from before the screen turned. Black comes out of
+                // the conversion as its constant column.
+                self.gl
+                    .clear_color(conversion[3], conversion[7], conversion[11], conversion[15]);
+                self.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.gl
+                .viewport(x as i32, y as i32, width as i32, height as i32);
             self.gl.uniform_2_f32(
                 Some(&self.tap_offset),
                 0.25 / width as f32,
@@ -614,25 +665,24 @@ impl Gpu {
             );
             self.gl
                 .uniform_matrix_4_f32_slice(Some(&self.conversion), true, conversion);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(buffer.texture));
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
 
     /// Scales `buffer` into `image`. An encoder buffer is complete on return.
     fn scale(&self, buffer: &CaptureBuffer, image: &mut Image) {
-        let (width, height) = (self.width, self.height);
         match (&self.targets, image) {
             (Targets::Readback(framebuffer), Image::Pixels(pixels)) => {
-                self.draw(buffer.texture, *framebuffer, width, height, &RGB);
+                self.draw(buffer, *framebuffer, 1, &RGB);
                 // SAFETY: the context is current and `pixels` holds
                 // width*height RGBA.
                 unsafe {
                     self.gl.read_pixels(
                         0,
                         0,
-                        width as i32,
-                        height as i32,
+                        self.width as i32,
+                        self.height as i32,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
                         glow::PixelPackData::Slice(Some(pixels)),
@@ -641,14 +691,8 @@ impl Gpu {
             }
             (Targets::Nv12(targets), Image::Slot(index)) => {
                 let target = &targets[*index];
-                self.draw(buffer.texture, target.luma, width, height, &LUMA);
-                self.draw(
-                    buffer.texture,
-                    target.chroma,
-                    width / 2,
-                    height / 2,
-                    &CHROMA,
-                );
+                self.draw(buffer, target.luma, 1, &LUMA);
+                self.draw(buffer, target.chroma, 2, &CHROMA);
                 // SAFETY: the context is current.
                 unsafe { self.gl.finish() };
             }
@@ -1008,6 +1052,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     );
 
     let gpu = Gpu::new(
+        RENDER_NODE,
+        (source_width, source_height),
         width,
         height,
         hardware
@@ -1314,3 +1360,234 @@ ignore_events!(
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    const PORTRAIT: (u32, u32) = (1080, 2340);
+    const LANDSCAPE: (u32, u32) = (2340, 1080);
+
+    fn area(x: u32, y: u32, width: u32, height: u32) -> Area {
+        Area {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_screen_a_recording_started_with_fills_it() {
+        for (screen, frame) in [
+            (PORTRAIT, PORTRAIT),
+            // Scaled to 1080 and rounded to even.
+            ((1084, 2412), (1080, 2404)),
+            // Scaled again, to an encoder's largest height.
+            ((1080, 2340), (996, 2160)),
+            // An encoder without a crop encodes its whole aligned buffer.
+            ((1080, 2340), (1088, 2352)),
+        ] {
+            let whole = area(0, 0, frame.0, frame.1);
+            assert_eq!(Area::fit(screen, screen, frame), whole);
+        }
+        // Another resolution of the same screen, in either direction.
+        let (sharp, coarse) = ((1440, 3168), (1080, 2376));
+        assert_eq!(Area::fit(coarse, sharp, coarse), area(0, 0, 1080, 2376));
+        assert_eq!(Area::fit(sharp, coarse, coarse), area(0, 0, 1080, 2376));
+        assert_eq!(
+            Area::fit((1080, 2376), (1264, 2780), (1080, 2376)),
+            area(0, 0, 1080, 2376)
+        );
+    }
+
+    #[test]
+    fn a_turned_screen_keeps_its_proportions() {
+        assert_eq!(
+            Area::fit(LANDSCAPE, PORTRAIT, PORTRAIT),
+            area(0, 920, 1080, 498)
+        );
+        assert_eq!(
+            Area::fit(PORTRAIT, LANDSCAPE, LANDSCAPE),
+            area(920, 0, 498, 1080)
+        );
+        assert_eq!(
+            Area::fit((2412, 1084), (1084, 2412), (1080, 2404)),
+            area(0, 958, 1080, 486)
+        );
+        // A wider mode of the same height.
+        assert_eq!(
+            Area::fit((2560, 1080), (1920, 1080), (1920, 1080)),
+            area(0, 134, 1920, 810)
+        );
+    }
+
+    ignore_events!(wl_registry::WlRegistry);
+
+    /// Encoder buffers a GPU draws into, made by GBM in place of an encoder.
+    fn encoder_buffers(node: &str) -> Result<(Vec<OwnedFd>, v4l2::Layout), Box<dyn Error>> {
+        let gbm = gbm::Device::new(File::options().read(true).write(true).open(node)?)?;
+        let (width, height) = PORTRAIT;
+        let bo = gbm.create_buffer_object::<()>(
+            width,
+            height * 3 / 2,
+            Format::R8,
+            BufferObjectFlags::RENDERING | BufferObjectFlags::LINEAR,
+        )?;
+        let layout = v4l2::Layout {
+            width,
+            height,
+            stride: bo.stride(),
+            chroma_offset: bo.stride() * height,
+        };
+        Ok((vec![bo.fd()?], layout))
+    }
+
+    /// Paints the quarters of `buffer`, by rows from its first pixel.
+    fn paint(gpu: &Gpu, buffer: &CaptureBuffer, (width, height): (u32, u32), rgb: [[f32; 3]; 4]) {
+        let (width, height) = (width as i32 / 2, height as i32 / 2);
+        let gl = &gpu.gl;
+        // SAFETY: the context is current; the objects belong to it.
+        unsafe {
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(buffer.texture),
+                0,
+            );
+            gl.enable(glow::SCISSOR_TEST);
+            for (index, [red, green, blue]) in (0..).zip(rgb) {
+                gl.scissor(index % 2 * width, index / 2 * height, width, height);
+                gl.clear_color(red, green, blue, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            gl.disable(glow::SCISSOR_TEST);
+            gl.delete_framebuffer(framebuffer);
+        }
+    }
+
+    /// Checks every sample of a plane that shows `rgb` quarters in `area`.
+    fn check(
+        gpu: &Gpu,
+        framebuffer: glow::Framebuffer,
+        step: u32,
+        conversion: &[f32; 16],
+        area: Area,
+        rgb: [[f32; 3]; 4],
+    ) {
+        let (columns, rows) = (gpu.width / step, gpu.height / step);
+        let mut pixels = vec![0u8; (columns * rows * 4) as usize];
+        // SAFETY: the context is current and `pixels` holds columns*rows RGBA.
+        unsafe {
+            gpu.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gpu.gl.read_pixels(
+                0,
+                0,
+                columns as i32,
+                rows as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+        }
+        // Red and green: all that NV12's planes have.
+        let expected = |[red, green, blue]: [f32; 3]| {
+            [&conversion[..4], &conversion[4..8]].map(|row| {
+                let value = row[0] * red + row[1] * green + row[2] * blue + row[3];
+                (value * 255.0).round() as i32
+            })
+        };
+        for (index, pixel) in (0..).zip(pixels.as_chunks::<4>().0) {
+            let (x, y) = (index % columns * step, index / columns * step);
+            let inside = (area.x..area.x + area.width).contains(&x)
+                && (area.y..area.y + area.height).contains(&y);
+            let colour = if inside {
+                let (right, down) = (
+                    (x - area.x) * 2 / area.width,
+                    (y - area.y) * 2 / area.height,
+                );
+                // Colours mix where the quarters meet.
+                if (x - area.x).abs_diff(area.width / 2) <= 2 * step
+                    || (y - area.y).abs_diff(area.height / 2) <= 2 * step
+                {
+                    continue;
+                }
+                rgb[(down * 2 + right) as usize]
+            } else {
+                [0.0; 3]
+            };
+            for (found, expected) in pixel.iter().zip(expected(colour)) {
+                assert!(
+                    i32::from(*found).abs_diff(expected) <= 1,
+                    "{found} for {expected} at {x},{y} with one sample in {step} pixels"
+                );
+            }
+        }
+    }
+
+    /// Draws a portrait screen, then a landscape one, then the portrait one
+    /// again into the same image, as a recording does.
+    #[test]
+    #[ignore = "draws off screen on a GPU that renders into linear buffers"]
+    fn a_turn_leaves_nothing_of_the_old_picture() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let qh = connection.new_event_queue::<State>().handle();
+        let registry = connection.display().get_registry(&qh, ());
+        let dmabuf = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(1, 3, &qh, ());
+
+        const WHITE: [[f32; 3]; 4] = [[1.0; 3]; 4];
+        const QUARTERS: [[f32; 3]; 4] = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let turns = |gpu: &Gpu| {
+            for (size, area, rgb) in [
+                (PORTRAIT, area(0, 0, 1080, 2340), WHITE),
+                (LANDSCAPE, area(0, 920, 1080, 498), QUARTERS),
+                (PORTRAIT, area(0, 0, 1080, 2340), QUARTERS),
+            ] {
+                let constraints = Constraints {
+                    size: Some(size),
+                    modifiers: vec![Modifier::Linear.into()],
+                };
+                let buffer = gpu.create_buffer(&constraints, &dmabuf, &qh).unwrap();
+                paint(gpu, &buffer, size, rgb);
+                match &gpu.targets {
+                    Targets::Readback(framebuffer) => {
+                        let pixels = vec![0; (gpu.width * gpu.height * 4) as usize];
+                        gpu.scale(&buffer, &mut Image::Pixels(pixels));
+                        check(gpu, *framebuffer, 1, &RGB, area, rgb);
+                    }
+                    Targets::Nv12(targets) => {
+                        gpu.scale(&buffer, &mut Image::Slot(0));
+                        check(gpu, targets[0].luma, 1, &LUMA, area, rgb);
+                        check(gpu, targets[0].chroma, 2, &CHROMA, area, rgb);
+                    }
+                }
+                gpu.destroy_buffer(buffer);
+            }
+        };
+        let (width, height) = PORTRAIT;
+        let (nv12, node) = (128..136)
+            .map(|minor| format!("/dev/dri/renderD{minor}"))
+            .find_map(|node| {
+                let (fds, layout) = encoder_buffers(&node).ok()?;
+                let gpu = Gpu::new(&node, PORTRAIT, width, height, Some((&fds, layout))).ok()?;
+                Some((gpu, node))
+            })
+            .expect("a GPU that renders into linear buffers");
+        turns(&nv12);
+        // Makes its own context current; the first one's GBM device must
+        // live until then.
+        let readback = Gpu::new(&node, PORTRAIT, width, height, None).unwrap();
+        turns(&readback);
+    }
+}
