@@ -494,6 +494,9 @@ impl Daemon {
             drop(hub);
             state.lost();
             self.publish(state);
+            // Give the AoC a moment before opening the channel again after a
+            // timeout, rather than spinning on a stuck sensor.
+            Timer::after(HUB_POLL).await;
         }
     }
 
@@ -767,22 +770,28 @@ impl Daemon {
         Self::send_display(hub, state, &mut display, true).await;
         state.sync(Hubs::Usf(hub)).await?;
         self.publish(state);
+        let mut next_display = Instant::now() + Duration::from_secs(1);
         loop {
             let mut sleep_ack = None;
             // Commands and signals first: under a steady stream of samples
             // the hub is ready every time.
             let samples = async { Wake::Samples(hub.samples().await) };
-            let wake = if state.wants_display() {
-                future::or(future::or(self.outside(), samples), async {
-                    Timer::after(Duration::from_secs(1)).await;
+            let wants_display = state.wants_display();
+            if !wants_display {
+                next_display = Instant::now() + Duration::from_secs(1);
+            }
+            let wake = if wants_display {
+                let wait = async {
+                    Timer::after(next_display.saturating_duration_since(Instant::now())).await;
                     Wake::Tick
-                })
-                .await
+                };
+                future::or(future::or(self.outside(), samples), wait).await
             } else {
                 future::or(self.outside(), samples).await
             };
             let refresh_display = matches!(wake, Wake::Tick | Wake::Command(_));
             let force_display = matches!(wake, Wake::Command(_));
+            let tick = matches!(wake, Wake::Tick);
             match wake {
                 Wake::Samples(Ok(samples)) => {
                     for s in &samples {
@@ -793,6 +802,9 @@ impl Daemon {
                 Wake::Command(c) => sleep_ack = state.command(c),
                 Wake::Stop => return Ok(()),
                 _ => {}
+            }
+            if tick {
+                next_display = Instant::now() + Duration::from_secs(1);
             }
             if refresh_display {
                 Self::send_display(hub, state, &mut display, force_display).await;
@@ -944,6 +956,7 @@ impl State {
             if want == sensor.on {
                 continue;
             }
+            let mut timeout = false;
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -951,20 +964,25 @@ impl State {
                     core.disable(uid).await
                 }
                 .map_err(|e| e.to_string()),
-                (Hubs::Usf(hub), _, Some(s)) => if want {
-                    if source == Source::StepCounter {
-                        self.step_count = None;
+                (Hubs::Usf(hub), _, Some(s)) => {
+                    let done = if want {
+                        if source == Source::StepCounter {
+                            self.step_count = None;
+                        }
+                        hub.start(s.id, s.period_ns)
+                            .await
+                            .map(|h| s.handle = Some(h))
+                    } else {
+                        match s.handle.take() {
+                            Some(h) => hub.stop(s.id, h).await,
+                            None => Ok(()),
+                        }
+                    };
+                    if matches!(&done, Err(usf::Error::Timeout(_))) {
+                        timeout = true;
                     }
-                    hub.start(s.id, s.period_ns)
-                        .await
-                        .map(|h| s.handle = Some(h))
-                } else {
-                    match s.handle.take() {
-                        Some(h) => hub.stop(s.id, h).await,
-                        None => Ok(()),
-                    }
+                    done.map_err(|e| e.to_string())
                 }
-                .map_err(|e| e.to_string()),
                 _ => continue,
             };
             match done {
@@ -981,8 +999,9 @@ impl State {
                         _ => {}
                     }
                     // A timed-out USF request leaves the AoC channel out of
-                    // step; the caller drops and reopens it.
-                    if matches!(hub, Hubs::Usf(_)) {
+                    // step; the caller drops and reopens it. A refusal is
+                    // logged and the other sensors keep their state.
+                    if timeout {
                         return Err(error);
                     }
                     continue;
