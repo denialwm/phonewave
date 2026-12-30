@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::qmi::{Client, Error, INFORMATION_UNAVAILABLE, Message};
+use crate::sms::gsm7;
 
 const REGISTER_INDICATIONS: u16 = 0x03;
 pub const SERVING_SYSTEM: u16 = 0x24;
@@ -107,8 +108,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
-        Some((mcc, mnc, name))
+        Some((mcc, mnc, unlabelled_name(p.get(5..5 + len)?)))
     });
     Ok(Serving {
         registration: v[0],
@@ -203,12 +203,12 @@ async fn plmn_name(nas: &Client, mcc: u16, mnc: u16) -> Result<String, Error> {
 /// encoding, country initials, spare bits, length and text.
 fn parse_plmn_name(v: &[u8]) -> Option<String> {
     let text = |encoding: u8, bytes: &[u8]| match encoding {
-        0 => String::from_utf8_lossy(bytes).into_owned(),
-        _ => {
-            let units = bytes.chunks_exact(2);
-            let units: Vec<u16> = units.map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            String::from_utf16_lossy(&units)
-        }
+        // The GSM alphabet: a character a byte, or packed.
+        0 => match utf8(bytes) {
+            text if readable(&text) => text,
+            text => unpacked(bytes).unwrap_or(text),
+        },
+        _ => utf16(bytes),
     };
     let name = |v: &[u8]| {
         let end = 4 + usize::from(*v.get(3)?);
@@ -218,6 +218,54 @@ fn parse_plmn_name(v: &[u8]) -> Option<String> {
     let (short, end) = name(names)?;
     let long = name(&names[end..]).map(|(long, _)| long);
     Some(long.filter(|long| !long.is_empty()).unwrap_or(short))
+}
+
+/// A name that comes without its encoding, as in Serving System. Modems write
+/// UTF-8 there; some pass on what the network sent, packed GSM 7-bit or
+/// UTF-16LE. A name that reads as it is stays so: "O2" is a character of
+/// UTF-16 too.
+fn unlabelled_name(bytes: &[u8]) -> String {
+    let text = utf8(bytes);
+    if readable(&text) {
+        return text;
+    }
+    // Other bytes hardly ever unpack to plain characters alone.
+    let plain = |c: char| c.is_ascii_alphanumeric() || " &+-./".contains(c);
+    let packed = unpacked(bytes).filter(|name| name.chars().all(plain));
+    let wide = utf16(bytes);
+    match packed {
+        Some(name) => name,
+        None if bytes.len().is_multiple_of(2) && readable(&wide) => wide,
+        None => text,
+    }
+}
+
+/// Whether this can be a name, and not one read in the wrong encoding.
+fn readable(name: &str) -> bool {
+    !name.contains(|c: char| {
+        c.is_control() || matches!(c, '\u{e000}'..='\u{f8ff}' | char::REPLACEMENT_CHARACTER)
+    })
+}
+
+fn utf8(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim_end_matches('\0').to_owned()
+}
+
+/// Packed GSM 7-bit; None when the bits left over are not zero, as they are in
+/// a name. Seven of them read as one more character, '@'.
+fn unpacked(bytes: &[u8]) -> Option<String> {
+    let septets = gsm7::unpack(bytes, bytes.len() * 8 / 7, 0);
+    let name = gsm7::decode(&septets);
+    (gsm7::pack(&[], &septets) == bytes).then(|| name.trim_end_matches('@').to_owned())
+}
+
+/// UTF-16LE.
+fn utf16(bytes: &[u8]) -> String {
+    let units = bytes.chunks_exact(2);
+    let units: Vec<u16> = units.map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let text = String::from_utf16_lossy(&units);
+    text.trim_end_matches('\0').to_owned()
 }
 
 /// Signal strength, 0 to 100: RSRP on LTE and 5G, RSSI on 2G and 3G. A phone
@@ -596,6 +644,12 @@ mod tests {
         assert_eq!(parse_plmn_name(short).as_deref(), Some("Abc"));
         let ucs2 = b"\x00\x00\x00\x00\x00\x00\x01\x00\x00\x04A\0\xe9\0";
         assert_eq!(parse_plmn_name(ucs2).as_deref(), Some("A\u{e9}"));
+        // The GSM alphabet, one character a byte above and packed here.
+        let mut packed = b"\0\0\0\0\0\0\0\0\x04\x0a".to_vec();
+        packed.extend_from_slice(b"\xd4\xf2\x9c\xee\x2c\xd3\xef\x6f\xf9\x1a");
+        assert_eq!(parse_plmn_name(&packed).as_deref(), Some("TestNetwork"));
+        let padded = b"\0\0\0\0\0\0\0\0\0\x06Iliad\0";
+        assert_eq!(parse_plmn_name(padded).as_deref(), Some("Iliad"));
         assert_eq!(parse_plmn_name(b"\x00\x05Il"), None);
     }
 
@@ -613,6 +667,46 @@ mod tests {
         assert_eq!(s.technology(), Technology::G4);
         assert_eq!(s.roaming, Some(false));
         assert_eq!(s.plmn, Some((222, 50, "iliad".into())));
+    }
+
+    /// The network's name in a Serving System that has these bytes for it.
+    fn serving_name(name: &[u8]) -> String {
+        let mut plmn = vec![1, 0, 1, 0, name.len() as u8];
+        plmn.extend_from_slice(name);
+        let msg = indication(&[(0x01, &[1, 1, 1, 1, 1, RADIO_LTE]), (0x12, &plmn)]);
+        parse_serving(&msg).unwrap().plmn.unwrap().2
+    }
+
+    #[test]
+    fn reads_a_name_passed_on_as_the_network_sent_it() {
+        // UTF-16LE, as a OnePlus Ace 5 Pro's modem gives China Mobile's.
+        let china_mobile = b"\x2d\x4e\xfd\x56\xfb\x79\xa8\x52";
+        assert_eq!(serving_name(china_mobile), "中国移动");
+        // It would unpack to "W&e-", but for the bits left over.
+        assert_eq!(serving_name(b"\x57\x53\xb9\x65"), "南方");
+        // Control characters, but no NUL and no byte that is not UTF-8.
+        let mts = b"\x1c\x04\x22\x04\x21\x04";
+        assert_eq!(serving_name(mts), "МТС");
+        assert_eq!(serving_name(b"A\0T\0\xe9\0"), "ATé");
+        // Packed GSM 7-bit, as a Telit LM960 gives it (libqmi-devel,
+        // December 2019): of even length, too.
+        let test_network = b"\xd4\xf2\x9c\xee\x2c\xd3\xef\x6f\xf9\x1a";
+        assert_eq!(serving_name(test_network), "TestNetwork");
+        // Seven characters leave seven bits.
+        let seven = gsm7::pack(&[], &gsm7::encode("Telenor").unwrap());
+        assert_eq!(serving_name(&seven), "Telenor");
+    }
+
+    #[test]
+    fn a_name_that_reads_as_it_is_stays() {
+        // Each of these is UTF-16 by its length, and some by every character.
+        for name in ["O2", "EE", "AT&T", "Vodafone", "中国移动", "МТС", ""] {
+            assert_eq!(serving_name(name.as_bytes()), name);
+        }
+        assert_eq!(serving_name(b"O2\0\0"), "O2");
+        assert_eq!(serving_name(b"iliad\0"), "iliad");
+        // In none of the three encodings: the letters that are plain stay.
+        assert_eq!(serving_name(b"Telef\xf3nica"), "Telef\u{fffd}nica");
     }
 
     #[test]
