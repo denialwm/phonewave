@@ -507,7 +507,7 @@ last.
 | Rotation | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | |
 | Light and proximity | ? | | |
 | Compass and gyroscope | ? | | |
-| Fingerprint | partial | 2026-12-30, 7.4.0 (bdc940b883a5), user | Goodix, under the screen. Works with np1-perpetua's changes to the worker, not in Phonewave |
+| Fingerprint | works | 2027-01-01, 7.4.0+, user | Goodix G3s, under the screen, with `g3s-qtee-worker`: unlocking, a finger that is not enrolled refused, enrolling in Settings, and the PIN in between. Importing the calibration on a first install not tried |
 | Suspend | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Deep sleep: one night with 206 sleeps and no reset, with Wi-Fi off during sleep. It wakes about every 3 minutes, cause not known. Off by default in the image |
 | Cooling | ? | | |
 | Denial | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | |

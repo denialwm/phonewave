@@ -24,8 +24,9 @@ holds what is not public:
 - `firmware/tail/` with `firmware/SHA256SUMS`, laid out as the tail's
   `firmware/`: `qcom/a660_sqe.fw` and `qcom/a660_gmu.bin`; `a660_zap.mbn`,
   `ipa_fws.mbn`, `vpu20_1v.mbn` and `ft3680.bin` in
-  `qcom/sm7325/nothing/spacewar/`; and Wi-Fi's
-  `ath11k/WCN6750/hw1.0/board-2.bin`.
+  `qcom/sm7325/nothing/spacewar/`; Wi-Fi's
+  `ath11k/WCN6750/hw1.0/board-2.bin`; and the fingerprint sensor's signed
+  app, `goodix/goodixfp64.elf`, its split image assembled into one file.
 
     boot/build-boot.sh RELEASE boot-spacewar.img
 
@@ -50,8 +51,12 @@ phone's own calibration and radio data.
 - Sound: the UCM profiles are `sm7325/Nothing Phone (1)` in
   `services/audio/ucm`. The TFA9873 amplifiers run without speaker protection,
   so `51-phone-audio.conf` caps the stream to them at -6 dB. Do not raise it.
-- The fingerprint reader works with arunk140's changes to the Goodix worker,
-  which are not here either.
+- Fingerprint: `g3s-qtee-worker` (`services/fingerprint`). It shares the TEE's
+  file service with the PIN's storage, so `phone.conf` has
+  `gatekeeper=qseecom` but not `secure-storage=qseecom`.
+- `gatekeeper=qseecom` on a phone that already has a PIN from Denial's
+  software provider: Denial does not convert that record, and the TEE refuses
+  it, so every PIN fails. Move the PIN over before installing such an image.
 - `boot/tail/braun/`: white balance, colour and shading come from the phone's
   stock camera tuning. The ultra-wide lens hits its stops outside the
   `travel` given there.
