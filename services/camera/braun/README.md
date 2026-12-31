@@ -14,7 +14,8 @@ from. Apps get previews and photos; the Camera app is one.
   `exposure`, `analogue_gain`, `horizontal_blanking`, `pixel_rate`,
   `camera_orientation` and `camera_sensor_rotation`. A focus motor is a
   lens entity on an ancillary link from its sensor, with
-  `focus_absolute`.
+  `focus_absolute`. Without a separate lens entity, the sensor itself may
+  provide a writable `focus_absolute` control with unit steps.
 - The `braun` user, which the package makes, in the `video` group.
 
 ## Cameras and their files

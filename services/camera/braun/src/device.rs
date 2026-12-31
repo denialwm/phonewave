@@ -144,6 +144,7 @@ impl Device {
             }
         };
         let lens = match &camera.lens {
+            Some(lens) if lens.entity == camera.entity => Some(sensor.try_clone()?),
             Some(lens) => Some(graph.node(&lens.entity)?),
             None => None,
         };
