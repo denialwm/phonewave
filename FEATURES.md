@@ -674,8 +674,8 @@ last.
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
-| Camera | works | 2026-12-21, devices-18, user; 2026-12-14, devices-4, user | Preview, photos and focus on all four cameras: IMX906 main, OV50D40 ultrawide (0.6x), S5KJN5 telephoto (3.5x) and IMX709 front (linux-perpetua #121 and #139). Stock colour calibration has not been rechecked with current braun |
-| Video decode | works | 2026-12-14, devices-4, probe | Iris with the phone's own `vpu40_2v.mbn` from the tail: H.264 matched the software decoder frame for frame; HEVC, VP9 and encoding checked on the board kernel |
+| Camera | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user, probe | Preview, photos and autofocus on IMX906, OV50D40, S5KJN5 and IMX709 with stock colour profiles. Vulkan DMA-BUF preview on Adreno 840. Video records and plays, but the audio track was mostly silent. |
+| Video decode | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), probe | Iris decoded H.264 and HEVC through V4L2. All 60 frames of each 720p clip matched software decoding byte for byte. |
 | Rotation | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd; Denial turns the screen with the phone |
 | Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
 | Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
