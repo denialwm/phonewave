@@ -183,6 +183,30 @@ fn query(file: &File, id: u32) -> io::Result<QueryExtCtrl> {
     Ok(query)
 }
 
+/// The focus sweep writes arbitrary integer positions with VIDIOC_S_CTRL.
+pub(crate) fn sensor_focus(file: &File) -> Option<std::ops::RangeInclusive<u32>> {
+    const CTRL_TYPE_INTEGER: u32 = 1;
+    const DISABLED: u32 = 0x0001;
+    const GRABBED: u32 = 0x0002;
+    const READ_ONLY: u32 = 0x0004;
+    const INACTIVE: u32 = 0x0010;
+    const HAS_PAYLOAD: u32 = 0x0100;
+
+    let ctrl = query(file, cid::FOCUS_ABSOLUTE).ok()?;
+    if ctrl.kind != CTRL_TYPE_INTEGER
+        || ctrl.flags & (DISABLED | GRABBED | READ_ONLY | INACTIVE | HAS_PAYLOAD) != 0
+        || ctrl.elems != 1
+        || ctrl.nr_of_dims != 0
+        || ctrl.step != 1
+        || ctrl.minimum < 0
+        || ctrl.maximum > i64::from(i32::MAX)
+        || ctrl.minimum >= ctrl.maximum
+    {
+        return None;
+    }
+    Some(ctrl.minimum as u32..=ctrl.maximum as u32)
+}
+
 /// The range of control `id`; an error if the device has no such control.
 pub fn range(file: &File, id: u32) -> io::Result<Range> {
     let query = query(file, id)?;

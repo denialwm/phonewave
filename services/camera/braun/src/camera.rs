@@ -463,11 +463,13 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let mut lens = None;
     let mut ois = None;
     let mut deferred_ancillaries = Vec::new();
+    let mut has_lens_entity = false;
     for ancillary in graph
         .ancillaries_of(entity)
         .into_iter()
         .filter(|ancillary| ancillary.function == ENT_F_LENS)
     {
+        has_lens_entity = true;
         let path = match graph.node_path(&ancillary.name) {
             Ok(path) => path,
             Err(error) => {
@@ -529,6 +531,15 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         } else {
             notes.push(format!("ancillary {name}: {error}"));
         }
+    }
+    // Some sensors drive the motor themselves. Never substitute the sensor
+    // for a separate lens that failed to open, even temporarily.
+    if !has_lens_entity && let Some(travel) = v4l2::sensor_focus(&sensor) {
+        lens = Some(Lens {
+            entity: entity.name.clone(),
+            start: travel.start() + (travel.end() - travel.start()) / 2,
+            travel,
+        });
     }
     let phy_entity = graph
         .sinks_of(entity)
