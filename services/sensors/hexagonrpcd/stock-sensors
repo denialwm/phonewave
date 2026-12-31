@@ -50,6 +50,35 @@ import time
 
 SUPER = "/dev/disk/by-partlabel/super"
 PERSIST = "/dev/disk/by-partlabel/persist"
+
+
+def partition_device(name):
+    """The block device whose GPT partition label is name, or None."""
+    path = f"/dev/disk/by-partlabel/{name}"
+    if os.path.exists(path):
+        return os.path.realpath(path)
+    for entry in os.listdir("/sys/class/block"):
+        try:
+            with open(f"/sys/class/block/{entry}/uevent") as f:
+                if any(line.strip() == f"PARTNAME={name}" for line in f):
+                    return f"/dev/{entry}"
+        except OSError:
+            pass
+    return None
+
+
+def super_device(slot):
+    """The physical partition that holds super's metadata.
+
+    Pixel 3 and the other retrofit dynamic-partition devices have no
+    separate super partition: on them system_a (or system_b) carries the
+    LP metadata and the logical partitions for its slot.
+    """
+    other = {"_a": "_b", "_b": "_a"}.get(slot)
+    for name in ("super", "system" + slot, other and "system" + other, "system"):
+        if name and (device := partition_device(name)):
+            return device
+    return None
 TAIL = os.path.join("/usr/lib/modules", os.uname().release)
 NODE_WAIT = 30
 SSCREGISTRYGEN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
@@ -127,6 +156,20 @@ def linear_table(device, partition, slot):
     tables = meta[header_size:]
     parts = struct.unpack_from("<III", meta, 80)
     extents = struct.unpack_from("<III", meta, 92)
+    blocks = struct.unpack_from("<III", meta, 116)
+
+    # Retrofit devices build one super out of several physical partitions:
+    # system_a, vendor_a and product_a are each their own block device, and
+    # an extent's source indexes this table. Map the name to its device.
+    devices = []
+    for i in range(blocks[1]):
+        raw = tables[blocks[0] + i * blocks[2]:
+                     blocks[0] + (i + 1) * blocks[2]]
+        name = raw[24:60].split(b"\0")[0].decode()
+        devices.append(partition_device(name) if name else None)
+    if devices:
+        devices[0] = devices[0] or device
+
     for i in range(parts[1]):
         name, _attrs, first, count, _group = struct.unpack_from(
             "<36sIIII", tables, parts[0] + i * parts[2])
@@ -136,9 +179,15 @@ def linear_table(device, partition, slot):
         for e in range(first, first + count):
             sectors, kind, data, source = struct.unpack_from(
                 "<QIQI", tables, extents[0] + e * extents[2])
-            if kind != 0 or source != 0:
-                sys.exit(f"stock-sensors: {partition}: extent type {kind} on device {source}")
-            lines.append(f"{start} {sectors} linear {device} {data}")
+            if kind == 1:
+                lines.append(f"{start} {sectors} zero")
+            elif kind == 0:
+                target = devices[source] if source < len(devices) else None
+                if target is None:
+                    sys.exit(f"stock-sensors: {partition}: no device for extent source {source}")
+                lines.append(f"{start} {sectors} linear {target} {data}")
+            else:
+                sys.exit(f"stock-sensors: {partition}: extent type {kind}")
             start += sectors
         return "".join(line + "\n" for line in lines) if lines else None
     return None
@@ -162,7 +211,9 @@ def mounted_at(device):
 
 def stage(out, slot, note=""):
     """Copy slot's stock sensor files into out; False when it has none."""
-    device = os.path.realpath(SUPER)
+    device = super_device(slot)
+    if device is None:
+        return False
     tables = {name: linear_table(device, name + slot, slot) for name in ("vendor", "odm")}
     if tables["vendor"] is None:
         return False
@@ -183,8 +234,6 @@ def stage(out, slot, note=""):
                     return False
                 mounted.append(os.path.join(work, name))
             vendor = os.path.join(work, "vendor")
-            if not os.path.isdir(os.path.join(vendor, "etc/sensors/config")):
-                return False
             # A mount of its own: another script's mount of persist (the
             # modem's tqftpserv-stock) may go away while this one copies.
             persist = os.path.join(work, "persist")
@@ -199,19 +248,39 @@ def stage(out, slot, note=""):
                 subprocess.run(["mount", "--bind", "-o", "ro", rw, persist], check=True)
             mounted.append(persist)
 
+            # Which sensor configuration this vendor keeps, looked for before
+            # the old files are deleted: a phone whose vendor has neither
+            # keeps what it had. Newer vendor images keep a config directory;
+            # older Qualcomm ones (Pixel 3, OnePlus 6) keep one
+            # sensor_def_qcomdev.conf.
+            config_dir = os.path.join(vendor, "etc/sensors/config")
+            legacy_def = os.path.join(vendor, "etc/sensors/sensor_def_qcomdev.conf")
+            if not os.path.isdir(config_dir) and not os.path.isfile(legacy_def):
+                return False
+
             os.makedirs(out, mode=0o700, exist_ok=True)
             for entry in os.listdir(out):
                 path = os.path.join(out, entry)
                 shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
             sensors = os.path.join(out, "sensors")
-            shutil.copytree(os.path.join(vendor, "etc/sensors/config"), os.path.join(sensors, "config"))
-            shutil.copyfile(os.path.join(vendor, "etc/sensors/sns_reg_config"),
-                            os.path.join(sensors, "sns_reg.conf"))
+            if os.path.isdir(config_dir):
+                shutil.copytree(config_dir, os.path.join(sensors, "config"))
+            else:
+                os.makedirs(os.path.join(sensors, "config"))
+                shutil.copyfile(legacy_def,
+                                os.path.join(sensors, "config", "sensor_def_qcomdev.conf"))
+            sns_reg = os.path.join(vendor, "etc/sensors/sns_reg_config")
+            if os.path.isfile(sns_reg):
+                shutil.copyfile(sns_reg, os.path.join(sensors, "sns_reg.conf"))
 
             registry = os.path.join(sensors, "registry")
+            persist_registry = os.path.join(persist, "sensors/registry/registry")
             request = registry_request()
             if request is None:
-                shutil.copytree(os.path.join(persist, "sensors/registry/registry"), registry)
+                if os.path.isdir(persist_registry):
+                    shutil.copytree(persist_registry, registry)
+                else:
+                    shutil.copytree(os.path.join(vendor, "etc/sensors/registry"), registry)
             else:
                 # The phone compiles its own registry: serving persist's makes
                 # its sensor process assert in SNS_REG_INIT.
