@@ -655,7 +655,7 @@ last.
 | Keys | works | 2026-12-13, devices-1, user | Power, volume up and down, the Plus key (KEY_PROG1) |
 | Haptics | works | 2026-12-14, devices-4, user | The PMIH0108 LRA through the haptics module (`qcom-spmi-haptics`, linux-perpetua #116); hapticd finds it as the built-in actuator |
 | Storage | works | 2026-12-13, devices-1, probe | UFS |
-| USB device | works | 2026-12-13, devices-1, probe | SSH over USB, USB 3 |
+| USB device | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), probe | USB Ethernet through NetworkManager. The host received a DHCP lease on both reconnections, SSH worked and NetBird routing survived suspend. USB 3 tested on devices-1. |
 | USB host | works | 2026-12-13, devices-1, user | A dock with and without its own power, USB devices on it |
 | Video out (USB-C) | works | 2026-12-13, devices-1, user | DisplayPort alt mode through a dock, after replugging too |
 | Charging | works | 2026-12-14, devices-4, probe | USB-PD through the battery manager, the charge held at the threshold in the host (linux-perpetua #102) |
