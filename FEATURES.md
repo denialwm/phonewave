@@ -681,7 +681,7 @@ last.
 | Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
 | Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
 | Suspend | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user, probe | Seven s2idle cycles without a new failure. Wake on call, SMS, power key and USB power. Back asleep about 6 s after background wakes. Earlier tests also covered the wireless pad and RTC. The always-on clock does not advance while asleep. |
-| Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
+| Cooling | works | 2026-12-13, devices-1, user | The SoC zones throttle from 105 °C. The XO, skin and board thermistors use the stock zones; the board steps down the CPUs and GPU from 43 °C. The USB connector limits charger input. PMIC temperature alarms and battery current limiting monitors are enabled (linux-perpetua #102, #116 and #145) |
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
 | Native apps | works | 2026-12-13, devices-1, user |  |
 | Android apps | works | 2026-12-13, devices-1, user | Droidloom |
