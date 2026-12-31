@@ -816,3 +816,47 @@ last.
 | Flashlight | works | 2026-12-20, 7.3.7+, probe | PM8350C LED controller exposes `white:flash` (`leds-qcom-flash`) |
 | Pen | works | 2026-12-20, 7.3.7+, user | Novatek NT36532 pen input (`NVTCapacitivePen`) works with a stylus |
 | Keyboard cover | untested | 2026-12-20, 7.3.7+, probe | Nanosic WN8030 keyboard bridge enumerates Keyboard, Consumer, Mouse and Touch input devices; key and touchpad use has not been verified (no keyboard to test with) |
+
+## blueline: Google Pixel 3 (SDM845)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | `boot_a`; Android header version 2 (kernel, ramdisk and DTB in `boot`, no `init_boot`), `devices/boot/android-v2`. Bootloader unlocked; `boot_b` kept stock as the way back |
+| Display | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | LG SW43408, 1080x2160 at 60 Hz through DSC; the panel lights on a power-button wake |
+| Brightness | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | The PMI8998 WLED backlight, 0-255 |
+| Wake from screen off | broken | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | The 30 s DPMS timeout blanks the screen, and the power key does not bring it back reliably: `deniald` logs the power-on frame but the KMS output stays `dpms=Off`, `enabled=disabled`. Restarting `denial` brings it back. Not yet investigated |
+| GPU | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | Adreno 630 with its own `a630_sqe.fw`, `a630_gmu.bin` and the blueline zap shader in the tail; deniald renders on DSI-1 through Vulkan |
+| Touch | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | ST FTS5 (`st,stmfts5`) on i2c2, gpio99 reset, gpio125 interrupt, gpio136 mode switch |
+| Keys | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | Power and volume, through `pm8941_pwrkey` and `pm8941_resin` |
+| Haptics | not started | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | Cirrus CS40L20 on i2c5 (devid `0x035A40`, rev A0). The in-tree `cs40l25` driver only takes the CS40L25A (`0x40A25A`, rev B1 and later) and its L20 bring-up is not in tree, and the chip's interrupt line is not wired to the AP (the stock node has no `interrupts`, Google's own driver polls). The driver and node live in the bring-up repository as a vendor-stack rework; no node is in linux-perpetua#434 |
+| Storage | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | UFS; `super` is retrofitted (the dynamic partitions are on `system_a`/`system_b`) |
+| USB device | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | USB ECM gadget; SSH to 10.77.71.2 over it for the whole bring-up |
+| USB host | ? | | |
+| Video out (USB-C) | ? | | DisplayPort alternate mode on paper; not tried |
+| Charging | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | PMI8998 SMB2; charges on a USB-C charger and holds 97 to 98 % |
+| Battery | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | PMI8998 fuel gauge over the `soc-delta` interrupt; reads capacity and status |
+| Wi-Fi | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | WCN3990 (`ath10k` over SNOC) behind the modem: `tqftpserv` feeds the modem `wlanmdsp.mbn`, and `wlan0` associates and gets DHCP. The device tree needs `qcom,ath10k-calibration-variant` and the 8-bit host capability quirk. The MAC is random (`invalid MAC address; choosing random`) |
+| Bluetooth | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | WCN3990 on `hci_qca` with `qca/crbtfw21.tlv` and `crnv21.bin` from the tail; `hci0` registers. Pairing not tried |
+| Speakers | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | WCD9340 and two CS35L36 on QUAT_TDM; a 440 Hz tone was heard |
+| Microphones | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | The bottom DMIC4 through the same card; PipeWire offers it as the default source |
+| Headphone jack | ? | | |
+| Mobile data | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | China Mobile (460-00). The APN takes IPv6 only, so dmail opens an IPv6 session on `cmnet`; `rmnet_data0` gets its address and default route |
+| SMS | ? | | |
+| Calls | ? | | |
+| Call audio | ? | | |
+| VoLTE | ? | | |
+| GNSS | partial | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | The modem's engine through dmail `Location1`: `dmailctl location raw` starts a session (engine lock network-initiated, time injected). No fix indoors in 20 s, none tried outdoors |
+| NFC | ? | | |
+| Camera | partial | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | CAMSS with three sensors: IMX363 rear (`0x1a`) and two IMX355 front (`0x10`, `0x1a`), all three probe and stream. The rear leaves the driver with HFLIP and VFLIP both set, which turn the stream 180 degrees; the board compensates with `rotation = <180>` in its device tree rather than changing the shared driver. braun finds all three; the rear still reads 90 degrees off in the app, which is not explained yet |
+| Flashlight | ? | | |
+| Video decode | ? | | |
+| Rotation | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | steinerd through the SLPI; accelerometer, gyroscope and compass read live (`steinerctl raw accel`), and heading and orientation come through |
+| Light and proximity | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | TMD2725 through the SLPI: 21 lux and `Near=false` |
+| Compass and gyroscope | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | LIS2MDL and the BMI160 gyroscope through the SLPI |
+| Fingerprint | not started | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | FPC1270 behind Google's TrustZone trusted application. Not imported: a vendor stack. The bring-up repository drives it out of tree |
+| Suspend | untested | | s2idle not tried; the boot tail does not enable suspend |
+| Cooling | ? | | |
+| Denial | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | Installed from the shared userdata image; the shell, Settings and the camera app run |
+| Native apps | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | Settings and the camera app start |
+| Android apps | works | 2027-01-01, 7.4.0+ with linux-perpetua#434, user | Droidloom: PiliNara installed and launched; GMS and Play Store resident afterwards take about 0.7 GB |
+| Wireless charging | not started | 2027-01-01, 7.4.0+ with linux-perpetua#434, probe | IDT P9221 on i2c10. No in-tree driver or binding; the bring-up repository drives it out of tree, and no node is in linux-perpetua#434. The pad itself was never tried |
