@@ -472,6 +472,48 @@ last.
 | Native apps | works | 2026-11-17, pong build 49, user | |
 | Android apps | works | 2026-11-17, pong build 49, user | Droidloom |
 
+## spacewar: Nothing Phone (1) (SM7325)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | `boot_b`, the slot the bootloader starts; the shared image on `userdata` |
+| Display | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | Visionox RM692E5, 1080x2400 |
+| Brightness | ? | | |
+| Wake from screen off | works | 2026-12-30, 7.4.0 (bdc940b883a5), user | Power key |
+| GPU | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | Adreno 642L with the image's mesa-denial |
+| Touch | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | FocalTech FT3680 |
+| Keys | works | 2026-12-30, 7.4.0 (bdc940b883a5), user | |
+| Haptics | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | The PM8350B's haptics |
+| Storage | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | UFS |
+| USB device | works | 2026-12-31, 7.4.0 (75caa529bfc2), probe | SSH over USB |
+| USB host | untested | | |
+| Video out (USB-C) | untested | | |
+| Charging | works | 2026-12-31, 7.4.0 (75caa529bfc2), probe | Charging speed not measured |
+| Battery | works | 2026-12-31, 7.4.0 (75caa529bfc2), probe | |
+| Wi-Fi | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | WCN6750, ath11k. 5 GHz needs a `board-2.bin` made from the phone's own firmware |
+| Bluetooth | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | AirPods Pro: music and volume; play and pause from the earbuds do nothing |
+| Speakers | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Two TFA9873 amplifiers. Needs np1-perpetua's UCM profile, not in Phonewave; the stream is capped at -6 dB, since they have no speaker protection |
+| Microphones | partial | 2026-12-31, 7.4.0 (75caa529bfc2), user | Three analogue microphones on the WCD9385. Needs the same UCM profile |
+| Headphone jack | none | | |
+| Mobile data | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | dmail, 4G. 5G not seen yet |
+| SMS | ? | | |
+| Calls | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | Outgoing calls to short numbers. Incoming calls not tried |
+| Call audio | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Earpiece heard, with the same UCM profile. The other side and the loudspeaker not checked |
+| VoLTE | ? | | |
+| GNSS | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | Outdoors, 16 satellites |
+| NFC | untested | | NXP PN553 is in the device tree |
+| Camera | partial | 2026-12-31, 7.4.0 (75caa529bfc2), user | All three in the Camera app through braun: main IMX766 (linux-perpetua #429, gain #432), ultra-wide S5KJN1 with autofocus (#429), front IMX471. White dashes along some photo edges |
+| Video decode | untested | | The codec's drivers are left out of the boot image: linux-perpetua #186 reports that encoding resets the phone |
+| Rotation | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | |
+| Light and proximity | ? | | |
+| Compass and gyroscope | ? | | |
+| Fingerprint | partial | 2026-12-30, 7.4.0 (bdc940b883a5), user | Goodix, under the screen. Works with np1-perpetua's changes to the worker, not in Phonewave |
+| Suspend | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Deep sleep: one night with 206 sleeps and no reset, with Wi-Fi off during sleep. It wakes about every 3 minutes, cause not known. Off by default in the image |
+| Cooling | ? | | |
+| Denial | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | |
+| Native apps | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | Phone, Camera, Settings |
+| Android apps | works | 2026-12-30, 7.4.0 (bdc940b883a5), user | Droidloom starts |
+
 ## rtwo: Motorola Edge 40 Pro (SM8550)
 
 | Feature | Status | Tested | Notes |
