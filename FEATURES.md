@@ -674,8 +674,8 @@ last.
 | VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
 | NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
-| Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
-| Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; the kernel side is in linux-perpetua (#121), its firmware path waits for the phone's cameras PR |
+| Camera | works | 2026-12-21, devices-18, user; 2026-12-14, devices-4, user | Preview, photos and focus on all four cameras: IMX906 main, OV50D40 ultrawide (0.6x), S5KJN5 telephoto (3.5x) and IMX709 front (linux-perpetua #121 and #139). Stock colour calibration has not been rechecked with current braun |
+| Video decode | works | 2026-12-14, devices-4, probe | Iris with the phone's own `vpu40_2v.mbn` from the tail: H.264 matched the software decoder frame for frame; HEVC, VP9 and encoding checked on the board kernel |
 | Rotation | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd; Denial turns the screen with the phone |
 | Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
 | Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |

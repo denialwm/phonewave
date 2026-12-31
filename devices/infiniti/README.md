@@ -19,6 +19,7 @@ its firmware/, with `SHA256SUMS`:
 | --- | --- |
 | `qcom/gen80200_sqe.fw`, `qcom/gen80200_gmu.bin`, `qcom/gen80200_aqe.fw` | GPU microcode, as linux-firmware names it |
 | `qcom/kaanapali/OnePlus/Infiniti/gen80200_zap.mbn` | `vendor` (in super) `firmware/gen80200_zap.mbn`, signed for OnePlus |
+| `qcom/kaanapali/oneplus/infiniti-vendor/vpu40_2v.mbn` | `vendor` (in super) `firmware/vpu40_2v.mbn`, signed for OnePlus, at the path Iris requests (linux-perpetua #121) |
 | `ath12k/WCN7860/hw2.0/` | `modem` partition `image/peach/`, at the names ath12k asks for |
 | `qca/brhbtfw20.tlv`, `qca/brhbtnv20.bin` | `bluetooth` partition: the Brahma patch and NVM the device tree names. The patch must be the `.tlv`: a patch named in the device tree is sent as TLV, and the `.mbn` beside it is an ELF |
 
@@ -64,6 +65,7 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/phone.conf` `runtime-pm-auto=` | the DWC3 core and the QMP USB3/DP PHY forbid runtime PM by default: let them suspend while no cable is attached |
 | `boot/tail/stock-firmware.conf`, `boot/tail/stock-firmware.sha256` | the ADSP, CDSP, modem and IPA firmware, signed for OnePlus, from the booted slot's `modem` partition, read-only; the kernel names it under `qcom/kaanapali/oneplus/infiniti` |
 | `boot/tail/phone.conf` | turns on hexagonrpcd, the ADSP's audio domain (`audio-pd=adsp`) and the USB runtime PM; steinerd starts over D-Bus |
+| `boot/tail/braun/*.toml` | Camera roles, zoom, focus travel and colour calibration (see Camera) |
 | `boot/tail/tfadsp-calibration.conf` | the speakers' factory resistance from persist for the speaker protection (services/audio/tfadsp-calibration) |
 
 Always-on display: the AA601's driver keeps the panel powered through an
@@ -121,3 +123,15 @@ hexagonrpcd and steinerd from `services/sensors` serve them;
 `super` and in `persist`. The core has no `ambient_light`: steinerd reads
 the illuminance from `wise_rgb`, which reports only while the panel is on.
 The sensor axes are the screen's, so the tail needs no `steinerd/top`.
+
+## Camera
+
+braun uses the IMX906 as the main camera, the OV50D40 as the 0.6x
+ultrawide and the S5KJN5 as the 3.5x telephoto. The IMX709 faces front.
+The main and telephoto lenses use DW9827C motors driven as AK7375;
+the ultrawide and front use the DW9719 driver.
+
+Each module's calibration in `boot/tail/braun/` includes its focus range
+and colour data from the stock tuning: the white balance locus from
+OPlus AWB's `awb_parameter` tables, the colour matrices and lens shading
+from `com.qti.tuned`. The image needs no stock tuning files at build time.
