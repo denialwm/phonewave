@@ -1,0 +1,31 @@
+# Google Pixel 3.
+codename = "blueline"
+model = "Google Pixel 3"
+chassis = "handset"
+soc = "sdm845"
+dtb = "qcom/sdm845-google-blueline.dtb"
+
+[display]
+panel = "lg,sw43408-lh546wf1-ed01"
+resolution = [1080, 2160]
+refresh_hz = [60]
+
+[touch]
+controller = "st,stmfts5"
+
+# No [haptics]: the phone has a Cirrus CS40L20 (devid 0x035A40, rev A0), but
+# the in-tree cs40l25 driver accepts only the CS40L25A (devid 0x40A25A) and
+# its L20 bring-up (rev A0 errata, OTP trim unpack, f0/ReDC defaults) is not
+# in the kernel tree. The chip's interrupt line is not wired to the AP
+# either, so it would have to poll. The driver and its node live in
+# blueline-extras as a vendor-stack rework, outside this device.
+
+[rtc]
+driver = "rtc-pm8xxx"
+compatible = "qcom,pm8941-rtc"
+settable = false
+
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true

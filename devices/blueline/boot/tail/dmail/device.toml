@@ -1,0 +1,16 @@
+# Pixel 3 (SDM845) mobile data. Values from the bring-up; the IPA endpoint
+# numbers still need checking against the phone before this tail ships.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 2, tx = 16 }
+qmap = "v4"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+[ims]
+manufacturer = "Google"
+model = "Pixel 3"
+build = "SP1A.210812.016.C2"
+release = "12"
+sdk = "31"
