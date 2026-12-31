@@ -47,10 +47,9 @@ phone's own calibration and radio data.
 - The ADSP, CDSP, modem and WPSS run from the phone's own `modem` partition
   (`boot/tail/stock-firmware.conf`).
 - 5 GHz Wi-Fi needs a `board-2.bin` made from the phone's own firmware.
-- Sound needs a UCM profile, which is not here yet. The one in use is
-  arunk140's, in [np1-perpetua](https://github.com/arunk140/np1-perpetua).
-  Without the stream capped at -6 dB the TFA9873 amplifiers have no speaker
-  protection.
+- Sound: the UCM profiles are `sm7325/Nothing Phone (1)` in
+  `services/audio/ucm`. The TFA9873 amplifiers run without speaker protection,
+  so `51-phone-audio.conf` caps the stream to them at -6 dB. Do not raise it.
 - The fingerprint reader works with arunk140's changes to the Goodix worker,
   which are not here either.
 - `boot/tail/braun/`: white balance, colour and shading come from the phone's

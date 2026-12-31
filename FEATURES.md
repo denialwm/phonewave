@@ -492,13 +492,13 @@ last.
 | Battery | works | 2026-12-31, 7.4.0 (75caa529bfc2), probe | |
 | Wi-Fi | works | 2026-12-31, 7.4.0 (75caa529bfc2), user | WCN6750, ath11k. 5 GHz needs a `board-2.bin` made from the phone's own firmware |
 | Bluetooth | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | AirPods Pro: music and volume; play and pause from the earbuds do nothing |
-| Speakers | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Two TFA9873 amplifiers. Needs np1-perpetua's UCM profile, not in Phonewave; the stream is capped at -6 dB, since they have no speaker protection |
-| Microphones | partial | 2026-12-31, 7.4.0 (75caa529bfc2), user | Three analogue microphones on the WCD9385. Needs the same UCM profile |
+| Speakers | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Two TFA9873 amplifiers. The stream is capped at -6 dB, since they have no speaker protection |
+| Microphones | partial | 2026-12-31, 7.4.0 (75caa529bfc2), user | Three analogue microphones on the WCD9385 |
 | Headphone jack | none | | |
 | Mobile data | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | dmail, 4G. 5G not seen yet |
 | SMS | ? | | |
 | Calls | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | Outgoing calls to short numbers. Incoming calls not tried |
-| Call audio | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Earpiece heard, with the same UCM profile. The other side and the loudspeaker not checked |
+| Call audio | partial | 2026-12-31, 7.4.0 (bdc940b883a5), user | Earpiece heard. The other side and the loudspeaker not checked |
 | VoLTE | ? | | |
 | GNSS | works | 2026-12-31, 7.4.0 (bdc940b883a5), user | Outdoors, 16 satellites |
 | NFC | untested | | NXP PN553 is in the device tree |
