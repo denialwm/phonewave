@@ -1,0 +1,16 @@
+# Pixel 3 (SDM845) mobile data. Values as the phone runs them.
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 1, tx = 4 }
+qmap = "v5"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492
+
+[ims]
+manufacturer = "Google"
+model = "Pixel 3"
+build = "SP1A.210812.016.C2"
+release = "12"
+sdk = "31"
+device = "blueline"
