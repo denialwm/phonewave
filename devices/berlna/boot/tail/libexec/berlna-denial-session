@@ -1,0 +1,9 @@
+#!/bin/sh
+# Denial's session, started locked once the phone has a person's account:
+# berlna keeps the PIN in the TEE and has a fingerprint, so a restart shows
+# the lock screen. Setup (the denial-setup account, no PIN yet) starts as
+# usual. denial-session passes its arguments to deniald.
+if [ "$(id -un)" = denial-setup ]; then
+	exec /usr/bin/denial-session "$@"
+fi
+exec /usr/bin/denial-session --start-locked "$@"

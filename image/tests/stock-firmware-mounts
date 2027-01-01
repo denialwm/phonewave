@@ -46,3 +46,33 @@ done
 if run vfat no >result; then exit 1; fi
 grep -q 'lacks sensor/app.mdt' result
 echo 'ok   layout mounts and empty file detection'
+
+# joins: segment 1 begins inside segment 0's padding, segment 2 is empty and
+# segment 3 follows a gap. A short segment must leave no file behind.
+le() { printf "\\$(printf %o $(($1 & 255)))\\$(printf %o $(($1 >> 8 & 255)))"; }
+le4() { le "$1"; le $(($1 >> 16)); }
+part() { le4 1; le4 "$1"; le4 0; le4 0; le4 "$2"; le4 "$2"; le4 0; le4 0; }
+mkdir -p join/pieces join/run
+cat >join/stock-firmware.conf <<'CONF'
+release=test
+mounts="modem=modem$slot"
+joins="modem/image/app.mdt=app.elf"
+mnt=$PWD/run
+part_dev() { echo fake; }
+mount() { mkdir "$6/image" && cp pieces/* "$6/image/"; }
+CONF
+(
+	cd join
+	{ printf '\177ELF\1\1\1'; head -c 21 /dev/zero; le4 52; head -c 10 /dev/zero; le 32; le 4
+		head -c 6 /dev/zero; part 0 180; part 176 6; part 190 0; part 200 5; } >pieces/app.mdt
+	head -c 180 pieces/app.mdt >pieces/app.b00
+	printf SECOND >pieces/app.b01
+	printf THIRD >pieces/app.b03
+	sh "$here/../stock-firmware" "$PWD" _b >/dev/null
+	{ head -c 176 pieces/app.b00; printf SECOND; head -c 18 /dev/zero; printf THIRD; } |
+		cmp - run/copies/app.elf
+	rm -rf run && mkdir run && printf THI >pieces/app.b03
+	sh "$here/../stock-firmware" "$PWD" _b | grep -q 'cannot join modem/image/app.mdt'
+	[ -z "$(ls run/copies)" ]
+)
+echo 'ok   split image joined, short piece refused'
