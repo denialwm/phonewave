@@ -1,5 +1,7 @@
 """Check a 4K-LBA GPT pair (primary LBA 0..5, backup last 5 LBAs) and build dodge's new table.
 
+Only for the 256 GB OnePlus 13: the table of any other disk is refused.
+
 check PRIMARY BACKUP
     verify signatures, structural geometry, both header CRCs, both entry-array CRCs,
     and that the two entry arrays are identical.
@@ -14,6 +16,8 @@ import zlib
 
 BS = 4096
 HDR = struct.Struct('<8sIIIIQQQQ16sQIII')
+# The last LBA of the 256 GB phone's disk (252,715,204,608 bytes).
+LAST_LBA = 61698047
 LINUX_FS = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4')
 
 
@@ -69,6 +73,8 @@ def main():
     primary = open(sys.argv[2], 'rb').read()
     backup = open(sys.argv[3], 'rb').read()
     ph, pe, bh = check(primary, backup)
+    if ph[6] != LAST_LBA:
+        sys.exit(f'this disk ends at LBA {ph[6]}, not {LAST_LBA}: not a 256 GB OnePlus 13, nothing written')
     size = ph[12]
     used = list(entries(pe, size))
     print(f'ok: {len(used)} entries in use, last usable {ph[8]}, backup header at {ph[6]}')
