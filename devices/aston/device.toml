@@ -8,7 +8,7 @@ dtb = "qcom/sm8550-oneplus-aston.dtb"
 [display]
 panel = "oneplus,aston-boe-aa551"
 resolution = [1264, 2780]
-refresh_hz = [90, 120, 165]
+refresh_hz = [30, 60, 90, 120]
 
 [touch]
 controller = "syna,s3910"
