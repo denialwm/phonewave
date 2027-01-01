@@ -98,6 +98,14 @@ if os.path.exists(device):
     assert bar["panel_width"] == min(resolution), (bar, resolution)
 EOF
 	fi
+	if [ -f "$tail/denial/wake-gestures.json" ]; then
+		python3 - "$tail" <<'EOF' || bad "$device: denial/wake-gestures.json"
+import json, sys
+
+gestures = json.load(open(f"{sys.argv[1]}/denial/wake-gestures.json"))
+assert gestures.keys() == {"double_tap"} and gestures["double_tap"].strip(), gestures
+EOF
+	fi
 	# Denial says itself which version and revision its settings have.
 	if [ -f "$tail/denial/settings.json" ]; then
 		python3 - "$tail" <<'EOF' || bad "$device: denial/settings.json"

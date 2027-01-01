@@ -434,6 +434,11 @@ its setup instead of the lock screen. No "configured" flag.
   at boot too: the panel's width and the height, in pixels from the top of the
   upright phone, a few below the camera. Apps begin under it. Without the file
   the bar is 48 px times the scale, and it is never less.
+- Double tap to wake: a phone whose touch controller reports one says from
+  which input device in its tail, `denial/wake-gestures.json`, copied to
+  `/etc/denial` at boot too: the `Name=` in `/proc/bus/input/devices`. Settings
+  then offers to turn it off. Without the file the double tap still wakes,
+  always.
 - Settings: a phone whose hardware needs other values than Denial's own says
   them in its tail, `denial/settings.json`, copied to
   `/etc/xdg/denial/settings.json` at boot: only the keys that differ, as they
