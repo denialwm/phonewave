@@ -1,0 +1,5 @@
+# Samsung S5K3T2. Gain is register >> 5 = V4L2 control value directly (1x..16x).
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1 }
+max_gain = 16

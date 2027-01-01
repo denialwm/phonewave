@@ -816,3 +816,45 @@ last.
 | Flashlight | works | 2026-12-20, 7.3.7+, probe | PM8350C LED controller exposes `white:flash` (`leds-qcom-flash`) |
 | Pen | works | 2026-12-20, 7.3.7+, user | Novatek NT36532 pen input (`NVTCapacitivePen`) works with a stylus |
 | Keyboard cover | untested | 2026-12-20, 7.3.7+, probe | Nanosic WN8030 keyboard bridge enumerates Keyboard, Consumer, Mouse and Touch input devices; key and touchpad use has not been verified (no keyboard to test with) |
+
+## alioth: Xiaomi Redmi K40 / POCO F3 (SM8250)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-28, 7.4.0-v74-alioth, probe | `boot_b` (header v2 + EROFS tail) on `perpetua/v7.4` (`2fb078407f55`); `boot_a` keeps TWRP. DTS landed in `2987d8288e`, charge cap in `1b28f06478` |
+| Display | works | 2026-12-28, 7.4.0-v74-alioth, probe | Samsung AMS667XX01 AMOLED, 1080x2400 DSC command mode |
+| Brightness | works | 2026-12-28, 7.4.0-v74-alioth, probe | Backlight `ae94000.dsi.0` (`553/2047`) |
+| Wake from screen off | untested | | Screen-off wake worked on earlier 7.4.0+ #3; not re-run on `7.4.0-v74-alioth` |
+| GPU | works | 2026-12-28, 7.4.0-v74-alioth, probe | Adreno 650 (`/dev/dri/card0`, `/dev/dri/renderD128`) |
+| Touch | works | 2026-12-28, 7.4.0-v74-alioth, probe | FocalTech FT8756 SPI touchscreen input node registered (interactive touch tested on earlier 7.4.0+ #3) |
+| Keys | works | 2026-12-28, 7.4.0-v74-alioth, probe | `pm8941_pwrkey`, `pm8941_resin`, `gpio-keys` registered (interactive press tested on earlier 7.4.0+ #3) |
+| Haptics | partial | 2026-12-28, 7.4.0-v74-alioth, probe | Upstream `aw8697` LRA input node (`event4`) registered; pulse test not re-run on `7.4.0-v74-alioth` |
+| Storage | works | 2026-12-28, 7.4.0-v74-alioth, probe | UFS |
+| USB device | works | 2026-12-28, 7.4.0-v74-alioth, probe | SSH over USB (`usb0`) |
+| USB host | untested | | |
+| Video out (USB-C) | ? | | |
+| Charging | partial | 2026-12-28, 7.4.0-v74-alioth, probe | PM8150B capped at 1.5 A on `perpetua/v7.4` (`1b28f06478`); 5 V / 0.48 A SDP tested (`>= 9 V` PD/QC and thermal load pending) |
+| Battery | works | 2026-12-28, 7.4.0-v74-alioth, probe | PM8150B fuel gauge (`qcom-battery`, 35%, 3.79 V, 28.0 C) |
+| Wi-Fi | works | 2026-12-28, 7.4.0-v74-alioth, probe | `ath11k_pci` (`wlp1s0`) scans 2.4/5 GHz networks |
+| Bluetooth | works | 2026-12-28, 7.4.0-v74-alioth, probe | `hci0` QCA6390 firmware loaded, `alioth-bt-addr.service` succeeded; audio/pairing untested |
+| Speakers | works | 2026-12-28, 7.4.0-v74-alioth, probe | Dual CS35L41 Rev B2 (`RCV` `0x40`, `LCV` `0x41`) DSP loaded; `pw-play` exited 0; WirePlumber quantum locked to `1024/48000` in `51-phone-audio.conf` (`api.alsa.card.name = "xiaomi-alioth"`) |
+| Microphones | works | 2026-12-28, 7.4.0-v74-alioth, probe | PipeWire `pw-record` captured non-zero 48 kHz stereo audio (`peak=21`, `rms=1.70`) |
+| Headphone jack | none | | No 3.5 mm jack; USB-C analog sink registered |
+| Mobile data | untested | | SDX55M attaches over PCIe2/MHI (`wwan0{efssync,qmi}0`, `mhi_hwip0`, valid IMEIs, sees carrier signal at 80%); no SIM inserted. QRTR WDA accepts QMAPv5 (`dl=31/31668`, `ul=32/16384`); `modem=dmail` in `phone.conf` waits for #189 |
+| SMS | untested | | |
+| Calls | untested | | |
+| Call audio | not started | | No `Voice Call` UCM verb or `q6voice` mailbox yet |
+| VoLTE | not started | | |
+| GNSS | untested | | |
+| NFC | ? | | |
+| Camera | partial | 2026-12-28, 7.4.0-v74-alioth, probe | `braunctl shot` captured JPEG from all four sensors: `imx582` (3000x4000, tuned), `imx355` (2464x3280, tuned), `s5k5e9` (1944x2592, focus, untuned), `s5k3t2` (1940x2592, tuned) |
+| Video decode | untested | | `qcom-iris-decoder` (`/dev/video0`) and `qcom-iris-encoder` (`/dev/video1`) registered with no firmware errors; playback not yet tested on `7.4.0-v74-alioth` |
+| Rotation | works | 2026-12-28, 7.4.0-v74-alioth, probe | `hexagonrpcd@sdsp` + `steinerctl` live `accel`/`orientation` verified (SLPI crashed once at ~16 s and recovered automatically) |
+| Light and proximity | partial | 2026-12-28, 7.4.0-v74-alioth, probe | `ambient_light` (`tcs3701`) live reading verified (`176.3` lux); `proximity` reports `none` |
+| Compass and gyroscope | works | 2026-12-28, 7.4.0-v74-alioth, probe | `gyro` (`lsm6dso`) live reading and `compass` (`ak0991x`) capability verified |
+| Fingerprint | not started | | Side FPC1540 not wired on `perpetua/v7.4` |
+| Suspend | untested | | `s2idle` available in `/sys/power/mem_sleep`; not re-tested on `7.4.0-v74-alioth` (failed with `-EBUSY` from `mhi_pm_suspend()` on earlier 7.4.0+ #3 while modem active) |
+| Cooling | partial | 2026-12-28, 7.4.0-v74-alioth, probe | `alioth-charge-guard` active (throttles USB ICL at `40/43/45C`) |
+| Denial | works | 2026-12-28, 7.4.0-v74-alioth, probe | Denial `0.7.12-1`, `phonewave-system` `2026.12.25.r81-2` |
+| Native apps | works | 2026-12-28, 7.4.0-v74-alioth, probe | |
+| Android apps | partial | 2026-12-28, 7.4.0-v74-alioth, probe | Droidloom daemon running; app launch untested |
