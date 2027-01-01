@@ -88,7 +88,8 @@ not part of any device's configuration.
 - **Sleep.** Suspend is off on every phone (`70-phone-sleep.conf` in
   phonewave-system) unless the kernel's boot tail turns it on
   (`devices/<codename>/boot/tail/systemd/sleep.conf.d/70-phone-sleep.conf`).
-  aston, nx809j, roadstr and tb373fu have it. Add the file to another phone's
+  aston, iceland, nx809j, pudding, roadstr, tb373fu and some contributed
+  phones have it. Add the file to another phone's
   tail once its FEATURES Suspend row says works; the kernel chooses the
   state (`mem_sleep_default`), not a device file.
 - **Wi-Fi power saving and scan addresses.** The Edge 70 had two
