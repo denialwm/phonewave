@@ -64,6 +64,20 @@ python3 ${HERE:h:h:h}/services/audio/voicegen/voiceprofile.py $HERE/../audio/voi
 (cd $V/dsp/adsp && sha256sum -c --quiet SHA256SUMS)
 mkdir -p $T/device/dsp/adsp
 cp $V/dsp/adsp/{libtfadsp_sb5_5_rx,libtfadsp_sb5_5_tx,nlc_bgth_v1_5}.so $T/device/dsp/adsp/
+# The fingerprint sensor's signed app, assembled from the stock odm's split
+# uff_gx (the vault's firmware/factory/odm/firmware), where sensor.conf
+# names it.
+mkdir -p $T/device/firmware/uff
+python3 - ${HERE:h:h:h}/services/fingerprint/uff/build $V/firmware/factory/odm/firmware \
+	$T/device/firmware/uff/uff_gx.elf <<'PY'
+import hashlib, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from assemble_firmware import assemble
+data, _ = assemble(Path(sys.argv[2]), 'uff_gx')
+assert hashlib.sha256(data).hexdigest() == '23fee33a8d8b1f37639da11c83162612a5dc01e5b7cb955cf7ffce99d43af9f9'
+Path(sys.argv[3]).write_bytes(data)
+PY
 ${HERE:h:h:h}/image/boot-tail $OUT $T/device $T/tail.erofs
 
 mkdir -p $V/boot

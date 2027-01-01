@@ -679,7 +679,7 @@ last.
 | Rotation | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd; Denial turns the screen with the phone |
 | Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
 | Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
-| Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
+| Fingerprint | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user | Goodix GUW5228 through OPLUS UFF in QTEE. Enrollment, unlock with the screen off, normal and brief touches. Factory calibration is read from persist, never written. |
 | Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
 | Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
