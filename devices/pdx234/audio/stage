@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Add the protected speaker path only to a matching audio-enabled kernel.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+config=${1:?kernel.config}
+vendor=${2:?path to private vendor tree}
+device=${3:?boot tail staging directory}
+fw=$device/firmware
+grep -Eq '^CONFIG_SND_SOC_CS35L45_I2C=[ym]$' "$config" ||
+    { echo "Speaker support requires the CS35L45 I2C driver" >&2; exit 1; }
+(cd "$vendor" && sha256sum --quiet -c "$here/vendor.sha256")
+mkdir -p "$fw/qcom/sm8550"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+m4 -I "$here/../../../services/audio/topology" "$here/topology/Xperia-PDX234.m4" > "$work/card.conf"
+alsatplg -c "$work/card.conf" -o "$fw/qcom/sm8550/Xperia-PDX234-tplg.bin"
+(cd "$fw" && sha256sum --quiet -c "$here/topology.sha256")
+stem=cs35l45-dsp1-spk-prot
+for side in L R; do
+    for ext in wmfw bin; do
+        install -Dm644 "$vendor/firmware/$side-$stem.$ext" "$fw/cirrus/$stem-xperia-pdx234-${side,,}.$ext"
+    done
+done
+install -Dm644 -t "$device/libexec" "$here"/{speaker-cal.py,speaker-limit,pdx234-speaker-limit.service}
+install -m755 "$here/install-limit" "$device/libexec/"
+cp -a "$here/systemd" "$device/"

@@ -30,3 +30,26 @@ visible in the same directory. The DSP manifest describes the reference
 firmware. A different stock build can have a different segment layout.
 
 The shared initramfs, display, touch and boot on 7.4 still need device tests.
+
+## Sound profile
+
+The shared `alsa-ucm-phonewave` package includes this card's UCM files.
+The initial kernel in #142 lacks the matching card and CS35L45 support.
+Leave `PDX234_AUDIO` unset for that build. For the audio bring-up, use
+`PDX234_AUDIO=1` only with a kernel providing the XperiaPDX234 card,
+its AudioReach routes, and both CS35L45 amplifiers. The host needs m4 and
+alsatplg. The four stock protection files in `audio/vendor.sha256` come
+from the same vendor tree. On the phone the tools require Python 3,
+alsa-utils and pactl.
+
+At boot the service reads the device's own calibration, checks both DSPs
+with muted playback and creates a volatile readiness flag. UCM hides the
+speaker route until that check passes. No calibration is copied into the
+image. Keep the speaker output disabled if protection fails.
+
+Offline checks from the repository root, with alsa-ucm-conf installed:
+
+```sh
+python3 -B devices/pdx234/audio/test_calibration.py
+devices/pdx234/audio/test-ucm
+```

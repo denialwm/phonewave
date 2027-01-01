@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Ask ALSA to expand the speaker gate using a virtual card.
+set -euo pipefail
+cd "$(dirname "$0")"/../../../services/audio/ucm/ucm2
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+export ALSA_CONFIG_UCM2=$root
+cp /usr/share/alsa/ucm2/ucm.conf "$root/"
+ln -s /usr/share/alsa/ucm2/{codecs,lib} "$root/"
+mkdir -p "$root"/{conf.virt.d,Qualcomm/sm8550/Xperia-PDX234}
+cp conf.d/sm8550/Xperia-PDX234.conf "$root/conf.virt.d/Xperia-PDX234.conf"
+# shellcheck disable=SC2016 # CardId is an ALSA substitution.
+sed -e 's/${CardId}/XperiaPDX234/g' -e "s|/run/pdx234-speaker-ready|$root/ready|" \
+    Qualcomm/sm8550/Xperia-PDX234/HiFi.conf > "$root/Qualcomm/sm8550/Xperia-PDX234/HiFi.conf"
+alsaucm -c Xperia-PDX234 dump text > "$root/muted"
+touch "$root/ready"
+alsaucm -c Xperia-PDX234 dump text > "$root/plain"
+[[ $(grep -c PlaybackPCM "$root/muted") == 1 ]]
+[[ $(grep -c 'PlaybackPCM .*hw:XperiaPDX234,0' "$root/plain") == 2 ]]
+echo "UCM speaker gate and direct playback passed"

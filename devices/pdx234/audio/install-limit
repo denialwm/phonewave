@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+# Runtime only. A boot using another image must have no leftover unit.
+unit=pdx234-speaker-limit.service
+base=/run/systemd/user
+mkdir -p "$base/default.target.wants"
+ln -sfnT "/usr/lib/modules/$(uname -r)/libexec/$unit" "$base/$unit"
+ln -sfnT "../$unit" "$base/default.target.wants/$unit"

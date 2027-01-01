@@ -28,6 +28,11 @@ for file in a740_sqe.fw gmu_gen70200.bin; do
 done
 install -Dm644 "$vendor/firmware/a740_zap.mbn" "$fw/qcom/sm8550/Sony/yodo/a740_zap.mbn"
 
+case ${PDX234_AUDIO:-0} in
+    0) ;;
+    1) "$here/../audio/stage" "$config" "$vendor" "$device" ;;
+    *) echo "PDX234_AUDIO must be 0 or 1" >&2; exit 1 ;;
+esac
 "$top/image/boot-tail" "$release" "$device" "$work/tail.erofs"
 fsck.erofs "$work/tail.erofs"
 "$kernel/devices/boot/android-gki" boot "$template" "$release/artifacts/Image" \

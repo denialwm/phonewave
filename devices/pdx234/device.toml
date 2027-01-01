@@ -9,7 +9,8 @@ dtb = "qcom/sm8550-sony-xperia-yodo-pdx234.dtb"
 # Bonded DSI, four lanes on each link.
 panel = "sony,pdx234-ana6707"
 resolution = [1644, 3840]
-refresh_hz = [60]
+# Panel capabilities. The initial Perpetua driver exposes 60 Hz.
+refresh_hz = [60, 120]
 
 [touch]
 controller = "lxs,sw82907"
