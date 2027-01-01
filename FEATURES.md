@@ -667,12 +667,12 @@ last.
 | Speakers | works | 2026-12-16, devices-10, user | Two TFA9865 behind NXP's TFA DSP speaker protection on the ADSP, configured from the stock ACDB; tfadsp-calibration gives it the factory speaker resistance from persist, which the kernel keeps across playbacks with linux-perpetua #166 |
 | Microphones | works | 2026-12-16, devices-10, user | WCD9395's AMIC1 and AMIC5 |
 | Headphone jack | none | | |
-| Mobile data | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| SMS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| Calls | partial | 2026-12-13, devices-1, user | Work through dmail on the board kernel; wait for linux-perpetua #144 and the phone's modem PR |
-| Call audio | partial | 2026-12-16, devices-10, user | Earpiece, speaker and two microphones (Fluence Endfire) through the voice profile; waits for the phone's modem PR (#55) |
-| VoLTE | partial | 2026-12-13, devices-1, user | Works on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
-| GNSS | partial | 2026-12-13, devices-1, user | Works through dmail on the board kernel; waits for linux-perpetua #144 and the phone's modem PR |
+| Mobile data | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), probe | LTE through dmail and IPA. HTTPS transfers over `rmnet_data0` with Wi-Fi and VPN still active. |
+| SMS | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user | SMS through dmail. An incoming SMS woke the phone. |
+| Calls | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user | Calls through dmail. An incoming call woke the phone. |
+| Call audio | works | 2026-12-16, devices-10, user | Earpiece, speaker and two microphones (Fluence Endfire) through the voice profile |
+| VoLTE | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), probe | IMS bearer up and VoLTE registered with one SIM installed. |
+| GNSS | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), probe | dmail Location1 obtained a fix in 12 s using 12 satellites. |
 | NFC | works | 2026-12-21, devices-19, user, probe | NXP SN220T on `nxp-nci` (linux-perpetua #153); neard starts by itself and its poll loop activates NFC-A tags: a contactless card answers neard's ISO-DEP commands. Not yet: reading and writing an NDEF tag (untested, no tag at hand), MIFARE Classic contents (a key fob activates, its sectors need NXP's own commands), a switch in Denial |
 | Camera | partial | 2026-12-13, devices-1, user | Four cameras work on the board kernel; the kernel side is in linux-perpetua (#121), braun's profiles wait for the phone's cameras PR |
 | Video decode | partial | 2026-12-13, devices-1, user | Iris decodes and encodes H.264 and HEVC on the board kernel; the kernel side is in linux-perpetua (#121), its firmware path waits for the phone's cameras PR |
