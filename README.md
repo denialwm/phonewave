@@ -51,6 +51,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | `iceland` | OnePlus Pad 4 | Kaanapali (SM8850) |
 | `infiniti` | OnePlus 15 | Kaanapali (SM8850) |
 | `liuqin` | Xiaomi Pad 6 Pro | SM8475 |
+| [`pdx234`](devices/pdx234/) | Sony Xperia 1 V | SM8550 |
 | `pong` | Nothing Phone (2) | SM8475 |
 | `rtwo` | Motorola Edge 40 Pro | SM8550 |
 | `ux3607oa` | ASUS Zenbook A16 | Glymur (Snapdragon X2 Elite) |
