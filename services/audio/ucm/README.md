@@ -22,6 +22,7 @@ its own.
 | `kaanapali/OnePlus-Pad4` | OnePlus Pad 4 |
 | `kaanapali/Xiaomi-17` | Xiaomi 17 |
 | `sm8750/OnePlus-Pad3` | OnePlus Pad 3 |
+| `sm8750/Xiaomi-MIX-Flip-2` | Xiaomi MIX Flip 2 |
 | `mt6877_mt6359/oneplus-ivan` | OnePlus Nord CE 2 5G |
 | `mt6897_mt6368/tb373fu-audio` | Lenovo Idea Tab Pro |
 
