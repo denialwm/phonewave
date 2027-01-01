@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Exercise the configuration in both contexts used by boot-tail and stock-firmware.
+set -euo pipefail
+cd "$(dirname "$0")/tail"
+for slot in '' _a _b; do
+    # shellcheck source=tail/stock-firmware.conf
+    . ./stock-firmware.conf
+    [[ $mounts == "modem=modem$slot" ]]
+    diff -u <(cut -c67- stock-firmware.sha256 | LC_ALL=C sort) \
+        <(for pair in $files; do echo "${pair%%=*}"; done | LC_ALL=C sort)
+    for pair in $files; do
+        dest=${pair%%=*}
+        [[ ${pair#*=} == "modem/image/${dest##*/}" ]]
+    done
+    for path in $required; do
+        [[ " $files " == *" $path="* ]]
+    done
+done
