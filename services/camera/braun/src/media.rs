@@ -126,6 +126,7 @@ pub struct Entity {
 struct Pad {
     id: u32,
     entity: u32,
+    index: u32,
     sink: bool,
 }
 
@@ -139,9 +140,44 @@ pub struct Graph {
     media: File,
     /// The driver that made the graph: which pipeline it is.
     pub driver: String,
+    /// The CAMSS platform node is `qcom,sm7150-camss` (sysfs of_node).
+    pub sm7150_camss: bool,
     pub entities: Vec<Entity>,
     pads: Vec<Pad>,
     links: Vec<Link>,
+}
+
+/// `compatible` from an OF node: NUL- or newline-separated strings.
+pub fn parse_of_compatibles(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == 0 || b == b'\n' || b == b'\r')
+        .filter_map(|chunk| {
+            let text = std::str::from_utf8(chunk).ok()?.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        })
+        .collect()
+}
+
+/// Linux `camss.c` matches SM7150 on this compatible alone; `MediaDeviceInfo`
+/// model is the generic "Qualcomm Camera Subsystem".
+pub fn camss_is_sm7150(compatibles: &[String]) -> bool {
+    compatibles.iter().any(|c| c == "qcom,sm7150-camss")
+}
+
+/// The media node's platform parent: `media_devnode.parent = mdev->dev`
+/// (`mc-device.c`), which CAMSS sets to the platform device whose of_node
+/// holds `qcom,sm7150-camss` (`camss.c` of_device_id).
+fn media_of_compatibles(media: &Path) -> Vec<String> {
+    let Some(name) = media.file_name() else {
+        return Vec::new();
+    };
+    let class = Path::new("/sys/class/media").join(name);
+    for rel in ["device/of_node/compatible", "../of_node/compatible"] {
+        if let Ok(bytes) = std::fs::read(class.join(rel)) {
+            return parse_of_compatibles(&bytes);
+        }
+    }
+    Vec::new()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -231,6 +267,7 @@ impl Graph {
         };
         Ok(Self {
             driver: text(&info.driver),
+            sm7150_camss: camss_is_sm7150(&media_of_compatibles(path)),
             entities: entities
                 .iter()
                 .map(|entity| Entity {
@@ -245,6 +282,7 @@ impl Graph {
                 .map(|pad| Pad {
                     id: pad.id,
                     entity: pad.entity_id,
+                    index: pad.index,
                     sink: pad.flags & PAD_FL_SINK != 0,
                 })
                 .collect(),
@@ -283,14 +321,52 @@ impl Graph {
 
     /// The entities `entity`'s source pads send to.
     pub fn sinks_of(&self, entity: &Entity) -> Vec<&Entity> {
+        self.data_sinks(entity)
+            .into_iter()
+            .map(|(sink, _, _)| sink)
+            .collect()
+    }
+
+    /// Data links from `entity`'s source pads: sink entity, source pad, sink pad.
+    pub fn data_sinks(&self, entity: &Entity) -> Vec<(&Entity, u16, u16)> {
         self.links
             .iter()
             .filter(|link| link.flags & LNK_FL_LINK_TYPE == LNK_FL_DATA_LINK)
-            .filter(|link| {
-                self.pad(link.source)
-                    .is_some_and(|pad| pad.entity == entity.id && !pad.sink)
+            .filter_map(|link| {
+                let source = self.pad(link.source)?;
+                if source.entity != entity.id || source.sink {
+                    return None;
+                }
+                let sink = self.pad(link.sink)?;
+                let dest = self.by_id(sink.entity)?;
+                Some((dest, source.index as u16, sink.index as u16))
             })
-            .filter_map(|link| self.pad(link.sink).and_then(|pad| self.by_id(pad.entity)))
+            .collect()
+    }
+
+    /// Data links onto `entity`'s sink pads: source entity, source pad, sink pad.
+    pub fn data_sources(&self, entity: &Entity) -> Vec<(&Entity, u16, u16)> {
+        self.links
+            .iter()
+            .filter(|link| link.flags & LNK_FL_LINK_TYPE == LNK_FL_DATA_LINK)
+            .filter_map(|link| {
+                let sink = self.pad(link.sink)?;
+                if sink.entity != entity.id || !sink.sink {
+                    return None;
+                }
+                let source = self.pad(link.source)?;
+                let src = self.by_id(source.entity)?;
+                Some((src, source.index as u16, sink.index as u16))
+            })
+            .collect()
+    }
+
+    /// Pad indices of `entity`, in graph order.
+    pub fn pad_indices(&self, entity: &Entity) -> Vec<u32> {
+        self.pads
+            .iter()
+            .filter(|pad| pad.entity == entity.id)
+            .map(|pad| pad.index)
             .collect()
     }
 
@@ -365,6 +441,35 @@ impl Graph {
     /// Opens `name`'s device node.
     pub fn node(&self, name: &str) -> io::Result<File> {
         open(self.node_path(name)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{camss_is_sm7150, parse_of_compatibles};
+
+    #[test]
+    fn of_compatibles_split_nul_and_newlines() {
+        assert_eq!(
+            parse_of_compatibles(b"qcom,sm7150-camss\0"),
+            ["qcom,sm7150-camss"]
+        );
+        assert_eq!(
+            parse_of_compatibles(b"qcom,sm8250-camss\nqcom,camss\n"),
+            ["qcom,sm8250-camss", "qcom,camss"]
+        );
+    }
+
+    #[test]
+    fn sm7150_is_the_camss_compatible_only() {
+        assert!(camss_is_sm7150(&parse_of_compatibles(b"qcom,sm7150-camss")));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(
+            b"qcom,sm6350-camss"
+        )));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(
+            b"qcom,sm8250-camss"
+        )));
+        assert!(!camss_is_sm7150(&parse_of_compatibles(b"qcom-camss")));
     }
 }
 
