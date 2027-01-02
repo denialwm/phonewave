@@ -15,6 +15,7 @@ pub const ENT_F_CAM_SENSOR: u32 = 0x0002_0001;
 pub const ENT_F_LENS: u32 = 0x0002_0003;
 
 const LNK_FL_ENABLED: u32 = 1;
+const LNK_FL_IMMUTABLE: u32 = 2;
 const LNK_FL_LINK_TYPE: u32 = 0xf << 28;
 const LNK_FL_DATA_LINK: u32 = 0;
 const LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
@@ -126,6 +127,7 @@ pub struct Entity {
 struct Pad {
     id: u32,
     entity: u32,
+    index: u32,
     sink: bool,
 }
 
@@ -245,6 +247,7 @@ impl Graph {
                 .map(|pad| Pad {
                     id: pad.id,
                     entity: pad.entity_id,
+                    index: pad.index,
                     sink: pad.flags & PAD_FL_SINK != 0,
                 })
                 .collect(),
@@ -349,6 +352,62 @@ impl Graph {
                 )
             }),
         }
+    }
+
+    /// Enables the data link from `source` to `sink`'s pad `sink_pad`,
+    /// disabling any other mutable data links feeding that same sink pad
+    /// first. Needed when several sensors share a CSIPHY behind a MIPI switch.
+    pub fn select_source(&self, source: &str, sink: &str, sink_pad: u16) -> io::Result<()> {
+        let source_entity = self.entity(source)?;
+        let sink_entity = self.entity(sink)?;
+        let sink_pad_id = self
+            .pads
+            .iter()
+            .find(|pad| {
+                pad.entity == sink_entity.id && pad.sink && pad.index == u32::from(sink_pad)
+            })
+            .map(|pad| pad.id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no sink pad {sink_pad} on {sink}"),
+                )
+            })?;
+        let mut target = None;
+        for link in &self.links {
+            if link.flags & LNK_FL_LINK_TYPE != LNK_FL_DATA_LINK || link.sink != sink_pad_id {
+                continue;
+            }
+            let Some(src_pad) = self.pad(link.source) else {
+                continue;
+            };
+            let Some(src_entity) = self.by_id(src_pad.entity) else {
+                continue;
+            };
+            if src_entity.id == source_entity.id {
+                target = Some((src_pad.index as u16, link.flags));
+                continue;
+            }
+            if link.flags & LNK_FL_ENABLED != 0 && link.flags & LNK_FL_IMMUTABLE == 0 {
+                self.link(
+                    &src_entity.name,
+                    src_pad.index as u16,
+                    sink,
+                    sink_pad,
+                    false,
+                )?;
+            }
+        }
+        let Some((source_pad, flags)) = target else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no link from {source} to {sink}:{sink_pad}"),
+            ));
+        };
+        if flags & LNK_FL_IMMUTABLE == 0 {
+            self.link(source, source_pad, sink, sink_pad, true)?;
+        }
+        Ok(())
     }
 
     /// Path of `name`'s device node.
