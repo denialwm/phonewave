@@ -1,0 +1,14 @@
+# Nothing Phone (1), model A063.
+codename = "spacewar"
+model = "Nothing Phone (1)"
+chassis = "handset"
+soc = "sm7325"
+dtb = "qcom/sm7325-nothing-spacewar.dtb"
+
+[display]
+panel = "visionox,rm692e5"
+resolution = [1080, 2400]
+refresh_hz = [60, 90, 120]
+
+[touch]
+controller = "focaltech,ft3680"

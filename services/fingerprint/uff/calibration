@@ -25,6 +25,9 @@ files=$(value Files)
 [ "${1:-}" = --inside ] || exec unshare --mount --propagation private "$0" --inside
 
 device=/dev/disk/by-partlabel/$partition
+# A resident worker asks for this early in the boot, maybe before udev has
+# named the partitions.
+udevadm wait --timeout=10 "$device"
 source=$(findmnt -n -o TARGET --source "$device" | head -n 1 || true)
 if [ -z "$source" ]; then
   source=$(mktemp -d)

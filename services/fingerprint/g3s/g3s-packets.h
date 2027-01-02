@@ -17,12 +17,40 @@
 #define G3S_MAX_PRINTS      5u
 #define G3S_MAX_IDS         10u
 
+/* The same commands with the packet sizes of each phone's app. */
+#ifdef G3S_QTEE
+/* libgf_hal.so on the Nothing Phone (1) (spacewar / SM7325 / QTEE). */
+/* Sensor target (1002) */
+#define G3S_INIT_DET_SIZE   28u
+#define G3S_DETECT_SIZE     44u
+#define G3S_SENSOR_INIT_SZ  728u
+#define G3S_SENSOR_SCREEN   724u
+#define G3S_CAPTURE_SIZE    40u
+#define G3S_SLEEP_SIZE      28u
+#define G3S_WAKEUP_SIZE     32u
+
+/* Algo target (1001) */
+#define G3S_ALGO_INIT_SIZE  180u
+#define G3S_ENROLL_IMG_SIZE 48u
+#define G3S_AUTH_IMG_SIZE   156u
+#define G3S_AUTH_IMG_TYPE   0x58u
+#define G3S_AUTH_IMG_FID    0x30u
+
+/* FingerprintCore target (1000) */
+#define G3S_GROUP_SIZE      288u
+#define G3S_AUTH_START_SIZE 48u
+#define G3S_PREENROLL_SIZE  40u
+#define G3S_ENROLL_SIZE     108u
+#define G3S_REMOVE_SIZE     120u
+#define G3S_LIST_SIZE       112u
+#define G3S_SAVE_SIZE       36u
+#define G3S_AUTH_DONE_SIZE  48u
+#else
 /* Sensor target (1002) */
 #define G3S_INIT_DET_SIZE   28u
 #define G3S_DETECT_SIZE     76u
 #define G3S_SENSOR_INIT_SZ  472u
 #define G3S_SENSOR_SCREEN   440u
-#define G3S_SCREEN_SDC      1u
 #define G3S_CAPTURE_SIZE    72u
 #define G3S_SLEEP_SIZE      28u
 #define G3S_WAKEUP_SIZE     32u
@@ -38,15 +66,18 @@
 #define G3S_AUTH_START_SIZE 72u
 #define G3S_PREENROLL_SIZE  72u
 #define G3S_ENROLL_SIZE     140u
-#define G3S_ENROLL_TOKEN    0x21u
-#define G3S_POSTENROLL_SIZE 28u
 #define G3S_REMOVE_SIZE     152u
 #define G3S_LIST_SIZE       144u
-#define G3S_LIST_COUNT      0x1cu
-#define G3S_LIST_IDS        0x48u
-#define G3S_CANCEL_SIZE     28u
 #define G3S_SAVE_SIZE       68u
 #define G3S_AUTH_DONE_SIZE  80u
+#endif
+
+#define G3S_SCREEN_SDC      1u
+#define G3S_ENROLL_TOKEN    0x21u
+#define G3S_POSTENROLL_SIZE 28u
+#define G3S_CANCEL_SIZE     28u
+#define G3S_LIST_COUNT      0x1cu
+#define G3S_LIST_IDS        0x48u
 
 #define G3S_DATA_PATH       "/data/vendor_de/0/fpdata"
 
@@ -184,6 +215,9 @@ static inline void g3s_auth_image_packet(uint8_t *p, uint32_t retry)
 	g3s_header(p, 1001, 2);
 	g3s_put32(p + 0x1c, retry);
 	g3s_put32(p + 0x24, 1);
+#ifdef G3S_AUTH_IMG_TYPE
+	p[G3S_AUTH_IMG_TYPE] = 2;
+#endif
 }
 
 static inline void g3s_auth_done_packet(uint8_t *p, const uint8_t auth_reply[G3S_AUTH_IMG_SIZE])
@@ -191,7 +225,7 @@ static inline void g3s_auth_done_packet(uint8_t *p, const uint8_t auth_reply[G3S
 	memset(p, 0, G3S_AUTH_DONE_SIZE);
 	g3s_header(p, 1000, 12);
 	g3s_put32(p + 0x1c, g3s_get32(auth_reply + 0x1c));
-	g3s_put64(p + 0x20, g3s_get64(auth_reply + 0x30));
+	g3s_put64(p + 0x20, g3s_get64(auth_reply + G3S_AUTH_IMG_FID - 8));
 	g3s_put32(p + 0x28, g3s_get32(auth_reply + G3S_AUTH_IMG_FID));
 }
 
@@ -205,6 +239,10 @@ static inline void g3s_remove_packet(uint8_t *p, uint32_t gid, uint32_t id)
 
 static inline uint32_t g3s_compare_code(int status)
 {
+#ifdef G3S_QTEE
+	/* Like 1141 (not live), the stock library takes it as a wrong finger. */
+	if (status == 1137) return 1;
+#endif
 	return status == 1008 || status == 1014 || status == 1141 ? 1 : 3;
 }
 

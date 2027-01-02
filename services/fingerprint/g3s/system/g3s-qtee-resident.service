@@ -1,0 +1,39 @@
+# Resident Goodix G3s fingerprint session in the Qualcomm TEE: keeps
+# goodixfp64 loaded and the sensor initialized, sleeping between requests.
+[Unit]
+Description=Goodix G3s QTEE fingerprint session
+Requires=phonewave-fingerprint-calibration.service
+After=phonewave-fingerprint-calibration.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/dev/qseecom_app
+ConditionPathExists=/usr/lib/modules/%v/firmware/goodix/goodixfp64.elf
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/g3s-qtee-worker serve /usr/lib/modules/%v/firmware/goodix/goodixfp64.elf
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+# The second holds the lock of the file service it shares with
+# qseecom-secure-storage.
+StateDirectory=phonewave-fingerprint qseecom-secure-storage
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/var/lib/phonewave-fingerprint/calibration
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target

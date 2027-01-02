@@ -197,6 +197,18 @@ static void *listener_run(void *arg)
 	return NULL;
 }
 
+/* A fingerprint worker serves GPFS itself for moments at a time and holds the
+ * lock meanwhile (g3s/g3s-qtee.h): wait for it within the unit's start limit. */
+static int take_lock(int fd)
+{
+	for (unsigned waited = 0; flock(fd, LOCK_EX | LOCK_NB); waited += 5) {
+		if (errno != EWOULDBLOCK || waited >= 10000 || stopping)
+			return -1;
+		usleep(5000);
+	}
+	return 0;
+}
+
 static int private_directory(const char *path)
 {
 	if (mkdir(path, 0700) && errno != EEXIST)
@@ -281,7 +293,7 @@ int main(int argc, char **argv)
 		      O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 	struct stat st;
 	if (s.lock < 0 || fstat(s.lock, &st) || !S_ISREG(st.st_mode) || st.st_uid ||
-	    st.st_nlink != 1 || (st.st_mode & 077) || flock(s.lock, LOCK_EX | LOCK_NB))
+	    st.st_nlink != 1 || (st.st_mode & 077) || take_lock(s.lock))
 		goto done;
 
 	if (rpmb_only) {
