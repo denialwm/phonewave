@@ -1,0 +1,12 @@
+[Unit]
+Description=Give the USB host its address
+PartOf=NetworkManager.service
+BindsTo=sys-subsystem-net-devices-usb0.device
+After=sys-subsystem-net-devices-usb0.device
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=phone-usb-dhcp
+ExecStart=/usr/bin/dnsmasq --keep-in-foreground --conf-file=/etc/phonewave/usb-dhcp.conf --pid-file= --dhcp-leasefile=/run/phone-usb-dhcp/leases

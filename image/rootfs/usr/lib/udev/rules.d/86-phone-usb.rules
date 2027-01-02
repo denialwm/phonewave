@@ -1,0 +1,9 @@
+# Only the Phonewave gadget is managed, unless a legacy profile owns it.
+SUBSYSTEM!="net", GOTO="phone_usb_end"
+KERNEL!="usb0", GOTO="phone_usb_end"
+ENV{DEVTYPE}!="gadget", GOTO="phone_usb_end"
+ENV{NM_UNMANAGED}="1"
+TEST=="/etc/systemd/network/10-phone-usb.network", GOTO="phone_usb_end"
+TEST=="/usr/lib/systemd/network/10-pudding-usb.network", GOTO="phone_usb_end"
+ENV{NM_UNMANAGED}="0"
+LABEL="phone_usb_end"

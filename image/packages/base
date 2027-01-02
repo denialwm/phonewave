@@ -29,3 +29,5 @@ nano
 less
 diffutils
 htop
+# DHCP only on the USB gadget.
+dnsmasq

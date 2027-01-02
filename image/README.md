@@ -314,10 +314,22 @@ alone, so Android the user turned off stays off.
 
 Every phone is `10.77.71.2` on its cable and hands the computer `10.77.71.1`
 by DHCP, so any computer reaches it with nothing to set up; SSH listens there
-and on Wi-Fi. Several phones on one computer need a pair each: a lab phone's
-vault `private-rootfs/etc/` carries its own `systemd/network/10-phone-usb.network`
-and `ssh/sshd_config.d/11-phone-usb.conf`, which `--dev-access` puts over the
-image's. The rescue is always at `10.77.71.2`.
+and on Wi-Fi. NetworkManager owns `usb0`. Its manual `phonewave-usb` profile
+starts a private dnsmasq for DHCP without DNS, a router option or NAT.
+The rescue is independent and always at `10.77.71.2`.
+
+Several phones on one computer need a pair each. In the development vault's
+`private-rootfs/etc/`, copy the packaged profile to
+`NetworkManager/system-connections/phonewave-usb.nmconnection` (root, 0600),
+keep its UUID, adjust the address and route, and match `phonewave/usb-dhcp.conf`
+and `ssh/sshd_config.d/11-phone-usb.conf` to that subnet.
+
+Upgrade over Wi-Fi and reboot to switch ownership. An existing
+`/etc/systemd/network/10-phone-usb.network` keeps networkd in charge until
+you migrate it and move it out of the way. Pudding keeps its own setup.
+The preset does not disable an already enabled networkd: after checking
+that no other links use it, disable it and its sockets for the next boot.
+Do not run both DHCP servers on the same link.
 Tools that write to a phone without checking its host key, such as
 `install-userdata`, first read its device tree's model and stop on another
 phone.
