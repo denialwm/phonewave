@@ -1,0 +1,6 @@
+{
+  "default_device": "builtin",
+  "min_duration_ms": {
+    "builtin": 35
+  }
+}

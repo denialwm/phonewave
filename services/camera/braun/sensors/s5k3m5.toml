@@ -1,0 +1,5 @@
+# Samsung S5K3M5. The kernel driver exposes integer gain 1..16 directly (code << 5).
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1 }
+max_gain = 16

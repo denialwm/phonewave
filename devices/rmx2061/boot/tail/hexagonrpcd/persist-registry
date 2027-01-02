@@ -1,0 +1,2 @@
+# Realme 6 Pro's ADSP sensor framework reads sns_reg_version and renames
+# temporary files beside /persist/sensors/registry/registry.
