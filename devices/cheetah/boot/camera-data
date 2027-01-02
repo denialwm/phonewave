@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Generate the five Cheetah camera files in a private boot-tail staging tree.
+# Usage: camera-data OUTPUT_DIR [STAGED_MAIN_PROFILE]  (see devices/cheetah/README.md)
+set -euo pipefail
+out=${1:?usage: camera-data OUTPUT_DIR [STAGED_MAIN_PROFILE]}
+extract=${PHONEWAVE_CAMERA_EXTRACTOR:?set PHONEWAVE_CAMERA_EXTRACTOR as described in devices/cheetah/README.md}
+digest=5ad83a6a202ca821f0577e33e39bb7b4217900add78c70fcc1f897bee936e427
+[[ $(sha256sum <"$extract" | cut -d' ' -f1) == "$digest" ]] ||
+  { echo "unexpected camera extractor version" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [[ -n ${PHONEWAVE_CAMERA_HOST:-} ]]; then
+  [[ -z ${PHONEWAVE_CAMERA_APEX:-} ]] || { echo "choose one camera source" >&2; exit 1; }
+  apex=$tmp/camera.apex
+  # Use Phonewave's LP parser for the running slot. Only the camera APEX
+  # leaves the phone. Never mount the file system writable or replay ext4.
+  {
+    cat <<'PHONE'
+set -euo pipefail
+tr '\0' '\n' </proc/device-tree/compatible | grep -Fx 'google,gs201-cheetah' >/dev/null
+slot=$(sed -n 's/^androidboot.slot_suffix *= *"\(_[ab]\)"$/\1/p' /proc/bootconfig)
+[[ $slot == _a || $slot == _b ]] || { echo "unknown slot" >&2; exit 1; }
+super=/dev/disk/by-partlabel/super
+table=$(sh -s -- --lp-table "$super" "vendor$slot" "$slot" <<'STOCK'
+PHONE
+    cat "$here/../../../image/stock-firmware"
+    cat <<'PHONE'
+STOCK
+)
+# Cheetah's stock vendor is one linear extent. Reject other layouts
+# instead of reading past an extent into a different partition.
+[[ $table =~ ^0\ ([0-9]+)\ linear\ /dev/disk/by-partlabel/super\ ([0-9]+)$ ]] ||
+  { echo "unsupported vendor layout, use PHONEWAVE_CAMERA_APEX" >&2; exit 1; }
+size=$((BASH_REMATCH[1] * 512))
+offset=$((BASH_REMATCH[2] * 512))
+((size > 0 && offset > 0))
+mnt=$(mktemp -d)
+trap 'rmdir "$mnt"' EXIT
+loop=$(losetup --find --show --read-only --offset "$offset" --sizelimit "$size" "$super")
+trap 'losetup -d "$loop"; rmdir "$mnt"' EXIT
+mount -t erofs -o ro,nosuid,nodev,noexec "$loop" "$mnt" 2>/dev/null ||
+  mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$loop" "$mnt"
+trap 'umount "$mnt"; losetup -d "$loop"; rmdir "$mnt"' EXIT
+file=$mnt/apex/com.google.pixel.camera.hal.apex
+[[ -f $file && ! -L $file && ! -L $mnt/apex ]]
+cat "$file"
+PHONE
+  } | ssh -T -- "$PHONEWAVE_CAMERA_HOST" unshare --mount --propagation private bash -s >"$apex"
+else
+  apex=${PHONEWAVE_CAMERA_APEX:?supply the phone vendor APEX or set PHONEWAVE_CAMERA_HOST}
+fi
+# The upstream tool prints install instructions for a different distribution.
+if ! python3 "$extract" --apex "$(realpath "$apex")" -d "$tmp/data" >"$tmp/extract.log" 2>&1; then
+  cat "$tmp/extract.log" >&2
+  exit 1
+fi
+files=(gs201-dcphy.bin imx386-uw.bin s5kgn1-main.bin s5k3j1-front.bin s5kgm5-tele.bin)
+for name in "${files[@]}"; do
+  [[ -s $tmp/data/$name ]] || { echo "missing camera file: $name" >&2; exit 1; }
+done
+install -d -m755 "$out"
+for name in "${files[@]}"; do
+  install -m644 "$tmp/data/$name" "$out/$name"
+done
+
+# Stock tuning is optional. Keep Braun's sensor role and focus settings even
+# when a vendor release does not carry a recognized golden shading grid.
+if [[ -n ${2:-} ]]; then
+  profile=$2
+  [[ -f $profile && ! -L $profile ]] || exit 1
+  golden=/etc/lib64/camera/cheetah_rear_nagual_normal_golden_sensor_factory_calibration_data.binarypb
+  if unzip -p "$apex" apex_payload.img >"$tmp/payload.img" &&
+     (cd "$tmp" && debugfs -R "dump $golden golden.pb" payload.img 2>debugfs.log) &&
+     [[ -s $tmp/golden.pb ]] &&
+     python3 "$here/main-shading.py" "$tmp/golden.pb" >"$tmp/shading"; then
+    cat "$tmp/shading" >>"$profile"
+  else
+    echo "cheetah: main camera shading unavailable, using uncorrected profile" >&2
+  fi
+fi

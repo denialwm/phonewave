@@ -1888,6 +1888,7 @@ fn write_raw_dump(
     raw_out.flush()?;
     let pipeline = match camera.pipeline {
         crate::camera::Pipeline::QcomCamss => "qcom",
+        crate::camera::Pipeline::Csis => "csis",
         crate::camera::Pipeline::MtkSeninf { .. } => "mtk",
     };
     let mode_name = match mode {

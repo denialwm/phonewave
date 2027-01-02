@@ -12,6 +12,7 @@ its own.
 | `sm4250/Motorola-Moto-G42` | Motorola Moto G42 |
 | `sm7250/barbet` | Google Pixel 5a |
 | `gs101/Pixel 6` | Google Pixel 6 |
+| `gs101/Pixel 7 Pro` | Google Pixel 7 Pro |
 | `sm8550/astonsnd` | OnePlus 12R |
 | `sm8550/Motorola-Edge40Pro` | Motorola Edge 40 Pro |
 | `sm8450/Nothing-Phone-2` | Nothing Phone (2) |

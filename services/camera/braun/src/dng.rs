@@ -185,7 +185,7 @@ pub fn write_dng(
         ));
     }
     let min_row_bytes = match camera.pipeline {
-        Pipeline::QcomCamss => width.div_ceil(4) * 5,
+        Pipeline::QcomCamss | Pipeline::Csis => width.div_ceil(4) * 5,
         Pipeline::MtkSeninf { .. } => width * 2,
     };
     if stride < min_row_bytes {
