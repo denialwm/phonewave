@@ -33,7 +33,9 @@ copies what the DSP reads from the phone's own partitions, read-only, into
 inside super, and persist (`sensors/registry/registry` and
 `sensors/registry/factory_data`, where it has one), read where it is already
 mounted (`run-persist.mount`). The files are the phone's own and never
-enter this repo. The DSP reads them only when it starts.
+enter this repo. The DSP reads them only when it starts. `stock-sensors` finds
+super and persist by the names the kernel gives them, not by udev's links,
+which can come later, and waits up to 30 s for each.
 
 Then `stock-sensors` waits, up to 30 s, for that DSP's FastRPC node,
 secure or not. The kernel makes the node only once that DSP is up, which on
