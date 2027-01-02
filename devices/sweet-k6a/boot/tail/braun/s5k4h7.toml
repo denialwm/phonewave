@@ -1,0 +1,4 @@
+# Ultrawide. Device tree rotation is 90° off.
+role = "ultrawide"
+zoom = 0.6
+rotation = 270
