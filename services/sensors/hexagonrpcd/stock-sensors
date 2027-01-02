@@ -47,11 +47,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from glob import glob
 
-SUPER = "/dev/disk/by-partlabel/super"
-PERSIST = "/dev/disk/by-partlabel/persist"
 TAIL = os.path.join("/usr/lib/modules", os.uname().release)
 NODE_WAIT = 30
+PARTITION_WAIT = 30
 SSCREGISTRYGEN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
 			      "sscregistrygen")
 
@@ -108,6 +108,27 @@ def booted_slot():
     return ""
 
 
+def block_device(name):
+    """The block device of the partition called name.
+
+    By the kernel's own name for it, not udev's /dev/disk/by-partlabel link,
+    which may not be there yet when this starts.
+    """
+    deadline = time.monotonic() + PARTITION_WAIT
+    while True:
+        for uevent in glob("/sys/class/block/*/uevent"):
+            try:
+                with open(uevent) as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            if f"PARTNAME={name}" in lines:
+                return "/dev/" + os.path.basename(os.path.dirname(uevent))
+        if time.monotonic() >= deadline:
+            sys.exit(f"stock-sensors: no partition {name} after {PARTITION_WAIT} s")
+        time.sleep(0.05)
+
+
 def linear_table(device, partition, slot):
     """The device-mapper table of one logical partition in super, or None."""
     with open(device, "rb") as f:
@@ -162,7 +183,7 @@ def mounted_at(device):
 
 def stage(out, slot, note=""):
     """Copy slot's stock sensor files into out; False when it has none."""
-    device = os.path.realpath(SUPER)
+    device = block_device("super")
     tables = {name: linear_table(device, name + slot, slot) for name in ("vendor", "odm")}
     if tables["vendor"] is None:
         return False
@@ -189,13 +210,14 @@ def stage(out, slot, note=""):
             # modem's tqftpserv-stock) may go away while this one copies.
             persist = os.path.join(work, "persist")
             os.mkdir(persist)
+            persist_device = block_device("persist")
             # noload: never replay persist's journal.
-            if subprocess.run(["mount", "-o", "ro,noload", PERSIST, persist],
+            if subprocess.run(["mount", "-o", "ro,noload", persist_device, persist],
                               stderr=subprocess.DEVNULL).returncode:
                 # Mounted read-write elsewhere: a bind keeps it while this reads.
-                rw = mounted_at(PERSIST)
+                rw = mounted_at(persist_device)
                 if rw is None:
-                    sys.exit(f"stock-sensors: cannot mount {PERSIST}")
+                    sys.exit(f"stock-sensors: cannot mount {persist_device}")
                 subprocess.run(["mount", "--bind", "-o", "ro", rw, persist], check=True)
             mounted.append(persist)
 
