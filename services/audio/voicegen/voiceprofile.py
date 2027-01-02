@@ -29,6 +29,7 @@ APM, VCPM = 1, 4
 OPEN, SET, REGISTER, PREPARE, START = 1, 2, 3, 4, 5
 RX, TX = 0, 1
 
+CONTAINER_CFG = 0x08001000
 MODULES_LIST, MODULE_PROP, MODULE_CONN, CTRL_LINK = 0x08001002, 0x08001003, 0x08001004, 0x08001061
 HW_EP_MF_CFG = 0x08001017
 I2S_INTF_CFG = 0x08001019
@@ -109,10 +110,40 @@ def endpoint_channels(recording, endpoint):
 
 def without_modules(payload, drop, join):
     """A GRAPH_OPEN payload without the `drop` modules, their neighbours joined."""
+    # Find containers left empty once `drop` is removed so CONTAINER_CFG drops them too.
+    kept_containers = set()
+    all_containers = set()
+    for _, pid, v in params(payload):
+        if pid == MODULES_LIST:
+            n, = struct.unpack_from('<I', v)
+            o = 4
+            for _ in range(n):
+                _, container, count = struct.unpack_from('<3I', v, o)
+                o += 12
+                mods = [struct.unpack_from('<2I', v, o + 8 * i) for i in range(count)]
+                o += 8 * count
+                all_containers.add(container)
+                if any(m[1] not in drop for m in mods):
+                    kept_containers.add(container)
+    empty_containers = all_containers - kept_containers
+
     out = b''
+    any_touched = False
     for miid, pid, v in params(payload):
         n, = struct.unpack_from('<I', v)
-        if pid == MODULES_LIST:
+        if pid == CONTAINER_CFG and empty_containers:
+            o, kept = 4, []
+            for _ in range(n):
+                cid, nprops = struct.unpack_from('<2I', v, o)
+                start = o
+                o += 8
+                for _ in range(nprops):
+                    _, size = struct.unpack_from('<2I', v, o)
+                    o += 8 + size
+                if cid not in empty_containers:
+                    kept.append(v[start:o])
+            v = u32s(len(kept)) + b''.join(kept)
+        elif pid == MODULES_LIST:
             o, groups = 4, []
             for _ in range(n):
                 sg, container, count = struct.unpack_from('<3I', v, o)
@@ -120,7 +151,8 @@ def without_modules(payload, drop, join):
                 mods = [struct.unpack_from('<2I', v, o + 8 * i) for i in range(count)]
                 o += 8 * count
                 mods = [m for m in mods if m[1] not in drop]
-                groups.append(u32s(sg, container, len(mods)) + b''.join(u32s(*m) for m in mods))
+                if mods:
+                    groups.append(u32s(sg, container, len(mods)) + b''.join(u32s(*m) for m in mods))
             v = u32s(len(groups)) + b''.join(groups)
         elif pid == MODULE_PROP:
             o, kept = 4, []
@@ -137,9 +169,11 @@ def without_modules(payload, drop, join):
         elif pid == MODULE_CONN:
             conns = [struct.unpack_from('<4I', v, 4 + 16 * i) for i in range(n)]
             touched = [c for c in conns if c[0] in drop or c[2] in drop]
+            if touched:
+                any_touched = True
             conns = [c for c in conns if c not in touched]
-            if touched and join:
-                conns.append(tuple(join))
+            if not conns:
+                continue
             v = u32s(len(conns)) + b''.join(u32s(*c) for c in conns)
         elif pid == CTRL_LINK:
             o, kept = 4, []
@@ -154,6 +188,9 @@ def without_modules(payload, drop, join):
                     kept.append(v[start:o])
             v = u32s(len(kept)) + b''.join(kept)
         out += param(miid, pid, v)
+    if any_touched and join:
+        pairs = join if isinstance(join[0], list) else [join]
+        out += param(APM, MODULE_CONN, u32s(len(pairs)) + b''.join(u32s(*p) for p in pairs))
     return out
 
 
