@@ -104,6 +104,11 @@ commands, the storage service while it runs. So `spacewar` sets
 `gatekeeper=qseecom` without `secure-storage=qseecom`, and the service runs
 only during a PIN request.
 
+`spacewar` does not use `goodix-sz-worker`, although its app has the same name
+and nearly the same commands as the Edge 40 Pro's: it takes the 32-bit request
+envelope, sensor init and comparison packets of other sizes, and the token key
+from the older `keymaster64`, over `/dev/qseecom_app`.
+
 A Trusty phone (oriole) keeps the PIN in Trusty's Gatekeeper the same way:
 its tail's `gatekeeper=trusty` turns on `trusty-gatekeeper.socket`, at the same
 `/run/gatekeeper/worker.sock`, and `trusty-gatekeeper-worker` keeps the
