@@ -1,0 +1,5 @@
+# Hynix Hi-846. Gain is 1 + code / 16 from 0 (1x) to 240 (16x), step 8.
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 16, m1 = 0, c1 = 16 }
+max_gain = 16

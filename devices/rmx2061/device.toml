@@ -1,0 +1,28 @@
+# Realme 6 Pro (RMX2061).
+codename = "rmx2061"
+model = "Realme 6 Pro"
+chassis = "handset"
+soc = "sm7125"
+dtb = "qcom/sm7125-realme-rmx2061.dtb"
+
+[display]
+panel = "jdi,nt36672c"
+resolution = [1080, 2400]
+refresh_hz = [90, 60]
+
+[touch]
+controller = "novatek,nt36xxx-spi"
+
+[haptics]
+actuator = "Qualcomm PM6150 LDO"
+input_name = "pm8xxx_vib_ffmemless"
+
+[rtc]
+driver = "rtc-pm8xxx"
+compatible = "qcom,pm8941-rtc"
+settable = false
+
+[boot]
+partitions = ["boot"]
+running = true
+bootloader = true

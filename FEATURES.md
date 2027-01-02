@@ -857,3 +857,45 @@ last.
 | Denial | works | 2026-12-26, devices-1, user | Denial shell running |
 | Native apps | works | 2026-12-26, devices-1, user | |
 | Android apps | untested | | |
+
+## rmx2061: Realme 6 Pro (SM7125)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | works | 2026-12-30, devices-8-rmx2061, user | Non-A/B 64 MiB `boot` (header v2 gzip + init_boot ramdisk + `--dtb` `-@` loader DTB + compressed erofs tail); root on `userdata`; always `fastboot flash boot` + `fastboot reboot` (never `fastboot boot`/`continue`) |
+| Display | works | 2026-12-30, devices-8-rmx2061, user | JDI NT36672C 1080x2400 at 90 Hz over DSI C-PHY (`dsi_phy_10nm` calculated C-PHY timings, ESD check `0x9c`); `front-camera.json` (162, 71.5, radius 97) and `screen-corners.json` (radius 56) verified live (non-round dual-camera pill height tracked in denialwm/denial#610) |
+| Brightness | works | 2026-12-29, devices-6-rmx2061, user | PM6150L WLED (2 strings) |
+| Wake from screen off | works | 2026-12-29, devices-6-rmx2061, user | Power key and fingerprint sensor |
+| GPU | works | 2026-12-29, devices-6-rmx2061, user | Adreno 618 Turnip Vulkan (`gles_frames=0`), `a615_zap.mbn` + `a618_gmu.bin`/`a630_sqe.fw` from stock partitions |
+| Touch | works | 2026-12-29, devices-6-rmx2061, user | Novatek NT36672C in-cell SPI (`novatek,nt36xxx-spi`), stripped `novatek_nt36672c_jdi_fw.bin` in tail |
+| Keys | works | 2026-12-29, devices-6-rmx2061, user | Power, volume up (PM6150 resin), volume down (gpio117) |
+| Haptics | works | 2026-12-31, devices-11-rmx2061, probe | PM6150 LDO ERM (`pm8xxx_vib_ffmemless`, `hapticd`, `min_duration_ms = 35`); fixed `pm8xxx-vibrator` `pmi632` high-byte shift, mask clear, and `3544 mV` clamp; verified live via `hapticd` (`35 ms`–`400 ms` at `0.8`–`1.0` intensity) and Droidloom vibrator HAL |
+| Storage | works | 2026-12-29, devices-6-rmx2061, user | UFS; TrustZone PIN via `qseecom-gatekeeper-offsets` (`gatekeeper=qseecom-offsets`, `secure-storage=qseecom`) with authenticated RPMB commits; Android 11 `keymaster64` does not implement KeyMint (`keymint` omitted) |
+| USB device | works | 2026-12-30, devices-8-rmx2061, user | USB networking and SSH (`10.77.71.2`) via `pm6150_typec` OTG role-switch |
+| USB host | untested | | `pm6150_typec` + `pm6150_vbus` + `usb-role-switch` wired (`dr_mode = "otg"`); host peripheral untested |
+| Video out (USB-C) | none | | |
+| Charging | works | 2027-01-02, devices-12-rmx2061, probe | PM6150 SMB5 (`qcom_pm8150b_charger`) + `pm6150_typec` USB-C PD (`5 V / 3 A` 15 W fixed PDO with `qcom,hvdcp-disable` to stay below the 1-cell board's 5.8 V VBUS OVP, hardware JEITA disabled in favor of `bq27421-0` temperature JEITA so `health=Good` and `3 A` FCC work, `pm6150-thermal` throttling); `power_supply_register_extension` exposes `charge_behaviour` (`inhibit-charge` bypass verified) and `charge_control_{start,end}_threshold` on `bq27421-0` for UPower and Denial |
+| Battery | works | 2026-12-30, devices-8-rmx2061, probe | TI BQ27421 fuel gauge (`4210 mAh` / `16293 mWh`, live charging/UPower verified) |
+| Wi-Fi | works | 2026-12-29, devices-6-rmx2061, user | WCN3990 (`ath10k`), 5 GHz 80 MHz (`firmware-5.bin` + `board-2.bin` in tail) |
+| Bluetooth | works | 2026-12-29, devices-6-rmx2061, probe | WCN3990 (`hci0` powered, `qca` firmware from stock `bluetooth` partition) |
+| Speakers | works | 2026-12-31, devices-11-rmx2061, probe | Mono TFA9874 on `TERT_MI2S_RX` (`MultiMedia1`, `hw:0,0`) and WCD9375 earpiece on `RX_CODEC_DMA_RX_0` (`MultiMedia2`, `hw:0,1`) via 4-PCM `Realme-rmx2061` UCM2 (`S16LE`, 48 kHz, headroom 1024); `Earpiece` also exposed in `HiFi` at priority 50 (conflicting with `Headphones`) for out-of-call testing; both verified acoustically through PipeWire (including post-`s2idle` resume with `qcom,no-clock-stop`) |
+| Microphones | works | 2026-12-30, devices-8-rmx2061, probe | WCD9375 bottom/primary `AMIC1` (`ADC0`, `Mic1`, 1733x 1 kHz SNR) and top/secondary `AMIC3` (`ADC2`/`INP3` via `TX SWR_ADC2`, `Mic2`, 2510x 1 kHz SNR) on `TX_CODEC_DMA_TX_3` (`MultiMedia3`, `hw:0,2`), both verified through PipeWire |
+| Headphone jack | untested | | 3.5 mm jack via WCD9375 (`Headphone Jack` / `Mic Jack` registered, UCM2 `Headphones`/`Headset` routes wired on `hw:0,1`/`hw:0,2`, analog plug-in untested) |
+| Mobile data | untested | | `dmail` ready (`qmap = "v4"`, `rx = 1`, `tx = 9`); `rmtfs` serves `oppostanvbk`/`oppodycnvbk` read-only and synthesizes `/oppo/oem_partion` (159,648 B); live SIM not tested |
+| SMS | untested | | `dmail` |
+| Calls | untested | | `dmail` |
+| Call audio | partial | 2026-12-31, devices-11-rmx2061, probe | `VoiceCall.conf` (`VoiceMMode1` `hw:0,3` `CallPCM`, `Earpiece`/`Speaker`/`Headphones` profiles): fixed `Speaker → Earpiece` mid-call DMA stall (`VoiceMMode1` mixer sequencing) and mono `HPHL`/`HPHR` SoundWire matching; verified initial `Earpiece` and repeated `Speaker ↔ Earpiece` toggles with `VoiceMMode1` held open (353x–1916x 1 kHz SNR, zero SoundWire bus clashes) |
+| VoLTE | untested | | `dmail` IMS identity set to Android 11 `RMX2061` / `RKQ1.201112.002` |
+| GNSS | untested | | |
+| NFC | untested | | |
+| Camera | partial | 2026-12-29, devices-6-rmx2061, user | All 6 sensors probed and tuned in `braun` (S5KGW1 64 MP main + BU64253 focus, S5K3M5 13 MP tele + focus, Hi-846 8 MP rear UW, IMX471 16 MP front, GC8054 8 MP front UW, GC2375H 2 MP macro); Denial Camera app works with main rear + autofocus and main front (multi-sensor selector UI pending upstream) |
+| Video decode | untested | | Venus (`venus.mbn` from stock partitions) |
+| Rotation | works | 2026-12-29, devices-6-rmx2061, probe | ADSP BMI160 accelerometer and gyroscope via `hexagonrpcd@adsp` (`oplus,sensor-devinfo` 3856 B SMEM + PR #27 write paths) and `steinerd` |
+| Light and proximity | works | 2026-12-29, devices-6-rmx2061, probe | ADSP STK3A5X ambient light and proximity streaming via `steinerd` |
+| Compass and gyroscope | works | 2026-12-29, devices-6-rmx2061, probe | ADSP AK0991X magnetometer (`mag`, `mag_cal` via `oppo mag_fusion`) and BMI160 gyroscope (`gyro`, `gyro_cal`, `gravity`, `rotv`, `game_rv`) streaming via `steinerd` |
+| Fingerprint | works | 2026-12-29, devices-6-rmx2061, user | Goodix GF3626 side capacitive sensor via `gf3626-qsee-resident.service` and `fprintd`; TrustZone `goodixfp` unwraps `keymaster64` `0x205` HMAC key for genuine Gatekeeper HAT verification; Settings enrolls (20 touches), templates persist in `/var/lib/phonewave-fingerprint/gf3626-qsee/`, and lock-screen unlock works |
+| Suspend | works | 2026-12-29, devices-6-rmx2061, probe | `s2idle` (`AllowSuspend=yes` in `70-phone-sleep.conf`, `runtime-pm-auto` on USB controllers/PHY); `rtcwake -m freeze -s 5` suspends and resumes cleanly with services intact |
+| Cooling | untested | | |
+| Denial | works | 2026-12-29, devices-6-rmx2061, user | Denial 0.7.12 running on Turnip Adreno 618 Vulkan |
+| Native apps | works | 2026-12-29, devices-6-rmx2061, user | Settings, Camera, Sensors verified |
+| Android apps | partial | 2026-12-31, devices-11-rmx2061, user | Droidloom 0.1.0-75 (`droidloom-doctor` READY, 0 blockers) runs apps (F-Droid installs work); Android 11 `keymaster64` is Keymaster 4.0 (no OneKeyMint/RKP), so Droidloom uses `keymint-service.nonsecure` and Play Store requires registering `droidloomctl google-id` at `google.com/android/uncertified` |
