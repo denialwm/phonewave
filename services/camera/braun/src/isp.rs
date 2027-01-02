@@ -71,6 +71,17 @@ pub struct Exposure {
     pub digital: f32,
 }
 
+/// The most software digital gain auto exposure may use. The IMX371 and
+/// IMX376 drivers now default the sensor's digital gain to 1x, so allow
+/// their AE more software lift to make up for the removed 4x sensor gain.
+/// Other cameras keep the upstream maximum.
+fn max_digital(camera: &Camera) -> f32 {
+    match camera.model.as_str() {
+        "imx371" | "imx376" => 64.0,
+        _ => MAX_DIGITAL,
+    }
+}
+
 impl Exposure {
     /// Microseconds x analogue gain x digital gain.
     pub fn total(&self, camera: &Camera) -> f32 {
@@ -100,7 +111,8 @@ impl Exposure {
         let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
         // The gain the sensor will really apply.
         let gain = camera.applied_gain(gain);
-        let digital = (total / (lines as f32 * camera.line_us * gain)).clamp(1.0, MAX_DIGITAL);
+        let digital = (total / (lines as f32 * camera.line_us * gain))
+            .clamp(1.0, max_digital(camera));
         Self {
             lines,
             gain,
@@ -1440,7 +1452,7 @@ pub fn manual_exposure(
             1.0
         };
         let analogue = camera.applied_gain(req.clamp(1.0, camera.max_gain));
-        let digital = (req / analogue.max(1e-6)).clamp(1.0, MAX_DIGITAL);
+        let digital = (req / analogue.max(1e-6)).clamp(1.0, max_digital(camera));
         (analogue, digital)
     };
 
