@@ -19,6 +19,11 @@ copies what the ADSP's sensor drivers read into DIR:
     sensors/registry/factory_data
                           persist's sensors/registry/factory_data, where the
                           phone has one
+    sensors/persist       persist's whole sensors/registry/ tree (including
+                          registry/, factory_data/, file1, file2,
+                          sns_reg_version, etc.) when the boot tail opts in
+                          with hexagonrpcd/persist-registry and no registry
+                          is generated
     socinfo               soc_id and revision from /sys/devices/soc0,
                           overlaid with the tail's hexagonrpcd/socinfo/
     odm/sensors/config    odm's etc/sensors/config, where the phone has one
@@ -77,6 +82,11 @@ def registry_request():
         sys.exit("stock-sensors: hexagonrpcd/registry.conf needs platform= and soc_id=")
 
     return values["platform"], values["soc_id"]
+
+
+def persist_registry_requested():
+    """Whether the tail asks to stage persist's whole sensors/registry/ tree."""
+    return os.path.exists(os.path.join(TAIL, "hexagonrpcd/persist-registry"))
 
 
 def stage_socinfo(out):
@@ -208,24 +218,36 @@ def stage(out, slot, note=""):
             shutil.copyfile(os.path.join(vendor, "etc/sensors/sns_reg_config"),
                             os.path.join(sensors, "sns_reg.conf"))
 
+            persist_reg = os.path.join(persist, "sensors/registry")
             registry = os.path.join(sensors, "registry")
             request = registry_request()
-            if request is None:
-                shutil.copytree(os.path.join(persist, "sensors/registry/registry"), registry)
+            if (request is None
+                    and persist_registry_requested()
+                    and os.path.isdir(os.path.join(persist_reg, "registry"))):
+                # Phones whose sensor stack keeps property files,
+                # sns_reg_version, and temp files beside registry/ opt in via
+                # hexagonrpcd/persist-registry in the boot tail. Stage the
+                # parent tree at sensors/persist so hexagonrpcd maps it as
+                # /persist/sensors/registry without touching real persist or
+                # changing staging on other phones.
+                shutil.copytree(persist_reg, os.path.join(sensors, "persist"))
             else:
-                # The phone compiles its own registry: serving persist's makes
-                # its sensor process assert in SNS_REG_INIT.
-                if not os.access(SSCREGISTRYGEN, os.X_OK):
-                    sys.exit(f"stock-sensors: {SSCREGISTRYGEN} is missing")
-                os.mkdir(registry)
-                subprocess.run([SSCREGISTRYGEN, "-p", request[0], "-s", request[1],
-                                os.path.join(sensors, "config"), registry], check=True)
-                if not os.listdir(registry):
-                    sys.exit("stock-sensors: sscregistrygen generated no registry entries")
+                if request is None:
+                    shutil.copytree(os.path.join(persist_reg, "registry"), registry)
+                else:
+                    # The phone compiles its own registry: serving persist's makes
+                    # its sensor process assert in SNS_REG_INIT.
+                    if not os.access(SSCREGISTRYGEN, os.X_OK):
+                        sys.exit(f"stock-sensors: {SSCREGISTRYGEN} is missing")
+                    os.mkdir(registry)
+                    subprocess.run([SSCREGISTRYGEN, "-p", request[0], "-s", request[1],
+                                    os.path.join(sensors, "config"), registry], check=True)
+                    if not os.listdir(registry):
+                        sys.exit("stock-sensors: sscregistrygen generated no registry entries")
 
-            factory = os.path.join(persist, "sensors/registry/factory_data")
-            if os.path.isdir(factory):
-                shutil.copytree(factory, os.path.join(registry, "factory_data"))
+                factory = os.path.join(persist_reg, "factory_data")
+                if os.path.isdir(factory):
+                    shutil.copytree(factory, os.path.join(registry, "factory_data"))
 
             stage_socinfo(out)
             # Xiaomi's odm says sensors, OnePlus's sensor.
