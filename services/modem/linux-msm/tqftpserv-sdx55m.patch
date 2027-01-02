@@ -1,0 +1,169 @@
+Subject: [PATCH] tqftpserv: Serve an external modem on QRTR version 3
+
+The external modem looks up 4096/3 before it loads its carrier profile.
+It has no remoteproc firmware path. With -m DIR, serve its firmware from
+DIR and keep its writes separate from 4096/1. Without -m only the usual
+4096/1 service is published.
+
+--- a/tqftpserv.c
++++ b/tqftpserv.c
+@@ -417 +417,2 @@
+-static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
++static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq,
++		       const char *mdm)
+@@ -501 +502 @@
+-	fd = translate_open(filename, O_RDONLY);
++	fd = translate_open(filename, O_RDONLY, mdm);
+@@ -581 +582,2 @@
+-static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
++static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq,
++		       const char *mdm)
+@@ -651 +653 @@
+-	fd = translate_open(filename, O_WRONLY | O_CREAT);
++	fd = translate_open(filename, O_WRONLY | O_CREAT, mdm);
+@@ -919 +921 @@
+-	fprintf(stderr, "Usage: %s [-d] [-h]\n", __progname);
++	fprintf(stderr, "Usage: %s [-d] [-h] [-m directory]\n", __progname);
+@@ -921,0 +924 @@
++	fprintf(stderr, " -m\tAlso serve an external modem from this firmware directory\n");
+@@ -938 +941,4 @@
+-	int fd;
++	const char *mdm = NULL;
++	int sockets[2];
++	int count = 1;
++	int i;
+@@ -940 +946 @@
+-	while ((opt = getopt(argc, argv, "dh")) != -1) {
++	while ((opt = getopt(argc, argv, "dhm:")) != -1) {
+@@ -944,0 +951,4 @@
++		case 'm':
++			mdm = optarg;
++			count = 2;
++			break;
+@@ -959,5 +969,8 @@
+-	fd = qrtr_open(0);
+-	if (fd < 0) {
+-		fprintf(stderr, "failed to open qrtr socket\n");
+-		exit(1);
+-	}
++	/* QRTR names a server by its port. msm/mpss uses version 1,
++	 * mdm/mpss version 3, each with its own writable files. */
++	for (i = 0; i < count; i++) {
++		sockets[i] = qrtr_open(0);
++		if (sockets[i] < 0) {
++			fprintf(stderr, "failed to open qrtr socket\n");
++			exit(1);
++		}
+@@ -965,4 +978,5 @@
+-	ret = qrtr_publish(fd, 4096, 1, 0);
+-	if (ret < 0) {
+-		fprintf(stderr, "failed to publish service registry service\n");
+-		exit(1);
++		ret = qrtr_publish(sockets[i], 4096, i ? 3 : 1, 0);
++		if (ret < 0) {
++			fprintf(stderr, "failed to publish file service\n");
++			exit(1);
++		}
+@@ -973,2 +987,5 @@
+-		FD_SET(fd, &rfds);
+-		nfds = fd;
++		nfds = -1;
++		for (i = 0; i < count; i++) {
++			FD_SET(sockets[i], &rfds);
++			nfds = MAX(nfds, sockets[i]);
++		}
+@@ -1012 +1029,6 @@
+-		if (FD_ISSET(fd, &rfds)) {
++		for (i = 0; i < count; i++) {
++			int fd = sockets[i];
++			const char *firmware = i ? mdm : NULL;
++
++			if (!FD_ISSET(fd, &rfds))
++				continue;
+@@ -1054 +1076 @@
+-					handle_rrq(buf, len, &sq);
++					handle_rrq(buf, len, &sq, firmware);
+@@ -1057 +1079 @@
+-					handle_wrq(buf, len, &sq);
++					handle_wrq(buf, len, &sq, firmware);
+@@ -1073 +1095,2 @@
+-	close(fd);
++	for (i = 0; i < count; i++)
++		close(sockets[i]);
+--- a/translate.h
++++ b/translate.h
+@@ -5 +5 @@
+-int translate_open(const char *path, int flags);
++int translate_open(const char *path, int flags, const char *mdm);
+--- a/translate.c
++++ b/translate.c
+@@ -33,0 +34 @@
++#define TQFTPSERV_MDM_DIR	"/run/tqftpserv/mdm"
+@@ -176,6 +177,3 @@
+- * translate_fsg() - open "file" from the carrier configuration
+- * @file:	relative path of the requested file, with /readonly/vendor/fsg/ stripped
+- *
+- * Android mounts the fsg partition read-only at /vendor/fsg on phones that
+- * keep the carrier configurations there, as Motorola's do; the host mounts
+- * it at TQFTPSERV_FSG_DIR.
++ * translate_dir() - open a file under a fixed read-only directory
++ * @dir:	carrier configuration or external modem firmware
++ * @file:	relative path of the requested file
+@@ -185 +183 @@
+-static int translate_fsg(const char *file)
++static int translate_dir(const char *dir, const char *file)
+@@ -190 +188 @@
+-	base = open(TQFTPSERV_FSG_DIR, O_RDONLY | O_DIRECTORY);
++	base = open(dir, O_RDONLY | O_DIRECTORY);
+@@ -227,0 +226 @@
++ * @dir:	writable directory for this modem
+@@ -233 +232 @@
+-static int translate_readwrite(const char *file, int flags)
++static int translate_readwrite(const char *dir, const char *file, int flags)
+@@ -239 +238 @@
+-	ret = mkdir(TQFTPSERV_RW_DIR, 0700);
++	ret = mkdir(dir, 0700);
+@@ -245 +244 @@
+-	base = open(TQFTPSERV_RW_DIR, O_RDONLY | O_DIRECTORY);
++	base = open(dir, O_RDONLY | O_DIRECTORY);
+@@ -312 +311 @@
+-int translate_open(const char *path, int flags)
++int translate_open(const char *path, int flags, const char *mdm)
+@@ -313,0 +313,2 @@
++	const char *file;
++
+@@ -319,0 +321,3 @@
++	if (!strncmp(path, READWRITE_PATH, strlen(READWRITE_PATH)))
++		return translate_readwrite(mdm ? TQFTPSERV_MDM_DIR : TQFTPSERV_RW_DIR,
++					   path + strlen(READWRITE_PATH), flags);
+@@ -321 +325 @@
+-		return translate_readonly(path + strlen(READONLY_PATH));
++		file = path + strlen(READONLY_PATH);
+@@ -323,3 +327 @@
+-		return translate_readonly(path + strlen(READONLY_FW_BASE));
+-	else if (!strncmp(path, READWRITE_PATH, strlen(READWRITE_PATH)))
+-		return translate_readwrite(path + strlen(READWRITE_PATH), flags);
++		file = path + strlen(READONLY_FW_BASE);
+@@ -327 +329 @@
+-		return translate_readonly(path + strlen(READONLY_VENDOR_MNT_PATH));
++		file = path + strlen(READONLY_VENDOR_MNT_PATH);
+@@ -329,4 +331,4 @@
+-		return translate_readonly(path + strlen(READONLY_VENDOR_PATH));
+-	else if (!strncmp(path, READONLY_VENDOR_FSG_PATH, strlen(READONLY_VENDOR_FSG_PATH)))
+-		return translate_fsg(path + strlen(READONLY_VENDOR_FSG_PATH));
+-	else if (!strncmp(path, READONLY_VENDOR_MBN_PATH, strlen(READONLY_VENDOR_MBN_PATH)))
++		file = path + strlen(READONLY_VENDOR_PATH);
++	else if (!mdm && !strncmp(path, READONLY_VENDOR_FSG_PATH, strlen(READONLY_VENDOR_FSG_PATH)))
++		return translate_dir(TQFTPSERV_FSG_DIR, path + strlen(READONLY_VENDOR_FSG_PATH));
++	else if (!mdm && !strncmp(path, READONLY_VENDOR_MBN_PATH, strlen(READONLY_VENDOR_MBN_PATH)))
+@@ -333,0 +336,5 @@
++	else {
++		fprintf(stderr, "invalid path %s, rejecting\n", path);
++		errno = ENOENT;
++		return -1;
++	}
+@@ -335,3 +342 @@
+-	fprintf(stderr, "invalid path %s, rejecting\n", path);
+-	errno = ENOENT;
+-	return -1;
++	return mdm ? translate_dir(mdm, file) : translate_readonly(file);
