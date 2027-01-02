@@ -663,7 +663,7 @@ last.
 | Wireless charging | works | 2026-12-21, devices-19, user | The NU1669 receiver charges the phone on a Qi pad, and laying it on the pad wakes it from suspend |
 | Reverse wireless charging | works | 2026-12-21, devices-19, user | The NU1669 transmits through the coil to a device laid on the back, the boost from the charger firmware (linux-perpetua); `tx_enable` in sysfs only, no switch in Denial |
 | Battery | works | 2026-12-14, devices-4, probe | Level, status and threshold from the battery manager (linux-perpetua #102) |
-| Wi-Fi | works | 2026-12-13, devices-1, probe | WCN7860, ath12k |
+| Wi-Fi | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user, probe | WCN7860 with ath12k stayed associated across seven s2idle cycles. WoWLAN on disconnect (linux-perpetua #251). |
 | Bluetooth | works | 2026-12-13, devices-1, probe | WCN7860 with the stock Brahma patch (`.tlv`) and NVM; the bootloader passes no address and radio-addr gives the controller one |
 | Speakers | works | 2026-12-16, devices-10, user | Two TFA9865 behind NXP's TFA DSP speaker protection on the ADSP, configured from the stock ACDB; tfadsp-calibration gives it the factory speaker resistance from persist, which the kernel keeps across playbacks with linux-perpetua #166 |
 | Microphones | works | 2026-12-16, devices-10, user | WCD9395's AMIC1 and AMIC5 |
@@ -681,8 +681,8 @@ last.
 | Light and proximity | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd, light from wise_rgb: the brightness follows the room, the screen goes dark at the ear in a call |
 | Compass and gyroscope | works | 2026-12-21, devices-19, user | ADSP sensors through steinerd |
 | Fingerprint | partial | 2026-12-14, devices-4, user | Goodix ultrasonic behind OPLUS UFF in QTEE: enrollment and unlock through fprintd on the board kernel; waits for linux-perpetua #143 and the phone's fingerprint PR |
-| Suspend | partial | 2026-12-13, devices-1, probe | Deep sleep (PSCI SYSTEM_SUSPEND) suspends and resumes; s2idle hangs; CX and DDR never collapse |
-| Cooling | partial | 2026-12-13, devices-1, user | Works on the board kernel: the SoC zones from 105 °C; the XO, skin and board thermistors with stock's zones, the board stepping the CPUs and the GPU down in stock's gears from 43 °C; the USB connector cooled through the charger's input limit; the PMICs' temperature alarms and the battery current limiting monitors. The PMIC and SoC parts are in linux-perpetua (#102, #116); the thermistors and the board stepping wait for #145 |
+| Suspend | works | 2026-12-31, `75caa529bfc2` + linux-perpetua#370 (integration), user, probe | Seven s2idle cycles without a new failure. Wake on call, SMS, power key and USB power. Back asleep about 6 s after background wakes. Earlier tests also covered the wireless pad and RTC. The always-on clock does not advance while asleep. |
+| Cooling | works | 2026-12-13, devices-1, user | The SoC zones throttle from 105 °C. The XO, skin and board thermistors use the stock zones; the board steps down the CPUs and GPU from 43 °C. The USB connector limits charger input. PMIC temperature alarms and battery current limiting monitors are enabled (linux-perpetua #102, #116 and #145) |
 | Denial | works | 2026-12-13, devices-1, user | On the shared image, Turnip |
 | Native apps | works | 2026-12-13, devices-1, user |  |
 | Android apps | works | 2026-12-13, devices-1, user | Droidloom |

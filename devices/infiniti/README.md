@@ -67,6 +67,7 @@ has proved itself. A kernel under test can still start from RAM with
 | `boot/tail/phone.conf` | turns on hexagonrpcd, the ADSP's audio domain (`audio-pd=adsp`) and the USB runtime PM; steinerd starts over D-Bus |
 | `boot/tail/braun/*.toml` | Camera roles, zoom, focus travel and colour calibration (see Camera) |
 | `boot/tail/tfadsp-calibration.conf` | the speakers' factory resistance from persist for the speaker protection (services/audio/tfadsp-calibration) |
+| `boot/tail/systemd/sleep.conf.d/70-phone-sleep.conf` | the kernel suspends to idle and resumes reliably (linux-perpetua #250): sleep is allowed |
 
 Always-on display: the AA601's driver keeps the panel powered through an
 always-on blank and puts it in its low power always-on mode, which shows the
