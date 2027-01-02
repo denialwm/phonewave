@@ -17,6 +17,7 @@ post_upgrade() {
     g3s-resident.service \
     g6-resident.service \
     gf3626-resident.service \
+    gf3626-qsee-resident.service \
     fpc-resident.service \
     fpc-qtee-resident.service \
     chipone-resident.service >/dev/null 2>&1 || true
