@@ -102,6 +102,7 @@ impl Device {
                 for index in 1..CSIDS {
                     graph.link(&format!("msm_csid{index}"), 1, RDI, 0, false)?;
                 }
+                graph.select_source(&camera.entity, &camera.phy, 0)?;
                 graph.link(&camera.phy, 1, CSID, 0, true)?;
                 graph.link(CSID, 1, RDI, 0, true)?;
 
