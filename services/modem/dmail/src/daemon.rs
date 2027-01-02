@@ -3068,9 +3068,11 @@ impl Life {
         drop(task);
         if let Err(e) = location::stop(&session, GNSS_SESSION).await {
             log(format!("location: stopping the session: {e}"));
+            // Closing the client ends a session that failed to stop.
+            drop(session);
         }
-        // Closing the client ends whatever the stop left.
-        drop(session);
+        // After a successful STOP, keep the port for final session and
+        // engine state indications while the control client locks the engine.
         lock_gnss(g.addr, false).await;
         log("location: engine off");
     }
