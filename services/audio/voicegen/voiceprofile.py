@@ -36,6 +36,7 @@ TDM_INTF_CFG, TDM_LANE_CFG, HW_INTF_CLK_CFG = 0x0800101B, 0x0800106A, 0x0800113C
 I2S_SINK, TDM_SINK = 0x0700100A, 0x0700100E
 MFC = 0x07001015
 MFC_OUTPUT_MEDIA_FORMAT = 0x08001024
+SLIMBUS_CONFIG = 0x08001068
 CODEC_DMA_INTF_CFG = 0x08001063
 PARAM_ID_GAIN = 0x08001006
 PARAM_ID_MODULE_ENABLE = 0x08001026
@@ -45,6 +46,7 @@ VOLUME_LEVEL, VOLUME_BOOST, BWE = 0x08001166, 0x080011B6, 0x08001167
 PCM = 1  # DATA_FORMAT_FIXED_POINT
 # The backends a voice graph can run on, as dt-bindings/sound/qcom,q6dsp-lpass-ports.h
 PORTS = {
+    'SLIMBUS_7_RX': 205, 'SLIMBUS_7_TX': 206,
     'PRIMARY_MI2S_RX': 16, 'SECONDARY_MI2S_RX': 18, 'TERTIARY_MI2S_RX': 20,
     'QUATERNARY_MI2S_RX': 22, 'QUINARY_MI2S_RX': 127,
     'WSA_CODEC_DMA_RX_0': 105, 'RX_CODEC_DMA_RX_0': 113,
@@ -295,16 +297,24 @@ def build(voice, recording, channels, levels):
             lpaif, interface = side['codec_dma']
             data += param(side['endpoint'], CODEC_DMA_INTF_CFG,
                           u32s(lpaif, interface, (1 << count) - 1))
-        if 'gain' in side:
-            miid, db = side['gain']
-            q13 = min(0xffff, round(8192 * (10 ** (db / 20.0))))
-            data += param(miid, PARAM_ID_MODULE_ENABLE, u32s(1))
-            data += param(miid, PARAM_ID_GAIN, struct.pack('<HH', q13, 0))
-            if 'limiter' in side:
-                data += param(side['limiter'], PARAM_ID_MODULE_ENABLE, u32s(1))
+        if 'slimbus' in side:
+            dev_id, chan = side['slimbus']
+            chans = bytes([chan]) + bytes([0x80] * 7)
+            data += param(side['endpoint'], SLIMBUS_CONFIG,
+                          struct.pack('<I', dev_id) + chans)
         command(SET, graph, APM, data)
         command(PREPARE, graph)
         command(START, graph)
+
+    for side, graph in ((rx, RX), (tx, TX)):
+        if 'gain' in side:
+            miid, db = side['gain']
+            q13 = min(0xffff, round(8192 * (10 ** (db / 20.0))))
+            post = param(miid, PARAM_ID_MODULE_ENABLE, u32s(1))
+            post += param(miid, PARAM_ID_GAIN, struct.pack('<HH', q13, 0))
+            if 'limiter' in side:
+                post += param(side['limiter'], PARAM_ID_MODULE_ENABLE, u32s(1))
+            command(SET, graph, APM, post)
 
     mvop = u32s(0x504f564d, 1, len(graphs[RX]), len(graphs[TX])) + graphs[RX] + graphs[TX]
     out = b''
@@ -331,10 +341,11 @@ def main():
     # its default, and the kernel's backend sets what the codec records.
     channels = voice['tx'].get('channels', 1)
     recording = record(voice, acdb, channels)
-    found = endpoint_channels(recording, voice['tx']['endpoint'])
-    if 'channels' not in voice['tx'] and found != channels:
-        channels = found
-        recording = record(voice, acdb, channels)
+    if 'channels' not in voice['tx']:
+        found = endpoint_channels(recording, voice['tx']['endpoint'])
+        if found != channels:
+            channels = found
+            recording = record(voice, acdb, channels)
     levels = volume_levels(voice, acdb)
     profile = build(voice, recording, channels, levels)
     with open(options.output, 'wb') as f:

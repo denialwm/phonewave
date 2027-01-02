@@ -1,0 +1,34 @@
+acdb = "AI2202_acdb_cal.acdb"
+firmware = "qcom/sm8475/ASUS-AI2202-voice-bluetooth.bin"
+vsid = 0x11C05000  # VOICEMMODE1
+
+[rx]
+port = "SLIMBUS_7_RX"
+keys = [
+  [0xA1000000, 0xA1000010],  # STREAMRX: VOICE_CALL_RX
+  [0xA2000000, 0xA2000003],  # DEVICERX: BT_RX
+  [0xB4000000, 0xB4000001],  # BT_PROFILE: SCO
+  [0xAC000000, 0xAC000005],  # DEVICEPP_RX: VOICE_DEFAULT
+  [0xAF000000, 0xAF000001],  # STREAMPP_RX: DEFAULT
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+converters = [0x447a, 0x4273]
+endpoint = 0x4194
+format = [8000, 16, 1]
+slimbus = [0, 157]
+
+[tx]
+port = "SLIMBUS_7_TX"
+keys = [
+  [0xB1000000, 0xB1000007],  # STREAMTX: VOICE_CALL_TX
+  [0xA3000000, 0xA3000002],  # DEVICETX: BT_TX
+  [0xB4000000, 0xB4000001],  # BT_PROFILE: SCO
+  [0xAD000000, 0xAD000008],  # DEVICEPP_TX: VOICE_FLUENCE_SMECNS
+  [0xB3000000, 0xB3000001],  # VSID: DEFAULT
+]
+drop = [0x4462]
+join = [0x4463, 1, 0x4465, 2]
+endpoint = 0x4196
+format = [8000, 16]
+channels = 1
+slimbus = [0, 159]
