@@ -34,6 +34,8 @@
 #define GF_CMD_SCREEN_ON		0x3f9u
 #define GF_CMD_SCREEN_OFF		0x3fau
 #define GF_CMD_RESET_LOCKOUT		0x442u
+#define GF_CMD_ARM_KEY_MODE		0x44du
+#define GF_CMD_1104			0x450u
 #define GF_CMD_POST_INIT		0x455u
 #define GF_CMD_INIT_MODEL_SUB		0x457u
 #define GF_CMD_INIT_MODEL		0x459u
@@ -122,7 +124,9 @@
 #define GF_ERROR_ACQUIRED_IMAGER_DIRTY	1012u
 #define GF_ERROR_DUPLICATE_FINGER	1013u
 #define GF_ERROR_DUPLICATE_AREA		1045u
+#define GF_ERROR_TA_DEAD		1049u
 #define GF_ERROR_INVALID_FINGER_PRESS	1052u
+#define GF_ERROR_SENSOR_NOT_AVAILABLE	1062u
 #define GF_ERROR_MATCH_FAIL_AND_RETRY	1064u
 #define GF_ERROR_FINGER_NOT_LEAVE	1065u
 #define GF_ERROR_TOO_FAST		1094u
@@ -133,6 +137,7 @@
 #define GF_ERROR_ALGO_PALM_DETECT	1110u
 #define GF_ERROR_TOO_SLOW		1117u
 #define GF_ERROR_ALGO_FAKE		1119u
+#define GF_ERROR_TA_REFUSED		0xffffffffu
 
 /* Model layout offsets inside GF_LEN_MODEL_BUF */
 #define GF_MODEL_TYPE_OFF		0x60u
@@ -284,6 +289,31 @@ static inline bool gf_is_retryable_status(uint32_t st)
 	default:
 		return false;
 	}
+}
+
+/* Normalized outcome of one verification attempt:
+ *   MATCH    -> UFW1 sample 0 (unlock)
+ *   NO_MATCH -> UFW1 sample 1 (wrong finger; counts toward PIN lockout)
+ *   RETRY    -> UFW1 sample 3 (retryable acquisition / short touch)
+ *   ERROR    -> worker fails the operation (sensor error; never burns lockout) */
+enum gf_verify_outcome {
+	GF_VERIFY_PENDING = 0,
+	GF_VERIFY_MATCH,
+	GF_VERIFY_NO_MATCH,
+	GF_VERIFY_RETRY,
+	GF_VERIFY_ERROR,
+};
+
+static inline enum gf_verify_outcome gf_classify_verify_status(uint32_t st,
+							       uint32_t fid)
+{
+	if (st == GF_SUCCESS)
+		return fid ? GF_VERIFY_MATCH : GF_VERIFY_NO_MATCH;
+	if (st == GF_ERROR_NOT_MATCH || st == GF_ERROR_MATCH_FAIL_AND_RETRY)
+		return GF_VERIFY_NO_MATCH;
+	if (gf_is_retryable_status(st))
+		return GF_VERIFY_RETRY;
+	return GF_VERIFY_ERROR;
 }
 
 #endif /* GF3626_PACKETS_H */

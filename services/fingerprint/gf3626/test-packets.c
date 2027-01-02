@@ -71,6 +71,16 @@ int main(void)
 	assert(gf_is_retryable_status(GF_ERROR_ACQUIRED_PARTIAL));
 	assert(!gf_is_retryable_status(GF_ERROR_NOT_MATCH));
 
+	assert(gf_classify_verify_status(GF_SUCCESS, 42u) == GF_VERIFY_MATCH);
+	assert(gf_classify_verify_status(GF_SUCCESS, 0u) == GF_VERIFY_NO_MATCH);
+	assert(gf_classify_verify_status(GF_ERROR_NOT_MATCH, 0u) == GF_VERIFY_NO_MATCH);
+	assert(gf_classify_verify_status(GF_ERROR_MATCH_FAIL_AND_RETRY, 0u) == GF_VERIFY_NO_MATCH);
+	assert(gf_classify_verify_status(GF_ERROR_TOO_FAST, 0u) == GF_VERIFY_RETRY);
+	assert(gf_classify_verify_status(GF_ERROR_PREPROCESS_FAILED, 0u) == GF_VERIFY_RETRY);
+	assert(gf_classify_verify_status(GF_ERROR_TA_DEAD, 0u) == GF_VERIFY_ERROR);
+	assert(gf_classify_verify_status(1055u, 0u) == GF_VERIFY_ERROR);
+	assert(gf_classify_verify_status(GF_ERROR_TA_REFUSED, 0u) == GF_VERIFY_ERROR);
+
 	printf("gf3626-packets ok\n");
 	return 0;
 }

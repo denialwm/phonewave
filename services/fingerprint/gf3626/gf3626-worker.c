@@ -1,19 +1,15 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Native UFW1/UFF1 worker for the Goodix GF3626 (Milan) capacitive fingerprint
- * sensor on Microtrust Beanpod iSEE TEE (Lenovo Idea Tab Pro / tb373fu).
- *
- * Talks to the signed Goodix TA (7778c03fc30c4dd0a319ea29643d4d4b.ta) over
- * /dev/tee0, controls power/reset and interrupts via /dev/tee_fp, loads the
- * vendor anti-spoofing and mistouch weights read-only from stock vendor_b's
- * libgf_hal.so, and authorizes enrollment via Denial's root Gatekeeper broker.
- * Templates are stored sealed by the TA via Beanpod's VFS/RPMB storage. */
+/* Shared UFW1/UFF1 resident worker core for Goodix GF3626 (Milan) capacitive
+ * fingerprint sensors. Links against one TEE backend (gf3626-beanpod.c for
+ * Microtrust Beanpod iSEE, gf3626-qsee.c for Qualcomm QSEECOM) so command
+ * framing, resident socket handling, authorization, enrollment, and the
+ * verification loop live in one place. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
-#include <elf.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/tee.h>
-#include <linux/tee_fp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -22,9 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -36,35 +31,18 @@
 static volatile sig_atomic_t worker_stopping;
 
 #include "../goodix/goodix-authorization.h"
-#include "gf3626-packets.h"
+#include "gf3626-tee.h"
 
-#define GF_TEE_DEVICE		"/dev/tee0"
-#define GF_FP_DEVICE		"/dev/tee_fp"
-#define GF_HAL_SO_PATH		"/run/stock-firmware/vendor/lib64/libgf_hal.so"
 #define GF_RUNTIME		"/run/phonewave-fingerprint"
 #define GF_SOCKET		GF_RUNTIME "/worker.sock"
-#define GF_SHM_SIZE		0x80000u
+#define GF_VERIFY_RELEASE_MS	2000
+#define GF_VERIFY_CAPTURE_MS	5000
+#define GF_VERIFY_LIFT_MS	2500
 
-/* Goodix GF3626 TA UUID: 7778c03f-c30c-4dd0-a319-ea29643d4d4b */
-static const uint8_t gf_ta_uuid[16] = {
-	0x77, 0x78, 0xc0, 0x3f, 0xc3, 0x0c, 0x4d, 0xd0,
-	0xa3, 0x19, 0xea, 0x29, 0x64, 0x3d, 0x4d, 0x4b,
-};
-
-struct gf_ctx {
-	int tee_fd;
-	int fp_fd;
+struct gf_worker {
+	const struct gf3626_tee_ops *ops;
+	struct gf3626_tee *tee;
 	int ctrl_fd;
-	uint32_t session;
-	bool session_open;
-	int shm_fd;
-	int32_t shm_id;
-	size_t shm_size;
-	uint8_t *shm_buf;
-	uint8_t *irq_buf;
-	bool powered;
-	bool initialized;
-	bool broken;
 	bool resident;
 	FILE *records;
 };
@@ -92,7 +70,8 @@ static void resident_notify(const char *msg)
 	if (fd >= 0) {
 		sendto(fd, msg, strlen(msg), MSG_NOSIGNAL,
 		       (const struct sockaddr *)&addr,
-		       (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1));
+		       (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len +
+				   (path[0] != '@')));
 		close(fd);
 	}
 }
@@ -103,396 +82,19 @@ static void on_signal(int sig)
 	worker_stopping = 1;
 }
 
-static int emit_line(struct gf_ctx *g, const char *line)
+static void on_wake(int sig)
 {
-	return fprintf(g->records, "%s\n", line) < 0 || fflush(g->records) ? -EPIPE : 0;
+	(void)sig;
 }
 
-static int gf_open_session(struct gf_ctx *g)
+static int emit_line(struct gf_worker *w, const char *line)
 {
-	struct {
-		struct tee_ioctl_open_session_arg arg;
-		struct tee_ioctl_param params[4];
-	} ob = { 0 };
-	struct tee_ioctl_buf_data bd = {
-		.buf_ptr = (uintptr_t)&ob,
-		.buf_len = sizeof(ob),
-	};
-
-	memcpy(ob.arg.uuid, gf_ta_uuid, 16);
-	ob.arg.clnt_login = TEE_IOCTL_LOGIN_PUBLIC;
-	ob.arg.num_params = 4;
-	if (ioctl(g->tee_fd, TEE_IOC_OPEN_SESSION, &bd) < 0)
-		return -errno;
-	if (ob.arg.ret != 0) {
-		fprintf(stderr, "gf3626-worker: open_session ret=0x%x orig=%u\n",
-			ob.arg.ret, ob.arg.ret_origin);
-		return -EIO;
-	}
-	g->session = ob.arg.session;
-	g->session_open = true;
-
-	struct tee_ioctl_shm_alloc_data sd = { .size = GF_SHM_SIZE };
-	int shm_fd = ioctl(g->tee_fd, TEE_IOC_SHM_ALLOC, &sd);
-	if (shm_fd < 0) {
-		int e = errno;
-		struct tee_ioctl_close_session_arg cs = { .session = g->session };
-		ioctl(g->tee_fd, TEE_IOC_CLOSE_SESSION, &cs);
-		g->session_open = false;
-		return -e;
-	}
-	if (sd.size < GF_SHM_SIZE) {
-		close(shm_fd);
-		struct tee_ioctl_close_session_arg cs = { .session = g->session };
-		ioctl(g->tee_fd, TEE_IOC_CLOSE_SESSION, &cs);
-		g->session_open = false;
-		return -ENOMEM;
-	}
-	uint8_t *buf = mmap(NULL, sd.size, PROT_READ | PROT_WRITE,
-			    MAP_SHARED, shm_fd, 0);
-	if (buf == MAP_FAILED) {
-		int e = errno;
-		close(shm_fd);
-		struct tee_ioctl_close_session_arg cs = { .session = g->session };
-		ioctl(g->tee_fd, TEE_IOC_CLOSE_SESSION, &cs);
-		g->session_open = false;
-		return -e;
-	}
-	g->shm_fd = shm_fd;
-	g->shm_id = sd.id;
-	g->shm_size = sd.size;
-	g->shm_buf = buf;
-	return 0;
+	return fprintf(w->records, "%s\n", line) < 0 || fflush(w->records) ?
+	       -EPIPE : 0;
 }
 
-static void gf_close_session(struct gf_ctx *g)
-{
-	if (g->shm_buf && g->shm_buf != MAP_FAILED) {
-		explicit_bzero(g->shm_buf, g->shm_size);
-		munmap(g->shm_buf, g->shm_size);
-		g->shm_buf = NULL;
-	}
-	if (g->shm_fd >= 0) {
-		close(g->shm_fd);
-		g->shm_fd = -1;
-	}
-	if (g->session_open && g->tee_fd >= 0) {
-		struct tee_ioctl_close_session_arg cs = { .session = g->session };
-		ioctl(g->tee_fd, TEE_IOC_CLOSE_SESSION, &cs);
-		g->session_open = false;
-	}
-}
-
-/* Invoke Goodix TA command. Returns >= 0 for GF status code (0 = GF_SUCCESS),
- * or < 0 for transport/ioctl error (marks session broken). */
-static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id,
-		     void *payload, uint32_t plen)
-{
-	size_t total = gf_encode_cmd(g->shm_buf, g->shm_size, cmd_id, payload, plen);
-	if (!total)
-		return -EMSGSIZE;
-
-	struct {
-		struct tee_ioctl_invoke_arg arg;
-		struct tee_ioctl_param params[4];
-	} iv = { 0 };
-	struct tee_ioctl_buf_data bd = {
-		.buf_ptr = (uintptr_t)&iv,
-		.buf_len = sizeof(iv),
-	};
-	iv.arg.func = 1;
-	iv.arg.session = g->session;
-	iv.arg.num_params = 4;
-	iv.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
-	iv.params[0].a = 0;
-	iv.params[0].b = total;
-	iv.params[0].c = (uint64_t)g->shm_id;
-
-	if (ioctl(g->tee_fd, TEE_IOC_INVOKE, &bd) < 0) {
-		int e = errno;
-		fprintf(stderr, "gf3626-worker: invoke cmd=0x%x ioctl: %s\n",
-			cmd_id, strerror(e));
-		g->broken = true;
-		return -e;
-	}
-	if (iv.arg.ret != 0) {
-		fprintf(stderr, "gf3626-worker: invoke cmd=0x%x tee_ret=0x%x orig=%u\n",
-			cmd_id, iv.arg.ret, iv.arg.ret_origin);
-		g->broken = true;
-		return -EIO;
-	}
-	uint32_t status = gf_decode_status(g->shm_buf, total);
-	if (payload && plen)
-		memcpy(payload, g->shm_buf + GF_CA_HDR_SIZE, plen);
-	return (int)status;
-}
-
-static int gf_power_on(struct gf_ctx *g)
-{
-	if (g->powered)
-		return 0;
-	if (g->fp_fd < 0)
-		return -ENODEV;
-	if (ioctl(g->fp_fd, TEE_FP_IOC_ENABLE_POWER) < 0)
-		return -errno;
-	g->powered = true;
-	return 0;
-}
-
-static void gf_power_off(struct gf_ctx *g)
-{
-	if (!g->powered || g->fp_fd < 0)
-		return;
-	if (g->initialized && g->session_open && !g->broken) {
-		uint8_t ex[GF_LEN_EXIT] = { 0 };
-		(void)gf_invoke(g, GF_CMD_EXIT, ex, sizeof(ex));
-	}
-	g->initialized = false;
-	(void)ioctl(g->fp_fd, TEE_FP_IOC_DISABLE_POWER);
-	g->powered = false;
-}
-
-static void gf_drain_irq(struct gf_ctx *g)
-{
-	struct pollfd p = { .fd = g->fp_fd, .events = POLLIN };
-	while (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
-		uint32_t seq;
-		if (read(g->fp_fd, &seq, sizeof(seq)) <= 0)
-			break;
-	}
-}
-
-static int gf_irq_level(struct gf_ctx *g)
-{
-	struct tee_fp_state st = { 0 };
-	if (ioctl(g->fp_fd, TEE_FP_IOC_GET_STATE, &st) < 0)
-		return -errno;
-	return st.irq_level ? 1 : 0;
-}
-
-static int read_elf_symbol(const uint8_t *elf, size_t elen, const char *name,
-			   void *dst, size_t want_len)
-{
-	if (elen < sizeof(Elf64_Ehdr))
-		return -EINVAL;
-	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
-	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
-	    eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-	    eh->e_shoff >= elen || eh->e_phoff >= elen)
-		return -EINVAL;
-	if ((size_t)eh->e_shnum * sizeof(Elf64_Shdr) > elen - eh->e_shoff ||
-	    (size_t)eh->e_phnum * sizeof(Elf64_Phdr) > elen - eh->e_phoff)
-		return -EINVAL;
-
-	const Elf64_Shdr *sh = (const Elf64_Shdr *)(elf + eh->e_shoff);
-	const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
-
-	for (uint16_t i = 0; i < eh->e_shnum; i++) {
-		if (sh[i].sh_type != SHT_DYNSYM && sh[i].sh_type != SHT_SYMTAB)
-			continue;
-		if (sh[i].sh_link >= eh->e_shnum ||
-		    sh[i].sh_offset >= elen || sh[i].sh_size > elen - sh[i].sh_offset)
-			continue;
-		const Elf64_Shdr *strsh = &sh[sh[i].sh_link];
-		if (strsh->sh_offset >= elen || strsh->sh_size > elen - strsh->sh_offset)
-			continue;
-		const Elf64_Sym *syms = (const Elf64_Sym *)(elf + sh[i].sh_offset);
-		size_t nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
-		const char *strs = (const char *)(elf + strsh->sh_offset);
-		size_t str_len = strsh->sh_size;
-
-		for (size_t j = 0; j < nsyms; j++) {
-			if (syms[j].st_name >= str_len)
-				continue;
-			const char *sname = strs + syms[j].st_name;
-			size_t maxn = str_len - syms[j].st_name;
-			if (strnlen(sname, maxn) == maxn || strcmp(sname, name) != 0)
-				continue;
-			uint64_t va = syms[j].st_value;
-			for (uint16_t k = 0; k < eh->e_phnum; k++) {
-				if (ph[k].p_type != PT_LOAD)
-					continue;
-				if (va < ph[k].p_vaddr ||
-				    va - ph[k].p_vaddr > ph[k].p_filesz ||
-				    want_len > ph[k].p_filesz - (va - ph[k].p_vaddr))
-					continue;
-				size_t off = (size_t)(ph[k].p_offset + (va - ph[k].p_vaddr));
-				if (off > elen || want_len > elen - off)
-					return -EINVAL;
-				memcpy(dst, elf + off, want_len);
-				return 0;
-			}
-		}
-	}
-	return -ENOENT;
-}
-
-static int gf_upload_model_buf(struct gf_ctx *g, const uint8_t *model_buf)
-{
-	uint8_t *pkt = malloc(GF_LEN_MODEL_CHUNK_PKT);
-	if (!pkt)
-		return -ENOMEM;
-
-	int rc = 0;
-	for (uint32_t i = 0; i < GF_MODEL_NUM_CHUNKS; i++) {
-		gf_build_model_chunk(pkt, model_buf, i);
-		int st = gf_invoke(g, GF_CMD_INIT_MODEL, pkt, GF_LEN_MODEL_CHUNK_PKT);
-		if (st != 0) {
-			fprintf(stderr, "gf3626-worker: model chunk %u failed: %d\n", i, st);
-			rc = st < 0 ? st : -EIO;
-			break;
-		}
-	}
-	free(pkt);
-	return rc;
-}
-
-static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
-{
-	uint32_t chip = gf_get32(cfg + GF_CFG_CHIP_TYPE_OFF);
-	uint32_t mistouch = gf_get32(cfg + GF_CFG_MISTOUCH_OFF);
-	uint8_t asp_en = cfg[GF_CFG_ASP_ENABLE_OFF];
-	uint8_t asp_b = cfg[GF_CFG_ASP_TYPE_B_OFF];
-
-	if (!asp_en && !mistouch)
-		return 0;
-
-	int fd = open(GF_HAL_SO_PATH, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		fprintf(stderr, "gf3626-worker: open %s: %s\n",
-			GF_HAL_SO_PATH, strerror(errno));
-		return -errno;
-	}
-	struct stat st;
-	if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > 64 * 1024 * 1024) {
-		close(fd);
-		return -EINVAL;
-	}
-	size_t elen = (size_t)st.st_size;
-	uint8_t *elf = mmap(NULL, elen, PROT_READ, MAP_PRIVATE, fd, 0);
-	close(fd);
-	if (elf == MAP_FAILED)
-		return -errno;
-
-	uint8_t *model = calloc(1, GF_LEN_MODEL_BUF);
-	if (!model) {
-		munmap(elf, elen);
-		return -ENOMEM;
-	}
-
-	int rc = 0;
-	if (asp_en) {
-		const char *s1 = asp_b ? "__asp_Cap_B_2_bin" : "__asp_Cap_A_4_bin";
-		const char *s2 = asp_b ? "__asp_Cap_B_Retry_1_bin" : "__asp_Cap_A_Retry_1_bin";
-		rc = read_elf_symbol(elf, elen, s1, model + GF_MODEL_DATA1_OFF,
-				     GF_MODEL_ASP1_LEN);
-		if (!rc)
-			rc = read_elf_symbol(elf, elen, s2, model + GF_MODEL_DATA2_OFF,
-					     GF_MODEL_ASP2_LEN);
-		if (!rc) {
-			gf_put32(model + GF_MODEL_LEN1_OFF, GF_MODEL_ASP1_LEN);
-			gf_put32(model + GF_MODEL_LEN2_OFF, GF_MODEL_ASP2_LEN);
-			rc = gf_upload_model_buf(g, model);
-		} else {
-			fprintf(stderr, "gf3626-worker: missing ASP weights (%s/%s): %d\n",
-				s1, s2, rc);
-		}
-	}
-
-	if (!rc && mistouch) {
-		const char *msym = "DLWeightLightDubaiB4_4_4_0MisTouch";
-		if (chip != GF_CHIP_GF3626)
-			fprintf(stderr, "gf3626-worker: unexpected chip 0x%x for mistouch\n",
-				chip);
-		memset(model, 0, GF_LEN_MODEL_BUF);
-		gf_put32(model + GF_MODEL_TYPE_OFF, 1u);
-		gf_put32(model + GF_MODEL_MISTOUCH_LEN_OFF, GF_MODEL_MISTOUCH_WORDS);
-		rc = read_elf_symbol(elf, elen, msym, model + GF_MODEL_DATA1_OFF,
-				     GF_MODEL_MISTOUCH_BYTES);
-		if (!rc)
-			rc = gf_upload_model_buf(g, model);
-		else
-			fprintf(stderr, "gf3626-worker: missing mistouch weights (%s): %d\n",
-				msym, rc);
-	}
-
-	free(model);
-	munmap(elf, elen);
-	return rc;
-}
-
-static int gf_cancel_sensor(struct gf_ctx *g)
-{
-	uint8_t buf[GF_LEN_CANCEL] = { 0 };
-	int st = gf_invoke(g, GF_CMD_CANCEL, buf, sizeof(buf));
-	return st < 0 ? st : 0;
-}
-
-static int gf_ensure_init(struct gf_ctx *g)
-{
-	if (g->initialized)
-		return 0;
-
-	int rc = gf_power_on(g);
-	if (rc)
-		return rc;
-
-	uint8_t detect[GF_LEN_DETECT_SENSOR] = { 0 };
-	int st = -EIO;
-	for (int attempt = 0; attempt < 4; attempt++) {
-		memset(detect, 0, sizeof(detect));
-		st = gf_invoke(g, GF_CMD_DETECT_SENSOR, detect, sizeof(detect));
-		if (st == 0)
-			break;
-		if (st < 0)
-			return st;
-		(void)ioctl(g->fp_fd, TEE_FP_IOC_RESET);
-		usleep(20000);
-	}
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: detect_sensor failed: %d\n", st);
-		return -EIO;
-	}
-
-	uint8_t init[GF_LEN_INIT] = { 0 };
-	st = gf_invoke(g, GF_CMD_INIT, init, sizeof(init));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: init failed: %d\n", st);
-		return st < 0 ? st : -EIO;
-	}
-
-	rc = gf_upload_models(g, detect + GF_DETECT_CFG_OFF);
-	if (rc)
-		return rc;
-
-	uint8_t fin[GF_LEN_INIT_FINISHED] = { 0 };
-	st = gf_invoke(g, GF_CMD_INIT_FINISHED, fin, sizeof(fin));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: init_finished failed: %d\n", st);
-		return st < 0 ? st : -EIO;
-	}
-
-	uint8_t post[GF_LEN_POST_INIT] = { 0 };
-	post[GF_TA_HDR_SIZE] = detect[GF_DETECT_CFG_OFF + GF_CFG_MT_FLAG_OFF];
-	st = gf_invoke(g, GF_CMD_POST_INIT, post, sizeof(post));
-	if (st != 0)
-		fprintf(stderr, "gf3626-worker: post_init (0x455) returned %d\n", st);
-
-	uint8_t grp[GF_LEN_SET_ACTIVE_GROUP] = { 0 };
-	st = gf_invoke(g, GF_CMD_SET_ACTIVE_GROUP, grp, sizeof(grp));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: set_active_group failed: %d\n", st);
-		return st < 0 ? st : -EIO;
-	}
-
-	/* Put sensor to sleep until an operation explicitly arms it. */
-	(void)gf_cancel_sensor(g);
-	gf_drain_irq(g);
-	g->initialized = true;
-	return 0;
-}
-
-static int read_control_line(struct gf_ctx *g, char *line, size_t cap, int timeout_ms)
+static int read_control_line(struct gf_worker *w, char *line, size_t cap,
+			     int timeout_ms)
 {
 	size_t used = 0;
 	int64_t deadline = timeout_ms >= 0 ? monotonic_ms() + timeout_ms : INT64_MAX;
@@ -500,7 +102,7 @@ static int read_control_line(struct gf_ctx *g, char *line, size_t cap, int timeo
 	while (used + 1 < cap) {
 		if (worker_stopping)
 			return -ECANCELED;
-		if (g->resident)
+		if (w->resident)
 			resident_notify("WATCHDOG=1");
 		int wait = 500;
 		if (timeout_ms >= 0) {
@@ -510,7 +112,7 @@ static int read_control_line(struct gf_ctx *g, char *line, size_t cap, int timeo
 			if (rem < wait)
 				wait = (int)rem;
 		}
-		struct pollfd p = { .fd = g->ctrl_fd, .events = POLLIN };
+		struct pollfd p = { .fd = w->ctrl_fd, .events = POLLIN };
 		int r = poll(&p, 1, wait);
 		if (r < 0 && errno == EINTR)
 			continue;
@@ -521,7 +123,7 @@ static int read_control_line(struct gf_ctx *g, char *line, size_t cap, int timeo
 		if (p.revents & (POLLERR | POLLNVAL))
 			return -EIO;
 		char c;
-		ssize_t n = read(g->ctrl_fd, &c, 1);
+		ssize_t n = read(w->ctrl_fd, &c, 1);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -537,74 +139,44 @@ static int read_control_line(struct gf_ctx *g, char *line, size_t cap, int timeo
 	return -EOVERFLOW;
 }
 
-/* Process one hardware IRQ through Goodix's multi-step GF_CMD_IRQ state machine.
- * Returns >= 0 for final GF status, or < 0 for transport error. */
-static int gf_process_irq(struct gf_ctx *g, uint32_t *irq_type_out)
+static int gf_suspend_cycle(struct gf_worker *w, bool cancel_sensor)
 {
-	uint8_t *buf = g->irq_buf;
-	gf_build_irq(buf);
+	char cmd[64];
 
-	int st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
-	if (st < 0)
-		return st;
-
-	uint32_t irq_type = gf_get32(buf + GF_IRQ_TYPE_OFF);
-	uint32_t step = gf_get32(buf + GF_IRQ_STEP_OFF);
-	uint32_t op = gf_get32(buf + GF_IRQ_OP_OFF);
-
-	if (st == 0 && step == 4u) {
-		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
-		if (st < 0)
-			return st;
-		irq_type |= gf_get32(buf + GF_IRQ_TYPE_OFF);
-		step = gf_get32(buf + GF_IRQ_STEP_OFF);
-		op = gf_get32(buf + GF_IRQ_OP_OFF);
+	if (cancel_sensor) {
+		(void)w->ops->cancel(w->tee);
+		w->ops->drain_irq(w->tee);
 	}
-	if (st == 0 && step == 5u) {
-		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
-		if (st < 0)
-			return st;
-		irq_type |= gf_get32(buf + GF_IRQ_TYPE_OFF);
-		step = gf_get32(buf + GF_IRQ_STEP_OFF);
-		op = gf_get32(buf + GF_IRQ_OP_OFF);
+	int rc = emit_line(w, "UFW1 suspended");
+	if (rc)
+		return rc;
+	while (!worker_stopping) {
+		rc = read_control_line(w, cmd, sizeof(cmd), -1);
+		if (rc < 0)
+			return -ECANCELED;
+		if (!strcmp(cmd, "resume"))
+			return emit_line(w, "UFW1 resumed");
 	}
-	if ((irq_type & GF_IRQ_FINGER_DOWN_MASK) && step == 2u && op != 0x2fu) {
-		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
-		if (st < 0)
-			return st;
-		irq_type |= gf_get32(buf + GF_IRQ_TYPE_OFF);
-	}
-	if (st == (int)GF_ERROR_MATCH_FAIL_AND_RETRY) {
-		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
-		if (st < 0)
-			return st;
-		irq_type |= gf_get32(buf + GF_IRQ_TYPE_OFF);
-	}
-	if (irq_type & GF_IRQ_RESET_MASK) {
-		fprintf(stderr, "gf3626-worker: sensor requested reset (irq=0x%x)\n",
-			irq_type);
-		(void)ioctl(g->fp_fd, TEE_FP_IOC_RESET);
-	}
-
-	if (irq_type_out)
-		*irq_type_out = irq_type;
-	return st;
+	return -ECANCELED;
 }
 
-/* Wait for an IRQ on /dev/tee_fp while watching ctrl_fd for cancel or suspend.
- * Returns 0 on IRQ ready, 1 on suspend/resume cycle needing re-arm,
- * 2 on suspend/resume cycle with sensor kept armed, or < 0 on cancel/timeout/error. */
-static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
+/* Wait for an IRQ on fp_fd while watching ctrl_fd for cancel or suspend.
+ * Returns 0 on IRQ ready, 2 after suspend/resume with sensor kept armed,
+ * or < 0 on cancel/timeout/error. */
+static int gf_wait_irq(struct gf_worker *w, bool allow_suspend, int timeout_ms)
 {
 	int64_t deadline = timeout_ms >= 0 ? monotonic_ms() + timeout_ms : INT64_MAX;
+	int fp_fd = w->ops->fp_fd(w->tee);
 
-	if (gf_irq_level(g) > 0) {
-		gf_drain_irq(g);
+	if (fp_fd < 0)
+		return fp_fd;
+	if (w->ops->irq_level(w->tee) > 0) {
+		w->ops->drain_irq(w->tee);
 		return 0;
 	}
 
 	while (!worker_stopping) {
-		if (g->resident)
+		if (w->resident)
 			resident_notify("WATCHDOG=1");
 		int wait = 500;
 		if (timeout_ms >= 0) {
@@ -615,8 +187,8 @@ static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
 				wait = (int)rem;
 		}
 		struct pollfd p[2] = {
-			{ .fd = g->ctrl_fd, .events = POLLIN },
-			{ .fd = g->fp_fd, .events = POLLIN },
+			{ .fd = w->ctrl_fd, .events = POLLIN },
+			{ .fd = fp_fd, .events = POLLIN },
 		};
 		int r = poll(p, 2, wait);
 		if (r < 0 && errno == EINTR)
@@ -628,44 +200,34 @@ static int gf_wait_irq(struct gf_ctx *g, bool allow_suspend, int timeout_ms)
 
 		if (p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
 			char cmd[64];
-			int cr = read_control_line(g, cmd, sizeof(cmd), 100);
+			int cr = read_control_line(w, cmd, sizeof(cmd), 100);
 			if (cr < 0)
 				return -ECANCELED;
 			if (allow_suspend && !strcmp(cmd, "suspend")) {
-				/* Keep the sensor powered and armed in authenticate standby across
-				 * s2idle so a touch on the side sensor can assert its wakeup IRQ,
-				 * and leave /dev/tee_fp unread until resume so the wakeup event is
-				 * picked up immediately by the standby loop. */
-				if (emit_line(g, "UFW1 suspended") < 0)
-					return -EPIPE;
-				while (!worker_stopping) {
-					cr = read_control_line(g, cmd, sizeof(cmd), -1);
-					if (cr < 0)
-						return -ECANCELED;
-					if (!strcmp(cmd, "resume")) {
-						if (emit_line(g, "UFW1 resumed") < 0)
-							return -EPIPE;
-						return 2;
-					}
-				}
-				return -ECANCELED;
+				int sr = gf_suspend_cycle(w, !w->ops->keep_armed_in_suspend);
+				if (sr < 0)
+					return sr;
+				return w->ops->keep_armed_in_suspend ? 2 : 1;
 			}
 			return -ECANCELED;
 		}
 
+		if (p[1].revents & (POLLERR | POLLNVAL))
+			return -EIO;
 		if (p[1].revents & POLLIN) {
-			uint32_t seq;
-			if (read(g->fp_fd, &seq, sizeof(seq)) <= 0)
-				return -EIO;
+			w->ops->drain_irq(w->tee);
 			return 0;
 		}
 	}
 	return -ECANCELED;
 }
 
-static int gf_wait_finger_up(struct gf_ctx *g, int timeout_ms)
+static int gf_wait_finger_up(struct gf_worker *w, int timeout_ms)
 {
 	int64_t deadline = timeout_ms >= 0 ? monotonic_ms() + timeout_ms : INT64_MAX;
+
+	if (!w->ops->poll_finger_up)
+		return 0;
 
 	while (!worker_stopping) {
 		int rem = -1;
@@ -675,55 +237,91 @@ static int gf_wait_finger_up(struct gf_ctx *g, int timeout_ms)
 				return -ETIMEDOUT;
 			rem = (int)left;
 		}
-		int wr = gf_wait_irq(g, false, rem);
+		int wr = gf_wait_irq(w, false, rem);
 		if (wr < 0)
 			return wr;
-		uint32_t irq_type = 0;
-		int st = gf_process_irq(g, &irq_type);
-		if (st < 0)
-			return st;
-		if (irq_type & GF_IRQ_FINGER_UP_MASK)
+		bool lifted = false;
+		int rc = w->ops->poll_finger_up(w->tee, &lifted);
+		if (rc < 0)
+			return rc;
+		if (lifted)
 			return 0;
 	}
 	return -ECANCELED;
 }
 
-static int gf_save_template(struct gf_ctx *g, uint32_t gid, uint32_t fid)
+static int gf_wait_release(struct gf_worker *w, int timeout_ms, bool *timed_out)
 {
-	uint8_t buf[GF_LEN_SAVE] = { 0 };
-	gf_put32(buf + GF_TA_HDR_SIZE, gid);
-	gf_put32(buf + GF_TA_HDR_SIZE + 4u, fid);
-	int st = gf_invoke(g, GF_CMD_SAVE, buf, sizeof(buf));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: save(gid=%u, fid=%u) failed: %d\n",
-			gid, fid, st);
-		return st < 0 ? st : -EIO;
+	int fp_fd = w->ops->fp_fd(w->tee);
+	if (fp_fd < 0)
+		return fp_fd;
+	*timed_out = false;
+	int64_t deadline = monotonic_ms() + timeout_ms;
+
+	while (!worker_stopping) {
+		if (w->ops->irq_level(w->tee) <= 0) {
+			w->ops->drain_irq(w->tee);
+			if (w->ops->verify_mark_release)
+				w->ops->verify_mark_release(w->tee, false);
+			return 0;
+		}
+		int64_t now = monotonic_ms();
+		if (now >= deadline) {
+			*timed_out = true;
+			return 0;
+		}
+		if (w->resident)
+			resident_notify("WATCHDOG=1");
+		int64_t rem = deadline - now;
+		int wait = rem > 50 ? 50 : (int)rem;
+		struct pollfd p[2] = {
+			{ .fd = w->ctrl_fd, .events = POLLIN },
+			{ .fd = fp_fd, .events = POLLIN },
+		};
+		int r = poll(p, 2, wait);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+			return -errno;
+		if (p[0].revents) {
+			char cmd[64];
+			int cr = read_control_line(w, cmd, sizeof(cmd), 100);
+			if (cr)
+				return cr;
+			if (!strcmp(cmd, "suspend")) {
+				int sr = gf_suspend_cycle(w, true);
+				if (sr)
+					return sr;
+				continue;
+			}
+			return -EPROTO;
+		}
+		if (p[1].revents & (POLLERR | POLLNVAL))
+			return -EIO;
+		if (p[1].revents & POLLIN)
+			w->ops->drain_irq(w->tee);
 	}
-	return 0;
+	return -ECANCELED;
 }
 
-static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
+static int gf_authorize(struct gf_worker *w, uint8_t hat_out[GF_HAT_SIZE])
 {
-	uint8_t pre[GF_LEN_PRE_ENROLL] = { 0 };
-	int st = gf_invoke(g, GF_CMD_PRE_ENROLL, pre, sizeof(pre));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: pre_enroll failed: %d\n", st);
-		return st < 0 ? st : -EIO;
-	}
-	uint64_t challenge = gf_get64(pre + GF_TA_HDR_SIZE);
+	uint64_t challenge = 0;
+	int rc = w->ops->pre_enroll(w->tee, &challenge);
+	if (rc)
+		return rc;
 	if (!challenge)
 		return -EPROTO;
 
-	int rc;
 	if (authorization_available()) {
 		rc = worker_authorize(NULL, challenge, hat_out);
 	} else {
-		if (fprintf(g->records, "UFW1 challenge %llu\n",
+		if (fprintf(w->records, "UFW1 challenge %llu\n",
 			    (unsigned long long)challenge) < 0 ||
-		    fflush(g->records))
+		    fflush(w->records))
 			return -EPIPE;
 		char line[16];
-		rc = read_control_line(g, line, sizeof(line), 30000);
+		rc = read_control_line(w, line, sizeof(line), 30000);
 		if (!rc && strcmp(line, "hat"))
 			rc = -ENOKEY;
 		size_t used = 0;
@@ -733,14 +331,14 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 				rc = -ECANCELED;
 				break;
 			}
-			if (g->resident)
+			if (w->resident)
 				resident_notify("WATCHDOG=1");
 			int64_t rem = deadline - monotonic_ms();
 			if (rem <= 0) {
 				rc = -ETIMEDOUT;
 				break;
 			}
-			struct pollfd p = { .fd = g->ctrl_fd, .events = POLLIN };
+			struct pollfd p = { .fd = w->ctrl_fd, .events = POLLIN };
 			int r = poll(&p, 1, rem > 500 ? 500 : (int)rem);
 			if (r < 0 && errno == EINTR)
 				continue;
@@ -750,7 +348,8 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 			}
 			if (!r)
 				continue;
-			ssize_t n = read(g->ctrl_fd, hat_out + used, GF_HAT_SIZE - used);
+			ssize_t n = read(w->ctrl_fd, hat_out + used,
+					 GF_HAT_SIZE - used);
 			if (n < 0 && errno == EINTR)
 				continue;
 			if (n <= 0)
@@ -764,32 +363,28 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 	return rc;
 }
 
-static int do_enroll(struct gf_ctx *g)
+static int do_enroll(struct gf_worker *w)
 {
-	int rc = gf_ensure_init(g);
+	int rc = w->ops->ensure_init(w->tee);
 	if (rc)
 		return rc;
+	int fp_fd = w->ops->fp_fd(w->tee);
+	if (fp_fd < 0)
+		return fp_fd;
 
 	uint8_t hat[GF_HAT_SIZE] = { 0 };
-	rc = gf_authorize(g, hat);
+	rc = gf_authorize(w, hat);
 	if (rc)
 		return rc;
 
-	uint8_t ebuf[GF_LEN_ENROLL];
-	gf_build_enroll(ebuf, 0u, hat);
+	rc = w->ops->enroll_start(w->tee, hat);
 	explicit_bzero(hat, sizeof(hat));
-
-	int st = gf_invoke(g, GF_CMD_ENROLL, ebuf, sizeof(ebuf));
-	explicit_bzero(ebuf, sizeof(ebuf));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: enroll start failed: %d\n", st);
-		uint8_t post[GF_LEN_POST_ENROLL] = { 0 };
-		(void)gf_invoke(g, GF_CMD_POST_ENROLL, post, sizeof(post));
-		return st < 0 ? st : -EACCES;
+	if (rc) {
+		w->ops->enroll_finish(w->tee, false);
+		return rc;
 	}
-	gf_drain_irq(g);
 
-	rc = emit_line(g, "UFW1 prepared");
+	rc = emit_line(w, "UFW1 prepared");
 	if (rc)
 		goto abort_enroll;
 
@@ -800,7 +395,7 @@ static int do_enroll(struct gf_ctx *g)
 
 	for (int iter = 0; iter < 120 && !worker_stopping; iter++) {
 		char cmd[64];
-		rc = read_control_line(g, cmd, sizeof(cmd), 120000);
+		rc = read_control_line(w, cmd, sizeof(cmd), 120000);
 		if (rc)
 			goto abort_enroll;
 		if (strcmp(cmd, "capture")) {
@@ -808,75 +403,110 @@ static int do_enroll(struct gf_ctx *g)
 			goto abort_enroll;
 		}
 
-		bool finger_up = false;
-		bool got_image = false;
-		int img_status = (int)GF_ERROR_ACQUIRED_PARTIAL;
+		if (w->ops->enroll_round_begin) {
+			rc = w->ops->enroll_round_begin(w->tee);
+			if (rc)
+				goto abort_enroll;
+		}
 
-		while (!got_image && !worker_stopping) {
-			rc = gf_wait_irq(g, false, 120000);
+		bool finger_up = false;
+		bool got_sample = false;
+		struct gf3626_irq_event ev = { 0 };
+		int64_t round_deadline = monotonic_ms() + 120000;
+
+		while (!got_sample && !worker_stopping) {
+			if (w->ops->active_polling) {
+				if (w->resident)
+					resident_notify("WATCHDOG=1");
+				bool latched = w->ops->enroll_latched &&
+					       w->ops->enroll_latched(w->tee);
+				struct pollfd p[2] = {
+					{ .fd = w->ctrl_fd, .events = POLLIN },
+					{ .fd = fp_fd, .events = POLLIN },
+				};
+				int r = poll(p, 2, latched ? 120 : 500);
+				if (r < 0 && errno == EINTR)
+					continue;
+				if (r < 0) {
+					rc = -errno;
+					goto abort_enroll;
+				}
+				if (p[0].revents) {
+					rc = -ECANCELED;
+					goto abort_enroll;
+				}
+				if (p[1].revents & (POLLERR | POLLNVAL)) {
+					rc = -EIO;
+					goto abort_enroll;
+				}
+				bool got_irq = (p[1].revents & POLLIN) != 0;
+				if (got_irq)
+					w->ops->drain_irq(w->tee);
+				if (!latched && !got_irq &&
+				    w->ops->irq_level(w->tee) <= 0)
+					continue;
+			} else {
+				int64_t rem_ms = round_deadline - monotonic_ms();
+				if (rem_ms <= 0) {
+					rc = -ETIMEDOUT;
+					goto abort_enroll;
+				}
+				rc = gf_wait_irq(w, false, (int)rem_ms);
+				if (rc < 0)
+					goto abort_enroll;
+			}
+
+			memset(&ev, 0, sizeof(ev));
+			rc = w->ops->enroll_poll(w->tee, &ev);
 			if (rc < 0)
 				goto abort_enroll;
-			uint32_t irq_type = 0;
-			int ir = gf_process_irq(g, &irq_type);
-			if (ir < 0) {
-				rc = ir;
-				goto abort_enroll;
-			}
-			if (irq_type & GF_IRQ_FINGER_UP_MASK)
+			if (ev.finger_up)
 				finger_up = true;
-			if (irq_type & GF_IRQ_IMAGE_MASK) {
-				got_image = true;
-				img_status = ir;
-			} else if (ir != 0 && gf_is_retryable_status((uint32_t)ir)) {
-				got_image = true;
-				img_status = ir;
-			}
+			if (ev.enroll_sample)
+				got_sample = true;
 		}
-		if (!got_image) {
+		if (!got_sample) {
 			rc = -ECANCELED;
 			goto abort_enroll;
 		}
 
-		rc = emit_line(g, "UFW1 captured");
+		rc = emit_line(w, "UFW1 captured");
 		if (rc)
 			goto abort_enroll;
 
-		uint32_t sample_code = 3;
-		uint32_t rem = last_rem;
-
-		if (img_status == 0) {
-			gid = gf_get32(g->irq_buf + GF_IRQ_GID_OFF);
-			fid = gf_get32(g->irq_buf + GF_IRQ_FID_OFF);
-			rem = gf_get16(g->irq_buf + GF_IRQ_SAMPLES_REM_OFF);
+		uint32_t sample_code = ev.enroll_code;
+		uint32_t rem = ev.enroll_remaining;
+		if (ev.enroll_total > 0) {
+			total = ev.enroll_total;
+			last_rem = rem;
+		} else if (sample_code == 0) {
 			if (total == 0)
 				total = rem + 1u;
 			if (total > 100u)
 				total = 100u;
 			last_rem = rem;
-			sample_code = 0;
-		} else if (gf_is_retryable_status((uint32_t)img_status)) {
-			if (total == 0) {
-				total = 15u;
-				rem = 15u;
-			}
-			sample_code = 3;
 		} else {
-			fprintf(stderr, "gf3626-worker: enroll irq status=%d\n", img_status);
 			if (total == 0) {
 				total = 15u;
-				rem = 15u;
+				last_rem = 15u;
 			}
-			sample_code = 3;
+			rem = last_rem;
 		}
 
-		if (fprintf(g->records, "UFW1 sample %u %u 0 %u\n",
-			    sample_code, rem, total) < 0 ||
-		    fflush(g->records)) {
+		if (ev.fid) {
+			fid = ev.fid;
+			gid = ev.gid;
+		}
+
+		if (fprintf(w->records, "UFW1 sample %u %u %u %u\n",
+			    sample_code, rem,
+			    ev.enroll_completed ? fid : 0u, total) < 0 ||
+		    fflush(w->records)) {
 			rc = -EPIPE;
 			goto abort_enroll;
 		}
 
-		rc = read_control_line(g, cmd, sizeof(cmd), 10000);
+		rc = read_control_line(w, cmd, sizeof(cmd), 10000);
 		if (rc)
 			goto abort_enroll;
 		if (strcmp(cmd, "finish")) {
@@ -884,203 +514,346 @@ static int do_enroll(struct gf_ctx *g)
 			goto abort_enroll;
 		}
 
-		if (sample_code == 0 && rem == 0) {
-			if (fid == 0) {
+		if (ev.enroll_completed || (sample_code == 0 && rem == 0)) {
+			if (!fid) {
 				rc = -EIO;
 				goto abort_enroll;
 			}
-			rc = gf_save_template(g, gid, fid);
+			rc = w->ops->save_template(w->tee, gid, fid, true);
 			if (rc)
 				goto abort_enroll;
-			uint8_t post[GF_LEN_POST_ENROLL] = { 0 };
-			(void)gf_invoke(g, GF_CMD_POST_ENROLL, post, sizeof(post));
-			(void)gf_cancel_sensor(g);
-			if (!g->resident)
-				gf_power_off(g);
-			rc = emit_line(g, "UFW1 cleaned");
+			w->ops->enroll_finish(w->tee, true);
+			if (!w->resident && w->ops->power_off)
+				w->ops->power_off(w->tee);
+			rc = emit_line(w, "UFW1 cleaned");
 			if (rc)
 				return rc;
-			if (fprintf(g->records, "UFF1 result 0 %u\n", fid) < 0 ||
-			    fflush(g->records))
+			if (fprintf(w->records, "UFF1 result 0 %u\n", fid) < 0 ||
+			    fflush(w->records))
 				return -EPIPE;
 			return 0;
 		}
 
-		if (!finger_up) {
-			rc = gf_wait_finger_up(g, -1);
+		if (!finger_up && w->ops->poll_finger_up) {
+			rc = gf_wait_finger_up(w, -1);
 			if (rc)
 				goto abort_enroll;
 		}
-		rc = emit_line(g, "UFW1 idle");
+		rc = emit_line(w, "UFW1 idle");
 		if (rc)
 			goto abort_enroll;
 	}
 	rc = -ECANCELED;
 
 abort_enroll:
-	if (!g->broken && g->session_open) {
-		uint8_t post[GF_LEN_POST_ENROLL] = { 0 };
-		(void)gf_cancel_sensor(g);
-		(void)gf_invoke(g, GF_CMD_POST_ENROLL, post, sizeof(post));
-	}
+	w->ops->enroll_finish(w->tee, false);
 	return rc;
 }
 
-static int gf_arm_authenticate(struct gf_ctx *g)
+static int verify_handshake_down(struct gf_worker *w, bool *helper_capturing)
 {
-	uint8_t abuf[GF_LEN_AUTHENTICATE];
-	gf_build_authenticate(abuf, 0u, 0u);
-	int st = gf_invoke(g, GF_CMD_AUTHENTICATE, abuf, sizeof(abuf));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: authenticate start failed: %d\n", st);
-		return st < 0 ? st : -EIO;
+	char cmd[64];
+	int rc = emit_line(w, "UFW1 down");
+	if (rc)
+		return rc;
+	while (!*helper_capturing) {
+		rc = read_control_line(w, cmd, sizeof(cmd), 15000);
+		if (rc)
+			return rc;
+		if (!strcmp(cmd, "suspend")) {
+			rc = emit_line(w, "UFW1 suspend-busy");
+			if (rc)
+				return rc;
+			continue;
+		}
+		if (strcmp(cmd, "capture"))
+			return -EPROTO;
+		*helper_capturing = true;
 	}
-	gf_drain_irq(g);
 	return 0;
 }
 
-static int do_verify(struct gf_ctx *g)
+/* Shared verification loop for all GF3626 TEE backends.
+ * Unknown / sensor errors (GF_VERIFY_ERROR) fail the operation without
+ * emitting a wrong-finger sample, so Denial does not count them toward
+ * the five-attempt PIN lockout. */
+static int do_verify(struct gf_worker *w)
 {
-	int rc = gf_ensure_init(g);
+	int rc = w->ops->ensure_init(w->tee);
 	if (rc)
 		return rc;
-	rc = gf_arm_authenticate(g);
-	if (rc)
-		return rc;
+	int fp_fd = w->ops->fp_fd(w->tee);
+	if (fp_fd < 0)
+		return fp_fd;
 
-	rc = emit_line(g, "UFW1 standby");
-	if (rc)
-		goto abort_verify;
-
-	bool finger_up = false;
-	bool got_image = false;
-	int img_status = (int)GF_ERROR_NOT_MATCH;
-
-	/* Wait in standby until finger touch IRQ fires. */
-	while (!worker_stopping) {
-		rc = gf_wait_irq(g, true, -1);
-		if (rc < 0)
-			goto abort_verify;
-		if (rc == 1) {
-			/* Resumed after power-off: re-arm authenticate and continue standby. */
-			rc = gf_arm_authenticate(g);
-			if (rc)
-				goto abort_verify;
-			continue;
-		}
-		if (rc == 2) {
-			/* Resumed while still armed: re-check pending/live IRQ immediately. */
-			continue;
-		}
-
-		uint32_t irq_type = 0;
-		int ir = gf_process_irq(g, &irq_type);
-		if (ir < 0) {
-			rc = ir;
-			goto abort_verify;
-		}
-		if (irq_type & GF_IRQ_FINGER_UP_MASK)
-			finger_up = true;
-		if (irq_type & GF_IRQ_IMAGE_MASK) {
-			got_image = true;
-			img_status = ir;
-			break;
-		}
-		if (irq_type & GF_IRQ_FINGER_DOWN_MASK)
-			break;
-		if (irq_type & GF_IRQ_RESET_MASK) {
-			rc = gf_arm_authenticate(g);
-			if (rc)
-				goto abort_verify;
-		}
-	}
-	if (worker_stopping) {
-		rc = -ECANCELED;
-		goto abort_verify;
-	}
-
-	rc = emit_line(g, "UFW1 down");
-	if (rc)
-		goto abort_verify;
-
-	char cmd[64];
-	for (;;) {
-		rc = read_control_line(g, cmd, sizeof(cmd), 15000);
+	if (w->ops->verify_need_release && w->ops->verify_need_release(w->tee)) {
+		bool timed_out = false;
+		rc = gf_wait_release(w, GF_VERIFY_RELEASE_MS, &timed_out);
 		if (rc)
-			goto abort_verify;
-		if (!strcmp(cmd, "suspend")) {
-			rc = emit_line(g, "UFW1 suspend-busy");
-			if (rc)
-				goto abort_verify;
-			continue;
-		}
-		if (strcmp(cmd, "capture")) {
-			rc = -EPROTO;
-			goto abort_verify;
-		}
-		break;
+			return rc;
+		if (timed_out)
+			fprintf(stderr,
+				"%s: finger still held before verify after %d ms\n",
+				w->ops->worker_name, GF_VERIFY_RELEASE_MS);
 	}
 
-	/* If only FINGER_DOWN arrived so far, wait for the IMAGE IRQ. */
-	while (!got_image && !worker_stopping) {
-		rc = gf_wait_irq(g, false, 5000);
-		if (rc < 0) {
-			if (rc == -ETIMEDOUT) {
-				img_status = (int)GF_ERROR_TOO_FAST;
-				got_image = true;
+	rc = w->ops->verify_begin(w->tee);
+	if (rc)
+		return rc;
+	rc = emit_line(w, "UFW1 standby");
+	if (rc)
+		goto abort_verify;
+
+	enum gf_verify_outcome outcome = GF_VERIFY_PENDING;
+	uint32_t matched_fid = 0;
+	uint32_t matched_gid = 0;
+	uint32_t last_status = 0;
+	bool save_update = false;
+	bool finger_up = false;
+	bool touch_down = false;
+	bool helper_capturing = false;
+	bool captured = false;
+	bool timeout_exit = false;
+	int64_t burst_until = 0;
+	int64_t tail_deadline = 0;
+	int64_t next_poll = 0;
+	int64_t capture_deadline = INT64_MAX;
+	char cmd[64];
+
+	while (!worker_stopping && !rc && outcome == GF_VERIFY_PENDING) {
+		if (w->ops->active_polling) {
+			int64_t now = monotonic_ms();
+			if (!touch_down && tail_deadline && now >= tail_deadline) {
+				outcome = GF_VERIFY_RETRY;
+				timeout_exit = true;
 				break;
 			}
-			goto abort_verify;
+			if (w->resident)
+				resident_notify("WATCHDOG=1");
+
+			bool active_hint = touch_down || helper_capturing ||
+					   tail_deadline || burst_until > now;
+			int wait_ms = 1000;
+			if (active_hint) {
+				if (next_poll <= now) {
+					wait_ms = 0;
+				} else {
+					int64_t rem = next_poll - now;
+					wait_ms = rem > 1000 ? 1000 : (int)rem;
+				}
+			}
+			struct pollfd p[2] = {
+				{ .fd = w->ctrl_fd, .events = POLLIN },
+				{ .fd = fp_fd, .events = POLLIN },
+			};
+			int r = poll(p, 2, wait_ms);
+			if (r < 0 && errno == EINTR)
+				continue;
+			if (r < 0) {
+				rc = -errno;
+				break;
+			}
+			if (p[0].revents) {
+				int cr = read_control_line(w, cmd, sizeof(cmd), 100);
+				if (cr < 0) {
+					rc = -ECANCELED;
+					break;
+				}
+				if (!strcmp(cmd, "suspend")) {
+					if (touch_down || helper_capturing) {
+						rc = emit_line(w, "UFW1 suspend-busy");
+						continue;
+					}
+					rc = gf_suspend_cycle(w, !w->ops->keep_armed_in_suspend);
+					if (rc)
+						break;
+					tail_deadline = 0;
+					burst_until = 0;
+					next_poll = 0;
+					if (!w->ops->keep_armed_in_suspend) {
+						rc = w->ops->verify_begin(w->tee);
+						if (rc)
+							break;
+					}
+					continue;
+				}
+				rc = -ECANCELED;
+				break;
+			}
+			if (p[1].revents & (POLLERR | POLLNVAL)) {
+				rc = -EIO;
+				break;
+			}
+			bool irq_event = false;
+			if (p[1].revents & POLLIN) {
+				w->ops->drain_irq(w->tee);
+				irq_event = true;
+			}
+			now = monotonic_ms();
+			if (irq_event) {
+				burst_until = now + w->ops->burst_tail_ms;
+				if (!active_hint)
+					next_poll = now;
+			}
+			int level = w->ops->irq_level(w->tee);
+			if (level > 0) {
+				burst_until = now + w->ops->burst_tail_ms;
+				if (!active_hint)
+					next_poll = now;
+			}
+			bool active = touch_down || helper_capturing ||
+				      tail_deadline || burst_until > now ||
+				      level > 0;
+			if (!active) {
+				next_poll = 0;
+				continue;
+			}
+			if (next_poll > now)
+				continue;
+			next_poll = now + w->ops->active_poll_ms;
+		} else {
+			int timeout = -1;
+			if (helper_capturing) {
+				int64_t rem = capture_deadline - monotonic_ms();
+				if (rem <= 0) {
+					outcome = GF_VERIFY_RETRY;
+					timeout_exit = true;
+					break;
+				}
+				timeout = (int)rem;
+			}
+			int wr = gf_wait_irq(w, !helper_capturing, timeout);
+			if (wr < 0) {
+				if (helper_capturing && wr == -ETIMEDOUT) {
+					outcome = GF_VERIFY_RETRY;
+					timeout_exit = true;
+					break;
+				}
+				rc = wr;
+				break;
+			}
+			if (wr == 1) {
+				rc = w->ops->verify_begin(w->tee);
+				if (rc)
+					break;
+				continue;
+			}
+			if (wr == 2)
+				continue;
 		}
-		uint32_t irq_type = 0;
-		int ir = gf_process_irq(g, &irq_type);
-		if (ir < 0) {
-			rc = ir;
-			goto abort_verify;
+
+		struct gf3626_irq_event ev = { 0 };
+		rc = w->ops->verify_poll(w->tee, touch_down, helper_capturing, &ev);
+		if (rc < 0)
+			break;
+		last_status = ev.status;
+
+		if (w->ops->active_polling) {
+			int64_t now = monotonic_ms();
+			if (ev.finger_down || ev.finger_up)
+				burst_until = now + w->ops->burst_tail_ms;
+			if (ev.finger_down)
+				tail_deadline = 0;
 		}
-		if (irq_type & GF_IRQ_FINGER_UP_MASK)
+
+		if (ev.verify_outcome == GF_VERIFY_ERROR) {
+			outcome = GF_VERIFY_ERROR;
+			break;
+		}
+
+		if (((ev.finger_down) && !touch_down) ||
+		    (ev.verify_outcome != GF_VERIFY_PENDING && !helper_capturing)) {
+			touch_down = true;
+			tail_deadline = 0;
+			if (!helper_capturing) {
+				rc = verify_handshake_down(w, &helper_capturing);
+				if (rc)
+					break;
+				capture_deadline = monotonic_ms() + GF_VERIFY_CAPTURE_MS;
+			}
+			if (w->ops->active_polling && !captured) {
+				rc = emit_line(w, "UFW1 captured");
+				if (rc)
+					break;
+				captured = true;
+			}
+		}
+
+		if (ev.finger_up) {
 			finger_up = true;
-		if (irq_type & GF_IRQ_IMAGE_MASK) {
-			got_image = true;
-			img_status = ir;
-		} else if (ir != 0 && (ir == (int)GF_ERROR_NOT_MATCH ||
-				       gf_is_retryable_status((uint32_t)ir))) {
-			got_image = true;
-			img_status = ir;
+			touch_down = false;
+			if (w->ops->active_polling) {
+				if (w->ops->verify_mark_release &&
+				    w->ops->irq_level(w->tee) <= 0)
+					w->ops->verify_mark_release(w->tee, false);
+				if (helper_capturing && !tail_deadline)
+					tail_deadline = monotonic_ms() +
+							w->ops->finger_up_tail_ms;
+			}
+		}
+
+		if (ev.verify_outcome != GF_VERIFY_PENDING) {
+			outcome = ev.verify_outcome;
+			matched_fid = ev.fid;
+			matched_gid = ev.gid;
+			save_update = ev.save_update;
+			break;
+		}
+
+		if (ev.reset_needed && !helper_capturing) {
+			rc = w->ops->verify_begin(w->tee);
+			if (rc)
+				break;
 		}
 	}
 
-	rc = emit_line(g, "UFW1 captured");
+	if (!rc && worker_stopping)
+		rc = -ECANCELED;
+	if (!rc && w->ops->verify_on_exit)
+		w->ops->verify_on_exit(w->tee, outcome, touch_down, timeout_exit);
+
+	if (!rc && outcome == GF_VERIFY_ERROR) {
+		fprintf(stderr, "%s: verify sensor error (status=%u)\n",
+			w->ops->worker_name, last_status);
+		rc = -EIO;
+	}
+	if (!rc && !helper_capturing)
+		rc = -ECANCELED;
 	if (rc)
 		goto abort_verify;
 
-	uint32_t code = 1;
-	uint32_t fid = 0;
-	if (img_status == 0) {
-		uint32_t gid = gf_get32(g->irq_buf + GF_IRQ_GID_OFF);
-		fid = gf_get32(g->irq_buf + GF_IRQ_FID_OFF);
-		if (fid != 0) {
-			code = 0;
-			if (g->irq_buf[GF_IRQ_UPDATE_FLAG_OFF] != 0)
-				(void)gf_save_template(g, gid, fid);
-		}
-	} else if (img_status == (int)GF_ERROR_NOT_MATCH ||
-		   img_status == (int)GF_ERROR_MATCH_FAIL_AND_RETRY) {
-		code = 1;
-	} else if (gf_is_retryable_status((uint32_t)img_status)) {
-		code = 3;
-	} else {
-		fprintf(stderr, "gf3626-worker: verify status=%d\n", img_status);
-		code = 1;
+	uint32_t code = 1u;
+	uint32_t fid = 0u;
+	switch (outcome) {
+	case GF_VERIFY_MATCH:
+		code = 0u;
+		fid = matched_fid;
+		if (save_update && w->ops->save_template)
+			(void)w->ops->save_template(w->tee, matched_gid, fid, false);
+		break;
+	case GF_VERIFY_NO_MATCH:
+		code = 1u;
+		break;
+	case GF_VERIFY_RETRY:
+		code = 3u;
+		break;
+	default:
+		rc = -EIO;
+		goto abort_verify;
 	}
 
-	if (fprintf(g->records, "UFW1 sample %u 0 %u 0\n", code, fid) < 0 ||
-	    fflush(g->records)) {
+	if (!captured) {
+		rc = emit_line(w, "UFW1 captured");
+		if (rc)
+			goto abort_verify;
+	}
+	if (fprintf(w->records, "UFW1 sample %u 0 %u 0\n", code, fid) < 0 ||
+	    fflush(w->records)) {
 		rc = -EPIPE;
 		goto abort_verify;
 	}
 
-	rc = read_control_line(g, cmd, sizeof(cmd), 10000);
+	rc = read_control_line(w, cmd, sizeof(cmd), 10000);
 	if (rc)
 		goto abort_verify;
 	if (strcmp(cmd, "finish")) {
@@ -1088,107 +861,73 @@ static int do_verify(struct gf_ctx *g)
 		goto abort_verify;
 	}
 
-	if (code != 0 && !finger_up && !worker_stopping)
-		(void)gf_wait_finger_up(g, 2500);
+	if (w->ops->wait_finger_up_after_verify && code != 0u &&
+	    !finger_up && !worker_stopping)
+		(void)gf_wait_finger_up(w, GF_VERIFY_LIFT_MS);
 
-	(void)gf_cancel_sensor(g);
-	if (!g->resident)
-		gf_power_off(g);
+	(void)w->ops->cancel(w->tee);
+	if (!w->resident && w->ops->power_off)
+		w->ops->power_off(w->tee);
 
-	rc = emit_line(g, "UFW1 cleaned");
+	rc = emit_line(w, "UFW1 cleaned");
 	if (rc)
 		return rc;
-	if (fprintf(g->records, "UFF1 result %u %u\n", code, fid) < 0 ||
-	    fflush(g->records))
+	if (fprintf(w->records, "UFF1 result %u %u\n", code, fid) < 0 ||
+	    fflush(w->records))
 		return -EPIPE;
 	return 0;
 
 abort_verify:
-	if (!g->broken && g->session_open)
-		(void)gf_cancel_sensor(g);
+	if (!w->ops->is_broken(w->tee))
+		(void)w->ops->cancel(w->tee);
+	if (!w->resident && w->ops->power_off)
+		w->ops->power_off(w->tee);
 	return rc;
 }
 
-static int gf_operate(struct gf_ctx *g, const char *op, uint32_t id)
+static int gf_operate(struct gf_worker *w, const char *op, uint32_t id)
 {
 	int rc = 0;
 
 	if (!strcmp(op, "probe") || !strcmp(op, "open")) {
-		if (g->fp_fd < 0) {
-			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g->fp_fd < 0)
-				return -errno;
-		}
-		rc = gf_ensure_init(g);
-		if (!g->resident)
-			gf_power_off(g);
+		rc = w->ops->ensure_init(w->tee);
+		if (!w->resident && w->ops->power_off)
+			w->ops->power_off(w->tee);
 		if (!rc)
-			rc = emit_line(g, "UFF1 result 0 0");
+			rc = emit_line(w, "UFF1 result 0 0");
 	} else if (!strcmp(op, "list")) {
-		if (g->fp_fd < 0) {
-			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g->fp_fd < 0)
-				return -errno;
-		}
-		rc = gf_ensure_init(g);
+		rc = w->ops->ensure_init(w->tee);
 		if (!rc) {
-			uint8_t enu[GF_LEN_ENUMERATE] = { 0 };
-			int st = gf_invoke(g, GF_CMD_ENUMERATE, enu, sizeof(enu));
-			if (st != 0) {
-				rc = st < 0 ? st : -EIO;
-			} else {
-				uint32_t fids[GF_MAX_TEMPLATES] = { 0 };
-				uint32_t cnt = gf_parse_enumerate(enu, fids);
-				for (uint32_t i = 0; !rc && i < cnt; i++) {
-					if (fprintf(g->records, "UFF1 item %u\n", fids[i]) < 0)
-						rc = -EPIPE;
-				}
+			uint32_t fids[GF_MAX_TEMPLATES] = { 0 };
+			uint32_t cnt = 0;
+			rc = w->ops->enumerate(w->tee, fids, &cnt);
+			for (uint32_t i = 0; !rc && i < cnt; i++) {
+				if (fprintf(w->records, "UFF1 item %u\n",
+					    fids[i]) < 0)
+					rc = -EPIPE;
 			}
 		}
-		if (!g->resident)
-			gf_power_off(g);
+		if (!w->resident && w->ops->power_off)
+			w->ops->power_off(w->tee);
 		if (!rc)
-			rc = emit_line(g, "UFF1 result 0 0");
+			rc = emit_line(w, "UFF1 result 0 0");
 	} else if (!strcmp(op, "delete")) {
 		if (!id)
 			return -EINVAL;
-		if (g->fp_fd < 0) {
-			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g->fp_fd < 0)
-				return -errno;
-		}
-		rc = gf_ensure_init(g);
-		if (!rc) {
-			uint8_t rbuf[GF_LEN_REMOVE] = { 0 };
-			gf_put32(rbuf + GF_TA_HDR_SIZE, 0u);
-			gf_put32(rbuf + GF_TA_HDR_SIZE + 4u, id);
-			int st = gf_invoke(g, GF_CMD_REMOVE, rbuf, sizeof(rbuf));
-			if (st != 0) {
-				fprintf(stderr, "gf3626-worker: remove(%u) failed: %d\n",
-					id, st);
-				rc = st < 0 ? st : -EIO;
-			}
-		}
-		if (!g->resident)
-			gf_power_off(g);
+		rc = w->ops->ensure_init(w->tee);
 		if (!rc)
-			rc = emit_line(g, "UFF1 result 0 0");
+			rc = w->ops->remove(w->tee, id);
+		if (!w->resident && w->ops->power_off)
+			w->ops->power_off(w->tee);
+		if (!rc)
+			rc = emit_line(w, "UFF1 result 0 0");
 	} else if (!strcmp(op, "enroll")) {
-		if (g->fp_fd < 0) {
-			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g->fp_fd < 0)
-				return -errno;
-		}
-		rc = do_enroll(g);
+		rc = do_enroll(w);
 	} else if (!strcmp(op, "verify")) {
-		if (g->fp_fd < 0) {
-			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g->fp_fd < 0)
-				return -errno;
-		}
-		rc = do_verify(g);
+		rc = do_verify(w);
 	} else {
-		fprintf(stderr, "gf3626-worker: unknown operation '%s'\n", op);
+		fprintf(stderr, "%s: unknown operation '%s'\n",
+			w->ops->worker_name, op);
 		rc = -EINVAL;
 	}
 	return rc;
@@ -1197,7 +936,8 @@ static int gf_operate(struct gf_ctx *g, const char *op, uint32_t id)
 static bool runtime_private(void)
 {
 	struct stat d;
-	return !lstat(GF_RUNTIME, &d) && S_ISDIR(d.st_mode) && !d.st_uid && !(d.st_mode & 077);
+	return !lstat(GF_RUNTIME, &d) && S_ISDIR(d.st_mode) &&
+	       !d.st_uid && !(d.st_mode & 077);
 }
 
 static int resident_write(int fd, const void *data, size_t size)
@@ -1228,7 +968,8 @@ static int parse_template_id(const char *s, uint32_t *id_out)
 	return 0;
 }
 
-static int resident_parse_request(const char *line, char op_out[16], uint32_t *id_out)
+static int resident_parse_request(const char *line, char op_out[16],
+				  uint32_t *id_out)
 {
 	*id_out = 0;
 	if (strncmp(line, "UFFC1 ", 6))
@@ -1247,61 +988,33 @@ static int resident_parse_request(const char *line, char op_out[16], uint32_t *i
 	return 0;
 }
 
-static int resident_serve(void)
+static int resident_serve(const struct gf3626_tee_ops *ops,
+			  const char *firmware)
 {
 	if (!runtime_private()) {
-		fprintf(stderr, "gf3626-worker: %s is missing or not root-only\n", GF_RUNTIME);
+		fprintf(stderr, "%s: %s is missing or not root-only\n",
+			ops->worker_name, GF_RUNTIME);
 		return 1;
 	}
 
 	int64_t t0 = monotonic_ms();
-	struct gf_ctx g = {
-		.tee_fd = -1,
-		.fp_fd = -1,
+	struct gf_worker w = {
+		.ops = ops,
 		.ctrl_fd = -1,
-		.shm_fd = -1,
 		.resident = true,
 	};
-	g.irq_buf = calloc(1, GF_LEN_IRQ);
-	if (!g.irq_buf)
-		return 1;
 
-	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
-	if (g.tee_fd < 0) {
-		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
-		free(g.irq_buf);
+	if (ops->open(&w.tee, firmware, true) < 0)
 		return 1;
-	}
-	if (gf_open_session(&g) < 0) {
-		close(g.tee_fd);
-		free(g.irq_buf);
-		return 1;
-	}
-	g.fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
-	if (g.fp_fd < 0) {
-		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_FP_DEVICE, strerror(errno));
-		gf_close_session(&g);
-		close(g.tee_fd);
-		free(g.irq_buf);
-		return 1;
-	}
-	if (gf_ensure_init(&g) < 0) {
-		fprintf(stderr, "gf3626-worker: resident init failed\n");
-		gf_power_off(&g);
-		close(g.fp_fd);
-		gf_close_session(&g);
-		close(g.tee_fd);
-		free(g.irq_buf);
+	if (ops->ensure_init(w.tee) < 0) {
+		fprintf(stderr, "%s: resident init failed\n", ops->worker_name);
+		ops->close(w.tee);
 		return 1;
 	}
 
 	int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (listener < 0) {
-		gf_power_off(&g);
-		close(g.fp_fd);
-		gf_close_session(&g);
-		close(g.tee_fd);
-		free(g.irq_buf);
+		ops->close(w.tee);
 		return 1;
 	}
 
@@ -1312,15 +1025,19 @@ static int resident_serve(void)
 	int ret = 1;
 
 	unlink(GF_SOCKET);
-	if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || lstat(GF_SOCKET, &owned))
+	if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) ||
+	    lstat(GF_SOCKET, &owned))
 		goto done;
 	bound = true;
 	if (chmod(GF_SOCKET, 0600) || listen(listener, 4))
 		goto done;
 
-	fprintf(stderr, "GF3626 resident session ready after %lld ms\n",
-		(long long)(monotonic_ms() - t0));
-	resident_notify("READY=1\nSTATUS=Holding the GF3626 session; sensor asleep between requests");
+	fprintf(stderr, "%s: resident session ready after %lld ms\n",
+		ops->worker_name, (long long)(monotonic_ms() - t0));
+	char notify[160];
+	snprintf(notify, sizeof(notify), "READY=1\nSTATUS=%s",
+		 ops->ready_status);
+	resident_notify(notify);
 
 	while (!worker_stopping) {
 		resident_notify("WATCHDOG=1");
@@ -1347,46 +1064,45 @@ static int resident_serve(void)
 			continue;
 		}
 
-		g.ctrl_fd = client;
+		w.ctrl_fd = client;
 		char line[80];
 		char op[16];
 		uint32_t id = 0;
-		if (read_control_line(&g, line, sizeof(line), 2000) ||
+		if (read_control_line(&w, line, sizeof(line), 2000) ||
 		    resident_parse_request(line, op, &id)) {
 			close(client);
-			g.ctrl_fd = -1;
+			w.ctrl_fd = -1;
 			continue;
 		}
 		int dup_fd = dup(client);
 		if (dup_fd < 0) {
 			close(client);
-			g.ctrl_fd = -1;
+			w.ctrl_fd = -1;
 			continue;
 		}
 		FILE *records = fdopen(dup_fd, "w");
 		if (!records) {
 			close(dup_fd);
 			close(client);
-			g.ctrl_fd = -1;
+			w.ctrl_fd = -1;
 			continue;
 		}
-		g.records = records;
-		(void)gf_operate(&g, op, id);
+		w.records = records;
+		(void)gf_operate(&w, op, id);
 		fclose(records);
-		g.records = NULL;
+		w.records = NULL;
 		close(client);
-		g.ctrl_fd = -1;
+		w.ctrl_fd = -1;
 
-		if (g.broken) {
-			fprintf(stderr, "gf3626-worker: TEE session broken, reopening\n");
-			gf_power_off(&g);
-			gf_close_session(&g);
-			close(g.tee_fd);
-			g.tee_fd = -1;
-			g.broken = false;
-			g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g.tee_fd < 0 || gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
-				fprintf(stderr, "gf3626-worker: reopen failed, exiting\n");
+		if (ops->is_broken(w.tee) && !worker_stopping) {
+			fprintf(stderr, "%s: TEE session broken, reopening\n",
+				ops->worker_name);
+			ops->close(w.tee);
+			w.tee = NULL;
+			if (ops->open(&w.tee, firmware, true) < 0 ||
+			    ops->ensure_init(w.tee) < 0) {
+				fprintf(stderr, "%s: reopen failed, exiting\n",
+					ops->worker_name);
 				goto done;
 			}
 		}
@@ -1401,21 +1117,16 @@ done:
 		    cur.st_ino == owned.st_ino)
 			unlink(GF_SOCKET);
 	}
-	gf_power_off(&g);
-	if (g.fp_fd >= 0)
-		close(g.fp_fd);
-	gf_close_session(&g);
-	if (g.tee_fd >= 0)
-		close(g.tee_fd);
-	free(g.irq_buf);
+	if (w.tee)
+		ops->close(w.tee);
 	return ret;
 }
 
 static int resident_connect(void)
 {
 	struct stat node, self, server;
-	if (!runtime_private() || lstat(GF_SOCKET, &node) || !S_ISSOCK(node.st_mode) ||
-	    node.st_uid || (node.st_mode & 077))
+	if (!runtime_private() || lstat(GF_SOCKET, &node) ||
+	    !S_ISSOCK(node.st_mode) || node.st_uid || (node.st_mode & 077))
 		return -1;
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -1439,7 +1150,8 @@ fail:
 	return -1;
 }
 
-static int resident_client(int fd, const char *op, const char *id_str, FILE *records)
+static int resident_client(int fd, const char *op, const char *id_str,
+			   FILE *records)
 {
 	char req[80];
 	int ret = 1;
@@ -1464,7 +1176,8 @@ static int resident_client(int fd, const char *op, const char *id_str, FILE *rec
 			break;
 		struct pollfd p[2] = {
 			{ .fd = fd, .events = POLLIN },
-			{ .fd = cancelled || !interactive ? -1 : STDIN_FILENO, .events = POLLIN },
+			{ .fd = cancelled || !interactive ? -1 : STDIN_FILENO,
+			  .events = POLLIN },
 		};
 		int ready = poll(p, 2, 100);
 		if (ready < 0 && errno == EINTR)
@@ -1516,24 +1229,36 @@ done:
 	return ret;
 }
 
+#ifndef GF3626_TEST_WORKER
 int main(int argc, char **argv)
 {
-	if (argc < 2) {
-		fprintf(stderr, "usage: gf3626-worker <probe|open|list|delete|enroll|verify|serve> [firmware] [id]\n");
+	const struct gf3626_tee_ops *ops = &gf3626_tee_backend;
+	int min_argc = ops->require_firmware_arg ? 3 : 2;
+
+	if (argc < min_argc) {
+		fprintf(stderr,
+			"usage: %s <probe|open|list|delete|enroll|verify|serve> %s [id]\n",
+			ops->worker_name,
+			ops->require_firmware_arg ? "<app.mdt|->" : "[firmware]");
 		return 1;
 	}
 	const char *op = argv[1];
+	const char *firmware = argc >= 3 ? argv[2] : "-";
+	const struct rlimit none = { 0, 0 };
 	(void)prctl(PR_SET_DUMPABLE, 0);
+	(void)setrlimit(RLIMIT_CORE, &none);
 
 	struct sigaction sa = { 0 };
 	sa.sa_handler = on_signal;
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
+	sa.sa_handler = on_wake;
+	sigaction(SIGUSR1, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
 	if (!strcmp(op, "serve"))
-		return resident_serve();
+		return resident_serve(ops, firmware);
 
 	int rec_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
 	if (rec_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -1546,55 +1271,33 @@ int main(int argc, char **argv)
 
 	int resident = resident_connect();
 	if (resident >= 0) {
-		const char *id_str = (!strcmp(op, "delete") && argc >= 4) ? argv[3] : NULL;
+		const char *id_str = (!strcmp(op, "delete") && argc >= 4) ?
+				     argv[3] : NULL;
 		int status = resident_client(resident, op, id_str, records);
 		if (fclose(records))
 			status = 1;
 		return status ? 1 : 0;
 	}
 
-	struct gf_ctx g = {
-		.tee_fd = -1,
-		.fp_fd = -1,
+	struct gf_worker w = {
+		.ops = ops,
 		.ctrl_fd = STDIN_FILENO,
-		.shm_fd = -1,
 		.records = records,
 	};
-	g.irq_buf = calloc(1, GF_LEN_IRQ);
-	if (!g.irq_buf) {
-		fclose(records);
-		return 1;
-	}
 
-	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
-	if (g.tee_fd < 0) {
-		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
-		free(g.irq_buf);
-		fclose(records);
-		return 1;
-	}
-
-	int rc = gf_open_session(&g);
+	int rc = ops->open(&w.tee, firmware, false);
 	if (!rc) {
 		uint32_t id = 0;
-		if (!strcmp(op, "delete")) {
-			if (argc < 4 || parse_template_id(argv[3], &id))
-				rc = -EINVAL;
-		}
+		if (!strcmp(op, "delete") &&
+		    (argc < 4 || parse_template_id(argv[3], &id)))
+			rc = -EINVAL;
 		if (!rc)
-			rc = gf_operate(&g, op, id);
+			rc = gf_operate(&w, op, id);
+		ops->close(w.tee);
 	}
-
-	if (g.fp_fd >= 0) {
-		gf_power_off(&g);
-		close(g.fp_fd);
-	}
-	gf_close_session(&g);
-	if (g.tee_fd >= 0)
-		close(g.tee_fd);
-	free(g.irq_buf);
 	if (fclose(records))
 		rc = -EPIPE;
 
 	return rc ? 1 : 0;
 }
+#endif
