@@ -375,7 +375,7 @@ impl Device {
     /// low-light brightening is active) and up to 100 ms without OIS so dark
     /// scenes collect real optical photons while keeping handheld bursts sharp.
     /// Outside Night mode, low-light brightening extends shutters gently up to
-    /// 100 ms with OIS (50 ms without OIS).
+    /// 100 ms with OIS (normal preview shutter without OIS).
     pub fn max_burst_lines(&self, night: bool, brighten: bool) -> u32 {
         if !night && !brighten {
             return self.camera.max_lines;
@@ -389,7 +389,7 @@ impl Device {
             (true, false, true) => 100_000.0,
             (true, _, false) => 100_000.0,
             (false, true, true) => 100_000.0,
-            (false, true, false) => 50_000.0,
+            (false, true, false) => return self.camera.max_lines,
             (false, false, _) => return self.camera.max_lines,
         };
         let want = (target_us / self.camera.line_us.max(1e-6)) as u32;
