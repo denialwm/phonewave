@@ -18,6 +18,7 @@ its own.
 | `sm8450/Xiaomi-Pad-6-Pro` | Xiaomi Pad 6 Pro |
 | `sm8250/OnePlus8` | OnePlus 8 |
 | `sm8250/Xiaomi 11T Pro` | Xiaomi 11T Pro |
+| `sm8250/Xiaomi Sweet-K6A WCD9375` | Xiaomi Redmi Note 12 Pro 4G |
 | `kaanapali/Nubia-NX809J` | RedMagic 11 Pro |
 | `kaanapali/OnePlus-15` | OnePlus 15 |
 | `kaanapali/OnePlus-Pad4` | OnePlus Pad 4 |
