@@ -15,6 +15,7 @@ pub const ENT_F_CAM_SENSOR: u32 = 0x0002_0001;
 pub const ENT_F_LENS: u32 = 0x0002_0003;
 
 const LNK_FL_ENABLED: u32 = 1;
+const LNK_FL_IMMUTABLE: u32 = 2;
 const LNK_FL_LINK_TYPE: u32 = 0xf << 28;
 const LNK_FL_DATA_LINK: u32 = 0;
 const LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
@@ -126,6 +127,7 @@ pub struct Entity {
 struct Pad {
     id: u32,
     entity: u32,
+    index: u16,
     sink: bool,
 }
 
@@ -245,6 +247,7 @@ impl Graph {
                 .map(|pad| Pad {
                     id: pad.id,
                     entity: pad.entity_id,
+                    index: pad.index as u16,
                     sink: pad.flags & PAD_FL_SINK != 0,
                 })
                 .collect(),
@@ -303,6 +306,47 @@ impl Graph {
             })
             .filter_map(|link| self.by_id(link.sink))
             .collect()
+    }
+
+    /// Disables every active, mutable data link in the graph.
+    pub fn reset_data_links(&self) -> io::Result<()> {
+        for link in &self.links {
+            if link.flags & LNK_FL_LINK_TYPE != LNK_FL_DATA_LINK {
+                continue;
+            }
+            if link.flags & LNK_FL_ENABLED == 0 || link.flags & LNK_FL_IMMUTABLE != 0 {
+                continue;
+            }
+            let (Some(source), Some(sink)) = (self.pad(link.source), self.pad(link.sink)) else {
+                continue;
+            };
+            let mut desc = LinkDesc {
+                source: PadDesc {
+                    entity: source.entity,
+                    index: source.index,
+                    ..Default::default()
+                },
+                sink: PadDesc {
+                    entity: sink.entity,
+                    index: sink.index,
+                    ..Default::default()
+                },
+                flags: 0,
+                reserved: [0; 2],
+            };
+            match ioctl(&self.media, MEDIA_IOC_SETUP_LINK, &mut desc) {
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
+                result => result.map_err(|error| {
+                    let src_name = self.by_id(source.entity).map_or("?", |e| e.name.as_str());
+                    let dst_name = self.by_id(sink.entity).map_or("?", |e| e.name.as_str());
+                    io::Error::new(
+                        error.kind(),
+                        format!("unlinking {src_name} from {dst_name}: {error}"),
+                    )
+                })?,
+            }
+        }
+        Ok(())
     }
 
     /// Turns the data link from `source`'s pad `source_pad` to `sink`'s pad
