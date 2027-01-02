@@ -31,6 +31,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "../chipone/chipone-gpfs.h"
+#include "../gf3626/gf3626-qsee-gpfs.h"
 #include "gpfs_msg.h"
 #include "secure-storage.h"
 
@@ -120,12 +121,15 @@ static int rpmb_io(void *opaque, unsigned opcode, void *data, uint32_t n)
 	return -EIO;
 }
 
+typedef int (*gp_serve_fn)(int dir, void *buf, size_t size, uint32_t *moved);
+
 /* The worker makes the folder, maybe after this service started. */
-static int chipone_request(void *buf, size_t size)
+static int gpfs_request(const char *name, const char *path, gp_serve_fn serve,
+			void *buf, size_t size)
 {
 	uint32_t cmd, moved;
 	struct stat st;
-	int dir = open(CHIPONE_DB_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	int dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 
 	memcpy(&cmd, buf, sizeof(cmd));
 	if (dir >= 0 && (fstat(dir, &st) || st.st_uid || (st.st_mode & 077))) {
@@ -133,11 +137,33 @@ static int chipone_request(void *buf, size_t size)
 		dir = -1;
 		errno = EACCES;
 	}
-	int error = chipone_gp_serve(dir, buf, size, &moved);
-	fprintf(stderr, "chipone database command=%u status=%d bytes=%u\n", cmd, error, moved);
+	int error = serve(dir, buf, size, &moved);
+	fprintf(stderr, "%s database command=%u status=%d bytes=%u\n",
+		name, cmd, error, moved);
 	if (dir >= 0)
 		close(dir);
 	return 0;
+}
+
+static int chipone_request(void *buf, size_t size)
+{
+	return gpfs_request("chipone", CHIPONE_DB_DIR, chipone_gp_serve, buf, size);
+}
+
+/* Only intercept stock fpdata paths when the GF3626 QSEE worker has created
+ * its state directory, so other secure-storage=qseecom phones keep serving
+ * those paths through secure_gpfs(). */
+static int gf3626_qsee_enabled(void)
+{
+	struct stat st;
+
+	return lstat(GF3626_QSEE_DB_DIR, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int gf3626_qsee_request(void *buf, size_t size)
+{
+	return gpfs_request("gf3626-qsee", GF3626_QSEE_DB_DIR,
+			    gf3626_qsee_gp_serve, buf, size);
 }
 
 static void *listener_run(void *arg)
@@ -176,6 +202,8 @@ static void *listener_run(void *arg)
 			ret = secure_time(buf, l->size);
 		} else if (chipone_gp_request(buf)) {
 			ret = chipone_request(buf, l->size);
+		} else if (gf3626_qsee_enabled() && gf3626_qsee_gp_request(buf)) {
+			ret = gf3626_qsee_request(buf, l->size);
 		} else {
 			ret = secure_gpfs(&s->store, buf, l->size);
 		}

@@ -1,0 +1,41 @@
+# Resident Goodix GF3626 fingerprint session on Qualcomm QSEE: keeps the
+# phone's signed goodixfp trustlet loaded with its keymaster64 auth token key
+# and initialized sensor state, so cold boot runs once per process and matches
+# start immediately.
+[Unit]
+Description=Goodix GF3626 QSEE fingerprint session
+After=qseecom-secure-storage.service systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/dev/qseecom_app
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/gf3626-qsee-worker serve -
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+LimitCORE=0
+UMask=0077
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee_fp rw
+DeviceAllow=/dev/qseecom_app rw
+# /dev/qseecom_app asks for it
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target
