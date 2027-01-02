@@ -767,7 +767,7 @@ last.
 | Light and proximity | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | SLPI (`tmd2755`) via `hexagonrpcd@sdsp` and `steinerd` |
 | Compass and gyroscope | works | 2026-12-20, PERP-0007-CHG (7.3.7), probe | `steinerctl list` reports `icm4x6xx` gyro and `AF6133E` magnetometer |
 | Fingerprint | not started | | Goodix GF3626 behind QTEE |
-| Suspend | partial | 2026-12-16, PERP-0004 (7.3.7), user | Deep sleep (`PSCI SYSTEM_SUSPEND`) sleeps cleanly; CXSD/AOSD do not collapse yet |
+| Suspend | works | 2027-01-01, PERP-0017-FINAL (7.4.0), probe | s2idle (`mem_sleep_default=s2idle`), woken by RTC (`IRQ 22`), power key, or double tap (4/4 cycles clean, 0 failures); across a 30 s unplugged cycle with WCD938x `sdw:3` held `power/control=on` for 3.5 mm jack hotplug, APSS sleeps 30.73 s (100%), ADSP 32.90 s (100%), DDR (`0xd4`) 29.03 s (94.5%), CX (`cxsd`) 28.96 s (94.2%), and XO (`aosd`) 28.92 s (94.1%), with modem and SLPI/`slpi_island` sleeping cleanly and 0 UFS errors across `11/11` synced interconnects (`spm_lvl=5`). Auto-suspend (`AllowSuspend=yes`) enabled via the boot tail |
 | Cooling | untested | | |
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
