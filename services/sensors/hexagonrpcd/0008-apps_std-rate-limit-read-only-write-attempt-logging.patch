@@ -1,0 +1,47 @@
+From 0c614095b97a47a10ddaa4b5d4ba2e1303966b1d Mon Sep 17 00:00:00 2001
+From: Tesget <55989593+Tesget512@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:57:37 +0800
+Subject: [PATCH] apps_std: rate-limit read-only write-attempt logging
+
+The SLPI sensor registry (sns_registry) periodically retries flushing runtime updates to /mnt/vendor/persist/sensors/registry/registry/../temp.json. Because hexagonfs is strictly read-only and returns AEE_EUNSUPPORTED on write opens, logging every rejected open floods journald once per second.
+
+Remember the last rejected write path per apps_std session and suppress duplicate messages for the same path unless HEXAGONRPC_VERBOSE is set, while continuing to return AEE_EUNSUPPORTED (and UINT32_MAX handle from patch 0006).
+---
+ hexagonrpcd/apps_std.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/hexagonrpcd/apps_std.c b/hexagonrpcd/apps_std.c
+index 23abfaa..4aca7c7 100644
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -37,6 +37,7 @@ struct apps_std_ctx {
+ 	int adsp_avs_cfg_dirfd;
+ 	int adsp_library_dirfd;
+ 	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD];
++	char last_write_path[256];
+ };
+ 
+ static const int apps_std_whence_table[] = {
+@@ -175,8 +176,17 @@ static uint32_t apps_std_fopen_with_env(void *data,
+ 
+ 	rw_mode = ((const char *) inbufs[4].p)[0];
+ 	if (rw_mode == 'w' || rw_mode == 'a') {
+-		fprintf(stderr, "Tried to open %s for writing\n",
+-				(const char *) inbufs[3].p);
++		const char *path = (const char *) inbufs[3].p;
++#ifdef HEXAGONRPC_VERBOSE
++		fprintf(stderr, "Tried to open %s for writing\n", path);
++#else
++		if (strncmp(ctx->last_write_path, path, sizeof(ctx->last_write_path) - 1) != 0) {
++			fprintf(stderr,
++				"Tried to open %s for writing (suppressing repeated logs)\n",
++				path);
++			snprintf(ctx->last_write_path, sizeof(ctx->last_write_path), "%s", path);
++		}
++#endif
+ 		return AEE_EUNSUPPORTED;
+ 	}
+ 
+-- 
+2.56.1.windows.2
+
