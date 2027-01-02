@@ -23,6 +23,8 @@ DeviceAllow=/dev/fastrpc-%i-secure rw
 DeviceAllow=/dev/fastrpc-%i rw
 BindPaths=-/dev/fastrpc-%i-secure -/dev/fastrpc-%i
 ProtectSystem=strict
+# Keep /run (including /run/persist) read-only; allow registry writes in DIR only.
+ReadWritePaths=/run/hexagonrpcd
 ProtectHome=yes
 NoNewPrivileges=yes
 ProtectKernelTunables=yes

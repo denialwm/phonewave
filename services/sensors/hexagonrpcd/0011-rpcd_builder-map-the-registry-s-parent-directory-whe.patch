@@ -1,0 +1,106 @@
+From 44ad6d0851f6190daacc8ee6fc4253e2267a532f Mon Sep 17 00:00:00 2001
+From: Fady <me@fadyackad.dev>
+Date: Tue, 29 Dec 2026 00:49:10 +0100
+Subject: [PATCH 11/11] rpcd_builder: map the registry's parent directory when
+ DIR/sensors/persist/registry exists
+
+Rebased from linux-msm/hexagonrpc PR #27 (probing
+DIR/sensors/persist/registry rather than its parent). Keep Phonewave's
+factory_data mapping in the fallback layout when sensors/persist/registry
+is absent.
+
+Link: https://github.com/linux-msm/hexagonrpc/issues/19
+Link: https://github.com/linux-msm/hexagonrpc/pull/27
+---
+ hexagonrpcd/rpcd_builder.c | 63 +++++++++++++++++++++++++++++++++-----
+ 1 file changed, 55 insertions(+), 8 deletions(-)
+
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index 95afa15..d07eccc 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -33,6 +33,8 @@
+ #define SENSORS_CONFIG		"/sensors/config/"
+ #define SENSORS_REGISTRY	"/sensors/registry/"
+ #define SENSORS_FACTORY_DATA	"/sensors/registry/factory_data"
++#define SENSORS_PERSIST		"/sensors/persist/"
++#define SENSORS_PERSIST_REG	"/sensors/persist/registry"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
+ #define SYSFS_SOCINFO		"/socinfo/"
+ 
+@@ -107,6 +109,58 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
+ 	return file;
+ }
+ 
++/*
++ * The framework rewrites entries below /persist/sensors/registry/registry and
++ * renames a temporary file into it, so that tree has to be physical. When
++ * DIR/sensors/persist/registry exists it backs the whole of
++ * /persist/sensors/registry; otherwise the layout is as before.
++ */
++static struct hexagonfs_dirent *build_persist_dir(const char *prefix,
++						  const char *sns_reg,
++						  const char *factory_data)
++{
++	struct stat st;
++	char *sns_persist, *probe;
++	size_t n_prefix = strlen(prefix);
++
++	sns_persist = malloc(n_prefix + strlen(SENSORS_PERSIST) + 1);
++	probe = malloc(n_prefix + strlen(SENSORS_PERSIST_REG) + 1);
++
++	if (sns_persist != NULL && probe != NULL) {
++		strcpy(sns_persist, prefix);
++		strcat(sns_persist, SENSORS_PERSIST);
++		strcpy(probe, prefix);
++		strcat(probe, SENSORS_PERSIST_REG);
++
++		/*
++		 * The registry itself has to be there, not just its parent:
++		 * mapping a persist directory that does not contain one hides
++		 * the packaged registry, and nothing can create it at runtime.
++		 */
++		if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
++			free(probe);
++
++			return hfs_mkdir("persist", 1,
++					hfs_mkdir("sensors", 1,
++						hfs_map("registry", sns_persist)
++					)
++				);
++		}
++	}
++
++	free(probe);
++	free(sns_persist);
++
++	return hfs_mkdir("persist", 1,
++			hfs_mkdir("sensors", 1,
++				hfs_mkdir("registry", 2,
++					hfs_map("registry", sns_reg),
++					hfs_map("factory_data", factory_data)
++				)
++			)
++		);
++}
++
+ /*
+  * Construct the root directory
+  *
+@@ -184,12 +238,5 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	 */
+-	persist_dir = hfs_mkdir("persist", 1,
+-				hfs_mkdir("sensors", 1,
+-					hfs_mkdir("registry", 2,
+-						hfs_map("registry", sns_reg),
+-						hfs_map("factory_data", factory_data)
+-					)
+-				)
+-		      );
++	persist_dir = build_persist_dir(prefix, sns_reg, factory_data);
+ 
+ 	/*
+ 	 * Some platforms need vendor in / and some need it in /system. Form
+-- 
+2.56.1
+

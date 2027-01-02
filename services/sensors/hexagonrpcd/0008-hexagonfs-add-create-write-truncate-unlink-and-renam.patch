@@ -1,0 +1,487 @@
+From e4a869314b61e4902c7c35ce2be63b5ddaa227fe Mon Sep 17 00:00:00 2001
+From: Fady <me@fadyackad.dev>
+Date: Tue, 29 Dec 2026 00:49:09 +0100
+Subject: [PATCH 08/11] hexagonfs: add create, write, truncate, unlink and
+ rename for mapped directories
+
+Rebased from linux-msm/hexagonrpc PR #27 (with the mapped_or_empty NULL
+guards, O_CREAT handling, full write loop, and backing-file S_IWUSR
+check folded in). Keep Phonewave's fd-aliasing check intact; return
+dirfd directly when resolve_parent sees "." so relative "./name"
+operations do not alias dirfd, and keep hexagonfs_mapped_sysfs_ops
+read-only in mapped_ctx_of.
+
+Link: https://github.com/linux-msm/hexagonrpc/issues/19
+Link: https://github.com/linux-msm/hexagonrpc/pull/27
+---
+ hexagonrpcd/hexagonfs.c        | 187 ++++++++++++++++++++++++++++++++
+ hexagonrpcd/hexagonfs.h        |  15 +++
+ hexagonrpcd/hexagonfs_mapped.c | 190 +++++++++++++++++++++++++++++++++
+ 3 files changed, 392 insertions(+)
+
+diff --git a/hexagonrpcd/hexagonfs.c b/hexagonrpcd/hexagonfs.c
+index cd79eb2..2e05366 100644
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -312,3 +312,190 @@ int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats)
+ 
+ 	return fd->ops->stat(fd, stats);
+ }
++
++/*
++ * Resolve the directory part of NAME, setting *BASE to the final component.
++ * *OWNED is true when the directory was opened here and the caller closes it.
++ */
++static int resolve_parent(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++			  const char *name, const char **base, bool *owned)
++{
++	const char *slash = strrchr(name, '/');
++	char *dir;
++	int fileno;
++
++	*owned = false;
++
++	if (slash == NULL) {
++		*base = name;
++		return dirfd;
++	}
++
++	*base = slash + 1;
++
++	if (slash == name)
++		return rootfd;
++
++	dir = strndup(name, slash - name);
++	if (dir == NULL)
++		return -ENOMEM;
++
++	if (!strcmp(dir, ".")) {
++		free(dir);
++		return dirfd;
++	}
++
++	fileno = hexagonfs_openat(fds, rootfd, dirfd, dir);
++	free(dir);
++	if (fileno < 0)
++		return fileno;
++
++	*owned = true;
++
++	return fileno;
++}
++
++int hexagonfs_create(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name, int flags)
++{
++	struct hexagonfs_fd *dir, *fd;
++	const char *base;
++	bool owned;
++	int parent, ret;
++
++	parent = resolve_parent(fds, rootfd, dirfd, name, &base, &owned);
++	if (parent < 0)
++		return parent;
++
++	dir = fds[parent];
++	if (dir == NULL) {
++		ret = -EBADF;
++		goto out;
++	}
++
++	if (*base == '\0') {
++		ret = -EISDIR;
++		goto out;
++	}
++
++	if (dir->ops->create == NULL) {
++		ret = -ENOSYS;
++		goto out;
++	}
++
++	ret = dir->ops->create(dir, base, flags, &fd);
++	if (ret)
++		goto out;
++
++	/* The file stands on its own: its directory may be closed before it. */
++	fd->up = NULL;
++
++	ret = allocate_file_number(fds, fd);
++	if (ret < 0)
++		destroy_file_descriptor(fd);
++
++out:
++	if (owned)
++		hexagonfs_close(fds, parent);
++
++	return ret;
++}
++
++ssize_t hexagonfs_write(struct hexagonfs_fd **fds, int fileno, size_t size, const void *ptr)
++{
++	struct hexagonfs_fd *fd;
++
++	if (fileno < 0 || fileno >= HEXAGONFS_MAX_FD)
++		return -EBADF;
++
++	fd = fds[fileno];
++	if (fd == NULL)
++		return -EBADF;
++
++	if (fd->ops->write == NULL)
++		return -ENOSYS;
++
++	return fd->ops->write(fd, size, ptr);
++}
++
++int hexagonfs_ftruncate(struct hexagonfs_fd **fds, int fileno, off_t len)
++{
++	struct hexagonfs_fd *fd;
++
++	if (fileno < 0 || fileno >= HEXAGONFS_MAX_FD)
++		return -EBADF;
++
++	fd = fds[fileno];
++	if (fd == NULL)
++		return -EBADF;
++
++	if (fd->ops->truncate == NULL)
++		return -ENOSYS;
++
++	return fd->ops->truncate(fd, len);
++}
++
++int hexagonfs_unlink(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name)
++{
++	struct hexagonfs_fd *dir;
++	const char *base;
++	bool owned;
++	int parent, ret;
++
++	parent = resolve_parent(fds, rootfd, dirfd, name, &base, &owned);
++	if (parent < 0)
++		return parent;
++
++	dir = fds[parent];
++	if (dir == NULL) {
++		ret = -EBADF;
++	} else if (*base == '\0') {
++		ret = -EISDIR;
++	} else if (dir->ops->unlink == NULL) {
++		ret = -ENOSYS;
++	} else {
++		ret = dir->ops->unlink(dir, base);
++	}
++
++	if (owned)
++		hexagonfs_close(fds, parent);
++
++	return ret;
++}
++
++int hexagonfs_rename(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name, const char *newname)
++{
++	struct hexagonfs_fd *dir, *newdir;
++	const char *base, *newbase;
++	bool owned, newowned = false;
++	int parent, newparent = -1, ret;
++
++	parent = resolve_parent(fds, rootfd, dirfd, name, &base, &owned);
++	if (parent < 0)
++		return parent;
++
++	newparent = resolve_parent(fds, rootfd, dirfd, newname, &newbase, &newowned);
++	if (newparent < 0) {
++		ret = newparent;
++		goto out;
++	}
++
++	dir = fds[parent];
++	newdir = fds[newparent];
++	if (dir == NULL || newdir == NULL) {
++		ret = -EBADF;
++	} else if (*base == '\0' || *newbase == '\0') {
++		ret = -EISDIR;
++	} else if (dir->ops->rename == NULL) {
++		ret = -ENOSYS;
++	} else {
++		ret = dir->ops->rename(dir, base, newdir, newbase);
++	}
++
++out:
++	if (newowned)
++		hexagonfs_close(fds, newparent);
++	if (owned)
++		hexagonfs_close(fds, parent);
++
++	return ret;
++}
+diff --git a/hexagonrpcd/hexagonfs.h b/hexagonrpcd/hexagonfs.h
+index 7682604..e24b4b5 100644
+--- a/hexagonrpcd/hexagonfs.h
++++ b/hexagonrpcd/hexagonfs.h
+@@ -42,6 +42,16 @@ struct hexagonfs_file_ops {
+ 	ssize_t (*read)(struct hexagonfs_fd *fd, size_t size, void *ptr);
+ 	int (*stat)(struct hexagonfs_fd *fd, struct stat *stats);
+ 	int (*seek)(struct hexagonfs_fd *fd, off_t off, int whence);
++	/* Writable backends only; NULL here is reported as ENOSYS. */
++	int (*create)(struct hexagonfs_fd *dir,
++		      const char *name,
++		      int flags,
++		      struct hexagonfs_fd **out);
++	ssize_t (*write)(struct hexagonfs_fd *fd, size_t size, const void *ptr);
++	int (*truncate)(struct hexagonfs_fd *fd, off_t len);
++	int (*unlink)(struct hexagonfs_fd *dir, const char *name);
++	int (*rename)(struct hexagonfs_fd *dir, const char *name,
++		      struct hexagonfs_fd *newdir, const char *newname);
+ };
+ 
+ struct hexagonfs_dirent {
+@@ -77,5 +87,10 @@ int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats);
+ int hexagonfs_lseek(struct hexagonfs_fd **fds, int fileno, off_t pos, int whence);
+ int hexagonfs_readdir(struct hexagonfs_fd **fds, int fileno, size_t size, char *name);
+ ssize_t hexagonfs_read(struct hexagonfs_fd **fds, int fileno, size_t size, void *ptr);
++int hexagonfs_create(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name, int flags);
++ssize_t hexagonfs_write(struct hexagonfs_fd **fds, int fileno, size_t size, const void *ptr);
++int hexagonfs_ftruncate(struct hexagonfs_fd **fds, int fileno, off_t len);
++int hexagonfs_unlink(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name);
++int hexagonfs_rename(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name, const char *newname);
+ 
+ #endif
+diff --git a/hexagonrpcd/hexagonfs_mapped.c b/hexagonrpcd/hexagonfs_mapped.c
+index fd28c8c..9ea41e9 100644
+--- a/hexagonrpcd/hexagonfs_mapped.c
++++ b/hexagonrpcd/hexagonfs_mapped.c
+@@ -22,6 +22,7 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdio.h>
+ #include <unistd.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
+@@ -126,6 +127,133 @@ err:
+ 	return ret;
+ }
+ 
++/* The physical directory behind a mapped file descriptor, or NULL for any other backend. */
++static struct mapped_ctx *mapped_ctx_of(struct hexagonfs_fd *fd)
++{
++	if (fd->ops != &hexagonfs_mapped_ops
++	 && fd->ops != &hexagonfs_mapped_or_empty_ops)
++		return NULL;
++
++	return fd->data;
++}
++
++static int mapped_create(struct hexagonfs_fd *dir,
++			 const char *name,
++			 int flags,
++			 struct hexagonfs_fd **out)
++{
++	struct mapped_ctx *dir_ctx = mapped_ctx_of(dir);
++	struct hexagonfs_fd *fd;
++	struct mapped_ctx *ctx;
++	int ret;
++
++	if (dir_ctx == NULL)
++		return -ENOSYS;
++
++	ctx = malloc(sizeof(struct mapped_ctx));
++	if (ctx == NULL)
++		return -ENOMEM;
++
++	fd = malloc(sizeof(struct hexagonfs_fd));
++	if (fd == NULL) {
++		ret = -ENOMEM;
++		goto err;
++	}
++
++	ctx->fd = openat(dir_ctx->fd, name,
++			 O_RDWR | O_CLOEXEC
++			 | (flags & (O_CREAT | O_TRUNC | O_APPEND)),
++			 0644);
++	if (ctx->fd == -1) {
++		ret = -errno;
++		goto err_free_fd;
++	}
++
++	ctx->dir = NULL;
++
++	fd->is_assigned = false;
++	fd->up = dir;
++	fd->ops = &hexagonfs_mapped_ops;
++	fd->data = ctx;
++
++	*out = fd;
++
++	return 0;
++
++err_free_fd:
++	free(fd);
++err:
++	free(ctx);
++	return ret;
++}
++
++static ssize_t mapped_write(struct hexagonfs_fd *fd, size_t size, const void *in)
++{
++	struct mapped_ctx *ctx = fd->data;
++	const char *buf = in;
++	size_t done = 0;
++	ssize_t ret;
++
++	/*
++	 * A short write reported as success lets the DSP rename a truncated
++	 * file into place.
++	 */
++	while (done < size) {
++		ret = write(ctx->fd, &buf[done], size - done);
++		if (ret < 0) {
++			if (errno == EINTR)
++				continue;
++
++			return done ? (ssize_t) done : -errno;
++		}
++
++		if (ret == 0)
++			break;
++
++		done += ret;
++	}
++
++	return done;
++}
++
++static int mapped_truncate(struct hexagonfs_fd *fd, off_t len)
++{
++	struct mapped_ctx *ctx = fd->data;
++
++	if (ftruncate(ctx->fd, len))
++		return -errno;
++
++	return 0;
++}
++
++static int mapped_unlink(struct hexagonfs_fd *dir, const char *name)
++{
++	struct mapped_ctx *dir_ctx = mapped_ctx_of(dir);
++
++	if (dir_ctx == NULL)
++		return -ENOSYS;
++
++	if (unlinkat(dir_ctx->fd, name, 0))
++		return -errno;
++
++	return 0;
++}
++
++static int mapped_rename(struct hexagonfs_fd *dir, const char *name,
++			 struct hexagonfs_fd *newdir, const char *newname)
++{
++	struct mapped_ctx *dir_ctx = mapped_ctx_of(dir);
++	struct mapped_ctx *newdir_ctx = mapped_ctx_of(newdir);
++
++	if (dir_ctx == NULL || newdir_ctx == NULL)
++		return -ENOSYS;
++
++	if (renameat(dir_ctx->fd, name, newdir_ctx->fd, newname))
++		return -errno;
++
++	return 0;
++}
++
+ static ssize_t mapped_read(struct hexagonfs_fd *fd, size_t size, void *out)
+ {
+ 	struct mapped_ctx *ctx = fd->data;
+@@ -206,6 +334,13 @@ static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ 		stats->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH;
+ 	}
+ 
++	/*
++	 * Claiming a write bit the backing file lacks makes the DSP take a
++	 * write path that can only fail.
++	 */
++	if (phys.st_mode & S_IWUSR)
++		stats->st_mode |= S_IWUSR;
++
+ 	stats->st_atim.tv_sec = phys.st_atim.tv_sec;
+ 	stats->st_atim.tv_nsec = phys.st_atim.tv_nsec;
+ 	stats->st_ctim.tv_sec = phys.st_ctim.tv_sec;
+@@ -264,6 +399,51 @@ static int mapped_or_empty_readdir(struct hexagonfs_fd *fd,
+ 	}
+ }
+ 
++static int mapped_or_empty_create(struct hexagonfs_fd *dir,
++				  const char *name,
++				  int flags,
++				  struct hexagonfs_fd **out)
++{
++	if (dir->data)
++		return mapped_create(dir, name, flags, out);
++	else
++		return -ENOENT;
++}
++
++static int mapped_or_empty_unlink(struct hexagonfs_fd *dir, const char *name)
++{
++	if (dir->data)
++		return mapped_unlink(dir, name);
++	else
++		return -ENOENT;
++}
++
++static int mapped_or_empty_rename(struct hexagonfs_fd *dir, const char *name,
++				  struct hexagonfs_fd *newdir, const char *newname)
++{
++	if (dir->data)
++		return mapped_rename(dir, name, newdir, newname);
++	else
++		return -ENOENT;
++}
++
++static ssize_t mapped_or_empty_write(struct hexagonfs_fd *fd, size_t size,
++				     const void *in)
++{
++	if (fd->data)
++		return mapped_write(fd, size, in);
++	else
++		return -ENOENT;
++}
++
++static int mapped_or_empty_truncate(struct hexagonfs_fd *fd, off_t len)
++{
++	if (fd->data)
++		return mapped_truncate(fd, len);
++	else
++		return -ENOENT;
++}
++
+ static int mapped_or_empty_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+ {
+ 	if (fd->data)
+@@ -330,6 +510,11 @@ struct hexagonfs_file_ops hexagonfs_mapped_ops = {
+ 	.readdir = mapped_readdir,
+ 	.seek = mapped_seek,
+ 	.stat = mapped_stat,
++	.create = mapped_create,
++	.write = mapped_write,
++	.truncate = mapped_truncate,
++	.unlink = mapped_unlink,
++	.rename = mapped_rename,
+ };
+ 
+ struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops = {
+@@ -340,6 +525,11 @@ struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops = {
+ 	.readdir = mapped_or_empty_readdir,
+ 	.seek = mapped_or_empty_seek,
+ 	.stat = mapped_or_empty_stat,
++	.create = mapped_or_empty_create,
++	.write = mapped_or_empty_write,
++	.truncate = mapped_or_empty_truncate,
++	.unlink = mapped_or_empty_unlink,
++	.rename = mapped_or_empty_rename,
+ };
+ 
+ struct hexagonfs_file_ops hexagonfs_mapped_sysfs_ops = {
+-- 
+2.56.1
+
