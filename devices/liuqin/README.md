@@ -155,21 +155,35 @@ Older versions still use the portrait correction and colour data.
 
 ### Fingerprint
 
-The FPC1264 requires the fpc-qsee worker from Phonewave #125. It uses the signed `fpcliu` TA through QSEECOM. The
-kernel's `fpc-qsee` platform driver (`CONFIG_FPC_QSEE=m`, node
-`fingerprint` with compatible `fpc,fpc1264`) controls reset, interrupt and
-the `pm8350c_l9` supply, loads the split ELF64 TA from the tail and exposes
-`/dev/fpc_qsee` and `/dev/fpc_qsee_listener`. The tail's
-`fingerprint/sensor.conf` selects `Worker=fpc-qsee`; `phone.conf` selects
-`secure-storage=qseecom` and `gatekeeper=qseecom`. `qseecom-secure-storage`
-serves the FPC file-system listeners (0xa and 0x7000) through the kernel
-listener node while keeping RPMB 0x2000 and TIME 0x0b on `/dev/qseecom_app`.
-`fpc-qsee-resident.service` keeps the TA session, hardware-auth key and
-template database loaded so verification is immediate; enrollment and
-verification use the Gatekeeper authorization broker. Denial's
-`denial/fingerprint.json` identifies the side sensor; it needs no display
-mark. Templates are stored in
-`/var/lib/phonewave-fingerprint/fpc/user_0.db`.
+The FPC1264 uses the shared FPC QSEECOM worker from Phonewave #125.
+The kernel's `fpc-qsee` platform driver controls reset, interrupt and the
+`pm8350c_l9` supply, loads the signed split `fpcliu` TA from the tail and exposes
+`/dev/fpc_qsee` and `/dev/fpc_qsee_listener`. The worker selects the FPC1264
+protocol from the bound device's `fpc,fpc1264` compatible.
+
+The tail's `fingerprint/sensor.conf` selects `Worker=fpc-qsee`. The same worker
+serves the plain-file and GPFS listeners through `/dev/fpc_qsee_listener`.
+The existing `qseecom-secure-storage --rpmb-only` service handles RPMB and TIME
+through `/dev/qseecom_app`, selected by `secure-storage=qseecom-rpmb` in `phone.conf`.
+Gatekeeper remains `gatekeeper=qseecom`. A separate FPC resident service is
+unnecessary. Each operation uses the shared worker's lifecycle and UFW1/UFF1
+protocol.
+
+Enrollment requires the Gatekeeper broker's authorization token. The FPC1264
+TA checks that token again before committing enrollment. Verification uses a
+fresh challenge and checks the TA's returned authentication envelope and the
+matched template's membership in the loaded database. Denial's
+`fingerprint.json` identifies the side sensor, which needs no display mark.
+The opaque TA database remains at
+`/var/lib/phonewave-fingerprint/fpc/user_0.db`, compatible with the earlier
+worker. Existing templates are retained. A failed database load is reported
+without replacing the stored file. Successful verification can save the TA's
+normal template-learning updates to that database.
+
+Tested on liuqin with Perpetua v7.4 using the shared worker, including existing
+template discovery, standby suspend/resume/cancellation, and desktop fingerprint
+unlock through fprintd. Fresh enrollment with this implementation, FPC1020
+hardware regression and prolonged standby remain untested.
 
 ### Sensors
 

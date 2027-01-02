@@ -201,7 +201,7 @@ build() {
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread -I"$include" \
     "$_src/chipone/chipone-worker.c" -o "$out/chipone-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread -I"$include" \
-    "$_src"/fpc-qsee/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates}.c \
+    "$_src"/fpc-qsee/{fpc-worker,fpc-present,fpc-tac,fpc-files,fpc-templates,fpc1264}.c \
     -o "$out/fpc-qsee-worker"
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
     "$_src/fpc/beanpod-daemon.c" -o "$out/beanpod-daemon"
@@ -246,11 +246,15 @@ build() {
   "${cc[@]}" "$_src/fpc-qsee/test-templates.c" "$_src"/fpc-qsee/{fpc-templates,fpc-tac}.c \
     -o "$tests/test-fpc-qsee-templates"
   "${cc[@]}" "$_src/fpc-qsee/test-probe.c" "$_src/fpc-qsee/fpc-present.c" -o "$tests/test-fpc-qsee-probe"
+  "${cc[@]}" "$_src/fpc-qsee/test-variants.c" "$_src"/fpc-qsee/{fpc-present,fpc-tac,fpc-templates,fpc1264}.c \
+    -o "$tests/test-fpc-qsee-variants"
+  "${cc[@]}" "$_src/fpc-qsee/test-worker.c" "$_src"/fpc-qsee/{fpc-present,fpc-tac,fpc-files,fpc-templates,fpc1264}.c \
+    -o "$tests/test-fpc-qsee-worker"
   for t in test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     "${cc[@]}" "$_src/gatekeeper/$t.c" -o "$tests/$t"
   done
   "${cc[@]}" "$_src/goodix/test_secure_storage.c" "$_src/goodix/secure-storage.c" -o "$tests/test_secure_storage"
-  for t in test-files test-protocol test-qfp-protocol test-qfp-files test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test-chipone-files test-fpc-qsee-files test-fpc-qsee-tac test-fpc-qsee-templates test-fpc-qsee-probe test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
+  for t in test-files test-protocol test-qfp-protocol test-qfp-files test-wire test-contact test-g6-packets test-g3s-packets test-gf3626-packets test-chipone-files test-fpc-qsee-files test-fpc-qsee-tac test-fpc-qsee-templates test-fpc-qsee-probe test-fpc-qsee-variants test-fpc-qsee-worker test_gatekeeper_worker test_gatekeeper_trusty test_gatekeeper_qseecom; do
     ASAN_OPTIONS=detect_leaks=0 "$tests/$t" > /dev/null
   done
   rm -rf "$tests/secure-storage-fixture"

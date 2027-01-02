@@ -169,5 +169,15 @@ t=$work/empty
 mkdir -p "$t"
 run "$t" ""
 
+# The shared FPC worker owns the file listeners. Liuqin selects RPMB and
+# TIME from the existing service and needs no separate resident worker.
+root=$work/fpc-root
+mkdir -p "$root/usr/lib/systemd/system" "$root/usr/lib/phonewave/tail-units"
+touch "$root/usr/lib/systemd/system/qseecom-secure-storage-rpmb.service" \
+  "$root/usr/lib/systemd/system/qseecom-gatekeeper.socket"
+cp "$here/../../services/fingerprint/tail-units" "$root/usr/lib/phonewave/tail-units/fingerprint"
+run "$here/../../devices/liuqin/boot/tail" "multi-user.target.wants/qseecom-secure-storage-rpmb.service -> /usr/lib/systemd/system/qseecom-secure-storage-rpmb.service
+sockets.target.wants/qseecom-gatekeeper.socket -> /usr/lib/systemd/system/qseecom-gatekeeper.socket"
+
 [ "$fail" = 0 ] && echo "phonewave-tail: all checks pass"
 exit "$fail"

@@ -12,8 +12,16 @@
 
 #include <linux/fpc_qsee.h>
 
+enum fpc_protocol {
+	FPC_PROTOCOL_1020,
+	FPC_PROTOCOL_1264,
+};
+
 struct fpc_tac {
 	int fd;
+	enum fpc_protocol protocol;
+	uint64_t auth_challenge;
+	bool db_dirty;
 };
 
 int fpc_tac_open(struct fpc_tac *t, const char *node);
@@ -31,7 +39,12 @@ void fpc_tac_put(void *page, size_t page_len, uint32_t group, uint32_t cmd,
 		 const void *in, size_t in_len);
 int32_t fpc_tac_ta_status(const void *page);
 
-/* Sends one command page; the transfer status (>= 0) or a negative errno. */
+/* The kernel normalizes both applications' status into the ioctl reply. */
+int fpc_tac_command_at(struct fpc_tac *t, uint32_t group, uint32_t cmd,
+		       size_t offset, const void *in, size_t in_len,
+		       void *out, size_t out_len);
+
+/* Sends one command page and returns the trusted application's status. */
 int fpc_tac_command(struct fpc_tac *t, uint32_t group, uint32_t cmd,
 		    const void *in, size_t in_len, void *out, size_t out_len);
 

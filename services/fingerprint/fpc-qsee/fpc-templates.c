@@ -5,6 +5,25 @@
 
 #include "fpc-templates.h"
 
+static bool fpcliu(const struct fpc_tac *t)
+{
+	return t->protocol == FPC_PROTOCOL_1264;
+}
+
+static size_t payload_offset(const struct fpc_tac *t)
+{
+	return fpcliu(t) ? 8 : 12;
+}
+
+/* The biometric commands from begin-enrol through delete are shifted by
+ * one in fpcliu, whose command zero initializes the biometric subsystem. */
+static int biometric(struct fpc_tac *t, uint32_t cmd,
+		     const void *in, size_t in_len, void *out, size_t out_len)
+{
+	return fpc_tac_command_at(t, FPC_GROUP_BIOMETRIC, cmd + fpcliu(t),
+				  payload_offset(t), in, in_len, out, out_len);
+}
+
 int fpc_sample_code(int32_t status)
 {
 	switch (status) {
@@ -19,229 +38,213 @@ int fpc_sample_code(int32_t status)
 	}
 }
 
-/* A string command: len (including NUL) at +12, text at +16. */
-static int string_command(struct fpc_tac *t, uint32_t cmd, const char *text,
-			  uint8_t *page, size_t page_len)
+int fpc_enrol_sample_code(const struct fpc_tac *t, int32_t status, uint32_t remaining)
 {
-	uint8_t in[FPC_QSEE_PAGE_SIZE];
-	uint32_t len = (uint32_t)strlen(text) + 1;
-
-	if (4 + len > sizeof(in))
-		return -EINVAL;
-	memcpy(in, &len, sizeof(len));
-	memcpy(in + 4, text, len);
-	return fpc_tac_command(t, FPC_GROUP_STRING, cmd, in, 4 + len, page, page_len);
+	if (fpcliu(t))
+		return status >= 0 && (!status || remaining) ? 0 : 3;
+	/* UFW1 has one retry code, including a repeated-area sample. */
+	return fpc_sample_code(status) == 0 ? 0 : 3;
 }
 
-/* A blob command: len at +12, bytes at +16. */
-static int blob_command(struct fpc_tac *t, uint32_t group, uint32_t cmd,
+static int string_command(struct fpc_tac *t, uint32_t cmd, const char *text)
+{
+	uint8_t in[FPC_QSEE_PAGE_SIZE - 12];
+	size_t len = strlen(text) + 1;
+	uint32_t length;
+
+	if (len > sizeof(in) - 4)
+		return -EINVAL;
+	length = (uint32_t)len;
+	memcpy(in, &length, sizeof(length));
+	memcpy(in + 4, text, len);
+	return fpc_tac_command(t, FPC_GROUP_STRING, cmd, in, 4 + len, NULL, 0);
+}
+
+/* Both applications put blob lengths at +12 and bytes at +16. */
+static int blob_command(struct fpc_tac *t, uint32_t cmd,
 			const uint8_t *data, size_t len)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	uint8_t in[FPC_QSEE_PAGE_SIZE];
-	uint32_t blen = (uint32_t)len;
+	uint8_t in[FPC_QSEE_PAGE_SIZE - 12] = {0};
+	uint32_t length;
 	int ret;
 
-	if (4 + len > sizeof(in))
+	if (len > sizeof(in) - 4 || (len && !data))
 		return -EINVAL;
-	memcpy(in, &blen, sizeof(blen));
-	memcpy(in + 4, data, len);
-	ret = fpc_tac_command(t, group, cmd, in, 4 + len, page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	length = (uint32_t)len;
+	memcpy(in, &length, sizeof(length));
+	if (len)
+		memcpy(in + 4, data, len);
+	ret = fpc_tac_command(t, FPC_GROUP_SESSION, cmd, in, 4 + len, NULL, 0);
+	explicit_bzero(in, sizeof(in));
+	return ret ? -EIO : 0;
 }
 
 int fpc_challenge(struct fpc_tac *t, uint64_t *challenge)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret;
+	int ret = fpc_tac_command(t, FPC_GROUP_SESSION, 2, NULL, 0, page, sizeof(page));
 
-	ret = fpc_tac_command(t, FPC_GROUP_SESSION, 2, NULL, 0, page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	if (fpc_tac_ta_status(page))
-		return -EIO;
-	memcpy(challenge, page + 16, sizeof(*challenge));
-	return 0;
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	memcpy(challenge, page + (fpcliu(t) ? 8 : 16), sizeof(*challenge));
+	return *challenge ? 0 : -EPROTO;
 }
 
 int fpc_token(struct fpc_tac *t, const uint8_t *token, size_t len)
 {
-	return blob_command(t, FPC_GROUP_SESSION, 3, token, len);
+	return blob_command(t, 3, token, len);
 }
 
 int fpc_token_key(struct fpc_tac *t, const uint8_t *key, size_t len)
 {
-	return blob_command(t, FPC_GROUP_SESSION, 5, key, len);
+	return blob_command(t, 5, key, len);
 }
 
-/* The database path travels as a string command; the TA fetches the file
- * itself through the file-service listener. Returns 0 when it loaded, 1 when
- * the database is missing (the caller then loads an empty one), negative on
- * error. */
 int fpc_db_load(struct fpc_tac *t, const char *path)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int32_t status;
-	int ret;
+	int status = string_command(t, 11, path);
 
-	ret = string_command(t, 11, path, page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	status = fpc_tac_ta_status(page);
-	if (status == 0)
+	if (!status)
 		return 0;
-	if (status == 8)
-		return 1;
-	return -EIO;
+	return status == 8 ? 1 : status < 0 ? status : -EIO;
 }
 
 int fpc_db_store(struct fpc_tac *t, const char *path)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret;
+	int ret = string_command(t, 12, path);
 
-	ret = string_command(t, 12, path, page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }
 
-/* Create an empty template database when there is no stored copy yet. */
 int fpc_load_empty(struct fpc_tac *t)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret;
+	int ret = biometric(t, 6, NULL, 0, NULL, 0);
 
-	ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 6, NULL, 0,
-			      page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }
 
 int fpc_begin(struct fpc_tac *t)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 0, NULL, 0, page, sizeof(page));
+	int ret = biometric(t, 0, NULL, 0, NULL, 0);
 
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }
 
 int fpc_enrol(struct fpc_tac *t, uint32_t *remaining)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 1, NULL, 0, page, sizeof(page));
+	int ret = biometric(t, 1, NULL, 0, page, sizeof(page));
 
 	if (ret < 0)
 		return ret;
 	if (remaining)
-		memcpy(remaining, page + 12, sizeof(*remaining));
-	return fpc_tac_ta_status(page);
+		memcpy(remaining, page + payload_offset(t), sizeof(*remaining));
+	return ret;
 }
 
 int fpc_end(struct fpc_tac *t, uint32_t *id)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 2, NULL, 0, page, sizeof(page));
-	int32_t ts;
+	int ret = biometric(t, 2, NULL, 0, page, sizeof(page));
 
-	if (ret < 0)
-		return ret;
-	ts = fpc_tac_ta_status(page);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
 	if (id)
-		memcpy(id, page + 16, sizeof(*id));
-	return ts ? -EIO : 0;
+		memcpy(id, page + (fpcliu(t) ? 8 : 16), sizeof(*id));
+	return 0;
 }
 
 int fpc_identify(struct fpc_tac *t, uint32_t *id)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 3, NULL, 0, page, sizeof(page));
+	uint32_t candidate;
+	int ret = biometric(t, 3, NULL, 0, page, sizeof(page));
 
-	if (ret < 0)
-		return ret;
-	/* A nonzero status is a no-match (or a failure): the identifier word
-	 * is not a match then, whatever it holds. */
-	if (fpc_tac_ta_status(page))
-		return -ENOENT;
-	/* The matched template's identifier is at +0xc in the response, the
-	 * same word the end response carries it in; +0x10 holds a score. */
 	if (id)
-		memcpy(id, page + 12, sizeof(*id));
+		*id = 0;
+	if (ret)
+		return ret < 0 ? ret : -ENOENT;
+	memcpy(&candidate, page + payload_offset(t), sizeof(candidate));
+	if (!candidate)
+		return -ENOENT;
+	if (fpcliu(t)) {
+		uint32_t len = 69;
+		uint64_t challenge;
+
+		/* The signed app binds the match to this verification challenge. */
+		if (!t->auth_challenge)
+			return -EACCES;
+		ret = fpc_tac_command(t, FPC_GROUP_SESSION, 4, &len, sizeof(len),
+				      page, sizeof(page));
+		memcpy(&challenge, page + 17, sizeof(challenge));
+		if (ret || page[16] || challenge != t->auth_challenge)
+			ret = -EACCES;
+		explicit_bzero(page, sizeof(page));
+		if (ret)
+			return ret;
+		ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 5, NULL, 0,
+				      page, sizeof(page));
+		if (ret)
+			return ret < 0 ? ret : -EIO;
+		memcpy(&len, page + 8, sizeof(len));
+		t->db_dirty |= len != 0;
+	}
+	if (id)
+		*id = candidate;
 	return 0;
 }
 
 int fpc_list(struct fpc_tac *t, uint32_t *ids, size_t max, size_t *count)
 {
 	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	uint32_t limit = (uint32_t)max;
-	size_t i;
-	uint32_t found;
+	uint32_t limit, found;
+	size_t i, offset = payload_offset(t);
 	int ret;
 
-	ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 7, &limit, sizeof(limit),
-			      page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	if (fpc_tac_ta_status(page))
-		return -EIO;
-	memcpy(&found, page + 12, sizeof(found));
+	*count = 0;
+	if (max > FPC_TEMPLATE_LIMIT)
+		return -EINVAL;
+	limit = (uint32_t)max;
+	ret = biometric(t, 7, &limit, sizeof(limit), page, sizeof(page));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	memcpy(&found, page + offset, sizeof(found));
 	if (found > max)
-		return -EIO;
-	for (i = 0; i < found; i++)
-		memcpy(&ids[i], page + 16 + 4 * i, sizeof(ids[i]));
+		return -EPROTO;
+	for (i = 0; i < found; i++) {
+		memcpy(&ids[i], page + offset + 4 + 4 * i, sizeof(ids[i]));
+		if (!ids[i])
+			return -EPROTO;
+		for (size_t j = 0; j < i; j++)
+			if (ids[j] == ids[i])
+				return -EPROTO;
+	}
 	*count = found;
 	return 0;
 }
 
-/* Biometric 8 deletes a template of the active set; 9 is not a delete,
- * it makes its argument the active fingerprint set. */
 int fpc_delete(struct fpc_tac *t, uint32_t id)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 8, &id, sizeof(id),
-				  page, sizeof(page));
+	int ret = biometric(t, 8, &id, sizeof(id), NULL, 0);
 
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }
 
-/* The application's per-device instance data (its template key material)
- * and the active group: the stock HAL runs this pair after every database
- * load or fresh start. */
 int fpc_load_instance_data(struct fpc_tac *t)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
+	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 19, NULL, 0, NULL, 0);
 	uint32_t gid = 0;
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 19, NULL, 0,
-				  page, sizeof(page));
 
-	if (ret < 0)
-		return ret;
-	if (fpc_tac_ta_status(page))
-		return -EIO;
-	ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 10, &gid, sizeof(gid),
-			      page, sizeof(page));
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 10, &gid, sizeof(gid), NULL, 0);
+	return ret ? -EIO : 0;
 }
 
-/* Enrolment files a template under the active set, and list, identify
- * and delete only see that set. It lives in the application's memory, so
- * a reloaded application starts on its default. */
 int fpc_set_active_set(struct fpc_tac *t, uint32_t set)
 {
-	uint8_t page[FPC_QSEE_PAGE_SIZE];
-	int ret = fpc_tac_command(t, FPC_GROUP_BIOMETRIC, 9, &set, sizeof(set),
-				  page, sizeof(page));
+	int ret = fpc_tac_command_at(t, FPC_GROUP_BIOMETRIC, fpcliu(t) ? 20 : 9,
+				     payload_offset(t), &set, sizeof(set), NULL, 0);
 
-	if (ret < 0)
-		return ret;
-	return fpc_tac_ta_status(page) ? -EIO : 0;
+	return ret ? -EIO : 0;
 }

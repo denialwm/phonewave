@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* FPC1020 worker behind the shared fingerprint helper: UFF1 and UFW1 records
+/* FPC QSEECOM worker behind the shared fingerprint helper: UFF1 and UFW1 records
  * on the duplicated stdout, commands on stdin. The kernel driver owns the
  * trusted application (/dev/fpc_qsee) and its file-service callbacks
  * (/dev/fpc_qsee_listener); this worker is the only client of both.
@@ -34,10 +34,14 @@
 #include "fpc-tac.h"
 #include "fpc-files.h"
 #include "fpc-templates.h"
+#include "fpc1264.h"
 
 #define FPC_DRIVER_DIR "/sys/bus/platform/drivers/fpc-qsee"
 #define FPC_NODE "/dev/fpc_qsee"
 #define FPC_LISTEN_NODE "/dev/fpc_qsee_listener"
+#ifndef FPC_CONFIG
+#define FPC_CONFIG "/run/phonewave-fingerprint/tail/fingerprint/sensor.conf"
+#endif
 #define FPC_STORAGE_DEFAULT "/var/lib/phonewave-fingerprint/fpc"
 /* The phone's one user: the stock HAL's active group 0 (Android user 0,
  * whose database lives under /data/vendor_de/0). */
@@ -122,7 +126,8 @@ static int expect(const char *word, int timeout_ms)
 	return worker_control(line, timeout_ms) || strcmp(line, word) ? -1 : 0;
 }
 
-/* key=value under [group] from the helper's sensor.conf. */
+/* Read optional storage configuration from the same tail as the helper.
+ * The worker's second argument is the firmware path. */
 static int conf_get(const char *path, const char *group, const char *key,
 		    char *out, size_t out_len)
 {
@@ -176,6 +181,9 @@ static int db_open(struct fpc_tac *tac, const char *storage)
 	struct stat st;
 	int ret;
 
+	if (tac->protocol == FPC_PROTOCOL_1264)
+		return fpc1264_db_load(tac, storage);
+
 	/* The application keeps its template database in its secure storage;
 	 * loading the host copy is what restores it after the trusted
 	 * application reloads (a reboot, or a driver rebind).  With no stored
@@ -211,15 +219,22 @@ static int db_open(struct fpc_tac *tac, const char *storage)
 		       fpc_set_active_set(tac, FPC_ACTIVE_SET) ? -1 : 0;
 }
 
+static int db_store(struct fpc_tac *tac, const char *storage)
+{
+	return tac->protocol == FPC_PROTOCOL_1264 ?
+		fpc1264_db_store(tac, storage) : fpc_db_store(tac, FPC_DB_PATH);
+}
 
 /* The HAL captures up to four times per touch; a lifted finger returns 1. */
-/* A rear sensor has no touch contact to withdraw, unlike the presentation
- * and touch contacts, so each enrollment sample must be a fresh press: keep
- * imaging until the finger has lifted (capture reports 1 when it has). */
+/* Capacitive sensors report their own contact. Wait for a fresh press
+ * between enrollment samples using the protocol's lift detection. */
 static int fpc_wait_for_lift(struct fpc_tac *tac)
 {
 	uint32_t quality = 0;
 	unsigned i;
+
+	if (tac->protocol == FPC_PROTOCOL_1264)
+		return fpc1264_wait_lift(tac, &worker_stopping);
 
 	for (i = 0; i < 200; i++) {
 		if (fpc_capture(tac, &quality) == 1)
@@ -237,11 +252,13 @@ static int fpc_capture_retry(struct fpc_tac *tac, uint32_t *quality)
 	/* A finger often rolls into place over its first few hundred
 	 * milliseconds, so keep re-imaging well past that before giving the
 	 * sample up as off-centre. */
-	for (i = 0; i < 12; i++) {
+	for (i = 0; i < (tac->protocol == FPC_PROTOCOL_1264 ? 3u : 12u) &&
+	     !worker_stopping; i++) {
 		capture = fpc_capture(tac, quality);
-		if (capture == 0)
+		if (capture == 0 || capture < 0 ||
+		    (tac->protocol == FPC_PROTOCOL_1264 && capture != 1))
 			break;
-		usleep(150 * 1000);
+		usleep(tac->protocol == FPC_PROTOCOL_1264 ? 15000 : 150000);
 	}
 	fpc_sleep(tac);
 	return capture;
@@ -284,8 +301,13 @@ static int fpc_wait_finger(struct fpc_tac *tac, uint32_t timeout_ms)
 			fprintf(stderr, "fpc-worker: irq wait: %d\n", ret);
 			return ret;
 		}
-		if (fpc_capture(tac, NULL) == 1)
-			continue;
+		if (tac->protocol != FPC_PROTOCOL_1264) {
+			ret = fpc_capture(tac, NULL);
+			if (ret == 1)
+				continue;
+			if (ret < 0)
+				return ret;
+		}
 		return 0;
 	}
 	return -ECANCELED;
@@ -335,9 +357,10 @@ static int install_token_key(struct fpc_tac *tac)
 {
 	static const uint32_t get_version[] = { KM_CMD_GET_VERSION };
 	static const uint32_t set_version[] = { KM_CMD_SET_VERSION, 4, 5, 4, 5, 0 };
-	static const uint32_t get_key[] = { KM_CMD_AUTH_TOKEN_KEY, KM_AUTH_TYPE_FP };
+	static const uint32_t get_key[16] = { KM_CMD_AUTH_TOKEN_KEY, KM_AUTH_TYPE_FP };
 	struct qcom_qseecom_lookup lk = { .name = KM_APP_NAME };
 	uint8_t rsp[1024];
+	size_t rsp_len = tac->protocol == FPC_PROTOCOL_1264 ? 960 : sizeof(rsp);
 	uint32_t off, len;
 	int fd, ret;
 
@@ -345,18 +368,20 @@ static int install_token_key(struct fpc_tac *tac)
 	if (fd < 0)
 		return -errno;
 	ret = ioctl(fd, QCOM_QSEECOM_IOC_LOOKUP, &lk) ? -errno : lk.app_id ? 0 : -ENOENT;
-	if (!ret)
+	if (!ret && tac->protocol != FPC_PROTOCOL_1264)
 		ret = km_send(fd, lk.app_id, get_version, sizeof(get_version), rsp, sizeof(rsp));
-	if (!ret)
+	if (!ret && tac->protocol != FPC_PROTOCOL_1264)
 		ret = km_send(fd, lk.app_id, set_version, sizeof(set_version), rsp, sizeof(rsp));
 	if (!ret)
-		ret = km_send(fd, lk.app_id, get_key, sizeof(get_key), rsp, sizeof(rsp));
+		ret = km_send(fd, lk.app_id, get_key,
+			      tac->protocol == FPC_PROTOCOL_1264 ? sizeof(get_key) : 8,
+			      rsp, rsp_len);
 	close(fd);
 	if (!ret) {
 		off = km_get32(rsp + 4);
 		len = km_get32(rsp + 8);
-		if (off < 12 || !len || len > KM_KEY_MAX || off > sizeof(rsp) ||
-		    len > sizeof(rsp) - off)
+		if (off < 12 || !len || len > KM_KEY_MAX || off > rsp_len ||
+		    len > rsp_len - off)
 			ret = -EBADMSG;
 		else
 			ret = fpc_token_key(tac, rsp + off, len);
@@ -365,12 +390,13 @@ static int install_token_key(struct fpc_tac *tac)
 	return ret;
 }
 
-static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
+static int enroll(struct fpc_tac *tac, FILE *records, struct result *result,
+		  const char *storage)
 {
 	uint32_t ids[FPC_TEMPLATE_LIMIT], old[FPC_TEMPLATE_LIMIT];
 	size_t count = 0, accepted = 0, total = 0;
 	uint64_t challenge;
-	uint8_t token[FPC_AUTH_TOKEN_SIZE];
+	uint8_t token[FPC_AUTH_TOKEN_SIZE] = {0};
 	uint32_t remaining = 0;
 	int status, ret = -1;
 	bool committed = false;
@@ -391,20 +417,22 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			strerror(-status));
 		return -1;
 	}
-	status = install_token_key(tac);
+	status = tac->protocol == FPC_PROTOCOL_1264 ? 0 : install_token_key(tac);
 	if (status) {
 		explicit_bzero(token, sizeof(token));
 		fprintf(stderr, "fpc-worker: token key: %s\n", strerror(-status));
 		return -1;
 	}
 	status = fpc_token(tac, token, sizeof(token));
-	explicit_bzero(token, sizeof(token));
 	if (status) {
+		explicit_bzero(token, sizeof(token));
 		fprintf(stderr, "fpc-worker: the application refused the token\n");
 		return -1;
 	}
-	if (fpc_begin(tac))
+	if (fpc_begin(tac)) {
+		explicit_bzero(token, sizeof(token));
 		return -1;
+	}
 
 	if (record(records, "UFW1 prepared\n"))
 		goto cleanup;
@@ -426,11 +454,15 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			status = fpc_enrol(tac, &remaining);
 			if (status < 0)
 				goto cleanup;
-			code = (uint32_t)fpc_sample_code(status);
+			if (remaining > 100)
+				goto cleanup;
+			code = (uint32_t)fpc_enrol_sample_code(tac, status, remaining);
 			if (code == 0 && !total)
 				total = remaining + ++accepted;
 			if (status == 0)
 				remaining = 0;
+			else if (!remaining)
+				remaining = 1;
 		} else {
 			remaining = remaining ? remaining : 1;
 		}
@@ -439,7 +471,13 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 		/* Never enrol again after a complete one: end at once. */
 		if (!code && !remaining) {
-			int er = fpc_end(tac, NULL);
+			int er;
+
+			/* fpcliu checks the same enrollment token again at commit. */
+			if (tac->protocol == FPC_PROTOCOL_1264 &&
+			    fpc_token(tac, token, sizeof(token)))
+				goto cleanup;
+			er = fpc_end(tac, NULL);
 			if (worker_stopping || er)
 				goto cleanup;
 			committed = true;
@@ -464,7 +502,7 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			}
 			/* A finger that is not stored is gone after a reboot:
 			 * take it out again and fail, as a delete does. */
-			if (fpc_db_store(tac, FPC_DB_PATH)) {
+			if (db_store(tac, storage)) {
 				fprintf(stderr,
 					"fpc-worker: the database store failed\n");
 				if (result->identifier)
@@ -483,6 +521,7 @@ static int enroll(struct fpc_tac *tac, FILE *records, struct result *result)
 			goto cleanup;
 	}
 cleanup:
+	explicit_bzero(token, sizeof(token));
 	if (!committed)
 		fpc_end(tac, NULL);
 	(void)old;
@@ -548,11 +587,13 @@ static int wait_down(struct fpc_tac *tac, FILE *records)
 				fprintf(stderr, "fpc-worker: irq wait: %d\n", ret);
 				return -1;
 			}
-			/* The armed sensor also pulses its line with nothing on
-			 * it; the capture tells: 1 is no finger, so re-arm. */
-			ret = fpc_capture(tac, NULL);
+			/* FPC1020 needs a trial capture to reject empty IRQs.
+			 * FPC1264 clears its arm pulse in fpc_arm(). */
+			ret = tac->protocol == FPC_PROTOCOL_1264 ? 0 : fpc_capture(tac, NULL);
 			if (ret == 1)
 				break;
+			if (ret < 0)
+				return ret;
 			fprintf(stderr, "fpc-worker: finger down (%d)\n", ret);
 			if (record(records, "UFW1 down\n"))
 				return -1;
@@ -572,10 +613,13 @@ static int wait_down(struct fpc_tac *tac, FILE *records)
 	return -1;
 }
 
-static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
+static int verify(struct fpc_tac *tac, FILE *records, struct result *result,
+		  const char *storage)
 {
 	int ret = -1;
 
+	if (tac->protocol == FPC_PROTOCOL_1264 && fpc1264_verify_begin(tac))
+		goto cleanup;
 	if (wait_down(tac, records))
 		goto cleanup;
 	{
@@ -620,6 +664,8 @@ static int verify(struct fpc_tac *tac, FILE *records, struct result *result)
 		}
 		if (record(records, "UFW1 captured\n"))
 			goto cleanup;
+		if (tac->db_dirty && db_store(tac, storage))
+			goto cleanup;
 		if (imaged) {
 			result->code = listed ? 0 : 1;
 			result->identifier = listed ? id : 0;
@@ -648,7 +694,7 @@ static int list_templates(struct fpc_tac *tac, uint32_t *ids, size_t *count)
 	return fpc_list(tac, ids, FPC_TEMPLATE_LIMIT, count);
 }
 
-static int delete_template(struct fpc_tac *tac, uint32_t identifier)
+static int delete_template(struct fpc_tac *tac, uint32_t identifier, const char *storage)
 {
 	uint32_t ids[FPC_TEMPLATE_LIMIT];
 	size_t count = 0, after = 0;
@@ -672,7 +718,7 @@ static int delete_template(struct fpc_tac *tac, uint32_t identifier)
 		return -1;
 	/* The stored copy is what the application reloads after a reboot:
 	 * without this the deleted template comes back. */
-	if (fpc_db_store(tac, FPC_DB_PATH)) {
+	if (db_store(tac, storage)) {
 		fprintf(stderr, "fpc-worker: the database store failed\n");
 		return -1;
 	}
@@ -684,7 +730,6 @@ int main(int argc, char **argv)
 	bool deleting = argc == 4 && !strcmp(argv[1], "delete");
 	const char *operation;
 	char storage[256] = FPC_STORAGE_DEFAULT;
-	char conf[4096];
 	FILE *records;
 	struct fpc_tac tac = {.fd = -1};
 	struct fpc_files files = {.fd = -1};
@@ -707,8 +752,7 @@ int main(int argc, char **argv)
 	}
 	if (prctl(PR_SET_DUMPABLE, 0))
 		return 2;
-	snprintf(conf, sizeof(conf), "%s", argv[2]);
-	conf_get(conf, "Storage", "Directory", storage, sizeof(storage));
+	conf_get(FPC_CONFIG, "Storage", "Directory", storage, sizeof(storage));
 	fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
 	if (fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
 		return 2;
@@ -725,6 +769,11 @@ int main(int argc, char **argv)
 		sigaction(SIGTERM, &stop, NULL);
 		sigaction(SIGINT, &stop, NULL);
 		sigaction(SIGHUP, &stop, NULL);
+	}
+
+	if (fpc_detect_protocol(FPC_DRIVER_DIR, &tac.protocol)) {
+		fclose(records);
+		return 1;
 	}
 
 	/* Discovery needs the bound driver and its node, no power and no app. */
@@ -753,6 +802,12 @@ int main(int argc, char **argv)
 		fprintf(stderr, "fpc-worker: the sensor did not initialise\n");
 		goto out;
 	}
+	if (tac.protocol == FPC_PROTOCOL_1264 &&
+	    (fpc_tac_command(&tac, FPC_GROUP_BIOMETRIC, 0, NULL, 0, NULL, 0) ||
+	     install_token_key(&tac) || fpc_set_active_set(&tac, FPC_ACTIVE_SET))) {
+		fprintf(stderr, "fpc-worker: the biometric subsystem did not initialise\n");
+		goto out;
+	}
 	/* The stock HAL leaves the sensor in its deep sleep after the init and
 	 * lets the arm command wake it into touch detection. */
 	fpc_sleep(&tac);
@@ -768,13 +823,13 @@ int main(int argc, char **argv)
 	}
 
 	if (!strcmp(operation, "enroll"))
-		status = enroll(&tac, records, &result);
+		status = enroll(&tac, records, &result, storage);
 	else if (!strcmp(operation, "verify"))
-		status = verify(&tac, records, &result);
+		status = verify(&tac, records, &result, storage);
 	else if (!strcmp(operation, "check-enroll"))
 		status = check_enroll(&tac);
 	else if (deleting)
-		status = delete_template(&tac, identifier);
+		status = delete_template(&tac, identifier, storage);
 	else if (!strcmp(operation, "list"))
 		status = 0;
 
