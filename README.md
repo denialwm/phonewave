@@ -55,6 +55,7 @@ Apps and their libraries are not part of Phonewave; they live in
 | `pong` | Nothing Phone (2) | SM8475 |
 | `rtwo` | Motorola Edge 40 Pro | SM8550 |
 | `ux3607oa` | ASUS Zenbook A16 | Glymur (Snapdragon X2 Elite) |
+| `instantnoodle` | OnePlus 8 | SM8250 |
 
 ## Services
 
